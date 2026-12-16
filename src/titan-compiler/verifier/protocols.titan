@@ -25,11 +25,11 @@ local function Module:layout(id: types.Owner, span: source.Span): types.Layout
     else chosen = lookup_layout(self.ir.declared.layouts, id) end
   else chosen = lookup_layout(self.ir.imported_layouts, id) end
   if not chosen then raise problem(span, "MissingLayout", "no physical layout for " .. key) end
-  const expected = abi.layout(id, fields, self.ir.target, prefix)
+  const expected = abi.layout(id, fields, self.ir.target, prefix, self.ir.c_declarations)
   if not abi.same_layout(expected, chosen) then raise problem(span, "InvalidLayout", "wrong physical layout for " .. key) end
   if prefix then
     const public? = lookup_layout(self.ir.declared.layouts, id)
-    if not public or not abi.same_layout(abi.layout(id, prefix, self.ir.target), public) then
+    if not public or not abi.same_layout(abi.layout(id, prefix, self.ir.target, nil, self.ir.c_declarations), public) then
       raise problem(span, "InvalidLayout", "missing or incompatible public prefix for " .. key)
     end
   end
@@ -216,7 +216,8 @@ local function Graph:recovery()
       when save_exit(region, action) then
         self:action(action, inst.span)
         if not saved[region] then saved[region] = {} end
-        if saved[region][node] or #node.outgoing ~= 1 or node.outgoing[1].dest.block ~= region.cleanup then
+        if (node.body.scope ~= region and node.body.scope ~= region.parent) or saved[region][node] or
+           #node.outgoing ~= 1 or node.outgoing[1].dest.block ~= region.cleanup then
           raise problem(inst.span, "SavedAction", "action must enter its own cleanup exactly once")
         end
         saved[region][node] = action

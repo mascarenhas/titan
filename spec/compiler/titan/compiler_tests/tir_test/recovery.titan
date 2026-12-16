@@ -103,7 +103,7 @@ end]]).functions[3]
   const outer, body = boundary(fn.entry)
   const inner, call, failure, abandon = boundary(body)
   test.assert(#fn.regions == 2 and inner.parent == outer and outer.parent == nil)
-  local forward: tir.Block
+  local forward: tir.Block?
   case call:body().terminator
   when invoke(op, normal, raised, dropped) then
     case op when direct(symbol) then test.assert(symbol.name == "pair") else raise "missing pair call" end

@@ -9,6 +9,7 @@ function Op:each_input(visit: function(Def))
   when constant() then
   when add_wrap(a, b) then visit(a); visit(b)
   when sub_wrap(a, b) then visit(a); visit(b)
+  when mul_wrap(a, b) then visit(a); visit(b)
   when less_signed(a, b) then visit(a); visit(b)
   when number_text(input) then visit(input)
   when concat(parts) then visit_all(parts, visit)
@@ -24,6 +25,14 @@ function Op:each_input(visit: function(Def))
   when foreign(_, pointer, args) then
     if pointer then visit(pointer) end
     visit_all(args, visit)
+  when raw_call(_, args) then visit_all(args, visit)
+  when raw_address() then
+  when from_foreign(input) then visit(input)
+  when c_constant() then
+  when c_cast(input) then visit(input)
+  when c_literal(_, fields) then for i = 1, #fields do visit(fields[i].input) end
+  when c_read(receiver) then visit(receiver)
+  when c_write(_, _, input) then visit(input)
   when alloc_record(_, fields) then visit_all(fields, visit)
   when field_read(owner) then visit(owner)
   when field_write(owner, _, input) then visit(owner); visit(input)

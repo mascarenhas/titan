@@ -16,9 +16,21 @@ local function public_edges(view: types.InterfaceSnapshot): const {Import}
   return edges as const {Import}
 end
 
-local function Job:load(name: string, providers: Providers?, origin: Provider?): Planned
+local function Job:source(unit: Unit): Planned
+  for i = 1, #unit.files do self.catalog.owners[unit.files[i].canonical_path] = unit.name end
+  const tree = take(self.sources:parse(unit, self.cancel), self.cancel)
+  return Planned.frame(Frame(unit.name, Input.source(unit, tree), imports_of(tree), {}, {}, 1))
+end
+
+local function Job:load(name: string, providers: Providers?, origin: Provider?, explicit_root: boolean): Planned
   if not valid_name(name) then
     return Planned.failed({issue(nil, "ModuleName", "invalid logical module name '" .. name .. "'")})
+  end
+  const source_first = self.catalog.options.source_first
+  if source_first or not providers then
+    case take(self.sources:select(name, self.cancel, explicit_root), self.cancel)
+    when selected(unit) then return self:source(unit)
+    end
   end
   if providers then
     local selected: Provider?
@@ -31,13 +43,12 @@ local function Job:load(name: string, providers: Providers?, origin: Provider?):
       return Planned.frame(Frame(name, Input.compiled(selected), edges, {}, {}, 1))
     end
   end
-  case take(self.sources:select(name, self.cancel), self.cancel)
-  when missing() then return Planned.missing()
-  when selected(unit) then
-    for i = 1, #unit.files do self.catalog.owners[unit.files[i].canonical_path] = name end
-    const tree = take(self.sources:parse(unit, self.cancel), self.cancel)
-    return Planned.frame(Frame(name, Input.source(unit, tree), imports_of(tree), {}, {}, 1))
+  if providers and not source_first then
+    case take(self.sources:select(name, self.cancel, explicit_root), self.cancel)
+    when selected(unit) then return self:source(unit)
+    end
   end
+  return Planned.missing()
 catch
   if not (error is Stop) then raise end
   case error as Stop
@@ -79,7 +90,8 @@ local function Job:plan_imports(roots: const {string}, providers: Providers)
       demands[name], queue[#queue + 1] = next, next
     end
   end
-  for i = 1, #roots do request(roots[i], true, nil) end
+  const explicit: {string: boolean} = {}
+  for i = 1, #roots do request(roots[i], true, nil); explicit[roots[i]] = true end
   local index = 1
   while index <= #queue do
     checkpoint(self.cancel)
@@ -87,7 +99,7 @@ local function Job:plan_imports(roots: const {string}, providers: Providers)
     index = index + 1
     local search: Providers?
     if not next.source_required then search = providers end
-    const selection = self:load(next.name, search, next.origin)
+    const selection = self:load(next.name, search, next.origin, explicit[next.name] == true)
     self.plan[next.name] = selection
     case selection
     when frame(frame) then

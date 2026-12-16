@@ -94,11 +94,11 @@ local function Job:plan()
   for i = 1, #self.graph.ordered do
     const item = self.graph.ordered[i]
     const stem, name = item.unit.output_stem, item.checked.name
+    if item.unit.installed and self.request.source_adjacent then
+      fail("InstalledOutput", "installed source '" .. name .. "' requires --output DIR")
+    end
     if paths[stem] then fail("OutputCollision", "modules '" .. paths[stem] .. "' and '" .. name .. "' have the same output") end
     paths[stem], self.by_name[name] = name, item
-  end
-  case self.request.product
-  when objects() then self.link = false; return
   end
   for i = 1, #self.roots do
     const name = self.roots[i]
@@ -107,6 +107,8 @@ local function Job:plan()
       self.entry = name
     end
   end
+  const library = not self.entry and not static_link(self.request.product)
+  self.obligations = take<|resolver.Obligations|>(self.graph:obligations(self.roots, library, self.cancel))
   case self.request.product
   when program(filename) then
     if not self.entry then fail("MissingMain", "no requested module declares main(args: {string}): integer") end
@@ -115,6 +117,7 @@ local function Job:plan()
     when wasm() then if strings.sub(filename, -4) ~= ".mjs" then fail("ProgramPath", "browser executable path must end in .mjs") end
     end
   when library() then if self.entry then fail("LibraryMain", "a library root declares main") end
+  when objects() then self.link = false; return
   end
   if not self.entry then
     if static_link(self.request.product) then fail("StaticLibrary", "--static is not a library-production mode") end

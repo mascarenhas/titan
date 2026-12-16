@@ -29,16 +29,33 @@ local const lookup = abi.Helper.map_lookup()
 local const poll = abi.Helper.gc_poll()
 local const close = abi.Helper.protect_close()
 
+local function float_rank(kind: cmodel.FloatKind): integer
+  case kind when f32() then return 1 when f64() then return 2 when long_double() then return 3 end
+end
+
+-- In ordinary Titan, explicit native integer casts keep C semantics, but a
+-- narrowing floating conversion must check representability before casting.
+local function numeric_conversion(from: cmodel.CType, to: cmodel.CType): abi.Effects
+  case cmodel.normalized(from)
+  when floating(source_kind) then
+    case cmodel.normalized(to)
+    when floating(target_kind) then if float_rank(target_kind) >= float_rank(source_kind) then return pure end
+    end
+    return guard
+  else return pure end
+end
+
 function effects(op: Op): abi.Effects
   case op
   when constant() then return pure
   when add_wrap() then return pure
   when sub_wrap() then return pure
+  when mul_wrap() then return pure
   when less_signed() then return pure
   when number_text() then return poll:effects()
   when concat() then return poll:effects()
   when string_length() then return read
-  when convert(_, plan) then
+  when convert(input, plan) then
     case plan
     when identity() then return pure
     when int_to_float() then return pure
@@ -47,7 +64,11 @@ function effects(op: Op): abi.Effects
     when present() then return guard
     when strict() then return guard
     when dynamic() then return guard
-    when foreign() then return guard
+    when foreign(target) then
+      case input.ty
+      when foreign(ty) then return numeric_conversion(ty, target)
+      when nil_type() then return pure
+      else return guard end
     end
   when load() then return read
   when store() then return write
@@ -55,6 +76,22 @@ function effects(op: Op): abi.Effects
   when direct() then return call
   when indirect() then return call
   when foreign() then return call
+  when raw_call() then return call
+  when raw_address() then return read
+  when from_foreign(input) then
+    case input.ty
+    when foreign(ty) then
+      case cmodel.normalized(ty)
+      when integer(_, bits, signed) then if bits >= 64 and not signed then return guard end
+      when floating(format) then case format when long_double() then return guard end
+      end
+    end
+    return pure
+  when c_constant() then return pure
+  when c_cast() then return pure
+  when c_literal() then return pure
+  when c_read() then return read
+  when c_write() then return write
   when alloc_record() then return construction
   when field_read() then return read
   when field_write() then return write

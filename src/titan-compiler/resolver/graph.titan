@@ -109,7 +109,7 @@ end
 -- Source-only jobs and disposable completions need no binary planning pass.
 local function Job:open(name: string, edge: Import?)
   self.selected[name] = State.visiting()
-  const selection = self.plan[name] or self:load(name, nil, nil)
+  const selection = self.plan[name] or self:load(name, nil, nil, edge == nil and self.probe == nil)
   case selection
   when missing() then
     self.selected[name] = State.failed()
@@ -153,7 +153,12 @@ end
 local function Job:check(frame: Frame, tree: syntax.ModuleSyntax): checker.Check
   if #frame.issues > 0 then return checker.Check(nil, frame.issues as const {diagnostic.Issue}, {}) end
   const imports = frame.imports as const {checker.Imported}
-  const result = take(checker.check(tree, imports, self.target, self.queries, self.cancel), self.cancel)
+  const attempted = checker.check(tree, imports, self.target, self.queries, self.cancel, self.catalog.options.foreign_config)
+  if self.probe then
+    -- A changed dependency requiring a fresh TU is outside this generation.
+    case attempted when failed(issues) then return checker.Check(nil, issues, {}) end
+  end
+  const result = take(attempted, self.cancel)
   const prior? = self.previous[tree.name]
   if prior and result.checked and not same_projection(prior, result.checked:declared_interface()) then
     const message = "source module '" .. tree.name .. "' does not match a compiled interface already used in this compilation"
@@ -179,7 +184,9 @@ local function Job:finish(frame: Frame)
     if probe and probe.owner == name then
       if #frame.issues == 0 then
         const imports = frame.imports as const {checker.Imported}
-        probe.result = take<|checker.Observation|>(checker.observe(tree, imports, self.target, probe.hole, self.cancel), self.cancel)
+        const observation = checker.observe(tree, imports, self.target, probe.hole, self.cancel,
+                                            self.catalog.options.foreign_config, probe:answer(tree, imports))
+        probe.result = take<|checker.Observation|>(observation, self.cancel)
       end
       return
     end
@@ -220,10 +227,12 @@ end
 -- typed facts. Editor mode also retains a closed file journal for completion.
 function resolve(files: Files, roots: const {string}, destination: target.TargetSpec,
                  request: analysis.Request, queries: cmodel.Queries?, cancel: diagnostic.Cancel,
-                 providers: Providers?): diagnostic.Result<|Graph|>
+                 providers: Providers?, options: Options?): diagnostic.Result<|Graph|>
   checkpoint(cancel)
-  const catalog = Catalog(roots, destination, request.overlays, {}, Captured({}, {}, {}))
-  const inputs = take(sources(Recording(files, catalog.files), roots, destination.source_label, request.overlays), cancel)
+  const policy = options or Options(nil, nil, false)
+  const catalog = Catalog(roots, destination, request.overlays, {}, Captured({}, {}, {}), policy)
+  const inputs = take(sources(Recording(files, catalog.files), roots, destination.source_label, request.overlays,
+                              policy.installed_source), cancel)
   const current = job(inputs, catalog, cancel, queries, nil)
   if providers then current:plan_imports(request.roots, providers) end
   for i = 1, #request.roots do current:visit(request.roots[i]) end

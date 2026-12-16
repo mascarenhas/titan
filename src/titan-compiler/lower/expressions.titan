@@ -16,7 +16,16 @@ local function conversion_type(input: tir.Def, plan: types.Conversion): types.Ty
 end
 
 local function Builder:adjust(input: tir.Def, plan: types.Conversion, span: source.Span): tir.Def
-  case plan when identity() then return input end
+  case plan
+  when identity() then return input
+  when foreign(target) then
+    case self.role
+    when raw() then
+      case input.ty
+      when foreign() then return self:define(tir.Op.c_cast(input, target), types.Type.foreign(target), span)
+      end
+    end
+  end
   return self:define(tir.Op.convert(input, plan), conversion_type(input, plan), span)
 end
 
@@ -73,8 +82,9 @@ local function Builder:call_operation(plan: checker.CallPlan, span: source.Span)
   when foreign(adapter, expr) then
     local pointer: tir.Def?
     if expr then pointer = self:expression(expr) end
-    self.adapters[#self.adapters + 1] = adapter
-    return tir.Op.foreign(adapter, pointer, self:arguments(plan, span))
+    const args = self:arguments(plan, span)
+    return tir.Op.foreign(self.unit:forward(adapter), pointer, args)
+  when raw(symbol) then return tir.Op.raw_call(self.unit:raw(symbol), self:arguments(plan, span))
   end
 end
 
@@ -93,7 +103,9 @@ end
 local function Builder:expression(expr: checker.Expression): (tir.Def?, (const {tir.Def})?)
   const ty, span = expr.ty, expr.span
   case expr.kind
-  when constant(item) then return self:define(tir.Op.constant(item), ty, span), nil
+  when constant(item) then
+    case ty when foreign() then return self:define(tir.Op.c_constant(item), ty, span), nil end
+    return self:define(tir.Op.constant(item), ty, span), nil
   when read(place) then return self:read(place, ty, span), nil
   when add(left, right) then
     const a, b = self:expression(left), (self:expression(right))
@@ -101,6 +113,22 @@ local function Builder:expression(expr: checker.Expression): (tir.Def?, (const {
   when sub(left, right) then
     const a, b = self:expression(left), (self:expression(right))
     return self:define(tir.Op.sub_wrap(a, b), ty, span), nil
+  when mul(left, right) then
+    const a, b = self:expression(left), (self:expression(right))
+    return self:define(tir.Op.mul_wrap(a, b), ty, span), nil
+  when from_foreign(input, result) then
+    return self:define(tir.Op.from_foreign(self:expression(input), result), ty, span), nil
+  when address(binding) then
+    const home = self.locations[binding]
+    self:use_home(home)
+    return self:define(tir.Op.address(home), ty, span), nil
+  when function_address(symbol) then return self:define(tir.Op.raw_address(self.unit:raw(symbol)), ty, span), nil
+  when c_literal(layout, fields) then
+    const items: {tir.CInit} = {}
+    for i = 1, #fields do
+      items[i] = tir.CInit(fields[i].field, (self:expression(fields[i].item)))
+    end
+    return self:define(tir.Op.c_literal(layout, items as const {tir.CInit}), ty, span), nil
   when less(left, right) then
     const a, b = self:expression(left), (self:expression(right))
     return self:define(tir.Op.less_signed(a, b), ty, span), nil

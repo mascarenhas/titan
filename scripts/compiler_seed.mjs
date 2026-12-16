@@ -3,7 +3,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { compilerLink } from './compiler_link.mjs';
 
@@ -60,9 +60,18 @@ function outputs(bytes) {
 export async function openSeed(image, worker) {
   const { default: create, compile } = await import(pathToFileURL(image));
   const bundle = await compile();
-  return async function run({ pack, inputs, approved = [], args, sdk, query }) {
+  return async function run({ pack, inputs, approved = [], args, sdk, query, clang, resources }) {
+    // Clang jobs share the host's approved header roots. The guest sees
+    // authored files and a manifest, not a filesystem bridge to those roots.
     const files = new Map(inputs);
-    files.set('/pack/target.tpk', readFileSync(join(pack, 'target.tpk')));
+    const manifestRoot = query ? resolve(pack) : '/pack';
+    const env = {};
+    if (query) {
+      if (!clang || !resources) throw new Error('Clang queries require a driver and resource directory');
+      env.TITAN_CLANG = clang;
+      env.TITAN_CLANG_RESOURCES = resources;
+    }
+    files.set(`${manifestRoot}/target.tpk`, readFileSync(join(pack, 'target.tpk')));
     if (sdk) for (const name of ['titan-browser.mjs', 'titan-wasm-factory.mjs', 'titan-browser-process.mjs',
       'titan-browser-thread.mjs', 'titan-browser-sql.mjs', 'titan-browser-vfs.mjs', 'titan-storage-worker.mjs', 'titan-sqlite3-service.wasm']) {
       files.set(`/sdk/lib/titan-browser/0.7/${name}`, readFileSync(join(sdk, name)));
@@ -73,7 +82,7 @@ export async function openSeed(image, worker) {
     if (query) bindings['compiler.clang'] = binding(query);
     let sent = false, size = 0;
     const chunks = [];
-    const instance = create({ ...bundle, bindings, requireTrace: true,
+    const instance = create({ ...bundle, bindings, env, requireTrace: true,
       stdin() { if (sent) return null; sent = true; return input; },
       stdout(bytes) {
         size += bytes.length;
@@ -83,7 +92,7 @@ export async function openSeed(image, worker) {
       stderr(bytes) { process.stderr.write(bytes); },
     });
     try {
-      const result = await instance.run(['--target-pack', '/pack', '-o', '/out', ...args]);
+      const result = await instance.run(['--target-pack', manifestRoot, '-o', '/out', ...args]);
       if (result.kind !== 'returned' || result.status !== 0) {
         const error = new Error(`seed failed (${result.kind} ${result.status}): ${Buffer.from(result.bytes).toString()}`);
         error.status = result.status;

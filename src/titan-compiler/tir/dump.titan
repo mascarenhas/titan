@@ -71,6 +71,7 @@ local function Printer:operation(op: Op): string
   when constant(item) then return "const " .. literal(item)
   when add_wrap() then return "add.wrap"
   when sub_wrap() then return "sub.wrap"
+  when mul_wrap() then return "mul.wrap"
   when less_signed() then return "lt.signed"
   when number_text() then return "number.text"
   when concat() then return "string.concat"
@@ -104,6 +105,14 @@ local function Printer:operation(op: Op): string
   when save_exit(region) then return "save.exit r" .. self.regions[region]
   when resume_exit(region) then return "resume.exit r" .. self.regions[region]
   when close_protected(region) then return "close.protected r" .. self.regions[region]
+  when raw_call(symbol) then return "call.raw " .. symbol.module .. "." .. symbol.name
+  when raw_address(symbol) then return "address.raw " .. symbol.module .. "." .. symbol.name
+  when from_foreign(_, target) then return "from.foreign " .. target:display()
+  when c_constant(item) then return "constant.c " .. literal(item)
+  when c_cast() then return "cast.c"
+  when c_literal(layout) then return "literal.c " .. layout.size .. "/" .. layout.alignment
+  when c_read(_, field) then return "read.c " .. field.name
+  when c_write(home, path) then return "write.c h" .. self.homes[home] .. "." .. path[#path].name
   when module_ref(module) then return "module.ref " .. module
   when null_closure() then return "closure.null"
   when result_address(ordinal, ty) then return "result.address " .. ordinal .. " " .. ty:display()

@@ -67,6 +67,11 @@ local function Graph:entry()
   const params = self.nodes[fn.entry].body.parameters
   const sig = symbol.erased
   local start = 1
+  case fn.role
+  when raw(raw) then
+    self:raw_entry(raw, params, span)
+    return
+  end
   if self.module.physical then
     case fn.role
     when body() then

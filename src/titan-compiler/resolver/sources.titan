@@ -7,11 +7,20 @@ record Unit
   const name: string
   const files: const {Member}
   const output_stem: string
+  const installed: boolean
 end
 
 union Selection
   missing()
   selected(Unit)
+end
+
+--- A read-only SDK source is a fallback for imports, never a second authored
+-- root. Source-first changes election order, not collaboration authority.
+record Options
+  const foreign_config: checker.ForeignConfig?
+  const installed_source: string?
+  const source_first: boolean
 end
 
 record Sources
@@ -20,10 +29,11 @@ record Sources
   local const label: target.SourceLabel
   local const edits: {string: analysis.Overlay}
   local const additions: {string: {string}}
+  local const installed: string?
 end
 
 local function Sources.new(files: Files, roots: const {string}, label: target.SourceLabel,
-                           overlays: const {analysis.Overlay}): Sources
+                           overlays: const {analysis.Overlay}, installed: string?): Sources
   const edits: {string: analysis.Overlay}, additions: {string: {string}} = {}, {}
   for i = 1, #overlays do
     const overlay = overlays[i]
@@ -31,14 +41,14 @@ local function Sources.new(files: Files, roots: const {string}, label: target.So
     edits[name] = overlay
     case overlay when replace() then add_path(additions, name) end
   end
-  return { files = files, roots = roots, label = label, edits = edits, additions = additions }
+  return { files = files, roots = roots, label = label, edits = edits, additions = additions, installed = installed }
 end
 
 function sources(files: Files, roots: const {string}, label: target.SourceLabel,
-                 overlays: const {analysis.Overlay}): diagnostic.Result<|Sources|>
+                 overlays: const {analysis.Overlay}, installed: string?): diagnostic.Result<|Sources|>
   const problem? = analysis.validate_overlays(overlays)
   if problem then return diagnostic.Result.failed({problem}) end
-  return diagnostic.Result.ok(Sources(files, roots, label, overlays))
+  return diagnostic.Result.ok(Sources(files, roots, label, overlays, installed))
 end
 
 -- Short-circuit at the boundary of a single lookup. Never convert an
@@ -184,20 +194,24 @@ end
 --- Select the first active representation without reading any source bytes.
 -- The parent marker blocks only an existing flat constituent, never a deeper
 -- folder, and remains a privacy boundary even on an inactive target.
-function Sources:select(name: string, cancel: diagnostic.Cancel): diagnostic.Result<|Selection|>
+function Sources:select(name: string, cancel: diagnostic.Cancel, explicit_root: boolean?): diagnostic.Result<|Selection|>
   checkpoint(cancel)
   if not valid_name(name) then
     return diagnostic.Result.failed({issue(nil, "ModuleName", "invalid logical module name '" .. name .. "'")})
   end
   const rel = relative(name)
   const base = path.basename(rel)
-  for i = 1, #self.roots do
-    const root = self.roots[i]
+  local count = #self.roots
+  if self.installed and not explicit_root then count = count + 1 end
+  for i = 1, count do
+    const installed = i > #self.roots
+    local root: string
+    if installed then root = self.installed else root = self.roots[i] end
     const folder = path.join(root, rel)
     const main? = self:family(folder, base, false, cancel)
     if main then
       const members = self:folder(folder, main, base .. ".titan", cancel)
-      return diagnostic.Result.ok(Selection.selected(Unit(name, members, path.join(rel, base))))
+      return diagnostic.Result.ok(Selection.selected(Unit(name, members, path.join(rel, base), installed)))
     end
     const parent = path.dirname(folder)
     const flat? = self:family(parent, base, false, cancel)
@@ -212,7 +226,7 @@ function Sources:select(name: string, cancel: diagnostic.Cancel): diagnostic.Res
           return diagnostic.Result.failed({issue(flat.display_path, "FolderConstituent", message)})
         end
       end
-      return diagnostic.Result.ok(Selection.selected(Unit(name, {flat}, rel)))
+      return diagnostic.Result.ok(Selection.selected(Unit(name, {flat}, rel, installed)))
     end
   end
   return diagnostic.Result.ok(Selection.missing())

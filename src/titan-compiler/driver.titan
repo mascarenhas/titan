@@ -16,6 +16,12 @@ record Config
   const binary_roots: const {string}
   const queries: cmodel.Queries?
   const services: build.Services?
+  const options: resolver.Options?
+end
+
+function Config.new(source_roots: const {string}, binary_roots: const {string}, queries: cmodel.Queries?,
+                    services: build.Services?, options: resolver.Options?): Config
+  return { source_roots = source_roots, binary_roots = binary_roots, queries = queries, services = services, options = options }
 end
 
 local record Generation
@@ -127,7 +133,7 @@ function Session:analyze(request: analysis.Request, cancel: diagnostic.Cancel): 
     if #config.binary_roots > 0 then
       providers = resolver.Providers(self.files, config.binary_roots, self.target, false, metadata.reader())
     end
-    case resolver.resolve(self.files, config.source_roots, self.target, request, config.queries, token, providers)
+    case resolver.resolve(self.files, config.source_roots, self.target, request, config.queries, token, providers, config.options)
     when cancelled() then return diagnostic.Result.cancelled()
     when failed(issues) then return diagnostic.Result.failed(issues)
     when ok(graph) then
@@ -155,6 +161,7 @@ function Session:build(request: build.Request, cancel: diagnostic.Cancel): diagn
   return perform(self, cancel, function(token: diagnostic.Cancel): diagnostic.Result<|build.Report|>
     const config = self.config
     if not config.services then return refused("AnalysisOnly", "this compiler session has no build services") end
-    return build.run(self.files, config.source_roots, config.binary_roots, config.queries, config.services, request, token)
+    return build.run(self.files, config.source_roots, config.binary_roots, config.queries, config.services,
+                     request, token, config.options)
   end)
 end

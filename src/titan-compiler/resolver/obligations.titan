@@ -1,0 +1,76 @@
+--- A library owns source reached through authored imports only. Once an
+-- external source is reached, its own dependencies are checked but not folded
+-- into the library. An application produces all sources it reaches.
+record Obligations
+  local const external: {string: boolean}
+  local const required: {string: const {string}}
+end
+
+function Obligations:check_only(name: string): boolean
+  return self.external[name] == true
+end
+
+function Obligations:for_module(name: string): const {string}
+  return self.required[name]
+end
+
+local function fold(view: types.InterfaceSnapshot, previous: {string: const {string}}): const {string}
+  local names: {string}?, seen: {string: boolean}?
+  for i = 1, #view.imports do
+    const child = previous[view.imports[i].name]
+    if #child > 0 then
+      if not names then names, seen = {}, {} end
+      for j = 1, #child do
+        const name = child[j]
+        if not seen[name] then names[#names + 1], seen[name] = name, true end
+      end
+    end
+  end
+  if not names then return {} end
+  const result = names
+  sort_names(result)
+  return result as const {string}
+end
+
+function Graph:obligations(roots: const {string}, library: boolean,
+                           cancel: diagnostic.Cancel): diagnostic.Result<|Obligations|>
+  const external: {string: boolean}, required: {string: const {string}} = {}, {}
+  if library then
+    -- The graph is dependency first. Reverse order determines who is reached
+    -- without crossing a package boundary, even in a mixed-origin diamond.
+    const owned_names: {string: boolean} = {}
+    for i = 1, #roots do owned_names[roots[i]] = true end
+    for i = #self.ordered, 1, -1 do
+      if cancel:cancelled() then return diagnostic.Result.cancelled() end
+      const item = self.ordered[i]
+      const name = item.unit.name
+      if not owned_names[name] or item.unit.installed then external[name] = true
+      else
+        const imports = item.checked:declared_interface().imports
+        for j = 1, #imports do owned_names[imports[j].name] = true end
+      end
+    end
+  end
+  for i = 1, #self.bindings do
+    const binding = self.bindings[i]
+    if binding.provider then required[binding.name] = binding.provider.view.obligations end
+  end
+  for i = 1, #self.ordered do
+    if cancel:cancelled() then return diagnostic.Result.cancelled() end
+    const item = self.ordered[i]
+    const module = item.checked:declared_interface()
+    if external[module.name] then required[module.name] = {module.name}
+    else
+      for j = 1, #module.imports do
+        const edge = module.imports[j]
+        if edge.source_required and external[edge.name] then
+          const message = "explicit source import '" .. edge.name .. ".titan' crosses an installed package boundary; " ..
+                          "use a public import or provide the source under --tree"
+          return diagnostic.Result.failed({issue(item.unit.files[1].display_path, "InstalledCollaboration", message)})
+        end
+      end
+      required[module.name] = fold(module, required)
+    end
+  end
+  return diagnostic.Result.ok({external = external, required = required})
+end

@@ -1,4 +1,4 @@
-// node scripts/check_frontend_ffi.mjs OUTPUT_DIR QUERY_WORKER_OR_- LINUX_PACK WASM_PACK
+// node scripts/check_frontend_ffi.mjs OUTPUT_DIR QUERY_WORKER_OR_- LINUX_PACK WASM_PACK [--tir]
 // Each compiler host checks both destinations against the same target packs.
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -7,7 +7,8 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { buildQuery } from './llvm_worker.mjs';
 
-const [output, query, linux, wasm] = process.argv.slice(2);
+const [output, query, linux, wasm, mode] = process.argv.slice(2);
+assert(mode === undefined || mode === '--tir', 'expected --tir or no mode');
 assert(output && query && linux && wasm, 'pass an output directory, worker or -, and Linux and Wasm pack roots');
 const root = resolve(output);
 const worker = query === '-' ? buildQuery(join(root, 'worker')) : realpathSync(query);
@@ -19,10 +20,14 @@ const settings = {
   TITAN_FFI_FIXTURES: realpathSync('spec/compiler/titan/compiler_tests/checker_ffi'),
   TITAN_FFI_BACKEND: realpathSync('spec/backend'),
 };
-const suite = 'compiler_tests.checker_ffi_test';
-const expected = ['aggregate_plans', 'callback_and_aliases', 'character_identity', 'closed_completion', 'counter_calls',
-  'foreign_diagnostics', 'qualified_storage', 'query_recovery', 'transitive_copies', 'variadic_and_layout_closure']
-  .map(name => `${suite}.test_${name}`);
+const suite = mode ? 'compiler_tests.tir_ffi_test' : 'compiler_tests.checker_ffi_test';
+const cases = mode
+  ? ['aggregate_snapshot', 'aliased_recovery', 'canonical_and_copied_entries', 'closed_catalog',
+    'headerless_entry', 'mismatched_adapter_and_storage', 'no_hidden_state_in_raw_body', 'numeric_cast_modes',
+    'plain_character', 'variadic_witness']
+  : ['aggregate_plans', 'callback_and_aliases', 'character_identity', 'closed_completion', 'counter_calls',
+    'foreign_diagnostics', 'qualified_storage', 'query_recovery', 'transitive_copies', 'variadic_and_layout_closure'];
+const expected = cases.map(name => `${suite}.test_${name}`);
 
 function check(host, destination, status, output) {
   process.stdout.write(output);
@@ -37,7 +42,8 @@ for (const host of ['native', 'browser']) {
   const args = ['-q', '-t', 'src;spec/compiler/titan', ...(host === 'browser' ? ['-T', 'browser'] : [])];
   const image = join(out, host === 'browser' ? 'tests.mjs' : 'tests');
   execFileSync('titanc', [...args, '--lint', '--lint-enable=all', '--lint-deny=warnings', '--lint-deny=hints',
-    'titan-compiler.parser', 'titan-compiler.checker', 'titan-compiler.analysis', suite], { stdio: 'inherit' });
+    'titan-compiler.parser', 'titan-compiler.checker', 'titan-compiler.analysis', suite,
+    ...(mode ? ['titan-compiler.tir', 'titan-compiler.lower', 'titan-compiler.verifier', 'titan-compiler.resolver'] : [])], { stdio: 'inherit' });
   execFileSync('titanc', [...args, '--incremental', '--test', '-j4', '-o', out, '--exe', image, suite],
     { stdio: 'inherit' });
   const factory = host === 'browser' ? await import(pathToFileURL(image)) : undefined;

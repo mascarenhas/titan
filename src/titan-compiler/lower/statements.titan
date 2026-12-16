@@ -4,6 +4,7 @@ local union Place
   binding(checker.Binding)
   global(module: string, name: string)
   field(owner: tir.Def, field: types.Field)
+  c_field(home: tir.Home, path: const {cmodel.CField})
   array(owner: tir.Def, key: tir.Def)
   map(owner: tir.Def, key: tir.Def)
 end
@@ -13,6 +14,12 @@ local function Builder:place(plan: checker.PlacePlan): Place
   when binding(binding) then return Place.binding(binding)
   when global(module, name) then return Place.global(module, name)
   when field(receiver, field) then return Place.field(self:expression(receiver), field)
+  when c_field(receiver, field) then
+    const path: {cmodel.CField} = {}
+    const home = self:c_place(receiver, path)
+    path[#path + 1] = field
+    self:use_home(home)
+    return Place.c_field(home, path as const {cmodel.CField})
   when index(receiver, index) then
     const owner, key = self:expression(receiver), (self:expression(index))
     case receiver.ty
@@ -24,7 +31,11 @@ local function Builder:place(plan: checker.PlacePlan): Place
 end
 
 local function Builder:read(plan: checker.PlacePlan, ty: types.Type, span: source.Span): tir.Def
+  case plan
+  when c_field(receiver, field) then return self:define(tir.Op.c_read(self:expression(receiver), field), ty, span)
+  end
   case self:place(plan)
+  when c_field() then raise "C reads must use a snapshot"
   when binding(binding) then
     const home? = self.locations[binding]
     if home then return self:load(home, span) end
@@ -41,6 +52,7 @@ local function Builder:write(place: Place, input: tir.Def, span: source.Span)
   when binding(binding) then self:bind(binding, input)
   when global(module, name) then self:emit(tir.Op.global_write(module, name, input), {}, span)
   when field(owner, field) then self:emit(tir.Op.field_write(owner, field, input), {}, span)
+  when c_field(home, path) then self:emit(tir.Op.c_write(home, path, input), {}, span)
   when array(owner, key) then self:emit(tir.Op.array_set(owner, key, input), {}, span)
   when map(owner, key) then self:emit(tir.Op.map_set(owner, key, input), {}, span)
   end
@@ -73,7 +85,9 @@ local function Builder:statement(stmt: checker.Statement)
         const binding = bindings[i]
         if binding.ty:accepts_nil() then
           const empty = self:nil_value(binding.span)
-          if binding.ty:same(nil_type) then self:bind(binding, empty)
+          case binding.ty
+          when nil_type() then self:bind(binding, empty)
+          when foreign(ct) then self:bind(binding, self:adjust(empty, types.Conversion.foreign(ct), binding.span))
           else self:bind(binding, self:adjust(empty, types.Conversion.wrap(binding.ty), binding.span)) end
         end
       end

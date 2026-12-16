@@ -65,7 +65,8 @@ end
 local record Builder
   const cancel: diagnostic.Cancel
   const blocks: {Draft}
-  const adapters: {cmodel.Adapter}
+  const unit: Unit
+  const role: tir.Role
   const results: const {types.Type}
   const homes: {tir.Home}
   const locations: {checker.Binding: tir.Home}
@@ -157,11 +158,10 @@ local function Builder:define(op: tir.Op, ty: types.Type, span: source.Span): ti
   return output
 end
 
-local function function_body(fn: checker.Function, role: tir.Role, adapters: {cmodel.Adapter},
-                             cancel: diagnostic.Cancel): tir.Func?
+local function function_body(fn: checker.Function, role: tir.Role, unit: Unit, cancel: diagnostic.Cancel): tir.Func?
   const entry = draft(fn.span, Incoming.entry())
   const results = fn.symbol.erased.results
-  const builder = Builder(cancel, {entry}, adapters, results, {}, {}, {}, nil, nil, entry, nil, nil, false)
+  const builder = Builder(cancel, {entry}, unit, role, results, {}, {}, {}, nil, nil, entry, nil, nil, false)
   builder:prepare_storage(fn)
   for i = 1, #fn.parameters do
     const binding = fn.parameters[i]
@@ -188,11 +188,13 @@ local function local_entries(checked: checker.CheckedModule): const {types.Expor
   end
 end
 
-function build(checked: checker.CheckedModule, cancel: diagnostic.Cancel): diagnostic.Result<|tir.TirModule|>
+function build(checked: checker.CheckedModule, cancel: diagnostic.Cancel,
+               obligations: (const {string})?): diagnostic.Result<|tir.TirModule|>
   if cancel:cancelled() then return diagnostic.Result.cancelled() end
-  const functions: {tir.Func}, adapters: {cmodel.Adapter} = {}, {}
+  const functions: {tir.Func} = {}
+  const unit = Unit(checked.name, {}, {}, {}, 0)
   for i = 1, #checked.functions do
-    const fn? = function_body(checked.functions[i], tir.Role.body(), adapters, cancel)
+    const fn? = function_body(checked.functions[i], tir.Role.body(), unit, cancel)
     if not fn then return diagnostic.Result.cancelled() end
     functions[i] = fn
   end
@@ -201,14 +203,30 @@ function build(checked: checker.CheckedModule, cancel: diagnostic.Cancel): diagn
     const sig = types.Signature({}, nil, {}, nil)
     const symbol = types.Callable(checked.name, nil, "$init", {}, nil, sig, sig)
     const source_fn = checker.Function(symbol, {}, init, init.span)
-    const fn? = function_body(source_fn, tir.Role.initializer(), adapters, cancel)
+    const fn? = function_body(source_fn, tir.Role.initializer(), unit, cancel)
+    if not fn then return diagnostic.Result.cancelled() end
+    functions[#functions + 1] = fn
+  end
+  for i = 1, #checked.raw_functions do
+    const fn? = unit:raw_function(checked.raw_functions[i], cancel)
     if not fn then return diagnostic.Result.cancelled() end
     functions[#functions + 1] = fn
   end
   if cancel:cancelled() then return diagnostic.Result.cancelled() end
+  local environment? = checked.environment
+  if not environment and #unit.adapters > 0 then
+    -- Header-less raw functions still require Clang to classify their C
+    -- entry, but have no include-origin namespace or query dependencies.
+    environment = cmodel.Environment(checked.name, {}, {}, {}, checked.target.abi_key)
+  end
+  local declared = checked:declared_interface()
+  if obligations and #obligations > 0 then
+    declared = types.InterfaceSnapshot(declared.name, declared.abi_key, declared.exports, declared.imports,
+                                       declared.layouts, obligations, declared.docs)
+  end
   return diagnostic.Result.ok(tir.TirModule(checked.name, checked.target, tir.Phase.semantic(),
-      checked:declared_interface(), checked.requirements, functions as const {tir.Func}, checked.environment,
-      adapters as const {cmodel.Adapter}, local_entries(checked), checked:imported_layouts(), {}))
+      declared, checked.requirements, functions as const {tir.Func}, environment,
+      unit.adapters as const {cmodel.Adapter}, local_entries(checked), checked:imported_layouts(), {}, checked.c_declarations))
 catch
   if error is diagnostic.Issue then return diagnostic.Result.failed({error as diagnostic.Issue}) end
   raise

@@ -1,0 +1,158 @@
+// A real driver, its matching TLE worker, target packs, and Clang query
+// service. Each mutation runs incrementally, then independently from empty.
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { basename, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { openSeed } from './compiler_seed.mjs';
+
+const [, , output, executable, worker, query, native, browser, seed] = process.argv;
+assert(output && executable && worker && query && native && browser && seed,
+  'usage: check_compiler_cache.mjs OUT DRIVER LLVM_WORKER CLANG_QUERY LINUX_PACK BROWSER_PACK S1_IMAGE');
+const runner = await openSeed(resolve(seed), resolve(worker));
+const cli = resolve(executable);
+const clang = join(execFileSync('llvm-config', ['--bindir'], { encoding: 'utf8' }).trim(), 'clang');
+const resources = execFileSync(clang, ['-print-resource-dir'], { encoding: 'utf8' }).trim();
+const root = resolve(output);
+mkdirSync(root, { recursive: true });
+const text = (path, data) => writeFileSync(path, data);
+const symbols = (text, name) => [...text.matchAll(new RegExp(`^${name} (.+)$`, 'gm'))].map(m => m[1]).sort();
+
+let generation = 0;
+async function runImage(file, wasm, expected) {
+  if (!wasm) {
+    const child = spawnSync(file, [], { stdio: 'inherit' });
+    assert.equal(child.status, expected, `${file} failed`);
+    return;
+  }
+  const url = pathToFileURL(file);
+  url.searchParams.set('generation', String(++generation));
+  const { default: create } = await import(url);
+  const app = create({ requireTrace: true });
+  try {
+    const result = await app.run([]);
+    assert.equal(result.kind, 'returned', Buffer.from(result.bytes).toString());
+    assert.equal(result.status, expected);
+    assert.equal(app.trace.state, 'ready');
+  } finally { await app.dispose(); }
+}
+
+for (const [label, pack] of [['linux', native], ['browser', browser]]) {
+  const wasm = label === 'browser';
+  const cwd = mkdtempSync(join(root, `${label}-`));
+  const prefix = join(cwd, 'installed');
+  const sdk = join(prefix, 'lib/titan/0.7');
+  const src = join(cwd, 'authored');
+  mkdirSync(join(src, 'pkg'), { recursive: true });
+  mkdirSync(sdk, { recursive: true });
+  // The host was built by 0.6.7, but the resolver under test must see only
+  // the miniature 0.7 installation. Do not redirect both SDKs with TITAN_ROOT.
+  const env = { ...process.env, TITAN_ROOT: prefix, TITAN_PATH_0_6: join(process.env.TITAN_ROOT, 'lib/titan/0.6'),
+    TITAN_LLVM_WORKER: resolve(worker),
+    TITAN_CLANG_WORKER: resolve(query), TITAN_CLANG_RESOURCES: resources, TITAN_CLANG: clang,
+    TITAN_BROWSER_SDK: join(process.env.TITAN_ROOT, 'lib/titan-browser/0.6') };
+  const call = (dir, args, incremental = true, status = 0) => {
+    const run = spawnSync(cli, ['-v', '-o', dir, '--target-pack', resolve(pack), '-t', 'authored',
+      ...(incremental ? ['--incremental'] : []), ...args], { cwd, env, encoding: 'utf8' });
+    if (run.error) throw run.error;
+    assert.equal(run.status, status, run.stderr);
+    return run.stderr;
+  };
+  const compare = (left, right, file) => assert.equal(Buffer.compare(readFileSync(join(cwd, left, file)),
+    readFileSync(join(cwd, right, file))), 0, `stale or nondeterministic ${file}`);
+  const check = (name, compiled, reused, checked) => {
+    const args = ['pkg.api'];
+    const log = call('library', args);
+    assert.deepEqual(symbols(log, 'compiled'), compiled, log);
+    assert.deepEqual(symbols(log, 'reused'), reused, log);
+    assert.deepEqual(symbols(log, 'checked'), checked, log);
+    const clean = `clean-${name}`;
+    call(clean, args, false);
+    for (const file of ['pkg/api.o', 'pkg/helper.o', 'pkg/api.a']) compare('library', clean, file);
+    if (!wasm) compare('library', clean, 'pkg/api.so');
+    assert(!existsSync(join(cwd, 'library/exta.o')) && !existsSync(join(cwd, 'library/extb.o')));
+    assert(!existsSync(join(sdk, '.titan-build.lock')));
+  };
+  const privateBody = n => `local function local_value(): integer return ${n} end`;
+  const helper = (owner, n) => `local data = import '${owner}'\n${privateBody(n)}\nfunction answer(): integer return data.answer() end`;
+  const primary = join(src, 'pkg/api.titan');
+  const member = join(src, 'pkg/helper.titan');
+  const installed = n => `function answer(): integer return ${n} end`;
+  text(join(sdk, 'exta.titan'), installed(27));
+  text(join(sdk, 'extb.titan'), installed(31));
+  text(primary, 'local h = import "pkg.helper" function fetch(): integer return h.answer() end');
+  text(member, helper('exta', 7));
+  check('first', ['pkg.api', 'pkg.helper'], [], ['exta']);
+  const original = readFileSync(join(cwd, 'library/pkg/api.o'));
+  text(member, helper('exta', 9));
+  check('private', ['pkg.helper'], ['pkg.api'], ['exta']);
+  assert(original.equals(readFileSync(join(cwd, 'library/pkg/api.o'))));
+  const prior = readFileSync(join(cwd, 'library/pkg/api.a'));
+  text(join(sdk, 'exta.titan'), installed(28));
+  check('external', [], ['pkg.api', 'pkg.helper'], ['exta']);
+  assert(prior.equals(readFileSync(join(cwd, 'library/pkg/api.a'))));
+  text(member, helper('extb', 9));
+  check('obligation', ['pkg.api', 'pkg.helper'], [], ['extb']);
+  assert(!original.equals(readFileSync(join(cwd, 'library/pkg/api.o'))));
+  text(member, helper('exta.titan', 9));
+  assert.match(call('library', ['pkg.api'], true, 1), /crosses an installed package boundary/);
+  assert.match(call('root', ['exta'], true, 1), /not found|authored/);
+  assert.deepEqual(readdirSync(sdk).sort(), ['exta.titan', 'extb.titan']);
+  const client = join(cwd, 'client');
+  mkdirSync(client);
+  text(join(client, 'main.titan'), 'local lib = import "pkg.api" function main(args: {string}): integer return lib.fetch() end');
+  const destination = wasm ? 'run.mjs' : 'run';
+  const command = ['--binary-root', 'library', '--exe', `client-out/${destination}`, ...(wasm ? [] : ['--static']), 'main'];
+  const linked = spawnSync(cli, ['--target-pack', resolve(pack), '-v', '-o', 'client-out', '-t', 'client', ...command],
+    { cwd, env, encoding: 'utf8' });
+  assert.equal(linked.status, 0, linked.stderr);
+  assert.deepEqual(symbols(linked.stderr, 'compiled'), ['extb', 'main']);
+  await runImage(join(cwd, 'client-out', destination), wasm, 31);
+  console.log(`${label}: unchanged public projection, external check-only boundary, folded obligation switch and source-free relink passed`);
+
+  // Source-only inline C helpers are reached by body copy only on direct
+  // calls. An address-only client keeps the same activated owner across edits.
+  const helperSource = fn => `foreign import "sample.h"\nlocal foreign function next_value(): int return ffi.${fn}() end`;
+  text(join(src, 'sample.h'), 'static inline int first(void) { return 41; }\nstatic inline int other(void) { return 43; }\n');
+  text(join(src, 'owner.titan'), helperSource('first'));
+  text(join(src, 'direct.titan'), `local d = import "owner.titan" function main(args: {string}): integer return d.next_value() as integer end`);
+  text(join(src, 'address.titan'), `local d = import "owner.titan" function main(args: {string}): integer
+    local call: foreign function (): int = d.next_value return call() as integer end`);
+  const helperCase = async (owner, phase, value, shouldCompile) => {
+    const main = join(cwd, owner, destination);
+    const args = ['--exe', main, owner];
+    const receipt = call(owner, args);
+    assert.deepEqual(symbols(receipt, 'compiled'), shouldCompile ? [owner, 'owner'].sort() : ['owner'], receipt);
+    if (!shouldCompile) assert.deepEqual(symbols(receipt, 'reused'), [owner]);
+    const clean = `clean-${owner}-${phase}`;
+    call(clean, ['--exe', `${clean}/${destination}`, owner], false);
+    compare(owner, clean, `${owner}.o`);
+    compare(owner, clean, 'owner.o');
+    await runImage(main, wasm, value);
+    await runImage(join(cwd, clean, destination), wasm, value);
+    // Clang opens the same approved host headers. The sealed image receives
+    // only the two authored Titan inputs and the selected manifest.
+    const inputs = new Map([owner, 'owner'].map(name => {
+      const filename = join(src, `${name}.titan`);
+      return [filename, readFileSync(filename)];
+    }));
+    const products = await runner({ pack, inputs, args: ['-t', src, '--exe', `/out/${destination}`, owner],
+      sdk: wasm && env.TITAN_BROWSER_SDK, query: resolve(query), clang, resources });
+    const seedDir = join(cwd, `s1-${owner}-${phase}`);
+    mkdirSync(seedDir);
+    for (const [name, bytes] of products) {
+      const file = basename(name);
+      if (file === destination || file.startsWith('run.wasm')) writeFileSync(join(seedDir, file), bytes);
+    }
+    const binary = join(seedDir, destination);
+    if (!wasm) chmodSync(binary, 0o755);
+    await runImage(binary, wasm, value);
+  };
+  for (const name of ['direct', 'address']) await helperCase(name, 'first', 41, true);
+  text(join(src, 'owner.titan'), helperSource('other'));
+  for (const name of ['direct', 'address']) await helperCase(name, 'other', 43, name === 'direct');
+  text(join(src, 'sample.h'), 'static inline int first(void) { return 41; }\nstatic inline int other(void) { return 44; }\n');
+  for (const name of ['direct', 'address']) await helperCase(name, 'header', 44, true);
+  console.log(`${label}: direct-copy, canonical address and observed C header edits matched clean execution`);
+}

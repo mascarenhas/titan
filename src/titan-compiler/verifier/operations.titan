@@ -61,7 +61,9 @@ local function Graph:conversion(input: tir.Def, plan: types.Conversion, outputs:
       raise problem(span, "Conversion", "invalid injection into value or option")
     end
     self:result(outputs, ty, span)
-  when foreign(ct) then self:result(outputs, types.Type.foreign(ct), span)
+  when foreign(ct) then
+    if not to_c(input.ty, ct) then raise problem(span, "Conversion", "invalid adjustment to C carrier") end
+    self:result(outputs, types.Type.foreign(ct), span)
   end
 end
 
@@ -126,6 +128,51 @@ local function Graph:operation(op: tir.Op, outputs: const {tir.Def}, span: sourc
   when constant(item) then self:result(outputs, literal_type(item), span)
   when add_wrap(left, right) then self:integer_operands(left, right); self:result(outputs, integer_type, span)
   when sub_wrap(left, right) then self:integer_operands(left, right); self:result(outputs, integer_type, span)
+  when mul_wrap(left, right) then self:integer_operands(left, right); self:result(outputs, integer_type, span)
+  when raw_call(raw, args) then
+    self.module:raw_binding(raw, span, true)
+    self:c_call(raw.prototype, {}, args, outputs, span)
+  when raw_address(raw) then
+    self.module:raw_binding(raw, span, false)
+    self:result(outputs, function_pointer(raw.prototype), span)
+  when from_foreign(input, target) then
+    self:from_c(input, target, span)
+    self:result(outputs, target, span)
+  when c_constant(item) then self:c_constant(item, single(outputs, span), span)
+  when c_cast(input, target) then
+    case self.fn.role
+    when raw() then
+      case input.ty
+      when foreign(from) then
+        if numeric(from) and numeric(target) then
+          if self.module.physical then ordinary_carrier(input) end
+          self:result(outputs, types.Type.foreign(target), span)
+          return
+        end
+      end
+    end
+    raise problem(span, "RawCast", "unchecked numeric conversions require a raw C body")
+  when c_literal(layout, fields) then self:c_literal(layout, fields, single(outputs, span), span)
+  when c_read(receiver, field) then
+    self.module:check_field(receiver.ty, field, span, false)
+    self:result(outputs, c_value(field.ty), span)
+  when c_write(home, path, input) then
+    self:home(home, false)
+    if #path == 0 then raise problem(span, "CField", "C store is missing its field path") end
+    local ty = home.ty
+    for i = 1, #path do
+      self.module:check_field(ty, path[i], span, true)
+      ty = c_value(path[i].ty)
+    end
+    expect(input, ty); no_result(outputs, span)
+  when foreign(adapter, pointer, args) then
+    if not self.module.bridges[adapter] then raise problem(span, "MissingAdapter", "foreign call uses an unregistered adapter") end
+    case adapter
+    when forward(_, callee, proto, extras) then
+      if (callee == nil) ~= (pointer ~= nil) then raise problem(span, "AdapterArguments", "wrong C callee kind") end
+      if pointer then expect(pointer, function_pointer(proto)) end
+      self:c_call(proto, extras, args, outputs, span)
+    else raise problem(span, "AdapterDirection", "foreign call requires a forward adapter") end
   when less_signed(left, right) then
     self:integer_operands(left, right)
     const output = single(outputs, span)
@@ -135,7 +182,6 @@ local function Graph:operation(op: tir.Op, outputs: const {tir.Def}, span: sourc
   when load(home) then self:home(home, false); self:result(outputs, home.ty, span)
   when store(home, input) then self:home(home, false); expect(input, home.ty); no_result(outputs, span)
   when address(home) then
-    self:home(home, false)
     case home.kind
     when stable_local() then
     when foreign_auto() then
@@ -143,6 +189,7 @@ local function Graph:operation(op: tir.Op, outputs: const {tir.Def}, span: sourc
     else raise problem(span, "AddressHome", "address requires a stable home")
     end
     const def = single(outputs, span)
+    self:address(home, def, span)
     if physical_phase then carrier(def, pointer_rep) end
   when field_write(owner, field, input) then
     self.module:field(owner, field, span)
@@ -188,21 +235,6 @@ local function Graph:semantic_op(op: tir.Op, outputs: const {tir.Def}, span: sou
     -- Lua 5.5.1: LUA_MULTRET in lua.h, MAXRESULTS in lstate.h.
     if request < -1 or request > 250 then raise problem(span, "ResultDemand", "Lua result request is out of range") end
     arguments(args, sig.inputs, span); arguments(outputs, sig.results, span)
-  when foreign(adapter, pointer, args) then
-    dense(args, span)
-    case adapter
-    when forward(_, callee, proto, extras) then
-      if (callee == nil) ~= (pointer ~= nil) or #args ~= #proto.inputs + #extras or (#extras > 0 and not proto.variadic) then
-        raise problem(span, "AdapterArguments", "foreign call disagrees with its adapter")
-      end
-      for i = 1, #proto.inputs do expect(args[i], types.Type.foreign(proto.inputs[i])) end
-      for i = 1, #extras do expect(args[#proto.inputs + i], types.Type.foreign(extras[i])) end
-      case proto.result
-      when void_type() then no_result(outputs, span)
-      else self:result(outputs, types.Type.foreign(proto.result), span)
-      end
-    else raise problem(span, "AdapterDirection", "foreign call requires a forward adapter")
-    end
   when number_text(input) then
     if not input.ty:same(integer_type) and not input.ty:same(float_type) then
       raise problem(span, "NumberText", "numeric string conversion requires integer or float")

@@ -1,0 +1,64 @@
+-- A raw implementation is compiled in its consuming C unit. A designator
+-- used as a value, in contrast, always takes the owner's reverse entry.
+local record Unit
+  const name: string
+  const adapters: {cmodel.Adapter}
+  const mapped: {cmodel.Adapter: cmodel.Adapter}
+  const entries: {checker.RawSymbol: tir.Raw}
+  forwards: integer
+end
+
+local function Unit:forward(adapter: cmodel.Adapter): cmodel.Adapter
+  const existing? = self.mapped[adapter]
+  if existing then return existing end
+  case adapter
+  when forward(_, origin, prototype, extras) then
+    self.forwards = self.forwards + 1
+    const bridge = cmodel.Adapter.forward(cmodel.bridge_name(self.name, self.forwards), origin, prototype, extras)
+    self.mapped[adapter] = bridge
+    self.adapters[#self.adapters + 1] = bridge
+    return bridge
+  else raise "checked call must have a forward adapter" end
+end
+
+local function Unit:raw(symbol: checker.RawSymbol): tir.Raw
+  const existing? = self.entries[symbol]
+  if existing then return existing end
+  const entry = tir.Raw(symbol.module, symbol.name, symbol:prototype())
+  self.entries[symbol] = entry
+  return entry
+end
+
+local function raw_results(result: cmodel.CType): const {types.Type}
+  const base, immutable, volatile = cmodel.normalized(result)
+  case base when void_type() then return {} end
+  return {types.Type.foreign((immutable or volatile) and base or result)}
+end
+
+local function Unit:raw_function(fn: checker.RawFunction, cancel: diagnostic.Cancel): tir.Func?
+  const raw = self:raw(fn.symbol)
+  const name = cmodel.raw_body(raw.module, raw.name, self.name)
+  if raw.module == self.name then self.adapters[#self.adapters + 1] = fn.symbol.adapter end
+  const inputs: {types.Type} = {}
+  for i = 1, #fn.parameters do inputs[i] = fn.parameters[i].ty end
+  const shape = types.Signature(inputs as const {types.Type}, nil, raw_results(raw.prototype.result), nil)
+  const symbol = types.Callable(self.name, nil, name, raw.prototype.names, nil, shape, shape)
+  const checked = checker.Function(symbol, fn.parameters, fn.body, fn.span)
+  return function_body(checked, tir.Role.raw(raw), self, cancel)
+end
+
+-- Preserve the base storage rather than assigning to a snapshot produced by
+-- reading an aggregate value. Nested projections are ordered outermost first.
+local function Builder:c_place(receiver: checker.Expression, fields: {cmodel.CField}): tir.Home
+  case receiver.kind
+  when read(place) then
+    case place
+    when binding(binding) then return self.locations[binding]
+    when c_field(outer, field) then
+      const home = self:c_place(outer, fields)
+      fields[#fields + 1] = field
+      return home
+    end
+  end
+  raise "checked C field write must have a stable storage root"
+end

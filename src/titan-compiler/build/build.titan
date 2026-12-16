@@ -5,6 +5,7 @@ local async = import "async"
 local fs = import "fs"
 local path = import "path"
 local strings = import "string"
+local abi = import "titan-compiler.abi"
 local analysis = import "titan-compiler.analysis"
 local backend = import "titan-compiler.backend"
 local browsertrace = import "titan-compiler.browsertrace"
@@ -32,6 +33,13 @@ record Request
   const output: string
   const product: Product
   const incremental: boolean
+  const source_adjacent: boolean
+end
+
+function Request.new(roots: const {string}, output: string, product: Product, incremental: boolean,
+                     source_adjacent: boolean?): Request
+  return {roots = roots, output = output, product = product, incremental = incremental,
+          source_adjacent = source_adjacent == true}
 end
 
 record Services
@@ -93,6 +101,8 @@ local record Job
   const cancel: diagnostic.Cancel
   const files: resolver.Files
   const source_roots: const {string}
+  const queries: cmodel.Queries?
+  const options: resolver.Options?
   const stage: Stage
   const reader: metadata.Reader
   const graph: resolver.Graph
@@ -100,6 +110,8 @@ local record Job
   const by_name: {string: resolver.SourceModule}
   const providers: {string: resolver.Provider}
   const projections: {string: Projection}
+  obligations: resolver.Obligations?
+  const rechecked: {string}
   const modules: {backend.Module}
   const compiled: {string}
   const reused: {string}
@@ -110,7 +122,7 @@ local record Job
 end
 
 local function Job:compile(item: resolver.SourceModule, recipe: Recipe): backend.ObjectSet
-  const ir = take(lower.build(item.checked, self.cancel))
+  const ir = take(lower.build(item.checked, self.cancel, self.obligations:for_module(item.checked.name)))
   const verified = take(physical.lower(ir, self.cancel))
   const emitted = take(self.services.emitter:emit(verified, self.cancel))
   checkpoint(self.cancel)
@@ -145,7 +157,9 @@ local function Job:finish(): Report
   self:plan()
   for i = 1, #self.graph.ordered do
     checkpoint(self.cancel)
-    self:object(self.graph.ordered[i])
+    const item = self.graph.ordered[i]
+    if self.obligations:check_only(item.unit.name) then self.rechecked[#self.rechecked + 1] = item.unit.name
+    else self:object(item) end
   end
   if self.link then
     self:external_inputs()
@@ -163,11 +177,12 @@ local function Job:finish(): Report
   self:revalidate()
   checkpoint(self.cancel)
   const outputs = take(self.stage:publish(self.cancel))
-  return Report(self.compiled as const {string}, self.reused as const {string}, {}, outputs, {})
+  return Report(self.compiled as const {string}, self.reused as const {string}, self.rechecked as const {string}, outputs, {})
 end
 
 function run(files: resolver.Files, source_roots: const {string}, binary_roots: const {string}, queries: cmodel.Queries?,
-             services: Services, request: Request, cancel: diagnostic.Cancel): diagnostic.Result<|Report|>
+             services: Services, request: Request, cancel: diagnostic.Cancel,
+             options: resolver.Options?): diagnostic.Result<|Report|>
   checkpoint(cancel)
   const roots = unique_roots(request.roots)
   if #roots == 0 then fail("MissingRoots", "at least one module name is required") end
@@ -178,11 +193,13 @@ function run(files: resolver.Files, source_roots: const {string}, binary_roots: 
   const reader = metadata.reader()
   const target = services.pack.spec
   const providers = resolver.Providers(files, binary_roots, target, static_link(request.product), reader)
-  const graph = take(resolver.resolve(files, source_roots, target, analysis.Request(roots, {}), queries, cancel, providers))
+  const graph = take(resolver.resolve(files, source_roots, target, analysis.Request(roots, {}), queries, cancel, providers,
+                                      options))
   const problems = graph:diagnostics()
   if #problems > 0 then return diagnostic.Result.failed(problems) end
   const job: Job = {
-    request = request, services = services, cancel = cancel, files = files, source_roots = source_roots, stage = stage, reader = reader,
+    request = request, services = services, cancel = cancel, files = files, source_roots = source_roots, queries = queries,
+    options = options, stage = stage, reader = reader, obligations = nil, rechecked = {},
     graph = graph, roots = roots, by_name = {}, providers = {}, projections = {}, modules = {}, compiled = {},
     reused = {}, inputs = {}, link_key = sha256.Context(), entry = nil, link = true,
   }

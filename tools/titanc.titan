@@ -5,11 +5,13 @@ local os = import "os"
 local path = import "path"
 local strings = import "string"
 local build = import "titan-compiler.build"
+local checker = import "titan-compiler.checker"
 local clang = import "titan-compiler.clang"
 local diagnostic = import "titan-compiler.diagnostic"
 local driver = import "titan-compiler.driver"
 local llvm = import "titan-compiler.llvm"
 local resolver = import "titan-compiler.resolver"
+local sha256 = import "titan-compiler.sha256"
 local target = import "titan-compiler.target"
 
 local record Usage
@@ -23,6 +25,9 @@ local record Options
   const sources: {string}
   const binaries: {string}
   const roots: {string}
+  const includes: {string}
+  const defines: {string}
+  source_first: boolean
   output: string?
   manifest: string?
   destination: string?
@@ -47,7 +52,11 @@ local function variable(name: string): string?
 end
 
 local function options(args: {string}): Options
-  const config = Options({}, {}, {}, nil, nil, variable("TITAN_TARGET"), nil, false, false, false, false, false)
+  const config: Options = {
+    sources = {}, binaries = {}, roots = {}, includes = {}, defines = {}, source_first = false,
+    output = nil, manifest = nil, destination = variable("TITAN_TARGET"), executable = nil,
+    compile_only = false, static_link = false, incremental = false, verbose = false, emit_ir = false,
+  }
   local i = 0
   const argument = function(flag: string): string
     i = i + 1
@@ -63,6 +72,11 @@ local function options(args: {string}): Options
     elseif arg == "-t" or arg == "--tree" then add_roots(config.sources, argument(arg))
     elseif arg == "-T" or arg == "--target" then config.destination = argument(arg)
     elseif arg == "--binary-root" then add_roots(config.binaries, argument(arg))
+    elseif arg == "--source-first" then config.source_first = true
+    elseif arg == "-I" or arg == "--include-dir" then config.includes[#config.includes + 1] = argument(arg)
+    elseif arg == "-D" or arg == "--define" then config.defines[#config.defines + 1] = argument(arg)
+    elseif strings.sub(arg, 1, 2) == "-I" then config.includes[#config.includes + 1] = strings.sub(arg, 3)
+    elseif strings.sub(arg, 1, 2) == "-D" then config.defines[#config.defines + 1] = strings.sub(arg, 3)
     elseif arg == "--exe" then config.executable = argument(arg)
     elseif arg == "-c" or arg == "--compile-only" then config.compile_only = true
     elseif arg == "--static" then config.static_link = true
@@ -116,6 +130,26 @@ local function product(config: Options): build.Product
   return build.Product.infer(config.static_link)
 end
 
+local function logical_roots(out: strings.StringWriter, role: string, roots: {string})
+  out:write(strings.pack("<s4I4", role, #roots))
+  for i = 1, #roots do
+    const input = path.normalize(roots[i])
+    const name = path.is_absolute(input) and path.basename(input) or path.to_slash(input)
+    out:write(strings.pack("<s4", name))
+  end
+end
+
+local function settings(config: Options, spec: target.TargetSpec, root: string): resolver.Options
+  const input = strings.writer()
+  defer input:close()
+  input:write("titan.roots\1" .. spec.abi_key)
+  logical_roots(input, "source", config.sources)
+  logical_roots(input, "include", config.includes)
+  const c = checker.ForeignConfig(config.includes as const {string}, config.defines as const {string}, sha256.digest(input:drain()))
+  const installed = path.join(root, "lib", "titan", "0.7")
+  return resolver.Options(c, installed, config.source_first)
+end
+
 local function service(config: Options, pack: target.TargetPack, files: resolver.Files, root: string): driver.Session
   const tool = path.join(root, "libexec", "titan", "0.7")
   const browser = label(pack.spec) == "browser"
@@ -123,8 +157,8 @@ local function service(config: Options, pack: target.TargetPack, files: resolver
   const cc = browser and sdk and path.join(sdk, "bin", "clang") or variable("TITAN_CLANG") or "clang"
   const linker = browser and sdk and path.join(sdk, "bin", "wasm-ld") or variable("TITAN_LLD") or "ld.lld"
   const chain = target.Toolchain(cc, variable("TITAN_CLANG_WORKER") or path.join(tool, "query"), linker,
-      variable("TITAN_AR") or "llvm-ar", "llvm-ranlib", "", pack.build_key)
-  const host = llvm.worker(pack, variable("TITAN_LLVM_WORKER") or path.join(tool, "llvm-worker"))
+      variable("TITAN_AR") or "llvm-ar", "llvm-ranlib", variable("TITAN_CLANG_RESOURCES") or "", pack.build_key)
+  const host = llvm.worker(pack, variable("TITAN_LLVM_WORKER") or path.join(tool, "llvm-worker"), chain)
   const emitter = llvm.open(pack, host, config.emit_ir)
   const queries = clang.open(pack, chain)
   const browser_root = variable("TITAN_BROWSER_SDK") or path.join(root, "lib", "titan-browser", "0.7")
@@ -141,7 +175,9 @@ local function service(config: Options, pack: target.TargetPack, files: resolver
     binaries[#binaries + 1] = "."
     binaries[#binaries + 1] = path.join(root, "lib", "titan", "0.7")
   end
-  const session = take(driver.open(driver.Config(config.sources as const {string}, binaries as const {string}, queries, services), files, pack.spec))
+  const options = settings(config, pack.spec, root)
+  const setup = driver.Config(config.sources as const {string}, binaries as const {string}, queries, services, options)
+  const session = take(driver.open(setup, files, pack.spec))
   transferred = true
   return session
 end
@@ -166,10 +202,11 @@ function main(args: {string}): integer
   defer compiler:close()
   -- The LLVM printer uses the live verified module, never a cached object.
   const request = build.Request(config.roots as const {string}, config.output or ".", product(config),
-                                config.incremental and not config.emit_ir)
+                                config.incremental and not config.emit_ir, config.output == nil)
   const result = take(compiler:build(request, Active()))
   if config.verbose then
-    report("compiled", result.compiled); report("reused", result.reused); report("published", result.outputs)
+    report("compiled", result.compiled); report("reused", result.reused)
+    report("checked", result.rechecked); report("published", result.outputs)
   end
   show(result.issues)
   return 0

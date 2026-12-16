@@ -67,12 +67,47 @@ local record Catalog
   const overlays: const {analysis.Overlay}
   const owners: {string: string}
   const files: Captured
+  const options: Options
 end
 
 local record Probe
   const owner: string
   const hole: source.Span
+  const owner_module: SourceModule?
   result: checker.Observation?
+end
+
+-- A speculative edit may retain an old declaration answer only for the same
+-- ordered include environment. Never guess C names using another header.
+local function Probe:answer(tree: syntax.ModuleSyntax, imports: const {checker.Imported}): cmodel.Answer?
+  if not self.owner_module then return nil end
+  const checked = self.owner_module.checked
+  if not checked.environment then return nil end
+  const headers = checked.environment.headers
+  local index = 1
+  const seen: {cmodel.Header: boolean} = {}
+  for i = 1, #imports do
+    case imports[i]
+    when source(_, _, inherited) then
+      for j = 1, #inherited do
+        const item = inherited[j]
+        if not seen[item] then
+          if headers[index] ~= item then return nil end
+          seen[item], index = true, index + 1
+        end
+      end
+    end
+  end
+  for i = 1, #tree.declarations do
+    case tree.declarations[i].kind
+    when import_header(path, literal) then
+      const expected? = headers[index]
+      if not expected or expected.spelling ~= path or expected.origin ~= literal.file.canonical_path then return nil end
+      index = index + 1
+    end
+  end
+  if index == #headers + 1 then return cmodel.Answer(checked.c_declarations, checked.observations) end
+  return nil
 end
 
 local function Catalog:transform(request: analysis.CompletionRequest, file: source.SourceFile): const {analysis.Overlay}
@@ -146,10 +181,14 @@ function Graph:complete(request: analysis.CompletionRequest, cancel: diagnostic.
   if not owner or not prepared.hole then return diagnostic.Result.ok(prepared:finish(nil)) end
   const base = self.catalog
   const edits = base:transform(request, prepared.file)
-  const inputs = take(sources(base.files, base.roots, base.target.source_label, edits), cancel)
-  const probe = Probe(owner, prepared.hole, nil)
+  const inputs = take(sources(base.files, base.roots, base.target.source_label, edits, base.options.installed_source), cancel)
+  local previous: SourceModule?
+  for i = 1, #self.ordered do
+    if self.ordered[i].checked.name == owner then previous = self.ordered[i]; break end
+  end
+  const probe = Probe(owner, prepared.hole, previous, nil)
   -- Never modify the snapshot during a speculative request.
-  const ephemeral = Catalog(base.roots, base.target, edits, {}, base.files)
+  const ephemeral = Catalog(base.roots, base.target, edits, {}, base.files, base.options)
   const current = job(inputs, ephemeral, cancel, nil, probe)
   self:seed(current, owner, request.overlays)
   current:visit(owner)

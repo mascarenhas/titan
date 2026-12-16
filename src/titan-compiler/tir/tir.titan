@@ -24,6 +24,29 @@ record TirModule
   const local_entries: const {types.Export}
   const imported_layouts: const {types.Layout}
   const local_layouts: const {types.Layout}
+  const c_declarations: const {cmodel.Declaration}
+end
+
+function TirModule.new(name: string, target: target.TargetSpec, phase: Phase, declared: types.InterfaceSnapshot,
+                       requirements: const {types.Requirement}, functions: const {Func}, environment: cmodel.Environment?,
+                       adapters: const {cmodel.Adapter}, local_entries: const {types.Export},
+                       imported_layouts: const {types.Layout}, local_layouts: const {types.Layout},
+                       c_declarations: (const {cmodel.Declaration})?): TirModule
+  return { name = name, target = target, phase = phase, declared = declared, requirements = requirements,
+           functions = functions, environment = environment, adapters = adapters, local_entries = local_entries,
+           imported_layouts = imported_layouts, local_layouts = local_layouts, c_declarations = c_declarations or {} }
+end
+
+--- Same declaration, different choices for a body copy and a canonical address.
+record Raw
+  const module: string
+  const name: string
+  const prototype: cmodel.Prototype
+end
+
+record CInit
+  const field: cmodel.CField
+  const input: Def
 end
 
 union Role
@@ -32,7 +55,7 @@ union Role
   lua_entry()
   strict_entry()
   protected_body(ordinal: integer)
-  raw()
+  raw(symbol: Raw)
   adapter()
 end
 
@@ -177,6 +200,7 @@ union Op
   constant(types.Constant)
   add_wrap(left: Def, right: Def)
   sub_wrap(left: Def, right: Def)
+  mul_wrap(left: Def, right: Def)
   less_signed(left: Def, right: Def)
   number_text(input: Def)
   concat(parts: const {Def})
@@ -188,6 +212,14 @@ union Op
   direct(callee: types.Callable, receiver: Def?, arguments: const {Def})
   indirect(callee: Def, signature: types.Signature, arguments: const {Def}, lua_request: integer)
   foreign(adapter: cmodel.Adapter, pointer: Def?, arguments: const {Def})
+  raw_call(callee: Raw, arguments: const {Def})
+  raw_address(callee: Raw)
+  from_foreign(input: Def, target: types.Type)
+  c_constant(value: types.Constant)
+  c_cast(input: Def, target: cmodel.CType)
+  c_literal(layout: cmodel.CRecordLayout, fields: const {CInit})
+  c_read(receiver: Def, field: cmodel.CField)
+  c_write(home: Home, path: const {cmodel.CField}, input: Def)
   alloc_record(owner: types.Owner, fields: const {Def})
   field_read(owner: Def, field: types.Field)
   field_write(owner: Def, field: types.Field, input: Def)

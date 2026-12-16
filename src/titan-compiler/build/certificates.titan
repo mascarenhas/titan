@@ -91,12 +91,11 @@ local function Job:projection(name: string): Projection
   local private = empty_digest
   if source then
     view = source.checked:declared_interface()
-    const items = entries(source.checked)
-    if #items > 0 then private = semantic_key(types.InterfaceSnapshot(name, view.abi_key, items, {}, {}, {}, {})) end
+    private = private_key(source.checked)
   else view = self.providers[name].view end
   const needs = sha256.Context()
   token(needs, "titan.requirements.3.1")
-  strings_key(needs, view.obligations)
+  strings_key(needs, self.obligations:for_module(name))
   const result = Projection(semantic_key(view), private, needs:finish())
   self.projections[name] = result
   return result
@@ -110,7 +109,7 @@ end
 
 local function Job:recipe(item: resolver.SourceModule): Recipe
   const hash = sha256.Context()
-  token(hash, "titan.object.3.1")
+  token(hash, "titan.object.3.2")
   token(hash, self.services.pack.build_key)
   token(hash, item.checked.name)
   token(hash, path.to_slash(item.unit.output_stem))
@@ -124,6 +123,8 @@ local function Job:recipe(item: resolver.SourceModule): Recipe
     sources[i] = metadata.Input(file.canonical_path, digest)
     token(hash, file.display_path); token(hash, file.canonical_path); token(hash, digest)
   end
+  self:foreign_key(hash, item.checked)
+  strings_key(hash, self.obligations:for_module(item.checked.name))
   const imports = item.checked:declared_interface().imports
   const dependencies: {metadata.Dependency} = {}
   count(hash, #imports)
@@ -144,7 +145,7 @@ local function Recipe:certificate(checked: checker.CheckedModule, companions: co
     const file = companions[i]
     extra[i] = metadata.Input(file.name, sha256.digest(file.bytes))
   end
-  return metadata.SourceRecord(checked.name, self.key, self.sources, self.dependencies, entries(checked), {},
+  return metadata.SourceRecord(checked.name, self.key, self.sources, self.dependencies, entries(checked), checked.observations,
                                extra as const {metadata.Input})
 end
 
@@ -186,7 +187,9 @@ local function Job:restore(item: resolver.SourceModule, filename: string, recipe
   when cancelled() then raise Stop.cancelled()
   when failed() then return nil
   when ok(saved) then
-    if saved.source_record.recipe ~= recipe.key or #saved.source_record.headers ~= 0 then return nil end
+    if saved.source_record.recipe ~= recipe.key or not observations_match(saved.source_record.headers, item.checked.observations) then
+      return nil
+    end
     if semantic_key(saved.view) ~= self:projection(name).interface_digest then return nil end
     return files
   end
@@ -194,7 +197,8 @@ end
 
 local function Job:revalidate()
   const seen: {string: boolean} = {}
-  const sources = take(resolver.sources(self.files, self.source_roots, self.services.pack.spec.source_label, {}))
+  const installed? = self.options and self.options.installed_source
+  const sources = take(resolver.sources(self.files, self.source_roots, self.services.pack.spec.source_label, {}, installed))
   for i = 1, #self.graph.bindings do
     checkpoint(self.cancel)
     const binding = self.graph.bindings[i]
@@ -207,11 +211,15 @@ local function Job:revalidate()
         seen[filename] = true
       end
     else
-      const trees = self.by_name[binding.name].tree.files
+      const item = self.by_name[binding.name]
+      self:recheck_headers(item.checked)
+      const trees = item.tree.files
       case take(sources:select(binding.name, self.cancel))
       when missing() then fail("ChangedInput", "source disappeared during build: " .. binding.name)
       when selected(selection) then
-        if #selection.files ~= #trees then fail("ChangedInput", "source family changed during build: " .. binding.name) end
+        if #selection.files ~= #trees or selection.installed ~= item.unit.installed then
+          fail("ChangedInput", "source family changed during build: " .. binding.name)
+        end
         for j = 1, #trees do
           const file = trees[j].file
           const selected = selection.files[j]

@@ -36,6 +36,8 @@ local record Module
   const records: {string: const {types.Field}}
   const literals: {string: boolean}
   const layouts: {string: types.Layout}
+  const raw: {string: tir.Raw}
+  const bridges: {cmodel.Adapter: boolean}
 end
 
 local function qualify(module: string, name: string): string
@@ -95,6 +97,7 @@ local function Module:collect()
   end
   dense(ir.functions, nil)
   dense(ir.requirements, nil)
+  self:adapters()
   if not self.physical and #ir.local_layouts > 0 then
     raise problem(nil, "LayoutPhase", "semantic module retained a local physical layout")
   end
@@ -127,8 +130,18 @@ local function Module:collect()
         raise problem(fn.entry.span, "InitializerSignature", "module initializer must have no inputs or results")
       end
       have_init = true
+    when raw(symbol) then self:declare_raw(fn, symbol)
     when protected_body(ordinal) then
       if ordinal < 1 then raise problem(fn.entry.span, "BodyOrdinal", "outlined body ordinal must be positive") end
+    end
+  end
+  for i = 1, #ir.adapters do
+    case ir.adapters[i]
+    when reverse(entry, implementation) then
+      const binding? = self.raw[implementation]
+      if not binding or binding.module ~= ir.name or entry ~= cmodel.raw_entry(ir.name, binding.name) then
+        raise problem(nil, "RawEntry", "reverse adapter does not belong to a local C implementation")
+      end
     end
   end
   for i = 1, #ir.declared.exports do
@@ -145,7 +158,7 @@ local function verify(ir: tir.TirModule, physical: boolean, cancel: diagnostic.C
   when semantic() then if physical then raise problem(nil, "Phase", "expected physical TIR") end
   when physical() then if not physical then raise problem(nil, "Phase", "expected semantic TIR") end
   end
-  const module = Module(ir, physical, {}, {}, {}, {}, {})
+  const module = Module(ir, physical, {}, {}, {}, {}, {}, {}, {})
   module:collect()
   for i = 1, #ir.functions do
     if cancel:cancelled() then return diagnostic.Result.cancelled() end

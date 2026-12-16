@@ -1,0 +1,318 @@
+-- Run via scripts/check_frontend_ffi.mjs ... --tir. Both compiler hosts use
+-- the same target-bound declaration service and authored headers.
+local os = import "os"
+local path = import "path"
+local strings = import "string"
+local test = import "test"
+local analysis = import "titan-compiler.analysis"
+local checker = import "titan-compiler.checker"
+local clang = import "titan-compiler.clang"
+local c = import "titan-compiler.cmodel"
+local diagnostic = import "titan-compiler.diagnostic"
+local lower = import "titan-compiler.lower"
+local resolver = import "titan-compiler.resolver"
+local source = import "titan-compiler.source"
+local target = import "titan-compiler.target"
+local tir = import "titan-compiler.tir"
+local types = import "titan-compiler.types"
+local verifier = import "titan-compiler.verifier"
+
+local record Running end
+function Running:cancelled(): boolean return false end
+local const active = Running()
+local selected: target.TargetPack?
+
+local function setting(key: string): string
+  const text? = os.getenv("TITAN_FFI_" .. key)
+  if not text then raise "missing runner setting: " .. key end
+  return text
+end
+
+local function describe(issue: diagnostic.Issue): string
+  case issue.reason
+  when located(problem) then return problem.label .. ": " .. problem:format()
+  when external(_, label, message) then return label .. ": " .. message
+  end
+end
+
+local function take<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(data) then return data
+  when failed(issues) then raise describe(issues[1])
+  when cancelled() then raise "unexpected cancellation"
+  end
+end
+
+local function pack(): target.TargetPack
+  if selected then return selected end
+  const stream = strings.writer()
+  defer stream:close()
+  for part in os.stdin:read do stream:write(part) end
+  const result = take(target.load(stream:drain(), setting("PACK")))
+  selected = result
+  return result
+end
+
+local function graph(program: string, dep: string?, backend: boolean?): resolver.Graph
+  const root = setting(backend and "BACKEND" or "FIXTURES")
+  const text = {[path.join(root, "app.titan")] = program}
+  if dep then text[path.join(root, "dep.titan")] = dep end
+  const destination = pack()
+  const chain = target.Toolchain(setting("DRIVER"), setting("WORKER"), "", "", "", setting("RESOURCES"), setting("VERSION"))
+  const queries = clang.open(destination, chain)
+  defer queries:close()
+  const config = checker.ForeignConfig({}, {}, destination.spec.abi_key)
+  const result = take(resolver.resolve(resolver.memory(text), {root}, destination.spec, analysis.Request({"app"}, {}),
+                                       queries, active, nil, resolver.Options(config, nil, false)))
+  const issues = result:diagnostics()
+  if #issues > 0 then raise describe(issues[1]) end
+  return result
+end
+
+local function verified(item: resolver.SourceModule): tir.TirModule
+  return take(verifier.semantic(take(lower.build(item.checked, active)), active))
+end
+
+local function program(text: string): tir.TirModule
+  return verified(graph('foreign import "adapter.h"\n' .. text, nil, true).ordered[1])
+end
+
+local function forward(fn: tir.Func, name: string): (tir.Op, tir.Block)
+  for i = 1, #fn.blocks do
+    const block = fn.blocks[i]
+    case block:body().terminator
+    when invoke(op) then
+      case op
+      when foreign(adapter) then
+        case adapter when forward(_, callee) then if callee and callee.name == name then return op, block end end
+      end
+    end
+  end
+  raise "missing C call to " .. name
+end
+
+local function producer(fn: tir.Func, def: tir.Def): tir.Op
+  for i = 1, #fn.blocks do
+    const instructions = fn.blocks[i]:body().instructions
+    for j = 1, #instructions do
+      const inst = instructions[j]
+      if inst.outputs[1] == def then return inst.op end
+    end
+  end
+  raise "missing local producer"
+end
+
+function test_headerless_entry(_: test.Context)
+  const ir = verified(graph([[local foreign function id(x: int): int return x end
+function run(): integer return id(7) as integer end]]).ordered[1])
+  const raw = ir.functions[2]
+  case raw.role
+  when raw(symbol) then
+    test.assert(symbol.name == "id" and raw.symbol.name == c.raw_body("app", "id", "app"))
+    test.assert(#raw.entry:body().parameters == 1 and #ir.environment.headers == 0 and #ir.adapters == 1)
+    case ir.adapters[1]
+    when reverse(name, implementation, proto) then
+      test.assert(name == c.raw_entry("app", "id") and implementation == raw.symbol.name and proto == symbol.prototype)
+    else raise "missing canonical reverse adapter" end
+  else raise "raw body was lowered as a Titan entry" end
+end
+
+function test_plain_character(_: test.Context)
+  const ir = verified(graph([[foreign import "invoke.h"
+function round_trip(p: foreign const *char, s: foreign const *signed char, u: foreign const *unsigned char): integer
+  ffi.take_bytes(p, s, u)
+  local item: foreign char = 1
+  return ffi.echo_char(item) as integer
+end]]).ordered[1])
+  const fn = ir.functions[1]
+  case forward(fn, "take_bytes")
+  when foreign(_, _, arguments) then
+    for i = 1, 3 do
+      for j = 1, 3 do test.assert(arguments[i].ty:same(arguments[j].ty) == (i == j)) end
+    end
+  else raise "lost character pointer arguments" end
+  case forward(fn, "echo_char")
+  when foreign(_, _, arguments) then
+    case arguments[1].ty
+    when foreign(ty) then
+      case c.normalized(ty)
+      when plain_char(signed) then test.assert(signed == ir.target.runtime_layout:scalar("char").signed)
+      else raise "plain char collapsed into an explicit-signedness type" end
+    else raise "lost C character value" end
+  else raise "missing character operation" end
+end
+
+function test_no_hidden_state_in_raw_body(_: test.Context)
+  const ir = verified(graph("local foreign function id(x: int): int return x end").ordered[1])
+  const fn = ir.functions[1]
+  const original = fn.entry:body()
+  const span = fn.entry.span
+  const text = tir.Def(types.Type.string(), nil, span)
+  const code = {tir.Inst({text}, tir.Op.constant(types.Constant.string("requires an intern pool")), span)}
+  for i = 1, #original.instructions do code[#code + 1] = original.instructions[i] end
+  const block = tir.Block(span)
+  block:seal(tir.Body(original.parameters, code as const {tir.Inst}, original.terminator))
+  const forged = tir.Func(fn.symbol, fn.role, nil, block, {block}, fn.homes, {})
+  const bad = tir.TirModule(ir.name, ir.target, ir.phase, ir.declared, {}, {forged}, ir.environment, ir.adapters,
+                            ir.local_entries, {}, {}, ir.c_declarations)
+  case verifier.semantic(bad, active)
+  when failed(issues) then
+    case issues[1].reason
+    when located(problem) then test.assert(problem.label == "RawOperation" and problem.span == span)
+    else raise "expected a located raw operation error" end
+  else raise "accepted implicit Lua state in a raw entry" end
+end
+
+function test_numeric_cast_modes(_: test.Context)
+  const ir = verified(graph([[local foreign function raw(n: double): int return n as int end
+function checked(n: foreign double): foreign int return n as foreign int end
+function narrow(n: foreign double): foreign float return n as foreign float end
+function integral(n: foreign long): foreign int return n as foreign int end]]).ordered[1])
+  for i = 1, 2 do
+    case ir.functions[i].entry:body().terminator
+    when invoke(op, _, failure, abandon) then
+      test.assert(failure ~= nil and abandon == nil and tir.effects(op).raises)
+      case op when convert() then else raise "wrong checked cast" end
+    else raise "floating narrowing bypassed its range guard" end
+  end
+  const integer = ir.functions[3].entry:body()
+  case integer.terminator when ret() then else raise "integer conversion incorrectly acquired a guard" end
+  const raw = ir.functions[4].entry:body()
+  local seen = false
+  for i = 1, #raw.instructions do
+    case raw.instructions[i].op when c_cast() then seen = true end
+  end
+  test.assert(seen)
+end
+
+function test_canonical_and_copied_entries(_: test.Context)
+  const dep = [[foreign import "counter.h"
+local foreign function increment(): int return ffi.next_val() end
+function by_owner(): integer return increment() as integer end]]
+  const direct = graph([[local d = import 'dep.titan'
+function run(): integer return (d.increment() as integer) * 10 + d.by_owner() end]], dep)
+  const owner, consumer = verified(direct.ordered[1]), verified(direct.ordered[2])
+  test.assert(owner.functions[2].symbol.name == c.raw_body("dep", "increment", "dep"))
+  const copy = consumer.functions[2]
+  test.assert(copy.symbol.name == c.raw_body("dep", "increment", "app"))
+  case forward(copy, "next_val")
+  when foreign(adapter) then
+    case adapter
+    when forward(symbol) then test.assert(symbol == c.bridge_name("app", 1) and #consumer.adapters == 1)
+    else raise "copied helper used an owner adapter" end
+  else raise "foreign call was lost" end
+  const indirect = graph([[local d = import 'dep.titan'
+function run(): integer local p: foreign function (): int = d.increment return p() as integer end]], dep)
+  const other = verified(indirect.ordered[2])
+  test.assert(#other.functions == 1)
+  const code = other.functions[1].entry:body().instructions
+  case code[1].op when raw_address(raw) then test.assert(raw.module == "dep" and raw.name == "increment")
+  else raise "address-taking selected a consumer-local copy" end
+end
+
+function test_aliased_recovery(_: test.Context)
+  const ir = program([[function jump(): integer
+  local x: foreign int = 0
+  do ffi.write_then_jump(x,x) catch return x as integer end
+  return 1
+end]])
+  const fn = ir.functions[1]
+  const call, block = forward(fn, "write_then_jump")
+  case call
+  when foreign(_, _, args) then
+    case producer(fn, args[1])
+    when address(first) then
+      case producer(fn, args[2]) when address(second) then test.assert(first == second)
+      else raise "second out argument was copied" end
+      const handler = block:body().scope.handler:body()
+      case handler.instructions[3].op when load(home) then test.assert(home == first)
+      else raise "catch did not read the mutated storage" end
+    else raise "first out argument was copied" end
+  else raise "missing aliasing foreign call" end
+end
+
+function test_aggregate_snapshot(_: test.Context)
+  const ir = program([[function mix(): integer
+  local p = foreign Pair {x=3,d=2.5}
+  p.x = 4
+  local q = ffi.combine {plus=true,p=p,n=1}
+  return q.x as integer
+end]])
+  const fn = ir.functions[1]
+  local update: tir.Home?
+  for i = 1, #fn.blocks do
+    const code = fn.blocks[i]:body().instructions
+    for j = 1, #code do
+      case code[j].op
+      when c_write(home, fields) then update = home; test.assert(fields[1].name == "x" and fields[1].bit_offset == 64)
+      end
+    end
+  end
+  case forward(fn, "combine")
+  when foreign(_, _, args) then
+    case producer(fn, args[1]) when load(home) then test.assert(update == home)
+    else raise "named aggregate argument lost its snapshot" end
+  else raise "missing aggregate call" end
+end
+
+function test_variadic_witness(_: test.Context)
+  const ir = program([[function f(): integer
+  local p = foreign Packed { tag=9, count=52 }
+  return ffi.promoted(123, -11 as foreign Small, 2.5 as foreign Real, p) as integer
+end]])
+  case forward(ir.functions[1], "promoted")
+  when foreign(adapter, _, args) then
+    case adapter
+    when forward(_, _, proto, extras) then
+      test.assert(proto.variadic and #args == 4 and #extras == 3)
+      test.assert(extras[1]:same(c.CType.integer(1, 8, true)) and extras[2]:same(c.CType.floating(c.FloatKind.f32())))
+    else raise "wrong adapter direction" end
+  else raise "variadic C call disappeared" end
+end
+
+function test_mismatched_adapter_and_storage(_: test.Context)
+  const ir = program([[function mix(): integer local p = foreign Pair {x=4} return ffi.combine(p, 1, true).x as integer end]])
+  const copy = function(declarations: const {c.Declaration}, adapters: const {c.Adapter}): string
+    const bad = tir.TirModule(ir.name, ir.target, ir.phase, ir.declared, ir.requirements, ir.functions,
+                              ir.environment, adapters, ir.local_entries, ir.imported_layouts, ir.local_layouts, declarations)
+    case verifier.semantic(bad, active)
+    when failed(issues) then
+      case issues[1].reason when located(problem) then return problem.label when external(_, code) then return code end
+    else raise "accepted a C operation without its evidence" end
+  end
+  test.assert(copy(ir.c_declarations, {}) == "MissingAdapter")
+  const changed: {c.Declaration} = {}
+  for i = 1, #ir.c_declarations do
+    const decl = ir.c_declarations[i]
+    local layout? = decl.layout
+    if layout then layout = c.CRecordLayout(layout.size + layout.alignment, layout.alignment, layout.fields) end
+    changed[i] = c.Declaration(decl.origin, decl.ty, layout, decl.constant_bits)
+  end
+  test.assert(copy(changed as const {c.Declaration}, ir.adapters) == "InvalidLayout")
+end
+
+function test_closed_catalog(_: test.Context)
+  const text = [[foreign import "invoke.h"
+local foreign function identity(x: int): int return x end
+function f(): integer return ffi.invoke_now(identity, 7) as integer end]]
+  const result = graph(text)
+  const module = verified(result.ordered[1])
+  case forward(module.functions[1], "invoke_now")
+  when foreign(_, _, args) then
+    case producer(module.functions[1], args[1]) when raw_address(raw) then test.assert(raw.name == "identity")
+    else raise "synchronous callback did not take a canonical C address" end
+  else raise "missing callback" end
+  const base = result:snapshot(1)
+  const filename = path.join(setting("FIXTURES"), "app.titan")
+  const observe = function(data: string): boolean
+    const edit = source.SourceFile(filename, filename, data, 1)
+    const point = analysis.Point(filename, 1, strings.find(data, "invoke_now"))
+    const request = analysis.CompletionRequest(base, {analysis.Overlay.replace(edit)}, point)
+    const completion = take(result:complete(request, active))
+    for i = 1, #completion.candidates do if completion.candidates[i].name == "invoke_now" then return true end end
+    return false
+  end
+  test.assert(observe(text))
+  const changed = strings.gsub(text, [[invoke\.h]], function(_: string): string return "counter.h" end)
+  test.assert(not observe(changed))
+end

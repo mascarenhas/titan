@@ -1,0 +1,81 @@
+-- The full private declaration projection is visible only on an explicit
+-- source edge. A raw address depends on the declaration, not its source body.
+local function private_key(module: checker.CheckedModule): string
+  const declarations = entries(module)
+  if #declarations == 0 and #module.raw_functions == 0 then return empty_digest end
+  const view = module:declared_interface()
+  const hash = sha256.Context()
+  token(hash, "titan.private.3.1")
+  if #declarations > 0 then
+    token(hash, semantic_key(types.InterfaceSnapshot(view.name, view.abi_key, declarations, {}, {}, {}, {})))
+  else token(hash, empty_digest) end
+  for i = 1, #module.raw_functions do
+    const symbol = module.raw_functions[i].symbol
+    if symbol.module == module.name then
+      const proto = symbol:prototype()
+      token(hash, symbol.name)
+      token(hash, abi.raw_key(proto))
+      -- Named argument permutation is a source-level use, not a runtime key.
+      strings_key(hash, proto.names)
+    end
+  end
+  return hash:finish()
+end
+
+local function observations_match(a: const {cmodel.Observation}, b: const {cmodel.Observation}): boolean
+  if #a ~= #b then return false end
+  for i = 1, #a do
+    const left, right = a[i], b[i]
+    if left.candidate ~= right.candidate or left.resolved ~= right.resolved or left.digest ~= right.digest then return false end
+  end
+  return true
+end
+
+-- Bind every earlier search miss, not just files that happened to resolve.
+-- The complete physical input journal is private, not a target identity.
+local function Job:foreign_key(hash: sha256.Context, module: checker.CheckedModule)
+  const environment? = module.environment
+  if environment then
+    token(hash, environment.key)
+    strings_key(hash, environment.include_roots)
+    strings_key(hash, environment.defines)
+    count(hash, #environment.headers)
+    for i = 1, #environment.headers do
+      const header = environment.headers[i]
+      token(hash, header.origin); token(hash, header.spelling); count(hash, header.quoted and 1 or 0)
+    end
+  else token(hash, "") end
+  count(hash, #module.observations)
+  for i = 1, #module.observations do
+    const observation = module.observations[i]
+    token(hash, observation.candidate)
+    token(hash, observation.resolved or "")
+    token(hash, observation.digest or "")
+  end
+  -- A direct call copies only the transitive bodies the checker selected.
+  -- Taking the same entry's canonical address never selects a copy.
+  count(hash, #module.raw_functions)
+  for i = 1, #module.raw_functions do
+    checkpoint(self.cancel)
+    const fn = module.raw_functions[i]
+    if fn.symbol.module ~= module.name then
+      token(hash, fn.symbol.module); token(hash, fn.symbol.name)
+      token(hash, abi.raw_key(fn.symbol:prototype()))
+      token(hash, fn.span.file.display_path)
+      const line, column = fn.span:line_column()
+      count(hash, line); count(hash, column)
+      count(hash, fn.span.limit - fn.span.first)
+      hash:write(fn.span.file.bytes, fn.span.first, fn.span.limit - 1)
+    end
+  end
+end
+
+local function Job:recheck_headers(module: checker.CheckedModule)
+  if not module.environment then return end
+  -- Replay the same include search in the host Clang service. A Wasm seed's
+  -- private VFS cannot re-open a host observation by pathname.
+  const answer = take(self.queries:resolve(module.target, module.environment, {}, self.cancel))
+  if not observations_match(answer.observations, module.observations) then
+    fail("ChangedInput", "C header discovery changed during build of " .. module.name)
+  end
+end
