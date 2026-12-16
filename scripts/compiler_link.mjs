@@ -143,7 +143,7 @@ export function compilerLink(dir, { clang = 'clang', ar = 'llvm-ar', wasi = proc
       if (op === 2) {
         expect(!browser, 'Wasm shared provider');
         run(clang, ['-target', 'x86_64-unknown-linux-gnu', '-shared', '-o', output, '-fuse-ld=lld', ...inputs,
-          '-Wl,--exclude-libs,ALL', ...pack.runtime, ...pack.libs, ...extra]);
+          '-Wl,--exclude-libs,ALL', ...pack.runtime, ...extra, ...pack.libs]);
       }
       if (op === 3) {
         const target = browser ? ['-target', 'wasm32-unknown-wasip1', `--sysroot=${pack.sysroot}`, ...wasmFlags]
@@ -155,7 +155,7 @@ export function compilerLink(dir, { clang = 'clang', ar = 'llvm-ar', wasi = proc
           '-Wl,--start-group', pack.runtime[0], ...archives, '-Wl,--end-group', ...pack.runtime.slice(1)]
           : [...inputs, ...pack.runtime];
         run(browser ? join(wasi, 'bin', 'clang') : clang,
-          [...target, '-o', output, ...pack.startup, ...payload, ...pack.libs, ...extra]);
+          [...target, '-o', output, ...pack.startup, ...payload, ...extra, ...pack.libs]);
       }
       if (op === 4) {
         expect(browser && inputs.length === 1, 'invalid optimizer inputs');
