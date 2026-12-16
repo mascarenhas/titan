@@ -527,16 +527,10 @@ int main(void) {
   runtime_query_fn query = titan_cast_func(runtime_query_fn, dlsym(image, "bc_provider_runtime"));
   assert(query != NULL);
   const TitanRuntimeModule *real = query();
-  assert(real != NULL);
-  fake_members[0].name = "answer";
+  assert(real != NULL && real->member_count == 1);
+  fake_members[0] = real->members[0];
   fake_members[0].key.len = 11;
   fake_members[0].key.data = "wrong-ftype";
-  fake_members[0].kind = 1;
-  fake_members[0].flags = 0;
-  fake_members[0].slot = 0;
-  fake_members[0].native = NULL;
-  fake_members[0].schema = NULL;
-  fake_members[0].callable_key = NULL;
   fake_mod = *real;
   fake_mod.init = copied_init;
   fake_mod.member_count = 1;
@@ -744,6 +738,11 @@ local direct_bound = p.new_factory():make(41)
 local adapted = consumer.view()(41)
 local nested = consumer.nested_view()(41, "ignored")
 local bound = consumer.bound_view()(41)
+-- ABI 3 emits a counted callable key per function entry (llvm/provider.titan) and
+-- compares key bytes in titan_callable_matches rather than interning a single pointer
+-- across distinct direct and bound entries. Verify that each adapter preserves source
+-- module owner upvalue[1] and its source entry's tag upvalue[2], and that
+-- consumer.invoke verifies common callable type across all entries via key-byte match.
 local _, direct_owner = debug.getupvalue(direct, 1)
 local _, direct_tag = debug.getupvalue(direct, 2)
 local _, direct_bound_tag = debug.getupvalue(direct_bound, 2)
@@ -760,7 +759,7 @@ for _, pair in ipairs({
   local _, owner = debug.getupvalue(inner, 1)
   local _, tag = debug.getupvalue(inner, 2)
   assert(owner == p, "adapter lost source module owner")
-  assert(tag == expected_tag, "adapter lost canonical returned function tag")
+  assert(tag == expected_tag, "adapter lost source entry callable tag")
   assert(inner() == 42)
   assert(consumer.invoke(inner) == 42)
 end
@@ -1914,9 +1913,14 @@ end
     "expected initial compile-only miss:\n" .. initial)
   const obj_path = path.join(work, "bc_consumer.o")
   const obj_bytes = fs.read_file(obj_path)
+  -- Backdate bc_consumer.o well into the past so a same-second identical-byte
+  -- rewrite during warm final link cannot evade the modified_seconds check.
+  const backdate = proc.spawn_capture("/usr/bin/touch", {"-t", "200801020304.05", obj_path}, env, work)
+  test.assert(backdate.code == 0, "touch backdate failed:\n" .. backdate.stderr)
   const st0? = fs.lstat(obj_path)
   test.assert(st0 ~= nil, "missing bc_consumer.o")
   const mtime0 = st0 and st0.modified_seconds or 0
+  test.assert(mtime0 > 0 and mtime0 < 1500000000, "backdated mtime did not take effect: " .. mtime0)
 
   for idx = 1, 2 do
     const warm = compile_inc({})

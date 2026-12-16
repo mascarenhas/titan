@@ -374,6 +374,10 @@ host1a:run([==[
   local tr_in = require("titan.transfer")
   package.cpath = ""
   local perm = require("btabi_perm")
+  local ok_warm, err_warm = pcall(perm.boom)
+  assert(not ok_warm and err_warm == "abi-perm")
+  local snap_warm = perm.snapshot_id()
+  assert(snap_warm ~= 0, "expected warm nonzero snapshot before mapping btlatechild")
   local open_lc = assert(package.loadlib("./btlatechild" .. suffix, "btlatechild_\226\132\179_openold_titan"))
   local boom_lc = assert(package.loadlib("./btlatechild" .. suffix, "btlatechild_\226\132\179_boomold_titan"))
   open_lc()
