@@ -46,6 +46,11 @@ integrity, for example when sealing fresh compiler output. `inspect_public`
 also checks admission and the directory. It can index candidate names
 without constructing unrelated type graphs. Only `read_public` returns a
 validated `types.InterfaceSnapshot`.
+`companion_inputs` reads only the private directory and candidate companion
+pages matched to that public checksum. These path hints let the build find
+the files whose bytes the object seal covers. The caller must enforce
+relative-path policy before following them. Only `read_source`, with the
+independently computed object digest, can restore a source record.
 
 At offset 48, a protobuf `Directory` identifies the logical module, series
 `0.7`, destination triple and target ABI key. Private records also bind the

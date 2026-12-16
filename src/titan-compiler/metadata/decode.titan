@@ -224,6 +224,33 @@ function inspect_public(bytes: string, target: targets.TargetSpec, reader: metar
   end)
 end
 
+--- Discover candidate companion files before the object digest can be
+-- computed. This returns no reusable declaration or certificate; read_source
+-- still requires the independently verified object and companion binding.
+function companion_inputs(bytes: string, name: string, target: targets.TargetSpec, public_digest: string,
+                          reader: metaread.Reader, cancel: diagnostic.Cancel): diagnostic.Result<|const {Input}|>
+  return guarded(name, function (): const {Input}
+    const directory, first = open(bytes, name, target, private_kind, reader, cancel)
+    if directory.public_digest ~= public_digest then invalid("source record binding mismatch") end
+    const inputs: {Input} = {}
+    local offset = first
+    for i = 1, #directory.pages do
+      checkpoint(cancel)
+      const ref = directory.pages[i]
+      if ref.section == 10 then
+        reader:charge(ref.length + ref.count, 128 + ref.length + ref.count * 64)
+        const data = strings.sub(bytes, offset, offset + ref.length - 1)
+        const page: CompanionPage = reader:decode(data, root("CompanionPage"))
+        append(inputs, page.rows, ref)
+      end
+      offset = offset + ref.length
+    end
+    const result = inputs as const {Input}
+    check_inputs(result, cancel)
+    return result
+  end)
+end
+
 function encode_public(view: types.InterfaceSnapshot, target: targets.TargetSpec): diagnostic.Result<|string|>
   return guarded(view.name, function (): string return write_public(view, target) end)
 end
