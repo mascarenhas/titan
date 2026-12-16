@@ -5,6 +5,7 @@ local diagnostic = import "titan-compiler.diagnostic"
 local target = import "titan-compiler.target"
 local syntax = import "titan-compiler.syntax"
 local parser = import "titan-compiler.parser"
+local cmodel = import "titan-compiler.cmodel"
 local checker = import "titan-compiler.checker"
 local analysis = import "titan-compiler.analysis"
 

@@ -48,6 +48,13 @@ function test_interface_views(_: test.Context)
   offers(complete(prefix .. "function f<|T:I|>(i:T) i:@ end"), {"read"}, {"number"})
 end
 
+-- `M.` also names this module's aliases of record and union namespaces.
+function test_current_namespace_aliases(_: test.Context)
+  offers(complete("record Box n: integer end type Alias = Box function f() M.@ end"), {"Alias", "Box", "f"}, {})
+  offers(complete("record Box n: integer end local type Alias = Box function f() M.@ end"), {"Alias"}, {})
+  offers(complete("type Count = integer function f() M.@ end"), {"f"}, {"Count"})
+end
+
 function test_ffi_and_module_bindings(_: test.Context)
   offers(complete("record R field:integer end function f(ffi:R) ffi.@ end"), {"field"}, {})
   const module = complete("record R field:integer end local secret=1 function f() M.@ end")

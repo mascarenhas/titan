@@ -2909,10 +2909,10 @@ z = 0x2A
     const prepared = prepare(input, excluded[i], 1)
     test.assert(prepared.hole == nil and prepared.file == input and #prepared:finish(nil).candidates == 0)
   end
+  -- A caret at the start of a comment, string or number is inside it.
   const next_tokens = {"-- first", "\"utils\"", "'text'", "[=[other", "0x2A"}
   for i = 1, #next_tokens do
-    const prepared = prepare(input, next_tokens[i], 0)
-    test.assert(prepared.hole ~= nil and prepared.replacement.first == prepared.replacement.limit)
+    test.assert(prepare(input, next_tokens[i], 0).hole == nil, next_tokens[i])
   end
   const dotted = prepare(file("app", "function f() a . [1] end", 1), "[1]", 0)
   case dotted.context when dot() then test.assert(dotted.hole ~= nil)

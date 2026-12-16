@@ -161,6 +161,26 @@ local function importing(tokens: {Token}): boolean
   return previous.text == "import"
 end
 
+local function comment_start(bytes: string, cursor: integer): boolean
+  return char_at(bytes, cursor) == "-" and char_at(bytes, cursor + 1) == "-"
+end
+
+-- Past a comment at `cursor`; an unterminated one extends past the end.
+local function comment_limit(bytes: string, cursor: integer): integer
+  const limit? = long_limit(bytes, cursor + 2)
+  if limit then return limit end
+  const newline? = strings.find(bytes, "\n", cursor + 2)
+  return newline and newline + 1 or #bytes + 2
+end
+
+-- A string, comment or number starting at the caret is no name position.
+local function literal_start(bytes: string, cursor: integer): boolean
+  const char = char_at(bytes, cursor)
+  return char == "\"" or char == "'" or comment_start(bytes, cursor) or
+         (char == "[" and long_limit(bytes, cursor) ~= nil) or digit(char) or
+         (char == "." and digit(char_at(bytes, cursor + 1)))
+end
+
 -- Completion also runs on incomplete buffers. Scan only through the caret;
 -- skip strings/comments as whole tokens, including unterminated long forms.
 -- A reserved word starting at the caret belongs to the surrounding syntax.
@@ -168,14 +188,10 @@ local function scan(bytes: string, caret: integer, before: {Token}): Leaf
   local cursor = 1
   while cursor <= #bytes and cursor <= caret do
     const char = char_at(bytes, cursor)
-    if cursor == caret and not name_start(char) then break end
+    if cursor == caret and not name_start(char) and not literal_start(bytes, cursor) then break end
     if char <= " " then cursor = cursor + 1
-    elseif char == "-" and char_at(bytes, cursor + 1) == "-" then
-      local limit? = long_limit(bytes, cursor + 2)
-      if not limit then
-        const newline? = strings.find(bytes, "\n", cursor + 2)
-        limit = newline and newline + 1 or #bytes + 2
-      end
+    elseif comment_start(bytes, cursor) then
+      const limit = comment_limit(bytes, cursor)
       if caret < limit then return Leaf.excluded() end
       cursor = limit
     elseif char == "\"" or char == "'" or (char == "[" and long_limit(bytes, cursor)) then
@@ -324,7 +340,11 @@ end
 
 local function followed_by_assignment(bytes: string, limit: integer): boolean
   local cursor = limit
-  while cursor <= #bytes and char_at(bytes, cursor) <= " " do cursor = cursor + 1 end
+  while cursor <= #bytes do
+    if char_at(bytes, cursor) <= " " then cursor = cursor + 1
+    elseif comment_start(bytes, cursor) then cursor = comment_limit(bytes, cursor)
+    else break end
+  end
   return char_at(bytes, cursor) == "=" and char_at(bytes, cursor + 1) ~= "="
 end
 

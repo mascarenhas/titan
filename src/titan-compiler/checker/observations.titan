@@ -116,10 +116,20 @@ local function namespace_owner(ty: types.Type): boolean
   return false
 end
 
--- The current module's record, union and Interface types and aliases.
+-- The current module's record, union and Interface types and aliases. A
+-- signature is checked before its owners' shapes exist; it names them alone.
 local function State:type_export(name: string): types.Export?
   const owner? = self.nominals[name]
-  if owner then return self:shape(owner) end
+  if owner then
+    const item? = self:shape(owner)
+    if item then return item end
+    const scheme? = self:owner_scheme(owner)
+    case owner.kind
+    when record_type() then return types.Export.record_type(owner, {}, false, nil, scheme)
+    when union_type() then return types.Export.union_type(owner, {}, 0, scheme)
+    when interface_type() then return types.Export.interface_type(owner, {}, {}, scheme)
+    end
+  end
   const alias? = self.defs.aliases[name]
   const ty? = alias and self:type_alias(alias)
   if ty then return types.Export.alias(name, ty) end
@@ -129,6 +139,25 @@ end
 local function Probe:declaration(state: State, module: string, item: types.Export, depth: integer)
   self:add(item:name(), SuggestionKind.declaration(item), describe(item), module, depth,
            state:document(module, declaration_key(item)))
+end
+
+-- An alias names a static namespace in an expression only when the
+-- spelling is not a value.
+local function Probe:namespace_aliases(state: State, seen: {string: boolean})
+  const decls = state.module.declarations
+  for i = 1, #decls do
+    case decls[i].kind when alias(id) then
+      const item? = not seen[id.text] and not syntax.is_reserved(id.text) and state:type_export(id.text)
+      if item then
+        case item when alias(_, ty) then
+          if namespace_owner(ty) then
+            seen[id.text] = true
+            self:declaration(state, state.module.name, item, 0)
+          end
+        end
+      end
+    end
+  end
 end
 
 local function Probe:lexical(frame: Frame, write: boolean)
@@ -151,23 +180,7 @@ local function Probe:lexical(frame: Frame, write: boolean)
   const vararg? = frame.vararg
   if vararg then self:add("...", SuggestionKind.parameter(), vararg:display(), state.module.name, frame.current.depth, nil) end
   if not seen["ffi"] then self:add("ffi", SuggestionKind.module_name(), "module ffi", state.module.name, 0, nil) end
-  if frame.raw then return end
-  -- An alias names a static namespace in an expression only when the
-  -- spelling is not a value.
-  const decls = state.module.declarations
-  for i = 1, #decls do
-    case decls[i].kind when alias(id) then
-      const item? = not seen[id.text] and not syntax.is_reserved(id.text) and state:type_export(id.text)
-      if item then
-        case item when alias(_, ty) then
-          if namespace_owner(ty) then
-            seen[id.text] = true
-            self:declaration(state, state.module.name, item, 0)
-          end
-        end
-      end
-    end
-  end
+  if not frame.raw then self:namespace_aliases(state, seen) end
 end
 
 
@@ -188,13 +201,17 @@ end
 
 local function Probe:members(frame: Frame, members: Scope)
   self.lookup = Lookup.dot()
+  const current = members == frame.state.top
+  const seen: {string: boolean} = {}
   for i = 1, #members.ordered do
     const symbol = members.ordered[i]
-    if members.names[symbol.name] == symbol and (members ~= frame.state.top or frame:visible(symbol)) and
+    if members.names[symbol.name] == symbol and (not current or frame:visible(symbol)) and
        frame:member_value(symbol) then
+      seen[symbol.name] = true
       self:suggest(symbol, frame.state, 0)
     end
   end
+  if current and not frame.raw then self:namespace_aliases(frame.state, seen) end
 end
 
 -- A generic callable shows its own binders ahead of its applied signature.
@@ -266,11 +283,11 @@ local function Probe:statics(state: State, item: types.Export, args: (const {typ
 end
 
 -- A type annotation sees the active binders, this module's nominal types and
--- aliases, the modules that qualify other types, then the primitives.
-local function Probe:module_types(state: State)
+-- aliases, the modules that qualify other types, then the primitives. A
+-- binder shadows a module type of the same name.
+local function Probe:module_types(state: State, seen: {string: boolean})
   self.lookup = Lookup.type_name()
   const decls = state.module.declarations
-  const seen: {string: boolean} = {}
   for i = 1, #decls do
     local name: syntax.Identifier?
     case decls[i].kind
@@ -287,29 +304,42 @@ local function Probe:module_types(state: State)
   end
 end
 
+-- A name can be both a type and a value of the provider; it is offered once.
 local function Probe:namespace_types(state: State, module: string, members: Scope)
   self.lookup = Lookup.type_name()
+  const seen: {string: boolean} = {}
   for i = 1, #members.ordered do
-    const item? = members:type_item(members.ordered[i].name)
-    if item then self:declaration(state, module, item, 0) end
+    const name = members.ordered[i].name
+    const item? = not seen[name] and members:type_item(name)
+    if item then
+      seen[name] = true
+      self:declaration(state, module, item, 0)
+    end
   end
 end
 
 local function Probe:annotation(state: State)
+  const seen: {string: boolean} = {}
   local scope? = state.defs.current
   while scope do
     for i = 1, #scope.written do
       const name = scope.written[i].name.text
-      const ty? = scope.names[name]
-      if ty then self:add(name, SuggestionKind.declaration(types.Export.alias(name, ty)), ty:display(), state.module.name, 1, nil) end
+      const ty? = not seen[name] and scope.names[name]
+      if ty then
+        seen[name] = true
+        self:add(name, SuggestionKind.declaration(types.Export.alias(name, ty)), ty:display(), state.module.name, 1, nil)
+      end
     end
     scope = scope.parent
   end
-  self:module_types(state)
+  self:module_types(state, seen)
+  -- A module variable's annotation sees only the imports written before it.
   const top = state.top.ordered
   for i = 1, #top do
     case top[i].kind when namespace(provider) then
-      self:add(top[i].name, SuggestionKind.module_name(), "module " .. provider, state.module.name, 0, nil)
+      if not state.frontier or top[i].order < state.frontier then
+        self:add(top[i].name, SuggestionKind.module_name(), "module " .. provider, state.module.name, 0, nil)
+      end
     end
   end
   const names = {"nil", "boolean", "integer", "float", "string", "value"}
@@ -325,23 +355,34 @@ local const c_spellings: const {string} = {
   "unsigned long long", "unsigned short", "void",
 }
 
+-- A spelling, then a `foreign type` alias, then a captured typedef or tag;
+-- each name once.
 local function Probe:foreign(state: State)
   self.lookup = Lookup.foreign()
+  const seen: {string: boolean} = {}
   for i = 1, #c_spellings do
+    seen[c_spellings[i]] = true
     self.items[#self.items + 1] = Suggestion(c_spellings[i], SuggestionKind.primitive(), c_spellings[i], "ffi", 0,
                                             #self.items + 1, nil)
   end
   const decls = state.module.declarations
   for i = 1, #decls do
-    case decls[i].kind when c_alias(name) then self:add(name.text, SuggestionKind.foreign_decl(), "foreign type", "ffi", 0, nil) end
+    case decls[i].kind when c_alias(name) then
+      if not seen[name.text] then
+        seen[name.text] = true
+        self:add(name.text, SuggestionKind.foreign_decl(), "foreign type", "ffi", 0, nil)
+      end
+    end
   end
   const unit? = state.c
   const answer? = unit and unit.answer
   if not answer then return end
   for i = 1, #answer.declarations do
     const decl = answer.declarations[i]
-    if is_type(decl) then
-      self:add(decl.origin.name, SuggestionKind.foreign_decl(), types.Type.foreign(decl.ty):display(), "ffi", 0, nil)
+    const name = decl.origin.name
+    if is_type(decl) and name ~= "" and not seen[name] then
+      seen[name] = true
+      self:add(name, SuggestionKind.foreign_decl(), types.Type.foreign(decl.ty):display(), "ffi", 0, nil)
     end
   end
 end

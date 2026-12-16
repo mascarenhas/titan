@@ -23,7 +23,9 @@ function test_keyword_boundary(_: test.Context)
 end
 
 function test_excluded_tokens(_: test.Context)
-  const excluded = {"function f() local s=\"a@b\" end", "-- hello@\n", "--[[ @ ]]", "local s=[=[@]=]"}
+  const excluded = {"function f() local s=\"a@b\" end", "-- hello@\n", "--[[ @ ]]", "local s=[=[@]=]",
+    -- A literal or comment starting at the caret is no name position either.
+    "local m=import @\"other\"", "local s=@'hi'", "local x=@123", "local x=@.5", "local s=@[[hi]]", "@-- note\n"}
   for i = 1, #excluded do test.assert(prepare(excluded[i]).hole == nil, excluded[i]) end
   const imported, input = prepare("local m=import \"foo.ba@r\"")
   test.assert(context_name(imported.context) == "import" and imported.hole == nil and imported.file == input)
@@ -82,4 +84,7 @@ function test_c_literal_field_hole(_: test.Context)
   test.assert(contains(prepare(prefix .. "plain = 1; @ } end").file.bytes, "__titan_completion = nil }"))
   test.assert(contains(prepare(prefix .. "pl@ = 1, bits = 2 } end").file.bytes, "__titan_completion = 1,"))
   test.assert(contains(prepare(prefix .. "plain = li@ } end").file.bytes, "plain = __titan_completion }"))
+  -- A comment before the written value keeps the field assigned.
+  test.assert(contains(prepare(prefix .. "pl@ -- note\n = 1 } end").file.bytes, "__titan_completion -- note"))
+  test.assert(not contains(prepare(prefix .. "pl@ --[[ note ]] = 1 } end").file.bytes, "= nil"))
 end

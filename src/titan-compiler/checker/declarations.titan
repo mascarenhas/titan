@@ -376,6 +376,11 @@ local function State:alias_application(id: syntax.Identifier, target: types.Type
 end
 
 local function State:local_type(name: syntax.Identifier, args: syntax.TypeArguments?): types.Type?
+  const probe? = self.probe
+  if probe and probe:matches(name.span) then
+    probe:annotation(self)
+    return nil
+  end
   const parameter? = self:type_parameter(name.text)
   if parameter and not args then return parameter end
   const owner? = self.nominals[name.text]
@@ -397,7 +402,7 @@ local function State:qualified_type(module: syntax.Identifier, name: syntax.Iden
   const probe? = self.probe
   const hole = probe ~= nil and probe:matches(name.span)
   if module.text == "M" then
-    if hole then probe:module_types(self); return nil end
+    if hole then probe:module_types(self, {}); return nil end
     return self:local_type(name, args)
   end
   const alias? = self.top.names[module.text]
