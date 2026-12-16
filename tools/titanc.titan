@@ -91,6 +91,9 @@ local function lint_conflict(config: Options): string?
   if config.emit_ir then return "--emit-llvm" end
   if config.support then return "--provider-support" end
   if config.check_provider then return "--check-provider" end
+  if config.provider_root then return "--provider-root" end
+  if config.support_only then return "--support-only" end
+  if #config.planned > 0 then return "--planned-member" end
   if #config.exports > 0 then
     case config.exports[1]
     when library() then return "--export-lib"
@@ -110,6 +113,8 @@ local function options(args: {string}): Options
     exports = {}, directives = {}, areas = {}, excluded = {}, linting = false, testing = false,
   }
   local i = 0
+  local print_root = false
+  local unknown: string?
   const argument = function(flag: string): string
     i = i + 1
     if i > #args or #args[i] == 0 then raise Usage("expected an argument for " .. flag) end
@@ -121,6 +126,7 @@ local function options(args: {string}): Options
     if arg == "--" then
       for j = i + 1, #args do config.roots[#config.roots + 1] = args[j] end
       break
+    elseif arg == "--print-root" then print_root = true
     elseif arg == "--check-provider" then config.check_provider = true
     elseif arg == "--lint" then config.linting = true
     elseif arg == "--test" then config.testing = true
@@ -167,8 +173,17 @@ local function options(args: {string}): Options
     elseif arg == "--emit-llvm" then config.emit_ir = true
     elseif arg == "-v" or arg == "--verbose" then config.verbose = true
     elseif arg == "-q" or arg == "--quiet" then config.verbose = false
-    elseif strings.sub(arg, 1, 1) == "-" then raise Usage("unknown option: " .. arg)
+    elseif strings.sub(arg, 1, 1) == "-" then unknown = unknown or arg
     else config.roots[#config.roots + 1] = arg end
+  end
+  if unknown then
+    if config.linting then reject("unknown option: " .. unknown) end
+    raise Usage("unknown option: " .. unknown)
+  end
+  -- The sole valid root query returns in the startup executable.
+  if print_root then
+    if config.linting then reject("--lint cannot be combined with --print-root") end
+    raise Usage("--print-root must be used alone")
   end
   if not config.linting and (#config.directives > 0 or config.format) then
     reject("--lint-enable, --lint-allow, --lint-deny and --lint-format require --lint")
@@ -210,7 +225,7 @@ local function options(args: {string}): Options
     raise Usage("--export-lib and --export-framework require a library build")
   end
   if #config.sources == 0 then config.sources[1] = "." end
-  if #config.roots == 0 and #config.areas == 0 then raise Usage("at least one module name is required") end
+  if #config.roots == 0 and #config.areas == 0 then reject("at least one module name is required") end
   return config
 end
 
