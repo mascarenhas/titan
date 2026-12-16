@@ -1,0 +1,109 @@
+local test = import "test"
+local protobuf = import "protobuf"
+local sha256 = import "titan-compiler.sha256"
+local strings = import "string"
+local c = import "titan-compiler.cmodel"
+local diagnostics = import "titan-compiler.diagnostic"
+local metadata = import "titan-compiler.metadata"
+local targets = import "titan-compiler.target"
+
+local record Running end
+function Running:cancelled(): boolean return false end
+
+local function destination(): targets.TargetSpec
+  const layout = targets.RuntimeLayout("5.5.1", "", "", "c", "", "", {
+    targets.Scalar("_Bool", 8, 1, 0, false), targets.Scalar("signed char", 8, 1, 1, true),
+    targets.Scalar("unsigned int", 32, 4, 3, false), targets.Scalar("int", 32, 4, 3, true),
+    targets.Scalar("unsigned long", 32, 4, 4, false), targets.Scalar("long long", 64, 8, 5, true),
+  }, {})
+  return targets.TargetSpec(targets.SourceLabel.windows(), "x86_64-w64-windows-gnu", "generic", {}, "",
+      targets.ObjectFormat.coff(), 64, 32, true, 3, targets.Profile.validation(), layout, strings.rep("a", 32))
+end
+
+local function tag(carrier: c.CInteger?, incomplete: boolean?): c.CType
+  const origin = c.Origin(strings.rep("k", 32) .. "include:1", "status.h", c.Namespace.tag(), "file", "Status")
+  return c.CType.tag(origin, c.TagKind.c_enum(), not incomplete, nil, carrier)
+end
+
+local function ok<|T|>(result: diagnostics.Result<|T|>): T
+  case result
+  when ok(item) then return item
+  when failed(issues) then
+    case issues[1].reason when external(_, _, message) then raise message else raise "located diagnostic" end
+  when cancelled() then raise "unexpected cancellation" end
+end
+
+local function refuse<|T|>(result: diagnostics.Result<|T|>, part: string)
+  case result
+  when failed(issues) then
+    case issues[1].reason
+    when external(_, _, message) then test.assert(strings.find(message, part) ~= nil, message)
+    else raise "unexpected source issue" end
+  else raise "accepted invalid enum: " .. part end
+end
+
+local function encode(ty: c.CType): diagnostics.Result<|string|>
+  const header = c.Header("/src/m.titan", "Kind", false, c.TypeDef("Kind", ty, "m"))
+  const digest = strings.rep("d", 32)
+  const source = metadata.SourceRecord("m", digest, {}, {}, {}, {}, {}, nil, nil, {header})
+  return metadata.encode_source(source, destination(), digest, digest)
+end
+
+function test_private_enum_carrier_round_trip(_: test.Context)
+  const digest = strings.rep("d", 32)
+  const carriers: const {c.CInteger} = {c.CInteger(0, 8, false), c.CInteger(1, 8, true),
+      c.CInteger(3, 32, false), c.CInteger(4, 32, false), c.CInteger(5, 64, true)}
+  for i = 1, #carriers do
+    const value = carriers[i]
+    const bytes = ok(encode(tag(value)))
+    const restored = ok(metadata.read_source(bytes, "m", destination(), digest, digest, metadata.reader(), Running()))
+    case restored.inherited_headers[1].typedef_decl.base
+    when tag(origin, _, complete, _, actual) then
+      test.assert(complete and origin.name == "Status" and actual.rank == value.rank and
+                  actual.bits == value.bits and actual.signed == value.signed)
+    else raise "lost enum identity" end
+  end
+  const opaque = c.CType.pointer(tag(nil, true))
+  const restored = ok(metadata.read_source(ok(encode(opaque)), "m", destination(), digest, digest,
+                                           metadata.reader(), Running()))
+  test.assert(restored.inherited_headers[1].typedef_decl.base:same(opaque))
+  refuse(encode(tag(nil)), "enum carrier")
+  refuse(encode(tag(carriers[1], true)), "enum carrier")
+  refuse(encode(tag(c.CInteger(4, 64, false))), "enum carrier")
+  refuse(encode(tag(c.CInteger(0, 8, true))), "enum carrier")
+  refuse(encode(tag(c.CInteger(7, 32, true))), "enum carrier")
+  const origin = c.Origin("include:1", "status.h", c.Namespace.tag(), "file", "Status")
+  refuse(encode(c.CType.tag(origin, c.TagKind.c_struct(), true, nil, carriers[3])), "enum carrier")
+end
+
+function test_recomputed_enum_width_cannot_override_target_long(_: test.Context)
+  -- A correct outer frame and a 64-bit pointer do not make long 64-bit
+  -- on the LLP64 target. The reader must reject before projecting a type.
+  const pack = destination()
+  const row = metadata.OriginRow(4, 3, c.Namespace.tag(), 2, 1)
+  const forged = metadata.CTypeRow.tag(row, c.TagKind.c_enum(), true, nil, c.CInteger(4, 64, false))
+  const names = protobuf.serialize(metadata.StringPage({"Status", "file", "model.h", "root"}))
+  const types_page = protobuf.serialize(metadata.TypePage({metadata.TypeRow.c(forged)}))
+  const directory = protobuf.serialize(metadata.Directory("m", "0.7", pack.triple, pack.abi_key, nil, nil,
+      {metadata.PageRef(2, 1, 4, #names), metadata.PageRef(4, 1, 1, #types_page)}))
+  const body = directory .. names .. types_page
+  const head = "TTMD" .. strings.pack("<BBI2I4I4", 1, 2, 3, 48 + #body, #directory)
+  const frame = head .. sha256.digest(head .. body) .. body
+  refuse(metadata.read_public(frame, "m", pack, metadata.reader(), Running()), "enum carrier")
+end
+
+function test_enumerator_expression_type_is_not_its_owner(_: test.Context)
+  const declaration = c.Origin("include:1", "status.h", c.Namespace.ordinary(), "file", "READY")
+  const int = c.CType.integer(3, 32, true)
+  const full = tag(c.CInteger(1, 8, true))
+  const check = function(owner: c.CType, category: c.CValue, bits: string?): diagnostics.Result<|boolean|>
+    const input = c.Declaration(declaration, int, nil, bits, category, nil, owner)
+    return metadata.check_c_inputs({}, {input}, destination(), metadata.reader(), Running())
+  end
+  const value = strings.pack("<i4", -3)
+  test.assert(ok(check(full, c.CValue.constant(), value)))
+  refuse(check(full, c.CValue.constant(), "\253"), "constant width")
+  refuse(check(int, c.CValue.constant(), value), "enum owner")
+  refuse(check(tag(nil, true), c.CValue.constant(), value), "enum owner")
+  refuse(check(full, c.CValue.lvalue(false), nil), "enum owner")
+end

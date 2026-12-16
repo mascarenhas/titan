@@ -37,7 +37,8 @@ local function Numbering:c_row(ty: cmodel.CType): CTypeRow
   when pointer(pointee) then return CTypeRow.pointer(self:c_id(pointee))
   when qualified(base, immutable, volatile) then return CTypeRow.qualified(self:c_id(base), immutable, volatile)
   when array(element, count) then return CTypeRow.array(self:c_id(element), count)
-  when tag(origin, kind, complete, builtin) then return CTypeRow.tag(self:origin(origin), kind, complete, builtin)
+  when tag(origin, kind, complete, builtin, carrier) then
+    return CTypeRow.tag(self:origin(origin), kind, complete, builtin, carrier)
   when typedef(origin, base) then return CTypeRow.typedef(self:origin(origin), self:c_id(base))
   when function_type(proto) then
     const inputs: {integer} = {}

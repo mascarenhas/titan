@@ -29,6 +29,36 @@ local function check_char(fact: targets.Scalar?, signed: boolean)
   if not fact or fact.signed ~= signed then invalid("plain char signedness does not match target") end
 end
 
+local const signed_carriers: const {string} = {"signed char", "short", "int", "long", "long long"}
+local const unsigned_carriers: const {string} = {"unsigned char", "unsigned short", "unsigned int",
+                                                "unsigned long", "unsigned long long"}
+
+-- A complete enum is nominal. Its compatible integer is separate target
+-- evidence; in particular an enumerator's expression need not have this type.
+local function check_enum(target: targets.TargetSpec, kind: cmodel.TagKind, complete: boolean,
+                          carrier: cmodel.CInteger?)
+  local expected = false
+  case kind when c_enum() then expected = complete end
+  if expected ~= (carrier ~= nil) then invalid("invalid C enum carrier presence") end
+  if not carrier then return end
+  -- Ranks 0..5 are the ABI 3 packs' standard C integer families. The
+  -- extension rank 6 is Clang's explicit 128-bit integer, not host long.
+  const rank = carrier.rank
+  if rank < 0 or rank > 6 or (rank == 0 and carrier.signed) then invalid("invalid C enum carrier") end
+  if rank == 6 then
+    if carrier.bits ~= 128 then invalid("invalid extended C enum carrier") end
+    return
+  end
+  local name = "_Bool"
+  if rank > 0 then
+    if carrier.signed then name = signed_carriers[rank] else name = unsigned_carriers[rank] end
+  end
+  const fact? = target.runtime_layout:scalar(name)
+  if not fact or fact.rank ~= rank or fact.bits ~= carrier.bits or fact.signed ~= carrier.signed then
+    invalid("C enum carrier differs from destination")
+  end
+end
+
 -- The two opaque declarations belong to the destination pack. A user header
 -- with the same path or spelling cannot supply their storage privileges.
 local function check_builtin(abi_key: string, origin: cmodel.Origin, kind: cmodel.TagKind,

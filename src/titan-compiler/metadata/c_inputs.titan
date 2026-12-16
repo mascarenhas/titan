@@ -65,10 +65,11 @@ local function Evidence:visit(ty: cmodel.CType, depth: integer): integer
     case origin.namespace when ordinary() then else invalid("invalid C typedef namespace") end
     identifier(origin.name, false)
     height = self:visit(base, depth + 1)
-  when tag(origin, kind, complete, builtin) then
+  when tag(origin, kind, complete, builtin, carrier) then
     self:origin(origin)
     case origin.namespace when tag() then else invalid("invalid C tag namespace") end
     check_builtin(self.target.abi_key, origin, kind, complete, builtin)
+    check_enum(self.target, kind, complete, carrier)
   when function_type(proto) then
     if #proto.inputs > 65535 or (#proto.names ~= 0 and #proto.inputs ~= #proto.names) then
       invalid("invalid C prototype arity")
@@ -150,6 +151,7 @@ local function scalar_bits(ty: cmodel.CType, target: targets.TargetSpec): intege
   when plain_char() then return 8
   when integer(_, bits) then return bits
   when pointer() then return target.pointer_bits
+  when tag(_, _, _, _, carrier) then if carrier then return carrier.bits end
   when floating(format) then
     case format
     when f32() then return 32
@@ -194,7 +196,9 @@ local function Evidence:layout(layout: cmodel.CRecordLayout, ty: cmodel.CType)
       when integer(_, n) then capacity = n
       when c_bool() then capacity = 1
       when plain_char() then capacity = 8
-      when tag(_, kind) then case kind when c_enum() then else invalid("invalid C bit-field type") end
+      when tag(_, _, _, _, carrier) then
+        if not carrier then invalid("invalid C bit-field type") end
+        capacity = carrier.rank == 0 and 1 or carrier.bits
       else invalid("invalid C bit-field type") end
       if width < 0 or width > bits - field.bit_offset or field.alignment ~= 0 or
          (capacity and width > capacity) or (width == 0 and #field.name > 0) then invalid("invalid C bit-field extent") end
@@ -251,6 +255,20 @@ local function Evidence:declaration(decl: cmodel.Declaration)
   else
     if macro then invalid("missing C macro category") end
     case decl.ty when tag() then when typedef() then else invalid("missing C value category") end
+  end
+  const owner? = decl.enum_owner
+  if owner then
+    if not constant then invalid("non-constant with an enum owner") end
+    case owner
+    when tag(_, kind, complete) then
+      case kind when c_enum() then else invalid("invalid enum owner kind") end
+      if not complete then invalid("incomplete enum owner") end
+    else invalid("invalid enum owner") end
+    self:visit(owner, 1)
+    case base
+    when integer() then when c_bool() then when plain_char() then
+    when tag(_, kind) then case kind when c_enum() then else invalid("non-integral enumerator") end
+    else invalid("non-integral enumerator") end
   end
   const bytes? = decl.constant_bits
   if constant ~= (bytes ~= nil) then invalid("inconsistent C constant evidence") end

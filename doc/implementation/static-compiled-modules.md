@@ -212,6 +212,16 @@ constant bytes and type must agree. An object-like macro also carries its
 own declaration origin and a 32-byte token digest. These facts do not
 become a second serialized Clang cache.
 
+For a complete enum, the private C tag has an additional `CInteger`
+with the rank, bit width and signedness of Clang's chosen compatible
+integer. Other tags, including incomplete enums, cannot carry that
+payload. Both writer and reader check it against the destination, not
+the compiler host. A named enumerator or macro alias also has an
+`enum_owner` in a live query. Its `constant_bits` describe the actual
+expression type, not the owner's compatible integer: an enumerator
+from a packed, unsigned-byte enum can be a four-byte signed `int`.
+This does not make private enum identities publicly exportable.
+
 ### Bounded graph and wire admission
 
 The writer starts a page at 2,048 strings or 1,024 structured rows. It

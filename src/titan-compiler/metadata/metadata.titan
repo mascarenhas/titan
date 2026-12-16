@@ -104,7 +104,7 @@ union CTypeRow
   pointer(pointee: integer)
   qualified(base: integer, is_const: boolean, is_volatile: boolean)
   array(element: integer, count: integer?)
-  tag(origin: OriginRow, kind: cmodel.TagKind, complete: boolean, builtin: cmodel.Builtin?)
+  tag(origin: OriginRow, kind: cmodel.TagKind, complete: boolean, builtin: cmodel.Builtin?, enum_carrier: cmodel.CInteger?)
   typedef(origin: OriginRow, base: integer)
   function_type(PrototypeRow)
   plain_char(signed: boolean)

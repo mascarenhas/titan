@@ -19,7 +19,7 @@ end
 local record Graph
   const job: Reader
   const cancel: diagnostic.Cancel
-  const abi_key: string
+  const target: targets.TargetSpec
   const char_fact: targets.Scalar?
   const text: {string}
   const used_text: {integer: boolean}
@@ -37,7 +37,7 @@ local record Graph
 end
 
 local function graph(job: Reader, cancel: diagnostic.Cancel, target: targets.TargetSpec): Graph
-  return Graph(job, cancel, target.abi_key, target.runtime_layout:scalar("char"),
+  return Graph(job, cancel, target, target.runtime_layout:scalar("char"),
                {}, {}, {}, {}, {}, {}, {}, {}, 1, 0, 0, 0, 0)
 end
 
@@ -161,10 +161,11 @@ local function Graph:c_shape(row: CTypeRow): cmodel.CType
   when array(element, count) then
     if count and count < 0 then invalid("invalid C array bound") end
     return cmodel.CType.array(self:c_type(element), count)
-  when tag(row_origin, kind, complete, builtin) then
+  when tag(row_origin, kind, complete, builtin, carrier) then
     const origin = self:origin(row_origin)
-    check_builtin(self.abi_key, origin, kind, complete, builtin)
-    return cmodel.CType.tag(origin, kind, complete, builtin)
+    check_builtin(self.target.abi_key, origin, kind, complete, builtin)
+    check_enum(self.target, kind, complete, carrier)
+    return cmodel.CType.tag(origin, kind, complete, builtin, carrier)
   when typedef(origin, base) then return cmodel.CType.typedef(self:origin(origin), self:c_type(base))
   when function_type(proto) then
     if #proto.names ~= 0 and #proto.names ~= #proto.inputs then invalid("C parameter name count mismatch") end
