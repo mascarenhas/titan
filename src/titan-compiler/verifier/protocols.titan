@@ -66,8 +66,9 @@ local function Graph:check_sequence(node: Node, inst: tir.Inst, index: integer)
       case op
       when native_call(symbol, signature, args) then
         const count = #symbol.erased.results
-        if ordinal >= fixed_results(symbol.erased, signature, inst.span) and ordinal <= count and
-           index == #code - count + ordinal and args[#args - count + ordinal] == inst.outputs[1] then return end
+        if ordinal >= fixed_results(symbol.erased, signature) and ordinal <= count and
+           index == #code - count + ordinal - (symbol.erased.flex and 1 or 0) and
+           args[out_position(symbol.erased, #args, ordinal)] == inst.outputs[1] then return end
       end
     end
     raise problem(inst.span, "ResultAddress", "result slots must immediately precede their native call")
@@ -103,9 +104,12 @@ local function Graph:action(action: tir.Action, span: source.Span, frame: tir.In
   case action
   when fallthrough() then
   when break_loop() then
-  when return_saved(values) then
+  when return_saved(values, tail) then
     const fn = self.fn.symbol
-    const results = frame and frame.signature.results or (self.module.physical and fn.erased.results or fn.declared.results)
+    const sig = frame and frame.signature or (self.module.physical and fn.erased or fn.declared)
+    if (tail == nil) ~= (sig.flex == nil) then raise problem(span, "SavedReturn", "wrong flexible result backing") end
+    if tail then self:flex_home(tail, frame, span) end
+    const results = sig.results
     if #values ~= #results then raise problem(span, "SavedReturn", "wrong count of saved results") end
     dense(values, span)
     for i = 1, #values do

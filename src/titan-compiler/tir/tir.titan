@@ -112,6 +112,8 @@ record InlineFrame
   const declaration: source.Span
   const call_site: source.Span
   const signature: types.Signature
+  const input: Home?
+  const output: Flex?
 end
 
 record Body
@@ -196,7 +198,8 @@ union HomeKind
   stable_local()
   recovery_field()
   root_slot()
-  tail_backing()
+  tail_backing(roots: Home?)
+  tail_roots(capacity: integer)
   foreign_auto()
 end
 
@@ -223,7 +226,7 @@ end
 
 union Action
   fallthrough()
-  return_saved(values: const {Home})
+  return_saved(values: const {Home}, flex: Home?)
   break_loop()
   propagate(error: Home, trace: Home)
   unwind()
@@ -240,10 +243,41 @@ union Barrier
   forward()
 end
 
+--- A materialized tail belongs to a specific activation. `want` is the
+-- native capacity, not a Lua VM result request. When forwarding a tail the
+-- enclosing budget applies only after the consumed fixed prefix.
+record Flex
+  const home: Home
+  const want: integer
+  const inherit: Home?
+  const prefix: integer?
+end
+
+union RunSource
+  dots(input: Home?)
+  array(base: Def)
+  map(base: Def)
+  buffer(home: Home)
+end
+
+--- `first` is a one-based source index; `count` carries unsigned distance
+-- bits. Neither endpoint is recomputed while stepping through a spread.
+record Run
+  const source: RunSource
+  const element: types.Type
+  const first: Def
+  const count: Def
+end
+
+record Append
+  const run: Run
+  const plan: types.OpenRun
+end
+
 --- A slow Lua callback may return fewer than the declaration's fixed
 -- results. Only requested positions are projected into typed SSA values.
 function visible_results(sig: types.Signature, request: integer): integer
-  if request >= 0 and (request < #sig.results or sig.flex ~= nil) then return request end
+  if request >= 0 and request < #sig.results then return request end
   return #sig.results
 end
 
@@ -299,8 +333,21 @@ union Op
   load(home: Home)
   store(home: Home, input: Def)
   address(home: Home)
-  direct(callee: types.Callable, receiver: Def?, arguments: const {Def}, application: types.Application?)
-  indirect(callee: Def, signature: types.Signature, arguments: const {Def}, lua_request: integer)
+  direct(callee: types.Callable, receiver: Def?, arguments: const {Def}, application: types.Application?,
+         input: Home?, output: Flex?)
+  indirect(callee: Def, signature: types.Signature, arguments: const {Def}, lua_request: integer,
+           input: Home?, output: Flex?)
+  dots_count(input: Home?)
+  run_range(source: RunSource, element: types.Type, lower: Def?, upper: Def?)
+  run_read(run: Run, index: Def, nil_fill: boolean)
+  pack(home: Home, scalars: const {Def}, rest: Append?)
+  collect(ty: types.Type, prefix: const {Def}, rest: Append?)
+  flex_begin(home: Home)
+  flex_push(home: Home, input: Def, plan: types.Projection)
+  flex_append(home: Home, rest: Append)
+  flex_finish(home: Home)
+  tail_params(home: Home)
+  tail_results(output: Flex)
   foreign(adapter: cmodel.Adapter, pointer: Def?, arguments: const {Def})
   raw_call(callee: Raw, arguments: const {Def})
   raw_address(callee: Raw)

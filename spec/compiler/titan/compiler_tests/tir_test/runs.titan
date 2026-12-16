@@ -1,0 +1,147 @@
+local function next_normal(block: tir.Block): (tir.Op, tir.Block)
+  case block:body().terminator
+  when invoke(op, normal) then return op, normal.continuation.target
+  else raise "missing demanded effect" end
+end
+
+function test_input_range_and_variadic_call_share_one_normalization(_: test.Context)
+  const module = compile([[function sum(x:integer,...:integer):integer return x+#... end
+  function pass(...:integer):integer return sum(...) end
+  function one(...:integer):integer? return (...) end
+  function strict(...:integer):integer return ...[2] end
+  function three():integer return sum(1,2,3) end]])
+  const pass = module.functions[2].entry
+  const range = pass:body().instructions[1]
+  case range.op
+  when run_range(origin, elem, lower, upper) then
+    test.assert(elem:same(int) and not lower and not upper)
+    case origin when dots(home) then test.assert(home == nil) else raise "foreign run source" end
+  else raise "variadic input was neither normalized nor stabilized" end
+  const read, add = next_normal(pass)
+  case read
+  when run_read(run, _, fill) then test.assert(not fill and run.first == range.outputs[1] and run.count == range.outputs[2])
+  else raise "required first position did not force presence" end
+  const pack, use = next_normal(add)
+  const call = next_normal(use)
+  case pack
+  when pack(home, fixed, suffix) then
+    test.assert(#fixed == 0 and suffix.plan.first == 2 and suffix.run.first == range.outputs[1])
+    case call
+    when direct(symbol, _, args, _, descriptor) then
+      test.assert(symbol.name == "sum" and descriptor == home and args[1] == add:body().parameters[1])
+    else raise "packed values lost the direct callee" end
+  else raise "missing suffix pack" end
+  const first = module.functions[3].entry
+  case first:body().instructions[#first:body().instructions].op
+  when run_read(_, _, fill) then test.assert(fill and returned(first)[1].ty:same(int:optional()))
+  else raise "parenthesized dots must fill nil" end
+  case next_normal(module.functions[4].entry)
+  when run_read(_, position, fill) then test.assert(not fill and position.span:text() == "2")
+  else raise "indexing must demand an actual element" end
+  case next_normal(module.functions[5].entry)
+  when pack(_, fixed, rest) then test.assert(#fixed == 2 and not rest)
+  else raise "fixed variadic suffix was duplicated" end
+end
+
+function test_flexible_forwarding_and_discarded_result_shapes(_: test.Context)
+  const ir = compile([[function many():(integer,string,...:integer) return 1,"two",3,4 end
+    function fill():(integer,string,integer?) return many() end
+    function send():(integer,string,integer,...:float) return many() end
+    function none() many() end
+    function caller(callback:function():(integer,...:string)):(integer,...:string)
+      defer do end
+      return callback()
+    end]])
+  const finite, projected = next_normal(ir.functions[2].entry)
+  case finite
+  when direct(_, _, _, _, _, out) then
+    test.assert(out.want == 1 and not out.inherit and #projected:body().parameters == 2)
+    test.assert(returned(projected)[3].ty:same(int:optional()))
+  else raise "missing finite consumer" end
+  const forward, prefix = next_normal(ir.functions[3].entry)
+  case forward
+  when direct(_, _, _, _, _, out) then
+    test.assert(out.want == -1 and out.prefix == 1 and out.inherit.ty:same(types.Type.float()))
+    const force, append = next_normal(prefix)
+    case force when convert(_, conversion) then case conversion when present() then else raise "projection must be forced" end
+    else raise "missing finite projection" end
+    case next_normal(append)
+    when flex_append(home, rest) then test.assert(home == out.inherit and rest.plan.first == 2)
+    else raise "missing remainder after consuming first tail position" end
+  else raise "lost forwarding producer" end
+  case next_normal(ir.functions[4].entry)
+  when direct(_, _, _, _, _, out) then test.assert(out.want == 0 and not out.inherit)
+  else raise "discarded call did not execute" end
+  const caller = ir.functions[5]
+  local called, published = false, false
+  for i = 1, #caller.blocks do
+    const body = caller.blocks[i]:body()
+    case body.terminator
+    when invoke(op) then
+      case op
+      when indirect(_, _, _, wanted, _, out) then
+        called = wanted == -1 and out.inherit ~= nil and out.want == -1 and body.scope ~= nil
+        case out.home.kind when tail_backing(roots) then test.assert(roots ~= nil and roots ~= out.home) end
+      end
+    when ret() then
+      case body.instructions[#body.instructions].op when flex_finish() then published = body.scope == nil end
+    end
+  end
+  test.assert(called and published)
+end
+
+function test_spread_order_and_independent_clang_free_collection(_: test.Context)
+  const ir = compile([[function lo():integer return 2 end
+    function hi():integer return 4 end
+    function f(m:{integer:integer}):{float} return {1,...m[lo(),hi()]} end
+    function g(m:{integer:string}):(string?,string?) return ...m[1,2] end
+    function grouped() end
+    function nil_after():nil return (grouped()) end]])
+  const start = ir.functions[3].entry
+  const after_first = direct(start, "lo")
+  const after_last = direct(after_first, "hi")
+  const range = after_last:body().instructions[1]
+  case range.op
+  when run_range(origin, _, first, last) then
+    case origin when map(m) then test.assert(m == start:body().parameters[1]) else raise "missing stabilized Map" end
+    test.assert(first == after_first:body().parameters[1] and last == after_last:body().parameters[1])
+  else raise "selection ran before both written bounds" end
+  const collect = next_normal(after_last)
+  case collect
+  when collect(_, fixed, suffix) then
+    test.assert(#fixed == 1 and suffix.run.count == range.outputs[2] and suffix.plan.first == 1)
+    test.assert(tir.effects(collect).suspends and tir.effects(collect).raises)
+  else raise "missing open append to Array" end
+  const read, second = next_normal(ir.functions[4].entry)
+  case read
+  when run_read(run, _, fill) then
+    test.assert(fill and tir.effects(read).suspends)
+    case next_normal(second)
+    when run_read(other, _, again) then test.assert(run == other and again)
+    else raise "second ordered Map read missing" end
+  else raise "missing finite projection" end
+  const nil_value = direct(ir.functions[6].entry, "grouped")
+  test.assert(returned(nil_value)[1].ty:same(types.Type.nil_type()))
+end
+
+function test_flexible_scalar_projects_only_if_demanded(_: test.Context)
+  const ir = compile([[function implicit(x:value):(...:integer) return x end
+    function written(x:value):(...:integer) return x as integer end
+    function empty():(...:string) end]])
+  const first, done = next_normal(ir.functions[1].entry)
+  case first
+  when flex_push(home, value, projection) then
+    test.assert(value == ir.functions[1].entry:body().parameters[1] and home.ty:same(int))
+    case projection.adjustment
+    when scalar(step) then case step when strict() then else raise "missing deferred strict guard" end
+    else raise "missing tail adjustment" end
+    case done:body().instructions[1].op when flex_finish(dest) then test.assert(dest == home) else raise "no actual count" end
+  else raise "implicit adjustment ran unconditionally" end
+  const explicit, push = next_normal(ir.functions[2].entry)
+  case explicit
+  when convert(_, step) then case step when dynamic() then else raise "wrong written conversion" end
+  else raise "written cast was hidden under native result demand" end
+  case next_normal(push) when flex_push() then else raise "converted source was not appended" end
+  const empty = ir.functions[3].entry:body().instructions
+  case empty[#empty].op when flex_finish() then else raise "fallthrough failed to publish count zero" end
+end

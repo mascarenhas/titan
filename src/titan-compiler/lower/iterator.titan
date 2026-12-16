@@ -60,7 +60,8 @@ local function Builder:iterator_call(callee: tir.Def, signature: types.Signature
   const values = args as const {tir.Def}
   const results: {tir.Def} = {}
   local count = tir.visible_results(signature, wanted)
-  local op = tir.Op.indirect(callee, signature, values, wanted)
+  const output? = self:result_buffer(signature.flex, #signature.results, wanted, span, nil, nil)
+  local op = tir.Op.indirect(callee, signature, values, wanted, nil, output)
   case callee.ty
   when foreign(ct) then
     case cmodel.normalized(ct)
@@ -78,6 +79,10 @@ local function Builder:iterator_call(callee: tir.Def, signature: types.Signature
     results[i] = tir.Def(ty, nil, span)
   end
   self:emit(op, results as const {tir.Def}, span)
+  if output and output.want > 0 then
+    const run = self:range(tir.RunSource.buffer(output.home), output.home.ty, nil, nil, span)
+    for i = 1, output.want do results[count + i] = self:projection(run, i, true, span) end
+  end
   return results
 end
 

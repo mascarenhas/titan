@@ -274,6 +274,38 @@ end]]).ordered[1])
   test.assert(snapshots == 2)
 end
 
+function test_projected_call_owners(_: test.Context)
+  const ir = verified(graph([[foreign import "invoke.h"
+function text(xs:{string}) ffi.take_bytes(...xs) end
+function integers(xs:{integer}):integer return ffi.echo_char(...xs) as integer end
+function pass(...:integer):integer return ffi.echo_char(...) as integer end]]).ordered[1])
+  const fn = ir.functions[1]
+  const call, site = forward(fn, "take_bytes")
+  const _, resume = invoked(site)
+  case call
+  when foreign(_, _, inputs) then
+    test.assert(#inputs == 3)
+    for i = 1, #inputs do
+      case producer(fn, inputs[i])
+      when borrow(owner) then
+        test.assert(owner.ty:same(types.Type.string()))
+        case resume:body().instructions[i].op
+        when keep_alive(retained) then test.assert(retained == owner)
+        else raise "borrowed projection did not keep its own owner" end
+      else raise "lost explicit C borrow" end
+    end
+  end
+  for i = 2, 3 do
+    const emitted = forward(ir.functions[i], "echo_char")
+    case emitted
+    when foreign(adapter, _, inputs) then
+      case adapter when forward(_, _, proto) then
+        test.assert(#inputs == 1 and inputs[1].ty:same(types.Type.foreign(proto.inputs[1])))
+      end
+    else raise "C argument used a Titan tail descriptor" end
+  end
+end
+
 function test_checked_index_order(_: test.Context)
   const ir = program([[function update(p:foreign *int, rows:foreign *Pair, pos:integer)
   p[pos] = ffi.next_count()

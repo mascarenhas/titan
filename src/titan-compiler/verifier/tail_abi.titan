@@ -1,0 +1,66 @@
+-- Optional varargs precede all out pointers. The output descriptor pair
+-- follows them, even when result one is itself indirect.
+local function out_position(sig: types.Signature, count: integer, result: integer): integer
+  return count - (sig.flex and 2 or 0) - #sig.results + result
+end
+
+local function descriptor_pair(args: const {tir.Def}, first: integer, span: source.Span)
+  if not args[first] or not args[first + 1] or (first == 1 and #args ~= 2) then
+    raise problem(span, "AbiTail", "missing native tail descriptor pair")
+  end
+  operand(opaque_pointer, true, args[first])
+  expect(args[first + 1], integer_type); carrier(args[first + 1], abi.Rep.i32())
+end
+
+local function Graph:pair_site(args: const {tir.Def}, first: integer, span: source.Span): tir.Inst
+  descriptor_pair(args, first, span)
+  const site? = self.sites[args[first]]
+  if site and site == self.sites[args[first + 1]] and not site.exit and site.position > 0 then
+    const inst = site.node.body.instructions[site.position]
+    if inst.outputs[1] == args[first] and inst.outputs[2] == args[first + 1] then return inst end
+  end
+  raise problem(span, "AbiTail", "native tail arguments must share one typed descriptor producer")
+end
+
+local function Graph:native_tails(shape: types.Signature, args: const {tir.Def}, start: integer, span: source.Span)
+  local input: tir.Home?, output: tir.Flex?
+  if shape.vararg then
+    case self:pair_site(args, start, span).op
+    when tail_params(home) then input = home
+    else raise problem(span, "AbiTail", "native input has no variadic backing") end
+  end
+  if shape.flex then
+    case self:pair_site(args, #args - 1, span).op
+    when tail_results(result) then output = result
+    else raise problem(span, "AbiTail", "native output has no flexible backing") end
+  end
+  self:tails(shape, input, output, span, nil)
+end
+
+local function Cursor:tail_use(def: tir.Def, site: Site, input: boolean)
+  if site.node == self.node and self.position == #self.node.body.instructions + 1 then
+    case self.node.body.terminator
+    when invoke(op) then
+      case op
+      when native_call(symbol, sig, args) then
+        const shape = symbol.erased
+        const slot = input and 4 + (symbol.receiver and 1 or 0) + #shape.inputs or #args - 1
+        const instruction = self.node.body.instructions[site.position]
+        const expected = slot + (instruction.outputs[1] == def and 0 or 1)
+        local distance = 0
+        if input then
+          const first = fixed_results(shape, sig)
+          if #shape.results >= first then distance = #shape.results - first + 1 end
+          if shape.flex then distance = distance + 1 end
+        end
+        if args[expected] == def and site.position == #self.node.body.instructions - distance then
+          for i = 1, #args do
+            if i ~= expected and args[i] == def then raise problem(def.span, "AbiTail", "aliased descriptor operand") end
+          end
+          return
+        end
+      end
+    end
+  end
+  raise problem(def.span, "AbiTail", "tail descriptor escaped its call")
+end

@@ -211,6 +211,8 @@ local function Cursor:use(def: tir.Def)
     case site.node.body.instructions[site.position].op
     when module_ref() then self:hidden_use(def, 2)
     when null_closure() then self:hidden_use(def, 3)
+    when tail_params() then self:tail_use(def, site, true)
+    when tail_results() then self:tail_use(def, site, false)
     when result_address(ordinal) then
       if site.node ~= self.node or self.position ~= #self.node.body.instructions + 1 then
         raise problem(def.span, "ResultAddress", "result address escaped its call")
@@ -219,7 +221,7 @@ local function Cursor:use(def: tir.Def)
       when invoke(op) then
         case op
         when native_call(symbol, _, args) then
-          const slot = #args - #symbol.erased.results + ordinal
+          const slot = out_position(symbol.erased, #args, ordinal)
           self:hidden_use(def, slot)
           for i = 4, #args do
             if i ~= slot and args[i] == def then raise problem(def.span, "ResultAddress", "result address was aliased") end
@@ -270,7 +272,7 @@ local function Graph:verify(cancel: diagnostic.Cancel): boolean
       const inst = instructions[j]
       const effect = tir.effects(inst.op)
       if effect.raises or effect.suspends then raise problem(inst.span, "MissingInvoke", "nonlocal operation requires an invoke") end
-      self:operation(inst.op, inst.outputs, inst.span)
+      self:operation(inst.op, inst.outputs, inst.span, node.body.inline_frame)
       inst.op:each_input(use)
       if self.module.physical then self:check_sequence(node, inst, j) end
     end

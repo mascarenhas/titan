@@ -1,0 +1,123 @@
+local function counted_symbol(vararg: types.Type?, results: const {types.Type}, flex: types.Type?): types.Callable
+  const shape = types.Signature({}, vararg, results, flex)
+  return types.Callable("app", nil, "f", {}, nil, shape, shape)
+end
+
+function test_range_components_are_not_interchangeable(_: test.Context)
+  const span = location()
+  const symbol = counted_symbol(int, {int:optional()}, nil)
+  const source_run = tir.RunSource.dots()
+  const first, count, key = tir.Def(int, nil, span), tir.Def(int, nil, span), tir.Def(int, nil, span)
+  const item = tir.Def(int:optional(), nil, span)
+  const block = tir.Block(span)
+  const prep = tir.Inst({first, count}, tir.Op.run_range(source_run, int, nil, nil), span)
+  const forged = tir.Run(source_run, int, count, first)
+  const read = tir.Inst({item}, tir.Op.run_read(forged, key, true), span)
+  block:seal(tir.Body({}, {prep, iconst(key, 1), read}, tir.Term.ret({item})))
+  rejected(semantic(symbol, {block}), "RunRange")
+  const hidden = tir.Block(span)
+  hidden:seal(tir.Body({}, {tir.Inst({count}, tir.Op.dots_count(), span)}, tir.Term.ret({count})))
+  rejected(semantic(scalar_symbol({}, {int}), {hidden}), "VarargScope")
+end
+
+local function tail_return(allocated: integer, initialized: boolean, finish: boolean): diagnostic.Result<|tir.TirModule|>
+  const span, entry = location(), tir.Block(location())
+  const roots = tir.Home(string_type, tir.HomeKind.tail_roots(allocated), span)
+  const home = tir.Home(string_type, tir.HomeKind.tail_backing(roots), span)
+  const code: {tir.Inst} = {}
+  if initialized then code[#code + 1] = tir.Inst({}, tir.Op.flex_begin(home), span) end
+  if finish then code[#code + 1] = tir.Inst({}, tir.Op.flex_finish(home), span) end
+  entry:seal(tir.Body({}, code as const {tir.Inst}, tir.Term.ret({})))
+  const body = tir.Func(counted_symbol(nil, {}, string_type), tir.Role.body(), nil, entry, {entry}, {roots, home}, {})
+  return verifier.semantic(graph(body, tir.Phase.semantic()), After(nil))
+end
+
+function test_return_capacity_is_not_a_gc_root(_: test.Context)
+  rejected(tail_return(199, true, true), "TailRoots")
+  rejected(tail_return(200, false, true), "UninitializedTail")
+  rejected(tail_return(200, true, false), "FlexCount")
+  const fn = ok(tail_return(200, true, true)).functions[1]
+  case fn.homes[2].kind
+  when tail_backing(range) then test.assert(range == fn.homes[1])
+  else raise "flexible backing lost its independent root range" end
+end
+
+local function packed_native(bad: boolean): diagnostic.Result<|verifier.VerifiedModule|>
+  const span = location()
+  const spec, fn = destination(), counted_symbol(int, {value_type, int}, int)
+  const entry, prepared, done = tir.Block(span), tir.Block(span), tir.Block(span)
+  const failure, abandon = tir.Block(span), tir.Block(span)
+  const params = hidden(span)
+  const pointer = params[1].ty
+  const p = function(): tir.Def return tir.Def(pointer, abi.Rep.pointer(), span) end
+  const n = function(): tir.Def return tir.Def(int, abi.Rep.i32(), span) end
+  params[4], params[5], params[6], params[7], params[8], params[9] = p(), n(), p(), p(), p(), n()
+  const input = tir.Home(int, tir.HomeKind.tail_backing(), span)
+  const output = tir.Home(int, tir.HomeKind.tail_backing(), span)
+  const previous = tir.Home(int, tir.HomeKind.tail_backing(), span)
+  const flex = tir.Flex(output, 0)
+  const err = function(): tir.ExitEdge
+    return result_edge(failure, {tir.Def(value_type, abi.Rep.boxed(), span), tir.Def(string_type, abi.Rep.collectable(), span)})
+  end
+  entry:seal(tir.Body(params as const {tir.Def}, {}, tir.Term.invoke(tir.Op.pack(input, {}, nil),
+                 result_edge(prepared, {}), err(), nil, span)))
+  const closure = tir.Def(value_type, abi.Rep.collectable(), span)
+  const arg, start, first, next, target, want = p(), n(), p(), p(), p(), n()
+  const code: const {tir.Inst} = {
+    tir.Inst({closure}, tir.Op.null_closure(), span),
+    tir.Inst({arg,start}, tir.Op.tail_params(input), span),
+    tir.Inst({first}, tir.Op.result_address(1,value_type), span),
+    tir.Inst({next}, tir.Op.result_address(2,int), span),
+    tir.Inst({target,want}, tir.Op.tail_results(flex), span),
+  }
+  const args: const {tir.Def} = {params[1],params[2],closure,arg,start,first,next,target,bad and start or want}
+  const call = tir.Op.native_call(fn, abi.signature(fn, spec), args)
+  const results = function(): const {tir.Def} return {tir.Def(value_type, abi.Rep.boxed(), span),tir.Def(int, abi.Rep.i64(), span)} end
+  prepared:seal(tir.Body({}, code, tir.Term.invoke(call, result_edge(done, results()), err(), tir.Edge(abandon, {}), span)))
+  const values = results()
+  done:seal(tir.Body(values, {tir.Inst({}, tir.Op.flex_begin(previous), span), tir.Inst({}, tir.Op.flex_finish(previous), span)},
+                      tir.Term.ret(values)))
+  const e, trace = tir.Def(value_type, abi.Rep.boxed(), span), tir.Def(string_type, abi.Rep.collectable(), span)
+  failure:seal(tir.Body({e,trace}, {}, tir.Term.propagate(e,trace)))
+  abandon:seal(tir.Body({}, {}, tir.Term.unwind()))
+  return physical(fn, {entry, prepared, done, failure, abandon}, {input,output,previous})
+end
+
+function test_physical_tail_descriptor_order(_: test.Context)
+  rejected(packed_native(true), "AbiTail")
+  const ir = ok(packed_native(false)).ir
+  const fn = ir.functions[1]
+  test.assert(#fn.signature.parameters == 9 and fn.signature.result == nil)
+  const call, continuation = next_normal(fn.blocks[2])
+  case call
+  when native_call(_, sig, args) then
+    test.assert(#args == 9 and sig.parameters[5]:same(abi.Rep.i32()) and sig.parameters[9]:same(abi.Rep.i32()))
+    test.assert(#returned(continuation) == 2)
+  else raise "missing ABI 3 typed native tail transfer" end
+end
+
+function test_inline_tail_and_presence_are_lexically_isolated(_: test.Context)
+  const ir = compile([[function f(...:string):(...:string)
+    return (function(...:string):(...:string) defer do end return ... end)("local", ...)
+  end]])
+  const fn = ir.functions[1]
+  local input: tir.Home?, result: tir.Home?
+  local inner, outer = false, false
+  for i = 1, #fn.blocks do
+    const body = fn.blocks[i]:body()
+    const frame? = body.inline_frame
+    if frame then
+      input, result = frame.input, frame.output.home
+      test.assert(input ~= nil and result ~= input)
+    end
+    for j = 1, #body.instructions do
+      case body.instructions[j].op
+      when run_range(source_run) then
+        case source_run
+        when dots(home) then if frame then inner = home == frame.input else outer = home == nil end
+        end
+      end
+    end
+  end
+  test.assert(input ~= nil and result ~= nil and inner and outer)
+end

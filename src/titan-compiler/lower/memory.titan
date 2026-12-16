@@ -33,7 +33,11 @@ end
 
 local function Builder:borrow(expr: checker.Expression, target: cmodel.CType, anchor: checker.Binding?,
                                span: source.Span): tir.Def
-  const owner = self:c_base(expr)
+  return self:borrowed_value(self:c_base(expr), target, anchor, span)
+end
+
+local function Builder:borrowed_value(owner: tir.Def, target: cmodel.CType, anchor: checker.Binding?,
+                                       span: source.Span): tir.Def
   if anchor then
     -- Never republish the replaceable variable or re-evaluate the owner.
     -- It may already have changed by the time the binding tuple commits.

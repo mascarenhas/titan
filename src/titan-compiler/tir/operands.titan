@@ -4,6 +4,18 @@ local function visit_all(items: const {Def}, visit: function(Def))
   for i = 1, #items do visit(items[i]) end
 end
 
+local function visit_source(origin: RunSource, visit: function(Def))
+  case origin
+  when array(base) then visit(base)
+  when map(base) then visit(base)
+  end
+end
+
+local function visit_run(run: Run, visit: function(Def))
+  visit_source(run.source, visit)
+  visit(run.first); visit(run.count)
+end
+
 function Op:each_input(visit: function(Def))
   case self
   when constant() then
@@ -27,6 +39,20 @@ function Op:each_input(visit: function(Def))
   when load() then
   when store(_, input) then visit(input)
   when address() then
+  when dots_count() then
+  when run_range(origin, _, lower, upper) then
+    visit_source(origin, visit)
+    if lower then visit(lower) end
+    if upper then visit(upper) end
+  when run_read(run, index) then visit_run(run, visit); visit(index)
+  when pack(_, fixed, rest) then visit_all(fixed, visit); if rest then visit_run(rest.run, visit) end
+  when collect(_, fixed, rest) then visit_all(fixed, visit); if rest then visit_run(rest.run, visit) end
+  when flex_begin() then
+  when flex_push(_, input) then visit(input)
+  when flex_append(_, rest) then visit_run(rest.run, visit)
+  when flex_finish() then
+  when tail_params() then
+  when tail_results() then
   when direct(_, receiver, args) then
     if receiver then visit(receiver) end
     visit_all(args, visit)

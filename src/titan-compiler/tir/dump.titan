@@ -184,6 +184,17 @@ local function Printer:operation(op: Op): string
   when module_ref(module) then return "module.ref " .. module
   when null_closure() then return "closure.null"
   when result_address(ordinal, ty) then return "result.address " .. ordinal .. " " .. ty:display()
+  when dots_count() then return "dots.count"
+  when run_range(_, element) then return "run.range " .. element:display()
+  when run_read(_, _, nil_fill) then return nil_fill and "run.read.nil" or "run.read"
+  when pack(home) then return "run.pack h" .. self.homes[home]
+  when collect(ty) then return "run.collect " .. ty:display()
+  when flex_begin(home) then return "flex.begin h" .. self.homes[home]
+  when flex_push(home) then return "flex.push h" .. self.homes[home]
+  when flex_append(home) then return "flex.append h" .. self.homes[home]
+  when flex_finish(home) then return "flex.finish h" .. self.homes[home]
+  when tail_params(home) then return "run.params h" .. self.homes[home]
+  when tail_results(output) then return "run.results h" .. self.homes[output.home] .. " " .. output.want
   when native_call(symbol) then return "call.native " .. callable_name(symbol)
   when runtime(helper) then return "runtime " .. helper:symbol()
   when root_publish(slot) then return "root.publish h" .. self.homes[slot]

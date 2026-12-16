@@ -1,0 +1,221 @@
+-- A descriptor is a typed view over another activation's input or this
+-- activation's own backing. A tracer range is never the backing itself.
+local function rooted_element(ty: types.Type): boolean
+  case abi.parameter(ty)
+  when boxed() then return true
+  when collectable() then return true
+  else return false end
+end
+
+local function Graph:backing(home: tir.Home, element: types.Type, capacity: integer, span: source.Span)
+  self:home(home, false)
+  if not home.ty:same(element) then raise problem(span, "TailElement", "descriptor element type mismatch") end
+  case element:required()
+  when nil_type() then raise problem(span, "TailElement", "nil is not a descriptor family")
+  when foreign() then raise problem(span, "TailElement", "no foreign descriptor family")
+  end
+  case home.kind
+  when tail_backing(roots) then
+    if roots then
+      self:home(roots, false)
+      case roots.kind
+      when tail_roots(n) then
+        if n >= capacity and n > 0 and n <= 200 and roots.ty:same(element) then return end
+      end
+    elseif capacity == 0 or not rooted_element(element) then return end
+    raise problem(span, "TailRoots", "missing or undersized traced descriptor range")
+  else raise problem(span, "TailHome", "missing native descriptor backing") end
+end
+
+local function Graph:tails(sig: types.Signature, input: tir.Home?, output: tir.Flex?, span: source.Span,
+                           request: integer?)
+  if (sig.vararg == nil) ~= (input == nil) or (sig.flex == nil) ~= (output == nil) then
+    raise problem(span, "TailShape", "call descriptors disagree with the declared signature")
+  end
+  if input then self:backing(input, sig.vararg, 0, span) end
+  if output then
+    if output.want < -1 or output.want > 200 then raise problem(span, "ResultDemand", "invalid flexible result capacity") end
+    if request then
+      const n = request < 0 and -1 or (request > #sig.results and request - #sig.results or 0)
+      if output.want ~= n then raise problem(span, "ResultDemand", "native capacity disagrees with Lua result request") end
+    end
+    if output.inherit then
+      if output.inherit == output.home or output.want ~= -1 or not output.prefix or output.prefix < 0 or output.prefix > 200 then
+        raise problem(span, "ResultBudget", "invalid inherited flexible result budget")
+      end
+      self:backing(output.inherit, output.inherit.ty, 0, span)
+    elseif output.prefix then raise problem(span, "ResultBudget", "fixed prefix has no enclosing flexible return") end
+    if output.home == input then raise problem(span, "TailAlias", "input and output descriptors alias") end
+    self:backing(output.home, sig.flex, output.want < 0 and 200 or output.want, span)
+  elseif request == -1 then raise problem(span, "ResultDemand", "open request requires a flexible result") end
+end
+
+local function Graph:dots(input: tir.Home?, frame: tir.InlineFrame?, span: source.Span): types.Type
+  if frame then
+    if not input or frame.input ~= input or not frame.signature.vararg then
+      raise problem(span, "VarargScope", "wrong inline input descriptor")
+    end
+    self:backing(input, frame.signature.vararg, 0, span)
+    return input.ty
+  end
+  const sig = self.module.physical and self.fn.symbol.erased or self.fn.symbol.declared
+  if input or not sig.vararg then raise problem(span, "VarargScope", "no current variadic input descriptor") end
+  return sig.vararg
+end
+
+local function Graph:range_source(origin: tir.RunSource, element: types.Type, frame: tir.InlineFrame?, span: source.Span)
+  case origin
+  when dots(input) then if self:dots(input, frame, span):same(element) then return end
+  when array(base) then
+    if self.module.physical then ordinary_carrier(base) end
+    case base.ty when array(_, item) then if item:same(element) then return end end
+  when map(base) then
+    if self.module.physical then ordinary_carrier(base) end
+    case base.ty when map(key, item) then if key:same(integer_type) and item:same(element) then return end end
+  when buffer(home) then self:backing(home, element, 0, span); return
+  end
+  raise problem(span, "RunSource", "run does not match the selected element type")
+end
+
+local function same_origin(a: tir.RunSource, b: tir.RunSource): boolean
+  if a == b then return true end
+  case a
+  when dots(x) then case b when dots(y) then return x == y end
+  when buffer(x) then case b when buffer(y) then return x == y end
+  when array(x) then case b when array(y) then return x == y end
+  when map(x) then case b when map(y) then return x == y end
+  end
+  return false
+end
+
+local function Graph:run_checked(run: tir.Run, frame: tir.InlineFrame?, span: source.Span)
+  self:range_source(run.source, run.element, frame, span)
+  const a?, b? = self.sites[run.first], self.sites[run.count]
+  if a and a == b then
+    local op? = self:producer(run.first)
+    local outputs: (const {tir.Def})?
+    if op then outputs = a.node.body.instructions[a.position].outputs
+    elseif a.position == 0 and #a.node.incoming == 1 then
+      const arm = a.node.incoming[1]
+      case arm.origin.body.terminator
+      when invoke(candidate, normal) then
+        if arm.exit == normal and #normal.produced == 2 and arm.edge.arguments[1] == normal.produced[1] and
+           arm.edge.arguments[2] == normal.produced[2] then op, outputs = candidate, a.node.body.parameters end
+      end
+    end
+    if op and outputs and outputs[1] == run.first and outputs[2] == run.count then
+      case op
+      when run_range(origin, element) then if same_origin(run.source, origin) and element:same(run.element) then return end
+      end
+    end
+  end
+  raise problem(span, "RunRange", "run must use both outputs of one normalization of its source")
+end
+
+local function Graph:append(rest: tir.Append, target: types.Type, frame: tir.InlineFrame?, span: source.Span)
+  self:run_checked(rest.run, frame, span)
+  const plan = rest.plan.element
+  if rest.plan.first < 1 or plan.nil_fill ~= nil or not plan.source_type:same(rest.run.element) or
+     not plan.target_type:same(target) then raise problem(span, "OpenRun", "invalid open result projection") end
+  self.module:adjustment(plan.source_type, target, plan.adjustment, false, span)
+end
+
+local function Graph:run_operation(op: tir.Op, outputs: const {tir.Def}, span: source.Span, frame: tir.InlineFrame?)
+  const physical = self.module.physical
+  case op
+  when dots_count(input) then self:dots(input, frame, span); self:result(outputs, integer_type, span)
+  when run_range(origin, element, lower, upper) then
+    self:range_source(origin, element, frame, span)
+    if lower then operand(integer_type, physical, lower) end
+    if upper then operand(integer_type, physical, upper) end
+    if #outputs ~= 2 then raise problem(span, "RunRange", "normalization must produce first and count") end
+    operand(integer_type, physical, outputs[1]); operand(integer_type, physical, outputs[2])
+  when run_read(run, index, fill) then
+    self:run_checked(run, frame, span)
+    operand(integer_type, physical, index)
+    self:result(outputs, fill and run.element:optional() or run.element, span)
+  when pack(home, fixed, rest) then
+    no_result(outputs, span); dense(fixed, span)
+    if #fixed > 200 then raise problem(span, "VarargLimit", "too many static variadic inputs") end
+    self:backing(home, home.ty, rest and 200 or #fixed, span)
+    for i = 1, #fixed do operand(home.ty, physical, fixed[i]) end
+    if rest then self:append(rest, home.ty, frame, span) end
+  when collect(ty, fixed, rest) then
+    local element: types.Type?
+    case ty
+    when array(qualifier, item) then case qualifier when view() then else element = item end
+    when map(key, item) then if key:same(integer_type) then element = item end
+    end
+    if not element then raise problem(span, "RunCollection", "expected an Array or an integer-keyed Map") end
+    dense(fixed, span)
+    for i = 1, #fixed do operand(element, physical, fixed[i]) end
+    if rest then self:append(rest, element, frame, span) end
+    self:result(outputs, ty, span)
+  when flex_begin(home) then self:flex_home(home, frame, span); no_result(outputs, span)
+  when flex_push(home, value, plan) then
+    self:flex_home(home, frame, span); no_result(outputs, span)
+    operand(plan.source_type, physical, value)
+    if not home.ty:same(plan.target_type) then raise problem(span, "TailElement", "wrong flexible destination") end
+    self.module:adjustment(plan.source_type, plan.target_type, plan.adjustment, false, span)
+  when flex_append(home, rest) then
+    self:flex_home(home, frame, span); no_result(outputs, span)
+    self:append(rest, home.ty, frame, span)
+  when flex_finish(home) then self:flex_home(home, frame, span); no_result(outputs, span)
+  else raise problem(span, "RunSource", "unrecognized result-run operation") end
+end
+
+-- A failed call has not produced a run. Only its normal edge can grant
+-- access to the caller-owned destination. Inline calls instead establish
+-- the same promise through flex_begin and their successful return paths.
+local function tail_output(slots: Slots, op: tir.Op, origin: Node)
+  case op
+  when pack(home) then slots.initialized[home] = true
+  when direct(_, _, _, _, _, result) then if result then slots.initialized[result.home] = true end
+  when indirect(_, _, _, _, _, result) then if result then slots.initialized[result.home] = true end
+  when native_call(symbol) then
+    if symbol.erased.flex then
+      const code = origin.body.instructions
+      case code[#code].op when tail_results(result) then slots.initialized[result.home] = true end
+    end
+  end
+end
+
+local function tail_ready(slots: Slots, home: tir.Home?, span: source.Span)
+  if home and not slots.initialized[home] then raise problem(span, "UninitializedTail", "descriptor used before publication") end
+end
+
+local function tail_use(slots: Slots, op: tir.Op, span: source.Span)
+  case op
+  when flex_finish(home) then tail_ready(slots, home, span)
+  when flex_push(home) then tail_ready(slots, home, span)
+  when flex_append(home) then tail_ready(slots, home, span)
+  when tail_params(home) then tail_ready(slots, home, span)
+  when tail_results(output) then tail_ready(slots, output.inherit, span)
+  when direct(_, _, _, _, input, output) then
+    tail_ready(slots, input, span)
+    if output then tail_ready(slots, output.inherit, span) end
+  when indirect(_, _, _, _, input, output) then
+    tail_ready(slots, input, span)
+    if output then tail_ready(slots, output.inherit, span) end
+  when dots_count(input) then tail_ready(slots, input, span)
+  when run_range(source) then
+    case source
+    when dots(home) then tail_ready(slots, home, span)
+    when buffer(home) then tail_ready(slots, home, span)
+    end
+  when save_exit(_, action) then
+    case action when return_saved(_, tail) then tail_ready(slots, tail, span) end
+  end
+end
+
+local function Graph:flex_home(home: tir.Home, frame: tir.InlineFrame?, span: source.Span)
+  local sig = self.module.physical and self.fn.symbol.erased or self.fn.symbol.declared
+  local capacity = 200
+  if frame then
+    sig = frame.signature
+    if not frame.output or frame.output.home ~= home then raise problem(span, "FlexScope", "wrong inline destination") end
+    if frame.output.want >= 0 then capacity = frame.output.want end
+  end
+  if not sig.flex then raise problem(span, "FlexScope", "no flexible result in this activation") end
+  self:backing(home, sig.flex, capacity, span)
+end

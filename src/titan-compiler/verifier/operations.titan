@@ -122,7 +122,7 @@ local function Graph:region(region: tir.Region, span: source.Span)
   if not self.regions[region] then raise problem(span, "ForeignRegion", "unknown protected region") end
 end
 
-local function Graph:operation(op: tir.Op, outputs: const {tir.Def}, span: source.Span)
+local function Graph:operation(op: tir.Op, outputs: const {tir.Def}, span: source.Span, frame: tir.InlineFrame?)
   const physical_phase = self.module.physical
   case op
   when constant(item) then self:result(outputs, literal_type(item), span)
@@ -190,6 +190,15 @@ local function Graph:operation(op: tir.Op, outputs: const {tir.Def}, span: sourc
       if pointer then expect(pointer, function_pointer(proto)) end
       self:c_call(proto, extras, args, outputs, span)
     else raise problem(span, "AdapterDirection", "foreign call requires a forward adapter") end
+  when dots_count() then self:run_operation(op, outputs, span, frame)
+  when run_range() then self:run_operation(op, outputs, span, frame)
+  when run_read() then self:run_operation(op, outputs, span, frame)
+  when pack() then self:run_operation(op, outputs, span, frame)
+  when collect() then self:run_operation(op, outputs, span, frame)
+  when flex_begin() then self:run_operation(op, outputs, span, frame)
+  when flex_push() then self:run_operation(op, outputs, span, frame)
+  when flex_append() then self:run_operation(op, outputs, span, frame)
+  when flex_finish() then self:run_operation(op, outputs, span, frame)
   when arithmetic(kind, a, b) then self:arithmetic(kind, a, b, outputs, span)
   when compare(kind, a, b, mode) then self:compare(kind, a, b, mode, outputs, span)
   when unary(kind, input) then
@@ -300,7 +309,9 @@ end
 
 local function Graph:semantic_op(op: tir.Op, outputs: const {tir.Def}, span: source.Span)
   case op
-  when direct(symbol, receiver, args, application) then self:call(symbol, receiver, args, outputs, span, application)
+  when direct(symbol, receiver, args, application, input, output) then
+    self:call(symbol, receiver, args, outputs, span, application)
+    self:tails(application and application.applied or symbol.declared, input, output, span, nil)
   when alloc_variant(owner, variant, args) then self:allocate_variant(owner, variant, args, single(outputs, span), span)
   when case_part(subject, variant, part) then self:case_part(subject, variant, part, outputs, span)
   when instantiate(input, app) then
@@ -322,16 +333,16 @@ local function Graph:semantic_op(op: tir.Op, outputs: const {tir.Def}, span: sou
     if not byte_source(input.ty) then raise problem(span, "ByteSource", "expected a C character buffer") end
     if count then expect(count, integer_type) end
     self:result(outputs, test_only and boolean_type or string_type, span)
-  when indirect(callee, sig, args, request) then
+  when indirect(callee, sig, args, request, input, output) then
     if not callee.ty:same(value_type) then expect(callee, types.Type.callable(sig)) end
+    self:tails(sig, input, output, span, request)
     -- Lua 5.5.1: LUA_MULTRET in lua.h, MAXRESULTS in lstate.h.
     if request < -1 or request > 250 then raise problem(span, "ResultDemand", "Lua result request is out of range") end
     arguments(args, sig.inputs, span)
     if #outputs ~= tir.visible_results(sig, request) then
       raise problem(span, "ResultDemand", "indirect call projects results outside its visible demand")
     end
-    if #outputs - #sig.results > 200 then raise problem(span, "ResultDemand", "too many flexible results") end
-    for i = 1, #outputs do expect(outputs[i], sig.results[i] or sig.flex:optional()) end
+    for i = 1, #outputs do expect(outputs[i], sig.results[i]) end
   when number_text(input) then
     if not input.ty:same(integer_type) and not input.ty:same(float_type) then
       raise problem(span, "NumberText", "numeric string conversion requires integer or float")
@@ -463,6 +474,8 @@ local function Graph:physical_op(op: tir.Op, outputs: const {tir.Def}, span: sou
   when null_closure() then
     const output = single(outputs, span)
     expect(output, value_type); carrier(output, collectable_rep)
+  when tail_params(home) then self:backing(home, home.ty, 0, span); descriptor_pair(outputs, 1, span)
+  when tail_results(output) then self:backing(output.home, output.home.ty, 0, span); descriptor_pair(outputs, 1, span)
   when result_address(ordinal) then
     if ordinal < 1 then raise problem(span, "ResultAddress", "invalid result position") end
     const output = single(outputs, span)
@@ -471,7 +484,7 @@ local function Graph:physical_op(op: tir.Op, outputs: const {tir.Def}, span: sou
     self.module:check_callable(symbol, span)
     if not signature:same(abi.signature(symbol, target)) then raise problem(span, "AbiSignature", "call ABI mismatch") end
     carriers(args, signature.parameters, span)
-    const first = fixed_results(symbol.erased, signature, span)
+    const first = fixed_results(symbol.erased, signature)
     result_tuple(outputs, symbol.erased, span)
     self:hidden_arguments(symbol, args, span)
     local start = 4
@@ -480,8 +493,9 @@ local function Graph:physical_op(op: tir.Op, outputs: const {tir.Def}, span: sou
       start = start + 1
     end
     for i = 1, #symbol.erased.inputs do expect(args[start + i - 1], symbol.erased.inputs[i]) end
+    self:native_tails(symbol.erased, args, start + #symbol.erased.inputs, span)
     for i = first, #outputs do
-      const destination = args[#args - #outputs + i]
+      const destination = args[out_position(symbol.erased, #args, i)]
       const address? = self:producer(destination)
       local matches = false
       if address then

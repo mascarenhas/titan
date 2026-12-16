@@ -64,7 +64,9 @@ end
 -- The matching save establishes these homes on every path to this arm.
 local function saved_homes(action: tir.Action, visit: function(tir.Home))
   case action
-  when return_saved(values) then for i = 1, #values do visit(values[i]) end
+  when return_saved(values, tail) then
+    for i = 1, #values do visit(values[i]) end
+    if tail then visit(tail) end
   when propagate(payload, trace) then visit(payload); visit(trace)
   end
 end
@@ -102,6 +104,7 @@ local function before(node: Node, states: {Node: State}): Slots
     const arc = node.incoming[1]
     case arc.origin.body.terminator
     when invoke(op, normal) then
+      if arc.exit == normal then tail_output(slots, op, arc.origin) end
       case op
       when cell_new(home, input) then
         if arc.exit == normal then
@@ -128,6 +131,7 @@ end
 
 local function update(slots: Slots, op: tir.Op)
   case op
+  when flex_begin(home) then slots.initialized[home] = true
   when store(home, input) then slots:replace(home, input)
   when root_publish(home, input) then slots:replace(home, input)
   when root_clear(home) then slots:replace(home, nil)
@@ -225,6 +229,7 @@ local function Graph:check_storage(node: Node, states: {Node: State})
     end
     if operation then
       cell_use(slots, operation, span)
+      tail_use(slots, operation, span)
       const effect = tir.effects(operation)
       if effect.collects or effect.moves_stack or effect.suspends then
         for def, finish in iteration.pairs(last) do
@@ -255,7 +260,10 @@ local function Graph:storage()
   local needs_check = self.module.physical and #self.fn.homes > 0
   if not self.module.physical then
     for i = 1, #self.fn.homes do
-      case self.fn.homes[i].kind when cell() then needs_check = true; break end
+      case self.fn.homes[i].kind
+      when cell() then needs_check = true; break
+      when tail_backing() then needs_check = true; break
+      end
     end
   elseif not needs_check then
     for def in iteration.pairs(self.sites) do
@@ -279,9 +287,12 @@ local function Graph:storage()
       for j = 1, #node.body.instructions do
         const inst = node.body.instructions[j]
         cell_use(slots, inst.op, inst.span)
-        cell_write(slots, inst.op)
+        tail_use(slots, inst.op, inst.span)
+        update(slots, inst.op)
       end
-      case node.body.terminator when invoke(op, _, _, _, span) then cell_use(slots, op, span) end
+      case node.body.terminator
+      when invoke(op, _, _, _, span) then cell_use(slots, op, span); tail_use(slots, op, span)
+      end
     end
   end
 end

@@ -29,34 +29,56 @@ local function Builder:adjust(input: tir.Def, plan: types.Conversion, span: sour
   return self:define(tir.Op.convert(input, plan), conversion_type(input, plan), span)
 end
 
-local function Builder:project(actuals: const {checker.Actual}, slots: const {checker.Slot}, span: source.Span): const {tir.Def}
-  -- Evaluate every actual, including surplus expressions. Only the last
-  -- positional producer can supply additional projections.
-  const values: {tir.Def} = {}
-  local tail: (const {tir.Def})?
-  for i = 1, #actuals do
-    const actual = actuals[i]
-    const first?, run? = self:expression(actual.expr)
-    if first then values[i] = self:adjust(first, actual.conversion, actual.expr.span) end
-    tail = run
-  end
+local function Builder:select_slots(slots: const {checker.Slot}, values: {tir.Def}, projected: (const {tir.Def})?,
+                                     span: source.Span): const {tir.Def}
   const args: {tir.Def} = {}
   for i = 1, #slots do
     case slots[i]
-    when take(actual, projection) then
-      if projection == 1 then args[i] = values[actual]
-      else args[i] = tail[projection] end
+    when take(actual, position) then
+      if position == 1 then args[i] = values[actual] else args[i] = projected[position] end
     when omitted(conversion) then args[i] = self:adjust(self:nil_value(span), conversion, span)
     end
   end
   return args as const {tir.Def}
 end
 
-local function Builder:arguments(plan: checker.CallPlan, span: source.Span): const {tir.Def}
-  return self:project(plan.actuals, plan.slots, span)
+local function Builder:project(actuals: const {checker.Actual}, slots: const {checker.Slot}, span: source.Span,
+                                varargs: checker.Varargs?, element: types.Type?): (const {tir.Def}, tir.Home?)
+  const values: {tir.Def} = {}
+  local projected: (const {tir.Def})?, rest: tir.Append?
+  for i = 1, #actuals do
+    const actual = actuals[i]
+    if i == #actuals then
+      projected, rest = self:flatten(actual.expr, nil, i, nil)
+      if projected[1] then values[i] = self:adjust(projected[1], actual.conversion, actual.expr.span) end
+    else
+      const value? = self:expression(actual.expr)
+      if value then values[i] = self:adjust(value, actual.conversion, actual.expr.span) end
+    end
+  end
+  const args = self:select_slots(slots, values, projected, span)
+  if not varargs then return args, nil end
+  const scalars = self:select_slots(varargs.fixed, values, projected, span)
+  const storage = self:backing(element, rest and 200 or #scalars, span)
+  self:touch_backing(storage)
+  self:emit(tir.Op.pack(storage, scalars, rest), {}, span)
+  return args, storage
+end
+
+local function Builder:arguments(plan: checker.CallPlan, span: source.Span,
+                                  element: types.Type?): (const {tir.Def}, tir.Home?)
+  return self:project(plan.actuals, plan.slots, span, plan.varargs, element)
 end
 
 local function Builder:map_literal(ty: types.Type, entries: const {checker.MapEntry}, span: source.Span): tir.Def
+  if #entries > 0 then
+    case entries[#entries].item.kind
+    when expand() then
+      const items: {checker.Expression} = {}
+      for i = 1, #entries do items[i] = entries[i].item end
+      return self:collect(ty, items as const {checker.Expression}, span)
+    end
+  end
   case ty
   when map(key, item) then
     const table = self:define(tir.Op.alloc_map(key, item), ty, span)
@@ -70,41 +92,61 @@ local function Builder:map_literal(ty: types.Type, entries: const {checker.MapEn
   end
 end
 
-local function Builder:call_operation(plan: checker.CallPlan, span: source.Span): tir.Op
+local function Builder:call_operation(plan: checker.CallPlan, span: source.Span, output: tir.Flex?): tir.Op
   case plan.callee
   when direct(symbol) then
     local receiver: tir.Def?
     if plan.receiver then receiver = self:expression(plan.receiver) end
-    return tir.Op.direct(symbol, receiver, self:arguments(plan, span), plan.application)
+    const shape = plan.application and plan.application.applied or symbol.declared
+    const args, input? = self:arguments(plan, span, shape.vararg)
+    return tir.Op.direct(symbol, receiver, args, plan.application, input, output)
   when indirect(expr, signature) then
     const callee = self:expression(expr)
-    return tir.Op.indirect(callee, signature, self:arguments(plan, span), plan.results.lua_request)
+    const args, input? = self:arguments(plan, span, signature.vararg)
+    return tir.Op.indirect(callee, signature, args, plan.results.lua_request, input, output)
   when foreign(adapter, expr) then
     local pointer: tir.Def?
     if expr then pointer = self:expression(expr) end
     const args = self:arguments(plan, span)
     return tir.Op.foreign(self.unit:forward(adapter), pointer, args)
-  when raw(symbol) then return tir.Op.raw_call(self.unit:raw(symbol), self:arguments(plan, span))
+  when raw(symbol) then return tir.Op.raw_call(self.unit:raw(symbol), (self:arguments(plan, span)))
   when immediate() then raise "immediate call escaped scoped lowering"
   end
 end
 
-local function Builder:call(plan: checker.CallPlan, span: source.Span): const {tir.Def}
-  case plan.callee
-  when immediate(closure) then return self:inline_call(closure, self:arguments(plan, span), span)
-  end
-  const op = self:call_operation(plan, span)
-  const results: {tir.Def} = {}
+local function Builder:produce(plan: checker.CallPlan, span: source.Span, inherit: tir.Home?,
+                                prefix: integer?): (const {tir.Def}, tir.Run?)
   const fixed = plan.results.fixed
-  local count = #fixed
-  case op when indirect(_, sig, _, request) then count = tir.visible_results(sig, request) end
-  for i = 1, count do results[i] = tir.Def(fixed[i] or plan.results.tail:optional(), nil, span) end
-  const outputs = results as const {tir.Def}
-  self:emit(op, outputs, span)
-  if self.borrows then
-    op:each_input(function(def: tir.Def) self:keep_owner(def, span) end)
+  const request = plan.results.lua_request
+  const output? = self:result_buffer(plan.results.tail, #fixed, request, span, inherit, prefix)
+  local outputs: const {tir.Def}
+  case plan.callee
+  when immediate(closure) then
+    const args, input? = self:arguments(plan, span, closure.signature.vararg)
+    outputs = self:inline_call(closure, args, span, input, output)
+  else
+    const op = self:call_operation(plan, span, output)
+    const results: {tir.Def} = {}
+    local count = #fixed
+    case op when indirect(_, sig) then count = tir.visible_results(sig, request) end
+    for i = 1, count do results[i] = tir.Def(fixed[i], nil, span) end
+    outputs = results as const {tir.Def}
+    self:emit(op, outputs, span)
+    if self.borrows then op:each_input(function(def: tir.Def) self:keep_owner(def, span) end) end
   end
-  return outputs
+  if output and output.want ~= 0 then
+    return outputs, self:range(tir.RunSource.buffer(output.home), output.home.ty, nil, nil, span)
+  end
+  return outputs, nil
+end
+
+local function Builder:call(plan: checker.CallPlan, span: source.Span): const {tir.Def}
+  const fixed, run? = self:produce(plan, span, nil, nil)
+  if not run then return fixed end
+  const all: {tir.Def} = {}
+  for i = 1, #fixed do all[i] = fixed[i] end
+  for i = #fixed + 1, plan.results.lua_request do all[i] = self:projection(run, i - #fixed, true, span) end
+  return all as const {tir.Def}
 end
 
 -- The second return preserves other fixed projections if an inserted
@@ -118,6 +160,19 @@ local function Builder:expression(expr: checker.Expression, anchor: checker.Bind
     return self:define(tir.Op.constant(item), ty, span), nil
   when read(place) then return self:read(place, ty, span), nil
   when lambda(closure) then return self:lambda(closure, ty, span), nil
+  when dots_count() then return self:define(tir.Op.dots_count(self:input_tail()), integer_type, span), nil
+  when dots_index(key) then
+    const position = self:expression(key)
+    const run = self:range(tir.RunSource.dots(self:input_tail()), self.vararg, nil, nil, span)
+    return self:define(tir.Op.run_read(run, position, false), ty, span), nil
+  when expand(input, slots, open) then
+    const outputs = self:expand(expr, input, slots, open, nil, 1, nil)
+    return outputs[1], outputs
+  when spread(origin, element, lower, upper) then
+    self:spread(origin, element, lower, upper, span)
+    return nil, nil
+  when nil_after(input) then self:expression(input); return self:nil_value(span), nil
+  when tail_value() then raise "flexible scalar escaped its return boundary"
   when add(left, right) then
     const a, b = self:expression(left), (self:expression(right))
     if ty:same(float_type) then return self:define(tir.Op.arithmetic(tir.Arithmetic.add(), a, b), ty, token), nil end
@@ -146,6 +201,9 @@ local function Builder:expression(expr: checker.Expression, anchor: checker.Bind
     return self:logical(left, right, is_and, short_nil, ty, token), nil
   when length(input) then return self:define(tir.Op.length((self:expression(input))), ty, token), nil
   when array(items) then
+    if #items > 0 then
+      case items[#items].kind when expand() then return self:collect(ty, items, token), nil end
+    end
     const array = self:define(tir.Op.alloc_array(ty, #items), ty, token)
     for i = 1, #items do
       const input = self:expression(items[i])
@@ -228,14 +286,16 @@ local function Builder:values(expressions: const {checker.Expression}, wanted: i
                               bindings: (const {checker.Binding})?): const {tir.Def}
   const values: {tir.Def} = {}
   for i = 1, #expressions do
-    const binding? = bindings and bindings[i]
-    const first?, run? = self:expression(expressions[i], binding and binding.borrow)
-    if i <= wanted then values[i] = first end
-    if run and i == #expressions then
-      for j = 2, #run do
+    if i == #expressions then
+      const run = self:flatten(expressions[i], bindings, i, nil)
+      for j = 1, #run do
         if i + j - 1 > wanted then break end
         values[i + j - 1] = run[j]
       end
+    else
+      const binding? = bindings and bindings[i]
+      const first? = self:expression(expressions[i], binding and binding.borrow)
+      if i <= wanted then values[i] = first end
     end
   end
   return values as const {tir.Def}

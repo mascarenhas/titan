@@ -25,7 +25,7 @@ const cases = mode
   ? ['aggregate_snapshot', 'aliased_recovery', 'automatic_and_counted_storage', 'borrowed_call_owners',
     'canonical_and_copied_entries', 'captured_const_address', 'checked_index_order', 'closed_catalog', 'headerless_entry',
     'mismatched_adapter_and_storage', 'no_hidden_state_in_raw_body', 'numeric_cast_modes',
-    'plain_character', 'variadic_witness']
+    'plain_character', 'projected_call_owners', 'variadic_witness']
   : ['aggregate_plans', 'callback_and_aliases', 'character_identity', 'closed_completion', 'counter_calls',
     'foreign_diagnostics', 'qualified_storage', 'query_recovery', 'transitive_copies', 'variadic_and_layout_closure'];
 const expected = cases.map(name => `${suite}.test_${name}`);

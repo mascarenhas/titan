@@ -44,8 +44,7 @@ end
 
 -- Fixed tuples stay typed in the graph. The ABI determines which members
 -- transfer through a fresh caller-owned out pointer.
-local function fixed_results(shape: types.Signature, signature: abi.Signature, span: source.Span): integer
-  if shape.vararg or shape.flex then raise problem(span, "AbiTail", "unlowered variadic or flexible result boundary") end
+local function fixed_results(shape: types.Signature, signature: abi.Signature): integer
   -- The first physical result may need a destination too (boxed TValue,
   -- large scalar or C aggregate). A void function has no destinations.
   if #shape.results > 0 and not signature.result then return 1 end
@@ -80,8 +79,10 @@ local function Graph:entry()
       raise problem(span, "AbiSignature", "entry does not implement the erased ABI")
     end
     carriers(params, expected.parameters, span)
-    const first = fixed_results(sig, expected, span)
-    for i = first, #sig.results do expect(params[#params - #sig.results + i], opaque_pointer) end
+    const first = fixed_results(sig, expected)
+    for i = first, #sig.results do expect(params[out_position(sig, #params, i)], opaque_pointer) end
+    if sig.vararg then descriptor_pair(params, 4 + (symbol.receiver and 1 or 0) + #sig.inputs, span) end
+    if sig.flex then descriptor_pair(params, #params - 1, span) end
     case params[1].ty
     when foreign(ct) then
       case ct
@@ -143,7 +144,7 @@ local function Graph:terminator(node: Node)
     if effect.raises ~= (failure ~= nil) then raise problem(origin, "ErrorEdge", "error exit disagrees with operation effects") end
     if effect.suspends ~= (abandon ~= nil) then raise problem(origin, "AbandonEdge", "abandonment exit disagrees with operation effects") end
     if not effect.raises and not effect.suspends then raise problem(origin, "PureInvoke", "operation has no nonlocal exit") end
-    self:operation(op, normal.produced, origin)
+    self:operation(op, normal.produced, origin, node.body.inline_frame)
     case op
     when protect(region, entry) then
       if region.parent ~= node.body.scope or normal.continuation.target ~= entry or
@@ -164,6 +165,13 @@ local function Graph:terminator(node: Node)
     if node.body.inline_frame then raise problem(span, "InlineExit", "inline return escaped the enclosing function") end
     dense(results, span)
     const shape = self.fn.symbol.erased
+    if shape.flex then
+      const code = node.body.instructions
+      if #code == 0 then raise problem(span, "FlexCount", "return did not publish its flexible result count") end
+      case code[#code].op
+      when flex_finish() then
+      else raise problem(span, "FlexCount", "return did not publish its flexible result count") end
+    end
     if self.module.physical then
       result_tuple(results, shape, span)
     else arguments(results, self.fn.symbol.declared.results, span) end

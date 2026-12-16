@@ -162,6 +162,10 @@ local function Builder:return_values(values: const {tir.Def}, span: source.Span)
   local boundary? = self.scope
   while boundary ~= floor and not boundary.cleanup do boundary = boundary.outer end
   if boundary == floor then
+    if self.flex then
+      self:touch_backing(self.flex)
+      self:emit(tir.Op.flex_finish(self.flex), {}, span)
+    end
     if immediate then self:finish_inline(immediate, values, span)
     else self.current.exit = tir.Term.ret(values) end
     return
@@ -169,7 +173,7 @@ local function Builder:return_values(values: const {tir.Def}, span: source.Span)
   if not boundary.returning then
     const homes: {tir.Home} = {}
     for i = 1, #values do homes[i] = self:home(values[i].ty, tir.HomeKind.recovery_field(), span) end
-    boundary.returning = boundary:action(tir.Action.return_saved(homes as const {tir.Home}))
+    boundary.returning = boundary:action(tir.Action.return_saved(homes as const {tir.Home}, self.flex))
   end
   case boundary.returning
   when return_saved(homes) then for i = 1, #values do self:store(homes[i], values[i], span) end

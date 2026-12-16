@@ -7,6 +7,7 @@ local checker = import "titan-compiler.checker"
 local syntax = import "titan-compiler.syntax"
 local cmodel = import "titan-compiler.cmodel"
 local tir = import "titan-compiler.tir"
+local abi = import "titan-compiler.abi"
 
 local const nil_type = types.Type.nil_type()
 local const value_type = types.Type.value()
@@ -91,6 +92,8 @@ local record Builder
   const unit: Unit
   const role: tir.Role
   results: const {types.Type}
+  vararg: types.Type?
+  flex: tir.Home?
   const owner_scheme: types.Scheme?
   const function_scheme: types.Scheme?
   immediate: Immediate?
@@ -222,6 +225,8 @@ local function function_body(fn: checker.Function, role: tir.Role, unit: Unit, c
     homes = {}, locations = {}, regions = {}, current = entry, stopped = false, prune = false, assigned = {},
     owner_scheme = owner_scheme, function_scheme = function_scheme,
   }
+  builder.vararg = fn.symbol.declared.vararg
+  if fn.symbol.declared.flex then builder.flex = builder:backing(fn.symbol.declared.flex, 200, fn.span) end
   const crosses = builder:prepare_storage(fn)
   if literal then builder:read_captures(literal, crosses) end
   local offset = 0
@@ -241,9 +246,10 @@ local function function_body(fn: checker.Function, role: tir.Role, unit: Unit, c
   builder:statements(fn.body)
   if builder.stopped then return nil end
   if not builder.current.exit then
-    if #results == 0 then builder.current.exit = tir.Term.ret({})
+    if builder.flex then builder:emit(tir.Op.flex_begin(builder.flex), {}, fn.body.span) end
+    if #results == 0 then builder:return_values({}, fn.body.span)
     elseif #results == 1 and results[1]:same(nil_type) then
-      builder.current.exit = tir.Term.ret({builder:nil_value(fn.body.span)})
+      builder:return_values({builder:nil_value(fn.body.span)}, fn.body.span)
     else raise "checked function falls through with missing results" end
   end
   return tir.Func(fn.symbol, role, nil, entry.block, builder:freeze(), builder.homes as const {tir.Home},

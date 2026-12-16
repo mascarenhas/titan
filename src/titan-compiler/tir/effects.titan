@@ -85,6 +85,28 @@ function effects(op: Op): abi.Effects
   when load() then return read
   when store() then return write
   when address() then return pure
+  when dots_count() then return read
+  when run_range(origin, _, _, upper) then
+    case origin when map() then if not upper then return call end end
+    return read
+  when run_read(run, _, nil_fill) then
+    case run.source
+    when map() then return call
+    when array() then return guard
+    else return nil_fill and read or guard end
+  when pack(_, _, rest) then
+    if rest then case rest.run.source when map() then return call end end
+    return guard
+  when collect(_, _, rest) then
+    if rest then case rest.run.source when map() then return call end end
+    return construction
+  when flex_begin() then return write
+  when flex_push() then return guard
+  when flex_append(_, rest) then
+    case rest.run.source when map() then return call else return guard end
+  when flex_finish() then return write
+  when tail_params() then return read
+  when tail_results() then return write
   when direct() then return call
   when indirect() then return call
   when foreign() then return call

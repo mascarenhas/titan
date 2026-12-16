@@ -1,0 +1,158 @@
+-- Tail descriptors own bytes, not GC roots. Reserve a separate traced range
+-- only for a carrier that can hold references, never for unboxed scalars.
+local function Builder:backing(ty: types.Type, capacity: integer, span: source.Span): tir.Home
+  local roots: tir.Home?
+  if capacity > 0 then
+    case abi.parameter(ty)
+    when collectable() then roots = self:home(ty, tir.HomeKind.tail_roots(capacity), span)
+    when boxed() then roots = self:home(ty, tir.HomeKind.tail_roots(capacity), span)
+    end
+  end
+  return self:home(ty, tir.HomeKind.tail_backing(roots), span)
+end
+
+local function Builder:touch_backing(home: tir.Home)
+  self:use_home(home)
+  case home.kind when tail_backing(roots) then if roots then self:use_home(roots) end end
+end
+
+local function Builder:input_tail(): tir.Home?
+  const inline? = self.immediate
+  if not inline then return nil end
+  const input? = inline.frame.input
+  if input then self:touch_backing(input) end
+  return input
+end
+
+local function Builder:result_buffer(element: types.Type?, fixed: integer, wanted: integer,
+                                     span: source.Span, inherit: tir.Home?, prefix: integer?): tir.Flex?
+  if not element then return nil end
+  local n = wanted
+  if n >= 0 then n = n > fixed and n - fixed or 0 end
+  const home = self:backing(element, n < 0 and 200 or n, span)
+  self:touch_backing(home)
+  if inherit and n == -1 then
+    self:touch_backing(inherit)
+    return tir.Flex(home, n, inherit, prefix or 0)
+  end
+  return tir.Flex(home, n)
+end
+
+local function Builder:range(origin: tir.RunSource, element: types.Type, first: tir.Def?, last: tir.Def?,
+                              span: source.Span): tir.Run
+  const base, count = tir.Def(integer_type, nil, span), tir.Def(integer_type, nil, span)
+  self:emit(tir.Op.run_range(origin, element, first, last), {base, count}, span)
+  return tir.Run(origin, element, base, count)
+end
+
+local function Builder:spread_source(origin: checker.SpreadSource): tir.RunSource
+  case origin
+  when dots() then return tir.RunSource.dots(self:input_tail())
+  when array(base) then return tir.RunSource.array((self:expression(base)))
+  when map(base) then return tir.RunSource.map((self:expression(base)))
+  end
+end
+
+local function Builder:spread(origin: checker.SpreadSource, element: types.Type, lower: checker.Expression?,
+                                upper: checker.Expression?, span: source.Span): tir.Run
+  const storage = self:spread_source(origin)
+  local first: tir.Def?, last: tir.Def?
+  if lower then first = self:expression(lower) end
+  if upper then last = self:expression(upper) end
+  return self:range(storage, element, first, last, span)
+end
+
+local function Builder:projection(run: tir.Run, index: integer, fill: boolean, span: source.Span): tir.Def
+  const position = self:define(tir.Op.constant(types.Constant.integer(index)), integer_type, span)
+  const ty = fill and run.element:optional() or run.element
+  return self:define(tir.Op.run_read(run, position, fill), ty, span)
+end
+
+local function Builder:apply_projection(input: tir.Def, projection: types.Projection,
+                                         anchor: checker.Binding?, span: source.Span): tir.Def
+  local plan = projection.adjustment
+  case plan
+  when optional(absence, _, inner) then
+    case inner
+    when borrow() then
+      case absence when require_present() then input = self:force(input, span); plan = inner end
+    end
+  end
+  case plan
+  when borrow(target) then return self:borrowed_value(input, target, anchor, span)
+  else return self:apply(input, projection.target_type, plan, span) end
+end
+
+-- Exactly one call or spread supplies the finite prefix and optional rest.
+-- Convert finite projections in order; a subsequent open sink begins at the
+-- first as-yet-unconsumed dynamic position, never at the first fixed result.
+local function Builder:expand(expr: checker.Expression, input: checker.Expression, slots: const {types.Projection},
+                               open: types.OpenRun?, bindings: (const {checker.Binding})?, offset: integer,
+                               inherit: tir.Home?): (const {tir.Def}, tir.Append?)
+  local fixed: const {tir.Def} = {}
+  local run: tir.Run?
+  case input.kind
+  when spread(origin, ty, first, last) then run = self:spread(origin, ty, first, last, input.span)
+  when call(plan) then
+    local consumed = #self.results - offset + 1 - #plan.results.fixed
+    if consumed < 0 then consumed = 0 end
+    fixed, run = self:produce(plan, input.span, inherit, consumed)
+  else raise "checked expansion lost its terminal producer" end
+  const values: {tir.Def} = {}
+  for i = 1, #slots do
+    const projection = slots[i]
+    local value? = fixed[i]
+    if not value then value = self:projection(run, i - #fixed, projection.nil_fill == true, expr.span) end
+    const destination = offset + i - 1
+    if inherit and destination > #self.results then
+      self:emit(tir.Op.flex_push(inherit, value, projection), {}, expr.span)
+    else
+      const binding? = bindings and bindings[destination]
+      values[i] = self:apply_projection(value, projection, binding and binding.borrow, expr.span)
+    end
+  end
+  const rest? = open and tir.Append(run, open)
+  return values as const {tir.Def}, rest
+end
+
+local function Builder:flatten(expr: checker.Expression, bindings: (const {checker.Binding})?, offset: integer,
+                                inherit: tir.Home?): (const {tir.Def}, tir.Append?)
+  case expr.kind
+  when expand(input, slots, open) then return self:expand(expr, input, slots, open, bindings, offset, inherit)
+  when tail_value(input, plan) then
+    const value = self:expression(input)
+    self:emit(tir.Op.flex_push(inherit, value, plan), {}, expr.span)
+    return {}, nil
+  end
+  const binding? = bindings and bindings[offset]
+  const value?, tuple? = self:expression(expr, binding and binding.borrow)
+  if tuple then return tuple, nil end
+  if value then return {value}, nil end
+  return {}, nil
+end
+
+local function Builder:collect(ty: types.Type, items: const {checker.Expression}, span: source.Span): tir.Def
+  const prefix: {tir.Def} = {}
+  for i = 1, #items - 1 do prefix[i] = self:expression(items[i]) end
+  const fixed, rest? = self:flatten(items[#items], nil, #items, nil)
+  for i = 1, #fixed do prefix[#prefix + 1] = fixed[i] end
+  return self:define(tir.Op.collect(ty, prefix as const {tir.Def}, rest), ty, span)
+end
+
+local function Builder:return_list(expressions: const {checker.Expression}, span: source.Span)
+  const destination? = self.flex
+  if not destination then self:return_values(self:values(expressions, #self.results), span); return end
+  self:touch_backing(destination)
+  self:emit(tir.Op.flex_begin(destination), {}, span)
+  const values: {tir.Def} = {}
+  for i = 1, #expressions do
+    const expr = expressions[i]
+    const fixed, rest? = self:flatten(expr, nil, i, destination)
+    for j = 1, #fixed do
+      if i + j - 1 > #self.results then break end
+      values[i + j - 1] = fixed[j]
+    end
+    if rest then self:emit(tir.Op.flex_append(destination, rest), {}, expr.span) end
+  end
+  self:return_values(values as const {tir.Def}, span)
+end

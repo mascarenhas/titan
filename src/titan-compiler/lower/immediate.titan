@@ -38,16 +38,18 @@ local function Builder:finish_inline(context: Immediate, outputs: const {tir.Def
   self.current.exit = tir.Term.jump(tir.Edge(continuation, values as const {tir.Def}))
 end
 
-local function Builder:inline_call(closure: checker.Closure, args: const {tir.Def},
-                                   span: source.Span): const {tir.Def}
+local function Builder:inline_call(closure: checker.Closure, args: const {tir.Def}, span: source.Span,
+                                   input: tir.Home?, output: tir.Flex?): const {tir.Def}
   const parent, outer? = self.current, self.immediate
   const sig = closure.signature
-  const frame = tir.InlineFrame(outer and outer.frame, closure.span, span, sig)
+  const frame = tir.InlineFrame(outer and outer.frame, closure.span, span, sig, input, output)
   const join = self:block(span, Incoming.path(parent))
   for i = 1, #sig.results do join.parameters[i] = tir.Def(sig.results[i], nil, span) end
   const context = Immediate(frame, self.scope, join, self.anchors, false)
   const previous, loop?, caught? = self.results, self.loop, self.caught
+  const dots?, destination? = self.vararg, self.flex
   self.immediate, self.results, self.caught = context, sig.results, nil
+  self.vararg, self.flex = sig.vararg, output and output.home
   self.current = self:block(closure.span, Incoming.path(parent))
   parent.exit = tir.Term.jump(tir.Edge(self.current.block, {}))
   const pending: {checker.Block} = {}
@@ -64,10 +66,12 @@ local function Builder:inline_call(closure: checker.Closure, args: const {tir.De
   end
   self:statements(closure.body)
   if not self.current.exit and not self.stopped then
-    if #sig.results == 0 then self:finish_inline(context, {}, span)
-    else self:finish_inline(context, {self:nil_value(closure.span)}, span) end
+    if self.flex then self:emit(tir.Op.flex_begin(self.flex), {}, span) end
+    if #sig.results == 0 then self:return_values({}, span)
+    else self:return_values({self:nil_value(closure.span)}, span) end
   end
   self.immediate, self.results, self.loop, self.caught = outer, previous, loop, caught
+  self.vararg, self.flex = dots, destination
   self.current = join
   if not context.reached then self.prune = true end
   const result = join.parameters
