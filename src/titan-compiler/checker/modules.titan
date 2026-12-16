@@ -371,6 +371,7 @@ local function State:program(): CheckedModule?
     if unit.pending then return nil end
   end
   if #self.issues > 0 or self.probe then return nil end
+  if not self:public_constraints(exports) then return nil end
   self:retain_declarations(exports)
   self:retain_declarations(private)
   const snapshot = types.InterfaceSnapshot(module.name, self.destination.abi_key,
@@ -397,7 +398,7 @@ end
 local function run(module: syntax.ModuleSyntax, imports: const {Imported}, destination: target.TargetSpec,
                    probe: Probe?, cancel: diagnostic.Cancel, config: ForeignConfig?,
                    catalog: cmodel.Answer?, public_catalog: Catalog?,
-                   previous: (const {cmodel.Query})?): (State, CheckedModule?)
+                   previous: (const {cmodel.Query})?, visibility: LocalVisibility?): (State, CheckedModule?)
   const state: State = {
     module = module, destination = destination, cancel = cancel, top = scope(nil), first = {}, defs = definitions(),
     docs = documents(), member_order = {}, local_methods = {}, callable_constants = {},
@@ -405,7 +406,8 @@ local function run(module: syntax.ModuleSyntax, imports: const {Imported}, desti
     witnesses = {}, checking_pairs = {}, frontier = nil, capture = CaptureState({}, {}, {}, {}), linear = Linearity({}, {}, {}),
     requirements = {}, required = {}, nominals = {}, owners = {},
     private_owners = {}, imported_shapes = {}, source_orders = {}, source_calls = {}, source_variables = {},
-    catalog = public_catalog, foreign_config = config, registered = {}, retained = {}, probe = probe, c = nil, stopped = false,
+    catalog = public_catalog, visibility = visibility, foreign_config = config, registered = {}, retained = {},
+    probe = probe, c = nil, stopped = false,
   }
   if state:cancelled() then return state, nil end
   state:reserve()
@@ -426,10 +428,11 @@ end
 -- The optional query service is borrowed; scalar syntax never opens a C job.
 function check(module: syntax.ModuleSyntax, imports: const {Imported}, target: target.TargetSpec,
                queries: cmodel.Queries?, cancel: diagnostic.Cancel,
-               foreign_config: ForeignConfig?, public_catalog: Catalog?): diagnostic.Result<|Check|>
+               foreign_config: ForeignConfig?, public_catalog: Catalog?,
+               visibility: LocalVisibility?): diagnostic.Result<|Check|>
   local catalog: cmodel.Answer?, previous: (const {cmodel.Query})?
   while true do
-    const state, checked? = run(module, imports, target, nil, cancel, foreign_config, catalog, public_catalog, previous)
+    const state, checked? = run(module, imports, target, nil, cancel, foreign_config, catalog, public_catalog, previous, visibility)
     if state:cancelled() then return diagnostic.Result.cancelled() end
     if checked then return diagnostic.Result.ok(Check(checked, {}, state.facts as const {Fact})) end
     const unit? = state.c

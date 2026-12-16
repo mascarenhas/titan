@@ -13,7 +13,17 @@ local function State:public_type(span: source.Span, ty: types.Type)
       self:problem(span, "PrivateType", "cannot export local " .. owner_kind(owner) .. " type '" .. ty:display() ..
                    "' from Titan module '" .. self.module.name .. "'")
     end
-    for i = 1, #args do self:public_type(span, args[i]) end
+    local queued = false
+    for i = 1, #args do
+      if not queued and nominal_owner(args[i]) then
+        -- A source-visible implementation may not survive public projection.
+        -- Defer the proof until all methods and projected owners are known.
+        const exported = self.defs.exported
+        exported[#exported + 1] = OwnerUse(owner, args, span, nil)
+        queued = true
+      end
+      self:public_type(span, args[i])
+    end
   when array(_, element) then self:public_type(span, element)
   when option(base) then self:public_type(span, base)
   when map(key, item) then self:public_type(span, key); self:public_type(span, item)

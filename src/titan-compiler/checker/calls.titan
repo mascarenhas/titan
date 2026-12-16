@@ -365,16 +365,9 @@ local function Frame:call(span: source.Span, callee: syntax.Expr, args: const {s
     if not evaluated then return nil end
     varargs = self:pass(evaluated, sig, direct and direct:qualified_name() or callee.span:text(), start, actuals, slots)
   end
-  case target when indirect() then
-    const open = list ~= nil and list:open()
-    for i = 1, #sig.results do
-      if i > demand and not open then break end
-      self.state:require_nominal(sig.results[i])
-    end
-    if sig.flex and (open or demand > #sig.results) then self.state:require_nominal(sig.flex) end
-  end
   const results? = self.state:result_plan(sig, demand, list, start)
   if not results then return nil end
+  self.state:retain_results(target, results, application)
   local construction: Construction?
   if site and site.fused then
     construction = site.construction

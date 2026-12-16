@@ -16,10 +16,11 @@ end
 
 local function State:source_visible(module: string): boolean
   const order? = self.source_orders[module]
-  return order ~= nil and (not self.frontier or order < self.frontier)
+  return order ~= nil and not self.defs.public_shapes and (not self.frontier or order < self.frontier)
 end
 
 local function State:shape(owner: types.Owner): types.Export?
+  if self.defs.public_shapes and owner.module == self.module.name then return self.defs.public_shapes[owner.name] end
   self:recover_owner(owner.module)
   const key = owner_key(owner)
   if self:source_visible(owner.module) then
@@ -36,7 +37,9 @@ local function State:member(owner: types.Owner, name: string): types.Callable?
     const hidden? = self.defs.private_members[key]
     if hidden then return hidden end
   end
-  return self.defs.members[key]
+  const fn? = self.defs.members[key]
+  if fn and self.defs.public_shapes and fn.module == self.module.name and self.defs.origins[fn].is_local then return nil end
+  return fn
 end
 
 local function applied_context(ty: types.Type, shape: types.Export): types.Substitution?
@@ -81,6 +84,7 @@ local function State:snapshots(pair: PendingPair, required: const {types.Field},
       const field? = find_field(fields, key)
       if not field then
         if self:member(owner, key) then return nil, "member '" .. key .. "' is not a field" end
+        if self:private_label(owner, key) == "field" then return nil, "field '" .. key .. "' is local to module '" .. owner.module .. "'" end
         return nil, "const field '" .. key .. "' is missing"
       end
       if not field.is_const then return nil, "field '" .. key .. "' is mutable; a const field is required" end
@@ -107,6 +111,7 @@ local function State:implementation(owner: types.Owner, shape: types.Export, nam
   when union_type(_, variants) then conflict = conflict or find_variant(variants, name) ~= nil
   end
   if conflict then return nil, "member '" .. name .. "' is not a method" end
+  if self:private_label(owner, name) == "method" then return nil, "method '" .. name .. "' is local to module '" .. owner.module .. "'" end
   return nil, "method '" .. name .. "' is missing"
 end
 
@@ -156,8 +161,10 @@ local function State:witness(pair: PendingPair, actual: types.Owner, expected: t
     if not snapshots then return nil, field_error end
     const slots?, method_error? = self:dispatch_slots(actual, methods, shape, src, dst, publish)
     if not slots then return nil, method_error end
-    self:require_entry(actual.module, shape)
-    self:require_entry(expected.module, target_shape)
+    if not self.defs.public_shapes then
+      self:require_entry(actual.module, shape)
+      self:require_entry(expected.module, target_shape)
+    end
     return types.Witness(pair.concrete, pair.interface_type, snapshots, slots), nil
   end
   return nil, nil
@@ -166,9 +173,12 @@ end
 local function State:wrapper(from: types.Type, to: types.Type, at: source.Span, publish: boolean): types.Adjustment?
   const actual?, expected? = nominal_owner(from), nominal_owner(to)
   if not actual or not expected or is_interface(actual) or not is_interface(expected) then return nil end
-  for i = 1, #self.witnesses do
-    const prior = self.witnesses[i]
-    if prior.concrete:same(from) and prior.interface_type:same(to) then return types.Adjustment.wrapper(from, to) end
+  -- A witness chosen under a source capability cannot discharge a public proof.
+  if not self.defs.public_shapes then
+    for i = 1, #self.witnesses do
+      const prior = self.witnesses[i]
+      if prior.concrete:same(from) and prior.interface_type:same(to) then return types.Adjustment.wrapper(from, to) end
+    end
   end
   -- Recursive fields refer to their pair by semantic types. The enclosing
   -- proof still has to succeed before anything can enter the checked module.
@@ -182,7 +192,7 @@ local function State:wrapper(from: types.Type, to: types.Type, at: source.Span, 
   const witness?, reason? = self:witness(pair, actual, expected, at, publish)
   self.checking_pairs[next] = nil
   if not witness then
-    if reason then
+    if reason and not self.defs.public_shapes then
       self:problem(at, "InterfaceMismatch", owner_kind(actual) .. " '" .. from:display() ..
                    "' does not implement interface '" .. to:display() .. "': " .. reason)
     end

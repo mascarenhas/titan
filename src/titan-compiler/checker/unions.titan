@@ -140,6 +140,7 @@ local function Frame:case_binding(owner: types.Owner, variant: types.Variant, ct
     return nil
   end
   const ty = ctx and ctx:rewrite(part.ty) or part.ty
+  if ty ~= part.ty then self.state:require_projection(variant.constructor.erased.inputs[part.logical_index + 1], ty) end
   return CaseBinding(self:declare(written.name, ty, false, false, false), part)
 end
 

@@ -36,6 +36,8 @@ local record Definitions
   const private_members: {string: types.Callable}
   current: TypeScope?
   const pending: {OwnerUse}
+  const exported: {OwnerUse}
+  public_shapes: {string: types.Export}?
   ready: boolean
   forwarding: boolean
 end
@@ -44,7 +46,7 @@ local function definitions(): Definitions
   return {
     type_decls = {}, aliases = {}, parameters = {}, scopes = {}, symbols = {}, origins = {},
     overrides = {}, members = {}, private_members = {}, method_spans = {}, current = nil,
-    pending = {}, ready = false, forwarding = false,
+    pending = {}, exported = {}, ready = false, forwarding = false,
   }
 end
 

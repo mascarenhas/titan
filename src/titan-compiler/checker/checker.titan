@@ -282,6 +282,12 @@ interface Catalog
   function public_view(name: string): types.InterfaceSnapshot?
 end
 
+--- Error-only evidence from reachable, checked sources. No declaration,
+-- signature, or import permission crosses this boundary.
+interface LocalVisibility
+  function private_label(module: string, owner: string?, name: string): string?
+end
+
 union Imported
   public(types.InterfaceSnapshot)
   source(public_view: types.InterfaceSnapshot, private_entries: const {types.Export},
@@ -345,6 +351,40 @@ end
 
 function CheckedModule:declared_interface(): types.InterfaceSnapshot
   return self.declared
+end
+
+local function member_label(entries: const {types.Export}, owner: string?, name: string): string?
+  for i = 1, #entries do
+    case entries[i]
+    when func(fn) then
+      if fn.name == name and fn.owner and fn.owner.name == owner then
+        if fn.receiver then return "method" end
+        case fn.owner.kind
+        when record_type() then return "record function"
+        when union_type() then return "union function"
+        end
+      end
+    when record_type(id, fields, _, ctor) then
+      if not owner and id.name == name then return "record type" end
+      if id.name == owner then
+        if name == "new" and ctor then return "record function" end
+        if find_field(fields, name) then return "field" end
+      end
+    when union_type(id, variants) then
+      if not owner and id.name == name then return "union type" end
+      if id.name == owner and find_variant(variants, name) then return "union function" end
+    when alias(id) then if not owner and id == name then return "type alias" end
+    end
+  end
+  return nil
+end
+
+--- A private shape includes the public prefix too. A name is hidden only
+-- when the ordinary projection lacks it; inspect neither graph on success.
+function CheckedModule:private_label(owner: string?, name: string): string?
+  const kind? = member_label(self.private_entries, owner, name)
+  if kind and not member_label(self.declared.exports, owner, name) then return kind end
+  return nil
 end
 
 --- Detached binary layout evidence, never re-exported as our own interface.

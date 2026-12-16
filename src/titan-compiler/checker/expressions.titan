@@ -151,7 +151,7 @@ local function Frame:member(receiver: syntax.Expr, name: syntax.Identifier, writ
       when record_type(_, fields) then return self:field_access(base, owner, args, item, fields, name, write)
       when interface_type(_, fields) then return self:field_access(base, owner, args, item, fields, name, write)
       end
-    end
+    elseif self.state:hidden_owner(owner, receiver.span, "InvalidMember") then return nil end
   end
   self.state:problem(name.span, "InvalidMember", "trying to access a member of value of type '" .. base.ty:display() .. "'")
   return nil
@@ -169,6 +169,7 @@ local function Frame:field_access(base: Expression, owner: types.Owner, args: co
       self.state:field_fact(name.span, owner, field)
       const scheme? = item:scheme()
       local ty = scheme and types.instantiate(scheme, args):rewrite(field.ty) or field.ty
+      if not write and ty ~= field.ty then self.state:require_projection(types.erase(field.ty, scheme, nil), ty) end
       const embedded? = embedded_type(ty)
       if embedded and not write then ty = types.Type.foreign(cmodel.CType.pointer(embedded)) end
       return Access(PlacePlan.field(base, field), ty, nil)

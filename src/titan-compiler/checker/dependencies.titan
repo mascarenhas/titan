@@ -19,6 +19,34 @@ local function State:require_nominal(ty: types.Type)
   end
 end
 
+-- Recovering a member can require two distinct runtime identities. A
+-- constrained parameter is stored as its Interface, not as the concrete
+-- owner of the applied field. Neither shape grants conversion authority.
+local function State:require_projection(stored: types.Type, applied: types.Type)
+  if stored:same(applied) then return end
+  self:require_nominal(stored)
+  self:require_nominal(applied)
+end
+
+-- A native entry produces its entire ABI tuple, but only requested slots
+-- cross an erased-to-applied or dynamic-to-typed projection.
+local function State:retain_results(target: Callee, plan: ResultPlan, application: types.Application?)
+  case target
+  when indirect() then
+  when direct() then if not application then return end
+  else return end
+  const request = plan.lua_request
+  for i = 1, #plan.fixed do
+    if request >= 0 and i > request then return end
+    if application then self:require_projection(application.erased.results[i], plan.fixed[i])
+    else self:require_nominal(plan.fixed[i]) end
+  end
+  if plan.tail and (request < 0 or request > #plan.fixed) then
+    if application then self:require_projection(application.erased.flex, plan.tail)
+    else self:require_nominal(plan.tail) end
+  end
+end
+
 local function State:require_signature(sig: types.Signature)
   for i = 1, #sig.inputs do self:require_nominal(sig.inputs[i]) end
   if sig.vararg then self:require_nominal(sig.vararg) end

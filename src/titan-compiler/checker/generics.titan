@@ -164,6 +164,46 @@ local function State:validate_args(scheme: types.Scheme, arguments: const {types
   return valid
 end
 
+-- Only a concrete structural proof can depend on private members. Rigid
+-- arguments and identical Interface applications already have exact bounds.
+local function State:public_constraints(exports: const? {types.Export}): boolean
+  const uses = self.defs.exported
+  if #uses == 0 then return true end
+  for k = 1, #uses do
+    const use = uses[k]
+    const scheme? = self:owner_scheme(use.owner)
+    if scheme then
+      for i = 1, #use.args do
+        const bound?, actual = scheme.parameters[i].constraint, use.args[i]
+        const concrete? = bound and nominal_owner(actual)
+        if concrete and not is_interface(concrete) then
+          if not self.defs.public_shapes then
+            const projected: {string:types.Export} = {}
+            for j = 1, #exports do
+              const entry = exports[j]
+              case entry
+              when record_type(owner) then projected[owner.name] = entry
+              when union_type(owner) then projected[owner.name] = entry
+              when interface_type(owner) then projected[owner.name] = entry
+              end
+            end
+            self.defs.public_shapes = projected
+          end
+          const target_type = types.instantiate(scheme, use.args):rewrite(bound)
+          if not self:wrapper(actual, target_type, use.span, false) then
+            self:problem(self.module.declarations[1].span, "PrivateConstraint",
+                         "public module interface is not recoverable: type argument " .. i .. " ('" .. actual:display() ..
+                         "') for type '" .. use.owner.name .. "' does not satisfy constraint '" .. target_type:display() .. "'")
+            return false
+          end
+        end
+      end
+    end
+  end
+  self.defs.public_shapes = nil
+  return true
+end
+
 -- An implementation can determine the remaining parameters of an applied
 -- constraint (e.g. C:Read<T> supplied by a record whose get returns string).
 local function Selection:from_constraint(state: State, bound: types.Type, actual: types.Type)

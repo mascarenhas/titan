@@ -1487,6 +1487,126 @@ local function returner(cb:function()) cb() end]], 1))
   case module:storage(closure.captures[2]) when captured_cell() then else raise "lost captured cell" end
 end
 
+local record SourceNames
+  const checked: checker.CheckedModule
+  queries: integer
+end
+
+function SourceNames:private_label(module: string, owner: string?, name: string): string?
+  self.queries = self.queries + 1
+  if module ~= self.checked.name then return nil end
+  return self.checked:private_label(owner, name)
+end
+
+function test_public_constraint_visibility(_: test.Context)
+  const owner = library([[interface Show function render():string end
+record Printer text:string local const hidden:integer end
+local function Printer:render():string return self.text end]])
+  const labels = SourceNames(owner, 0)
+  test.assert(owner:private_label("Printer", "text") == nil and owner:private_label("Printer", "hidden") == "field")
+  test.assert(owner:private_label(nil, "Printer") == nil)
+  const prefix = [[local p=import "utils.titan"
+record Box<|T:p.Show|> item:T end
+local type Private = Box<|p.Printer|>
+local function use(b:Private):string return b.item:render() end
+]]
+  const direct = assemble(file("direct", prefix, 1))
+  const authorized = ok(checker.check(direct, {owner:source_view()}, destination(), nil, After(nil), nil, nil, labels))
+  test.assert(authorized.checked ~= nil and labels.queries == 0)
+  const leak = assemble(file("leak", prefix .. "type Exported = Private", 1))
+  const refused = expect_error(inspect(leak, {owner:source_view()}), "PrivateConstraint")
+  test.assert(strings.find(refused.message, "does not satisfy constraint 'utils.Show'", 1, true) ~= nil)
+  const client = assemble(file("ordinary", [[local p=import "utils"
+function use(x:p.Printer):string return x:render() end]], 1))
+  const plain = checker.Imported.public(owner:declared_interface())
+  const missing = expect_error(inspect(client, {plain}), "UnknownMethod")
+  test.assert(strings.find(missing.message, "not found", 1, true) ~= nil)
+  const reported = ok(checker.check(client, {plain}, destination(), nil, After(nil), nil, nil, labels))
+  const hidden = expect_error(reported, "UnknownMethod")
+  test.assert(labels.queries == 1 and hidden.message == "type error: method 'utils.Printer:render' is local to module 'utils'")
+  -- An inferred exported variable can expose an already-checked private
+  -- application without creating a single local witness in the consumer.
+  const source_owner = library([[interface Show function render():string end
+record Printer text:string end
+local function Printer:render():string return self.text end
+record Box<|T:Show|> item:T end
+local function secret():Box<|Printer|> raise "not constructed" end]])
+  const inferred = assemble(file("implicit", "local p=import 'utils.titan' exposed=p.secret()", 1))
+  expect_error(inspect(inferred, {source_owner:source_view()}), "PrivateConstraint")
+end
+
+function test_constrained_projection_requirements(_: test.Context)
+  const owner = library([[interface Show function render():string end
+record Printer text:string end
+local function Printer:render():string return self.text end]])
+  const tree = ok(checker.assemble("facade", {parse(file("facade", [[local p=import "utils.titan"
+record Box<|T:p.Show|> item:T end
+union Event<|T:p.Show|> delivered(seq:integer, body:T?) none() end
+local function box():Box<|p.Printer|> raise "no box" end
+local function event():Event<|p.Printer|> raise "no event" end]], 1))}))
+  const api = checked(inspect(tree, {owner:source_view()})):source_view()
+  const uses = {"f.box() f.event()", "const row=f.box().item",
+                "case f.event() when delivered{row=body} then when none() then end"}
+  for i = 1, #uses do
+    const catalog = CapturedOwners(owner:declared_interface(), 0)
+    const input = assemble(file("probe", "local f=import 'facade.titan' function use() " .. uses[i] .. " end", 1))
+    const module = checked(ok(checker.check(input, {api}, destination(), nil, After(nil), nil, catalog)))
+    local source_shape, applied_shape = 0, 0
+    for j = 1, #module.requirements do
+      case module.requirements[j]
+      when record_shape(id, fields, literal) then
+        if id.module == "utils" then
+          test.assert(id.name == "Printer" and #fields == 1 and not literal)
+          applied_shape = applied_shape + 1
+        end
+      when interface_shape(id, _, methods) then
+        test.assert(id.module == "utils" and id.name == "Show" and methods[1].name == "render")
+        source_shape = source_shape + 1
+      when callable(fn) then test.assert(fn.module ~= "utils")
+      end
+    end
+    const wanted = i == 1 and 0 or 1
+    test.assert(catalog.reads == wanted and source_shape == wanted and applied_shape == wanted)
+    test.assert(#module.witnesses == 0 and #module:source_shapes() == 0)
+    const imports = module:declared_interface().imports
+    test.assert(#imports == 1 + wanted)
+    if wanted == 1 then test.assert(imports[2].name == "utils" and not imports[2].source_required) end
+  end
+end
+
+function test_applied_result_requirements(_: test.Context)
+  const owner = library([[record Row text:string end
+union Token present(integer) end]])
+  const tree = ok(checker.assemble("facade", {parse(file("facade", [[local p=import "utils"
+function row():p.Row raise "no row" end
+function token():p.Token raise "no token" end]], 1))}))
+  const api = checker.Imported.public(checked(inspect(tree, {owner:source_view()})):declared_interface())
+  const prefix = [[local f=import "facade"
+function pair<|A,B|>(a:A,b:B):(A,B) return a,b end
+function more<|A,B|>(a:A,b:B):(A,...:B) return a,b end
+function use(all:value) ]]
+  -- The dynamic sink requests all positions without imposing a `value`
+  -- result expectation that would select A and B before the arguments.
+  const fixed = "pair(f.row(), f.token())"
+  const flex = "more(f.row(), f.token())"
+  const uses = {fixed, flex, "const a=" .. fixed, "const a=" .. flex, "const a,b=" .. fixed,
+                "const a,b?=" .. flex, "all(" .. fixed .. ")", "all(" .. flex .. ")"}
+  for i = 1, #uses do
+    const catalog = CapturedOwners(owner:declared_interface(), 0)
+    const input = assemble(file("probe", prefix .. uses[i] .. " end", 1))
+    const module = checked(ok(checker.check(input, {api}, destination(), nil, After(nil), nil, catalog)))
+    local record_use, union_use = false, false
+    for j = 1, #module.requirements do
+      case module.requirements[j]
+      when record_shape(id, _, literal) then record_use = id.module == "utils" and id.name == "Row" and not literal
+      when union_shape(id, _, closed) then union_use = id.module == "utils" and id.name == "Token" and not closed
+      end
+    end
+    test.assert(record_use == (i > 2) and union_use == (i > 4), uses[i])
+    test.assert(catalog.reads == (i > 2 and 1 or 0) and #module:declared_interface().imports == (i > 2 and 2 or 1))
+  end
+end
+
 function test_transitive_public_owners(_: test.Context)
   const owner = library([[record Row local private_field:string n:integer end
 function Row:get():integer return self.n end

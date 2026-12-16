@@ -11,6 +11,20 @@ local function State:member_body(decl: syntax.Decl, sig: syntax.SignatureSyntax,
   list[#list + 1] = types.Export.func(fn)
 end
 
+local function State:private_label(owner: types.Owner, name: string?): string?
+  if not self.visibility or self.defs.public_shapes or owner.module == self.module.name or
+     self:source_visible(owner.module) then return nil end
+  if name then return self.visibility:private_label(owner.module, owner.name, name) end
+  return self.visibility:private_label(owner.module, nil, owner.name)
+end
+
+local function State:hidden_owner(owner: types.Owner, span: source.Span, label: string): boolean
+  const kind? = self:private_label(owner)
+  if not kind then return false end
+  self:problem(span, label, kind .. " '" .. owner.module .. "." .. owner.name .. "' is local to module '" .. owner.module .. "'")
+  return true
+end
+
 local function Frame:alias_namespace(ty: types.Type, span: source.Span): Symbol?
   case ty
   when nominal(owner) then
@@ -131,7 +145,12 @@ local function Frame:method(receiver: syntax.Expr, name: syntax.Identifier): (Ex
         self.state:callable_fact(name, fn)
         return self.state:adjust(expr, ty, "method receiver"), fn
       end
-    end
+      if self.state:private_label(owner, name.text) == "method" then
+        self.state:problem(receiver.span, "UnknownMethod", "method '" .. owner.module .. "." .. owner.name .. ":" ..
+                           name.text .. "' is local to module '" .. owner.module .. "'")
+        return nil, nil
+      end
+    elseif self.state:hidden_owner(owner, receiver.span, "UnknownMethod") then return nil, nil end
   end
   self.state:problem(name.span, "UnknownMethod", "method '" .. name.text .. "' not found in type '" .. ty:display() .. "'")
   return nil, nil

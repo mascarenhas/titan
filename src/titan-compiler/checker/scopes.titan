@@ -71,6 +71,7 @@ local record State
   const imported_shapes: {types.Export}
   const source_orders: {string: integer}
   const catalog: Catalog?
+  const visibility: LocalVisibility?
   const foreign_config: ForeignConfig?
   const registered: {string: boolean}
   const retained: {types.Type: boolean}
