@@ -775,7 +775,7 @@ function test_source_first_explicit_imports_static_overlap_and_overlays(_: test.
     ["src/use_direct.titan"] = 'local d = import "diamond.direct"\nfunction h(): integer return d.make().count end\n',
     ["src/use_indirect.titan"] = 'local d = import "diamond.indirect"\nfunction h(): integer return d.make().q.count end\n',
   })
-  const check_diamond = function(issues: const {diagnostic.Issue}, label_tag: string)
+  const check_diamond = function(issues: const {diagnostic.Issue}, label_tag: string, dep_file: string?)
     local leaf_hits = 0
     for i = 1, #issues do
       if issue_file(issues[i]) == "src/leaf.titan" and issue_label(issues[i]) == "TypeMismatch" then
@@ -783,22 +783,27 @@ function test_source_first_explicit_imports_static_overlap_and_overlays(_: test.
       end
     end
     test.assert(leaf_hits == 1, label_tag .. ": " .. dump_issues(issues))
+    if dep_file then
+      test.assert(has_issue(issues, "DependencyFailed", dep_file), label_tag .. ": " .. dump_issues(issues))
+    end
   end
   -- Plain checking mode
   const g_dia_cli = expect_ok(resolver.resolve(f_dia, {"src"}, spec, analysis.Request({"client"}, {}), nil, active,
       resolver.Providers(f_dia, {"bin"}, spec, true, metadata.reader())))
-  check_diamond(g_dia_cli:diagnostics(), "plain client")
+  check_diamond(g_dia_cli:diagnostics(), "plain client", nil)
   const g_dia_dir = expect_ok(resolver.resolve(f_dia, {"src"}, spec, analysis.Request({"use_direct"}, {}), nil, active,
       resolver.Providers(f_dia, {"bin"}, spec, true, metadata.reader())))
-  check_diamond(g_dia_dir:diagnostics(), "plain direct recorded demand")
+  check_diamond(g_dia_dir:diagnostics(), "plain direct recorded demand", "src/use_direct.titan")
   const g_dia_ind = expect_ok(resolver.resolve(f_dia, {"src"}, spec, analysis.Request({"use_indirect"}, {}), nil, active,
       resolver.Providers(f_dia, {"bin"}, spec, true, metadata.reader())))
-  check_diamond(g_dia_ind:diagnostics(), "plain indirect recorded demand")
+  check_diamond(g_dia_ind:diagnostics(), "plain indirect recorded demand", "src/use_indirect.titan")
   -- Saved analysis session mode
   const sess_dia = expect_ok(driver.open(driver.Config({"src"}, {"bin"}, nil, nil), f_dia, spec))
-  check_diamond(expect_ok(sess_dia:analyze(analysis.Request({"client"}, {}), active)).issues, "session client")
-  check_diamond(expect_ok(sess_dia:analyze(analysis.Request({"use_direct"}, {}), active)).issues, "session direct")
-  check_diamond(expect_ok(sess_dia:analyze(analysis.Request({"use_indirect"}, {}), active)).issues, "session indirect")
+  check_diamond(expect_ok(sess_dia:analyze(analysis.Request({"client"}, {}), active)).issues, "session client", nil)
+  check_diamond(expect_ok(sess_dia:analyze(analysis.Request({"use_direct"}, {}), active)).issues, "session direct",
+      "src/use_direct.titan")
+  check_diamond(expect_ok(sess_dia:analyze(analysis.Request({"use_indirect"}, {}), active)).issues, "session indirect",
+      "src/use_indirect.titan")
   sess_dia:close()
 
   -- 8. L11110 + L11139 + L11208: overlays beat a prior cached driver.Session generation's
