@@ -1,0 +1,188 @@
+--- An unsupported field must fail before any access to its native storage.
+record LayoutError
+  const message: string
+end
+
+local record Extent
+  const size: integer
+  const alignment: integer
+end
+
+local function aligned(offset: integer, alignment: integer, limit: integer): integer
+  const pad = (-offset) & (alignment - 1)
+  if offset > limit - pad then raise LayoutError("record payload exceeds destination address space") end
+  return offset + pad
+end
+
+local function scalar_extent(facts: targets.RuntimeLayout, name: string): Extent
+  const scalar? = facts:scalar(name)
+  if not scalar then raise LayoutError("missing target scalar: " .. name) end
+  return Extent(scalar.bits // 8, scalar.alignment)
+end
+
+local record Plan
+  const facts: targets.RuntimeLayout
+  const declarations: const {c.Declaration}
+  const limit: integer
+  const storage: {string: types.Storage}
+  count: integer
+  size: integer
+  alignment: integer
+end
+
+local function Plan:c_extent(ty: c.CType, depth: integer): Extent?
+  if depth > 128 then raise LayoutError("recursive or overly nested C storage") end
+  const base = c.normalized(ty)
+  case base
+  when c_bool() then return scalar_extent(self.facts, "_Bool")
+  when integer(rank, bits, signed) then
+    for i = 1, #self.facts.scalars do
+      const row = self.facts.scalars[i]
+      if row.rank == rank and row.bits == bits and row.signed == signed then return Extent(bits // 8, row.alignment) end
+    end
+    raise LayoutError("C integer has no target layout")
+  when floating(format) then
+    case format
+    when f32() then return scalar_extent(self.facts, "float")
+    when f64() then return scalar_extent(self.facts, "double")
+    when long_double() then return scalar_extent(self.facts, "long double")
+    end
+  when pointer(pointee) then
+    if lua_struct(c.normalized(pointee), "Udata") then return nil end
+    return scalar_extent(self.facts, "size_t")
+  when array(element, count) then
+    if count == nil then return scalar_extent(self.facts, "size_t") end
+    const item? = self:c_extent(element, depth + 1)
+    if not item then raise LayoutError("C array contains a traced member") end
+    if count < 1 or count > self.limit // item.size then raise LayoutError("invalid fixed C array size") end
+    return Extent(count * item.size, item.alignment)
+  when tag(origin, _, complete) then
+    if lua_struct(base, "TValue") then return nil end
+    if not complete then raise LayoutError("incomplete C type: " .. origin.name) end
+    for i = 1, #self.declarations do
+      const decl = self.declarations[i]
+      const layout? = decl.layout
+      if layout and base:same(c.normalized(decl.ty)) then
+        for j = 1, #layout.fields do
+          const field = layout.fields[j]
+          if field.is_flexible or not self:c_extent(field.ty, depth + 1) then
+            raise LayoutError("C aggregate contains a flexible or traced member: " .. field.name)
+          end
+        end
+        if layout.size < 1 or layout.alignment < 1 or (layout.alignment & (layout.alignment - 1)) ~= 0 then
+          raise LayoutError("invalid C object extent: " .. origin.name)
+        end
+        return Extent(layout.size, layout.alignment)
+      end
+    end
+    raise LayoutError("missing complete C layout: " .. origin.name)
+  else raise LayoutError("C field is not a storable object")
+  end
+end
+
+--- A record's traced fields, including options, live in Lua uservalue slots.
+function traced(ty: types.Type): boolean
+  case ty
+  when nil_type() then return false
+  when boolean() then return false
+  when integer() then return false
+  when float() then return false
+  when option(base) then return traced(base)
+  when foreign(ct) then
+    const base = c.normalized(ct)
+    case base
+    when pointer(pointee) then return lua_struct(c.normalized(pointee), "Udata")
+    when tag() then return lua_struct(base, "TValue")
+    else return false end
+  else return true end
+end
+
+-- Optional native scalars are { int present; T value; }, including tail pad.
+local function Plan:extent(ty: types.Type): Extent?
+  if traced(ty) then return nil end
+  case ty
+  when nil_type() then return scalar_extent(self.facts, "int")
+  when boolean() then return scalar_extent(self.facts, "int")
+  when integer() then return scalar_extent(self.facts, "lua_Integer")
+  when float() then return scalar_extent(self.facts, "lua_Number")
+  when foreign(ct) then return self:c_extent(ct, 0)
+  when option(base) then
+    const item? = self:extent(base)
+    if not item then return nil end
+    const present = scalar_extent(self.facts, "int")
+    const start = aligned(present.size, item.alignment, self.limit)
+    if item.size > self.limit - start then raise LayoutError("optional payload exceeds destination address space") end
+    const align = item.alignment > present.alignment and item.alignment or present.alignment
+    return Extent(aligned(start + item.size, align, self.limit), align)
+  else return nil
+  end
+end
+
+local function Plan:place(field: types.Field)
+  const extent? = self:extent(field.ty)
+  if not extent then
+    if self.count == 65535 then raise LayoutError("record exceeds Lua uservalue count") end
+    self.storage[field.name] = types.Storage.traced(self.count)
+    self.count = self.count + 1
+    return
+  end
+  const align = extent.alignment
+  if align > self.alignment then
+    const slot? = self.facts:structure("UValue")
+    if not slot or align > slot.alignment then raise LayoutError("field exceeds Lua payload alignment: " .. field.name) end
+    self.alignment = align
+  end
+  const start = aligned(self.size, align, self.limit)
+  if extent.size > self.limit - start then raise LayoutError("record payload exceeds destination address space") end
+  self.storage[field.name] = types.Storage.native(start, extent.size, align)
+  self.size = start + extent.size
+end
+
+--- Plan in declaration order. When laying out a private producer shape,
+-- finish the public prefix subobject first; it owns all of its padding.
+function layout(owner: types.Owner, fields: const {types.Field}, target: targets.TargetSpec,
+                public_fields: const {types.Field}?, declarations: const {c.Declaration}?): types.Layout
+  const limit = target.pointer_bits == 32 and 0xffffffff or 0x7fffffffffffffff
+  const plan = Plan(target.runtime_layout, declarations or {}, limit, {}, 0, 0, 1)
+  if public_fields then
+    for i = 1, #public_fields do
+      const field = public_fields[i]
+      if plan.storage[field.name] then raise LayoutError("repeated public field: " .. field.name) end
+      plan:place(field)
+    end
+    plan.size = aligned(plan.size, plan.alignment, limit)
+  end
+  local next_public = 1
+  const storage: {types.Storage} = {}
+  for i = 1, #fields do
+    const field = fields[i]
+    if plan.storage[field.name] then
+      if not public_fields or next_public > #public_fields then raise LayoutError("repeated field: " .. field.name) end
+      const visible = public_fields[next_public]
+      if visible.name ~= field.name or not visible.ty:same(field.ty) or visible.logical_index ~= field.logical_index or
+         visible.is_const ~= field.is_const then raise LayoutError("inconsistent public field: " .. field.name) end
+      next_public = next_public + 1
+    else plan:place(field) end
+    storage[i] = plan.storage[field.name]
+  end
+  if public_fields and next_public <= #public_fields then raise LayoutError("missing public field") end
+  return types.Layout(owner, plan.count, aligned(plan.size, plan.alignment, limit), plan.alignment,
+                      storage as const {types.Storage})
+end
+
+function same_layout(left: types.Layout, right: types.Layout): boolean
+  if left == right then return true end
+  if not left.owner:same(right.owner) or left.size ~= right.size or left.alignment ~= right.alignment or
+     left.uv_count ~= right.uv_count or #left.fields ~= #right.fields then return false end
+  for i = 1, #left.fields do
+    case left.fields[i]
+    when traced(slot) then
+      case right.fields[i] when traced(other) then if slot ~= other then return false end else return false end
+    when native(offset, size, align) then
+      case right.fields[i]
+      when native(o, n, a) then if offset ~= o or size ~= n or align ~= a then return false end
+      else return false end
+    end
+  end
+  return true
+end

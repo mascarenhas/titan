@@ -1,0 +1,72 @@
+local test = import "test"
+local strings = import "string"
+local abi = import "titan-compiler.abi"
+local c = import "titan-compiler.cmodel"
+local target = import "titan-compiler.target"
+local types = import "titan-compiler.types"
+
+local const owner = types.Owner("mod", "Box", types.OwnerKind.record_type())
+
+local function destination(pointer: integer): target.TargetSpec
+  const facts = target.RuntimeLayout("lua-5.5.1", "wasi", "", "c", "exnref", "static", {
+    target.Scalar("int", 32, 4, 3, true), target.Scalar("short", 16, 2, 2, true),
+    target.Scalar("size_t", pointer, pointer // 8, 4, false), target.Scalar("lua_Integer", 64, 8, 5, true),
+    target.Scalar("lua_Number", 64, 8, 2, nil), target.Scalar("long double", 128, 16, 3, nil),
+  }, {target.RecordLayout("UValue", 16, 8, {})})
+  return target.TargetSpec(target.SourceLabel.browser(), "wasm32-unknown-wasip1", "generic", {}, "e-p:32:32",
+      target.ObjectFormat.wasm(), pointer, 32, true, 3, target.Profile.validation(), facts, strings.rep("k", 32))
+end
+
+function test_public_subobject_padding(_: test.Context)
+  const hidden = types.Field("secret", types.Type.boolean(), false, 0)
+  const first = types.Field("label", types.Type.string(), false, 1)
+  const second = types.Field("large", types.Type.integer(), false, 2)
+  const private_label = types.Field("extra", types.Type.map(types.Type.integer(), types.Type.string()), false, 3)
+  const third = types.Field("small", types.Type.boolean(), true, 4)
+  const public_fields: const {types.Field} = {first, second, third}
+  const public = abi.layout(owner, public_fields, destination(32))
+  const full = abi.layout(owner, {hidden, first, second, private_label, third}, destination(32), public_fields)
+  const prefix = types.Layout(owner, 1, 16, 8, {types.Storage.traced(0), types.Storage.native(0, 8, 8),
+                                                types.Storage.native(8, 4, 4)})
+  test.assert(abi.same_layout(public, prefix))
+  const private = types.Layout(owner, 2, 24, 8, {types.Storage.native(16, 4, 4), types.Storage.traced(0),
+    types.Storage.native(0, 8, 8), types.Storage.traced(1), types.Storage.native(8, 4, 4)})
+  test.assert(abi.same_layout(full, private) and not abi.same_layout(full, public))
+  const corrupt = types.Layout(owner, 1, 16, 8, {types.Storage.traced(0), types.Storage.native(0, 8, 8),
+                                                 types.Storage.native(12, 4, 4)})
+  test.assert(not abi.same_layout(public, corrupt))
+end
+
+function test_option_and_destination_pointers(_: test.Context)
+  const ptr = types.Type.foreign(c.CType.pointer(c.CType.void_type()))
+  const fields: const {types.Field} = {
+    types.Field("x", types.Type.integer():optional(), false, 0),
+    types.Field("s", types.Type.string():optional(), false, 1),
+    types.Field("p", ptr, false, 2), types.Field("q", ptr, false, 3),
+  }
+  const small = abi.layout(owner, fields, destination(32))
+  const wide = abi.layout(owner, fields, destination(64))
+  test.assert(small.size == 24 and wide.size == 32 and small.uv_count == 1 and wide.uv_count == 1)
+  case small.fields[1] when native(offset, size, alignment) then
+    test.assert(offset == 0 and size == 16 and alignment == 8)
+  else raise "numeric option lost its native representation" end
+  case small.fields[4] when native(offset, size) then test.assert(offset == 20 and size == 4)
+  else raise "pointer lost its native representation" end
+end
+
+local function rejected(ty: types.Type)
+  do
+    abi.layout(owner, {types.Field("item", ty, false, 0)}, destination(32))
+  catch
+    if error is abi.LayoutError then return end
+    raise
+  end
+  raise "invalid target layout was accepted"
+end
+
+function test_reject_unproven_storage(_: test.Context)
+  rejected(types.Type.foreign(c.CType.floating(c.FloatKind.long_double())))
+  const origin = c.Origin("include", "foo.h", c.Namespace.tag(), "file", "Unknown")
+  rejected(types.Type.foreign(c.CType.tag(origin, c.TagKind.c_struct(), true)))
+  rejected(types.Type.foreign(c.CType.array(c.CType.integer(3, 32, true), 0x40000000)))
+end
