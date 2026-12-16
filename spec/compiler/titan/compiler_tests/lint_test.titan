@@ -3,7 +3,11 @@ local strings = import "string"
 local source = import "titan-compiler.source"
 local parser = import "titan-compiler.parser"
 local checker = import "titan-compiler.checker"
-local lint = import "titan-compiler.lint"
+-- The formatter boundary and mode tests need a constructible internal
+-- finding and the selected modes, not a new public linter API.
+local lint = import "titan-compiler.lint.titan"
+local syntax = import "titan-compiler.syntax"
+local types = import "titan-compiler.types"
 local diagnostic = import "titan-compiler.diagnostic"
 local target = import "titan-compiler.target"
 
@@ -25,12 +29,25 @@ local function ok<|T|>(r: diagnostic.Result<|T|>): T
   end
 end
 
-local function unit(path: string, text: string): lint.Unit
+local function unit(path: string, text: string, label: target.SourceLabel?, parts: (const {source.SourceFile})?): lint.Unit
   const runtime = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf", {}, {})
-  const spec = target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+  local spec = target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
       "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), runtime, strings.rep("a", 32))
-  const tree = ok(parser.parse_request(source.SourceFile(path, path, text, 3), running))
-  const module = ok(checker.assemble("sample", {tree}))
+  if label then case label when browser() then
+    const wasi = target.RuntimeLayout("5.5.1", "wasi", "browser", "wasm32", "wasm", "static", {}, {})
+    spec = target.TargetSpec(label, "wasm32-wasi", "generic", {}, "e-p:32:32", target.ObjectFormat.wasm(),
+                             32, 32, true, 3, target.Profile.validation(), wasi, strings.rep("b", 32))
+  end end
+  const files: {syntax.FileSyntax} = {ok(parser.parse_request(source.SourceFile(path, path, text, 3), running))}
+  if parts then
+    for i = 1, #parts do
+      case ok(label:select(parts[i].display_path)) when candidate() then
+        const part = ok(parser.parse_request(parts[i], running))
+        files[#files + 1] = part
+      end
+    end
+  end
+  const module = ok(checker.assemble("sample", files as const {syntax.FileSyntax}))
   const result = ok(checker.check(module, {}, spec, nil, running))
   if #result.issues > 0 then
     case result.issues[1].reason when located(detail) then raise detail:format() end
@@ -106,6 +123,407 @@ function test_sorted_output_and_escaped_filename(_: test.Context)
   test.assert(strings.sub(json, -18) == ',"denied":true}]}\n')
   const clean = run(unit("empty.titan", ""), {})
   test.assert(clean:human() == "" and clean:json() == '{"version":1,"diagnostics":[]}\n')
+end
+
+local function selected(flags: const {lint.Directive}, name: string): string
+  case ok(lint.configure(flags)).selections[name]
+  when off() then return "off"
+  when emit() then return "emit"
+  when deny() then return "deny"
+  end
+end
+
+function test_rule_inventory(_: test.Context)
+  const catalog = lint.rules()
+  test.assert(#catalog == 22)
+  const defaults = {"unused-local-binding", "unused-lambda-param", "prefer-record-call-shorthand", "c-number-condition"}
+  local candidates, warnings = 0, 0
+  for i = 1, #catalog do
+    const rule = catalog[i]
+    if rule.candidate then candidates = candidates + 1 end
+    case rule.severity
+    when warning() then
+      warnings = warnings + 1
+      test.assert(rule.id == defaults[warnings] and selected({}, rule.id) == "emit")
+    when hint() then test.assert(selected({}, rule.id) == "off")
+    else raise "a lint rule cannot default to a compilation error" end
+  end
+  test.assert(candidates == 5 and warnings == #defaults)
+end
+
+function test_rule_precedence(_: test.Context)
+  const name, other = "duplicate-record-literal-field", "prefer-const-local"
+  const enable, allow, deny = lint.Directive.enable(name), lint.Directive.allow(name), lint.Directive.deny(name)
+  const all, hints = lint.Directive.enable("all"), lint.Directive.deny("hints")
+  test.assert(selected({}, name) == "off" and selected({enable}, name) == "emit")
+  test.assert(selected({enable, allow}, name) == "off" and selected({allow, enable}, name) == "emit")
+  test.assert(selected({deny}, name) == "deny" and selected({deny, allow}, name) == "off")
+  test.assert(selected({deny, enable}, name) == "deny" and selected({deny, all}, name) == "deny")
+  test.assert(selected({hints}, name) == "off" and selected({enable, hints}, name) == "deny")
+  test.assert(selected({enable, hints}, other) == "off")
+  test.assert(selected({all, allow, hints}, name) == "off" and selected({all, allow, hints}, other) == "deny")
+  const catalog = lint.rules()
+  for i = 1, #catalog do
+    const mode = selected({lint.Directive.deny("warnings")}, catalog[i].id)
+    case catalog[i].severity when warning() then test.assert(mode == "deny")
+    else test.assert(mode == "off") end
+  end
+end
+
+local function unknown(flag: lint.Directive, expected: string)
+  case lint.configure({flag}) when failed(errors) then
+    case errors[1].reason when external(_, rule, message) then
+      test.assert(rule == "UnknownLintRule" and message == expected, message)
+    else raise "expected an option error" end
+  else raise "silently accepted " .. expected end
+end
+
+function test_deferred_rules(_: test.Context)
+  const names = {"boolean-option-condition", "loop-string-concat", "unobserved-spawned-task",
+                 "ipairs-unwrapped-hole-binder", "discarded-transfer-payload"}
+  for i = 1, #names do
+    const name = names[i]
+    unknown(lint.Directive.enable(name), "unknown lint rule '" .. name .. "' (--lint-enable=" .. name .. ")")
+  end
+end
+
+function test_invalid_options(_: test.Context)
+  unknown(lint.Directive.enable("no-such-rule"), "unknown lint rule 'no-such-rule' (--lint-enable=no-such-rule)")
+  unknown(lint.Directive.allow("all"), "unknown lint rule 'all' (--lint-allow=all)")
+  unknown(lint.Directive.deny("all"), "unknown lint rule 'all' (--lint-deny=all)")
+  -- Command-line actions are a closed union. The text parser is the
+  -- remaining surface where an unknown verb can be written.
+  const invalid = unit("verb.titan", "-- titan-lint: silence(x)\nlocal x=1")
+  failures({invalid}, {}, {"verb.titan:1:1: invalid titan-lint directive: unknown directive 'silence' (expected 'allow')"})
+end
+
+function test_report_wire_format(_: test.Context)
+  const file = source.SourceFile('a"b.titan', "a.titan", "\n\n      x", 1)
+  const finding = lint.Finding(source.Span(file, 9, 10), 3, 7, "prefer-const-local", "x\n'y'", lint.hint, true)
+  const report = lint.Report({}, 0, 1, 1, {finding})
+  test.assert(report:human() == "a\"b.titan:3:7: hint[prefer-const-local]: x\n'y'\n")
+  test.assert(report:json() == '{"version":1,"diagnostics":[{"file":"a\\"b.titan","line":3,"col":7,' ..
+              '"severity":"hint","rule":"prefer-const-local","message":"x\\n\'y\'","denied":true}]}\n')
+  const clean = run(unit("empty.titan", ""), {})
+  test.assert(clean:human() == "" and clean:json() == '{"version":1,"diagnostics":[]}\n')
+end
+
+local function detail(issue: diagnostic.Issue): diagnostic.Diagnostic
+  case issue.reason when located(problem) then return problem
+  when external(_, _, text) then raise text end
+end
+
+local function contains(text: string, part: string)
+  test.assert(strings.find(text, part, 1, true) ~= nil, "missing " .. part .. " in " .. text)
+end
+
+function test_boolean_wording(_: test.Context)
+  const sample = [[function f(flags: {boolean}, i: integer, v: value, opt: boolean?, s: string, oi: integer?): boolean
+  const c = flags[i]
+  local l = flags[i]
+  const t1 = v is boolean
+  const t2 = v is boolean?
+  const t3 = opt is boolean
+  const t4 = i is boolean
+  const t5 = s is boolean?
+  const t6 = oi is boolean
+  return c and l and t1 and t2 and t3 and t4 and t5 and t6
+end]]
+  const result = run(unit("wording.titan", sample), {lint.Directive.enable("all")})
+  const messages: {integer: string} = {}
+  for i = 1, #result.issues do
+    const finding = detail(result.issues[i])
+    const line = finding.span:line_column()
+    if finding.label == (line < 4 and "boolean-option-silent-truthiness-local" or "tautological-boolean-test") then
+      messages[line] = finding.message
+    end
+  end
+  contains(messages[2], "unannotated const 'c'")
+  contains(messages[2], "write 'const c? = ...'")
+  contains(messages[3], "unannotated local 'l'")
+  contains(messages[3], "write 'local l? = ...'")
+  contains(messages[4], "v == true or v == false")
+  contains(messages[5], "v == nil or v == true or v == false")
+  contains(messages[6], "opt ~= nil")
+  const inputs = {"'integer'", "'string'", "'integer?'"}
+  for i = 1, #inputs do
+    const message = messages[i + 6]
+    contains(message, inputs[i])
+    contains(message, i == 2 and "'boolean?'" or "'boolean'")
+    contains(message, "cannot check a boolean tag")
+    test.assert(not strings.find(message, "== true") and not strings.find(message, "== false"))
+  end
+end
+
+local const allowed = [===[record Point
+  x: integer
+  y: integer
+end
+
+local record Box
+  -- titan-lint: allow(prefer-const-local-field): exercised by the exception tests
+  --- The boxed value.
+  value: integer
+  other: integer
+end
+
+function inline(n: integer): integer
+  local p = Point.new(1, 2) -- titan-lint: allow(prefer-record-call-shorthand)
+  local q = Point.new(3, 4) -- titan-lint: allow(prefer-const-local, prefer-record-call-shorthand): both
+  local r = Point.new(5, 6) -- titan-lint: allow(prefer-const-local) -- a dash-dash reason
+  return p.x + q.y + r.x + n
+end
+
+function standalone(n: integer): integer
+  -- titan-lint: allow(prefer-const-local)
+
+  -- An ordinary comment between the directive and its line.
+  local a = 1
+  local b = 2
+  -- titan-lint: allow(prefer-const-local)
+  -- titan-lint: allow(prefer-record-call-shorthand)
+  local c = Point.new(a, b)
+  return a + b + c.x + n
+end
+
+function ignored(): integer
+  local s = "-- titan-lint: allow(bogus)"
+  local t = [[
+-- titan-lint: allow(bogus)
+]]
+  --[[ titan-lint: allow(bogus) ]]
+  --[==[
+  -- titan-lint: allow(bogus)
+  ]==]
+  -- see titan-lint: allow(bogus) for the syntax
+  -- titan-lint-like comments are ordinary comments
+  local u = 1
+  return #s + #t + u
+end
+]===]
+
+local const all_rules: const {lint.Directive} = {lint.Directive.enable("all")}
+local const deny_all: const {lint.Directive} = {lint.Directive.enable("all"), lint.Directive.deny("warnings"),
+                                               lint.Directive.deny("hints")}
+
+local function hits(report: lint.Report, expected: const {string})
+  test.assert(#report.issues == #expected, report:human())
+  for i = 1, #expected do
+    const d = detail(report.issues[i])
+    const line = d.span:line_column()
+    const actual = d.span.file.display_path .. ":" .. line .. ":" .. d.label
+    test.assert(actual == expected[i], "wanted " .. expected[i] .. ", found " .. actual)
+  end
+end
+
+local function failures(units: const {lint.Unit}, flags: const {lint.Directive}, expected: const {string})
+  case lint.check(units, ok(lint.configure(flags)), running)
+  when failed(issues) then
+    test.assert(#issues == #expected, "expected " .. #expected .. " failures but found " .. #issues)
+    for i = 1, #expected do
+      const d = detail(issues[i])
+      test.assert(d.label == "InvalidLintDirective" and d:format() == expected[i], d:format())
+    end
+  else raise "expected lint directive rejection" end
+end
+
+local function private_doc(u: lint.Unit, key: string): types.Document?
+  case u.result.checked:source_view() when source(_, _, _, _, docs) then
+    for i = 1, #docs do if docs[i].key == key then return docs[i].document end end
+  end
+  return nil
+end
+
+function test_exception_lines(_: test.Context)
+  const report = run(unit("allowed.titan", allowed), all_rules)
+  hits(report, {"allowed.titan:10:prefer-const-local-field", "allowed.titan:14:prefer-const-local",
+                "allowed.titan:16:prefer-record-call-shorthand", "allowed.titan:25:prefer-const-local",
+                "allowed.titan:33:prefer-const-local", "allowed.titan:34:prefer-const-local",
+                "allowed.titan:43:prefer-const-local"})
+  test.assert(report.denied_count == 0)
+end
+
+function test_exception_docs(_: test.Context)
+  const input = unit("allowed.titan", allowed)
+  const value_doc = private_doc(input, "Box.value")
+  test.assert(value_doc.summary == "The boxed value." and value_doc.description == "")
+  test.assert(private_doc(input, "Box.other") == nil)
+end
+
+function test_exception_denials(_: test.Context)
+  const head = "record Point\n  x: integer\nend\n\nfunction f(): integer\n"
+  const tail = "  return p.x\nend\n"
+  const suppressed = unit("denied.titan", head ..
+    "  -- titan-lint: allow(prefer-const-local, prefer-record-call-shorthand)\n" ..
+    "  local p = Point.new(1)\n  local unused = 2 -- titan-lint: allow(unused-local-binding)\n" .. tail)
+  const control = unit("control.titan", head .. "\n  local p = Point.new(1)\n  local unused = 2\n" .. tail)
+  const report = ok(lint.check({suppressed, control}, ok(lint.configure(deny_all)), running))
+  hits(report, {"control.titan:7:prefer-const-local", "control.titan:7:prefer-record-call-shorthand",
+                "control.titan:8:unused-local-binding"})
+  test.assert(report.denied_count == 3)
+end
+
+function test_exception_crlf(_: test.Context)
+  const crlf = "function crlf(): integer\r\n  -- titan-lint: allow(prefer-const-local)\r\n" ..
+               "  local a = 1\r\n  local b = 2 -- titan-lint: allow(prefer-const-local)\r\n" ..
+               "  local c = 3\r\n  return a + b + c\r\nend\r\n"
+  hits(run(unit("crlf.titan", crlf), all_rules), {"crlf.titan:5:prefer-const-local"})
+  const bad = unit("bad_crlf.titan", "function g(): integer\r\n  local v = 1 -- titan-lint: allow(nope)\r\n  return v\r\nend\r\n")
+  failures({bad}, all_rules, {"bad_crlf.titan:2:15: invalid titan-lint directive: unknown lint rule 'nope'"})
+end
+
+function test_exception_targets(_: test.Context)
+  const main = [[local record Counter
+  -- titan-lint: allow(prefer-const-local-field): only the native contributor assigns it
+  count: integer
+end]]
+  const head = "function bump(n: integer): integer\n  const c: Counter = {count=n}\n"
+  const parts: const {source.SourceFile} = {
+    source.SourceFile("bump.native.titan", "/pkg/bump.native.titan", head .. "  c.count=c.count+1\n  return c.count\nend", 1),
+    source.SourceFile("bump.browser.titan", "/pkg/bump.browser.titan", head .. "  return c.count+1\nend", 1),
+  }
+  const other = "function value(): integer\n  return 1\nend\n"
+  const page = source.SourceFile("page.browser.titan", "/other/page.browser.titan",
+      "-- titan-lint: allow(no-such-rule)\nfunction page(): integer\n  return 2\nend\n", 1)
+  const native, browser = target.SourceLabel.linux(), target.SourceLabel.browser()
+  const pkg = unit("pkg.titan", main, native, parts)
+  const clean = unit("other.titan", other, native, {page})
+  hits(ok(lint.check({pkg, clean}, ok(lint.configure(all_rules)), running)), {})
+  hits(run(unit("pkg.titan", main, browser, parts), all_rules), {})
+  failures({unit("other.titan", other, browser, {page})}, all_rules,
+           {"page.browser.titan:1:1: invalid titan-lint directive: unknown lint rule 'no-such-rule'"})
+end
+
+function test_exception_noncomments(_: test.Context)
+  const report = run(unit("ignored.titan", allowed), {})
+  -- The only default warning is the real, unsuppressed call on line 16.
+  hits(report, {"ignored.titan:16:prefer-record-call-shorthand"})
+end
+
+function test_exception_keywords(_: test.Context)
+  const input = unit("keywords.titan", [[-- titan-lint is the name of the linter, and this is prose.
+-- titan-lint (issue #453) adds in-source exceptions.
+-- titan-lint allows exceptions; this comment is prose too.
+local record Span
+  -- titan-lint: allow(prefer-const-local-field): exercised by the keyword tests
+  end: integer
+  -- titan-lint: allow(prefer-const-local-field)
+  --- A documented keyword-named field.
+  when: integer
+  until: integer
+end
+
+union Mark
+  -- titan-lint: allow(header-dependent-public-c-export)
+  end(at: integer)
+  -- titan-lint: allow(header-dependent-public-c-export)
+  else()
+end
+
+function span(): integer
+  const s: Span = {
+    -- titan-lint: allow(duplicate-record-literal-field)
+    end = 1,
+    when = 2, until = 3,
+  }
+  local total = s.end + s.when -- titan-lint: allow(prefer-const-local):-D_GNU_SOURCE style
+  return total + s.until
+end]])
+  hits(run(input, all_rules), {"keywords.titan:10:prefer-const-local-field"})
+  test.assert(private_doc(input, "Span.when").summary == "A documented keyword-named field.")
+end
+
+function test_exception_closer(_: test.Context)
+  const input = unit("paren.titan", [[record Point
+  x: integer
+end
+
+function loop(): integer
+  local n = 0
+  repeat
+    n = n + 1
+    -- titan-lint: allow(prefer-record-call-shorthand)
+  until (Point.new(n).x > 2)
+  return n
+end]])
+  failures({input}, deny_all,
+           {"paren.titan:9:5: invalid titan-lint directive: no declaration or statement follows it before 'until'"})
+end
+
+local record BadDirectives
+  const text: strings.StringWriter
+  const errors: {string}
+  line: integer
+end
+
+function BadDirectives:add(text: string, problem: string?)
+  self.text:write(text .. "\n")
+  self.line = self.line + 1
+  if problem then
+    const col = strings.find(text, "--", 1, true)
+    self.errors[#self.errors + 1] = "bad.titan:" .. self.line .. ":" .. col .. ": invalid titan-lint directive: " .. problem
+  end
+end
+
+function test_exception_errors(_: test.Context)
+  const values = {
+    "allow(no-such-rule)", "allow(all)", "allow(warnings)", "allow(hints)", "allow()",
+    "allow(prefer-const-local, prefer-const-local)", "allow(prefer-const-local,)", "allow(prefer-const-local",
+    "allow(prefer-const-local) because", "allow(prefer-const-local):", "allow(prefer-const-local) --",
+    "allow prefer-const-local", "deny(prefer-const-local)", "",
+  }
+  const reasons = {
+    "unknown lint rule 'no-such-rule'", "'allow(all)' is not supported: name each rule it allows",
+    "'allow(warnings)' is not supported: name each rule it allows", "'allow(hints)' is not supported: name each rule it allows",
+    "empty 'allow()': name each rule it allows", "duplicate lint rule 'prefer-const-local'",
+    "empty rule ID in 'allow(...)'", "unclosed '(' in 'allow(...)'", "unexpected text after 'allow(...)' (write ': <reason>')",
+    "expected a reason after ':'", "expected a reason after '--'", "expected '(' after 'allow'",
+    "unknown directive 'deny' (expected 'allow')", "expected 'allow(<rule-id>, ...)' after 'titan-lint:'",
+  }
+  const b = BadDirectives(strings.writer(), {}, 0)
+  defer b.text:close()
+  b:add("function g(_:integer): integer")
+  for i = 1, #values do b:add("  local v" .. i .. " = " .. i .. " -- titan-lint: " .. values[i], reasons[i]) end
+  b:add("  local v15 = 15 -- titan-lint allow(prefer-const-local)", "expected ':' after 'titan-lint'")
+  const directive = "-- titan-lint: allow(prefer-const-local)"
+  b:add("  --- A documented local.")
+  b:add("  " .. directive, "it is inside a '---' documentation comment; place it above the documentation")
+  b:add("  local d = 1")
+  b:add("  " .. directive)
+  b:add("  " .. directive, "lint rule 'prefer-const-local' is already allowed for line " .. (b.line + 2) ..
+        " by the directive on line " .. b.line)
+  b:add("  local e = 2")
+  const misplaced = "no declaration or statement follows it before '"
+  b:add("  if d > e then")
+  b:add("    d = 1")
+  b:add("    " .. directive, misplaced .. "else'")
+  b:add("  else")
+  b:add("    " .. directive, misplaced .. "end'")
+  b:add("  end")
+  b:add("  if d > e then")
+  b:add("    d = 2")
+  b:add("    " .. directive, misplaced .. "elseif'")
+  b:add("  elseif (d < e) then")
+  b:add("    d = 3")
+  b:add("    " .. directive, misplaced .. "else'")
+  b:add("  else")
+  b:add("    (g)(d)")
+  b:add("  end")
+  b:add("  repeat")
+  b:add("    e = e + 1")
+  b:add("    " .. directive, misplaced .. "until'")
+  b:add("  until (e > 3)")
+  b:add("  do")
+  b:add("    e = 0")
+  b:add("    " .. directive, misplaced .. "catch'")
+  b:add("  catch")
+  b:add("    e = 1")
+  b:add("  end")
+  b:add("  return d + e")
+  b:add("end")
+  b:add(directive, "no declaration or statement follows it")
+  const good = unit("good.titan", "local x = 1 -- titan-lint: allow(prefer-const-local)\n")
+  failures({unit("bad.titan", b.text:drain()), good}, all_rules, b.errors as const {string})
 end
 
 function test_conditional_and_explicit_intent(_: test.Context)
