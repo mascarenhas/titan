@@ -1,0 +1,127 @@
+-- Foreign references may point forward only through a named row. Every
+-- ordinary CType child is still a checked, earlier node in the type table.
+local record Backreference
+  const key: string
+  const spelling: integer
+  const origin: integer
+  const qualifiers: integer
+end
+
+local function origin_text(origin: cmodel.Origin): string
+  return strings.pack("<s4s4s4",origin.root,origin.relative_path,origin.scope)
+end
+
+local function Arena:c_row(spelling: integer, tag: integer, alias: integer, origin: integer,
+                          flags: integer, rank: integer, bits: integer, quals: integer, fields: integer,
+                          extent: integer, reference: integer): integer
+  const image = self.image
+  return image:structure({image:int(spelling), image:int(tag),image:int(alias),image:int(origin),
+      image:int(flags),image:int(rank),image:int(bits),quals,fields,image:integer(extent),image:int(reference)})
+end
+
+local function Arena:c_fields_of(layout: cmodel.CRecordLayout): (integer, boolean)
+  const image, n = self.image, layout:physical_count()
+  const rows: {integer} = {}
+  for i = 1, n do
+    const field = layout.fields[i]
+    rows[i] = image:structure({image:int(self:text(field.name)),image:int(self:foreign_type(field.ty)),
+                              image:int(flag(field.is_flexible)),image:int(field.bit_width or -1)})
+  end
+  const first = #self.c_fields
+  for i = 1, n do self.c_fields[first+i] = rows[i] end
+  return self:span(first,n),n > 0 and layout.fields[n].is_flexible
+end
+
+local function Arena:c_signature(proto: cmodel.Prototype): integer
+  const inputs: {types.Type} = {}
+  for i = 1, #proto.inputs do inputs[i] = types.Type.foreign(proto.inputs[i]) end
+  const sig = types.Signature(inputs as const {types.Type},nil,{types.Type.foreign(proto.result)},nil)
+  return self:signature(sig,nil,proto.names,proto.variadic)
+end
+
+local function Arena:foreign_type(input: cmodel.CType): integer
+  const previous? = self.c_ids[input]
+  if previous then return previous end
+  const qualifiers: {integer} = {}
+  local ty = input
+  while true do
+    case ty
+    when qualified(base, immutable, volatile) then
+      if immutable then qualifiers[#qualifiers+1] = self:text("const") end
+      if volatile then qualifiers[#qualifiers+1] = self:text("volatile") end
+      ty = base
+    else break end
+  end
+  const quals = self:references(qualifiers)
+  const name = self:text(strings.sub(types.Type.foreign(ty):display(),9))
+  const arguments: {integer} = {}
+  local kind, tag, alias, origin = 15,-1,-1,-1
+  local size, flags, rank, bits = -1,0,0,0
+  local fields = self:span(0,0)
+  local defining: string?
+  case ty
+  when void_type() then
+  when integer(r, n, sign) then kind,rank,bits,flags = 17,r,n,flag(sign)
+  when plain_char(sign) then kind,rank,bits,flags = 17,1,8,flag(sign)
+  when c_bool() then kind,bits = 17,8
+  when floating(format) then
+    kind = 18
+    case format
+    when f32() then bits = self.image.spec.runtime_layout:scalar("float").bits
+    when f64() then bits = self.image.spec.runtime_layout:scalar("double").bits
+    when long_double() then bits = self.image.spec.runtime_layout:scalar("long double").bits
+    end
+  when pointer(item) then kind,arguments[1] = 19,self:foreign_type(item)
+  when array(item,n) then kind,size,arguments[1] = 20,n or -1,self:foreign_type(item)
+  when typedef(location,base) then
+    kind,origin,alias = 23,self:text(self.image:ffi_scope(location)),self:text(location.name)
+    arguments[1] = self:foreign_type(base)
+  when function_type(sig) then
+    const id = self:row(24,0,-1,{},self:c_signature(sig),-1)
+    self.c_ids[input] = id
+    return id
+  when tag(location,category,complete,_,carrier) then
+    const key = origin_text(location) .. location.name
+    origin,tag = self:text(self.image:ffi_scope(location)),self:text(location.name)
+    if self.active[key] then
+      const row = #self.foreign_types
+      self.foreign_types[row+1] = 0
+      self.pending[row+1] = Backreference(key,tag,origin,quals)
+      return self:row(16,0,-1,{},row,-1)
+    end
+    self.active[key],defining = true,key
+    case category
+    when c_struct() then kind = 21
+    when c_union() then kind = 22
+    when c_enum() then kind = 25
+    end
+    if complete then
+      flags = 2
+      if carrier then rank,bits,flags = carrier.rank,carrier.bits,flags | flag(carrier.signed)
+      else
+        const layout? = self.image:c_layout(ty)
+        if layout then
+          local flexible: boolean
+          fields, flexible = self:c_fields_of(layout)
+          if flexible then flags = flags | 4 end
+        end
+      end
+    end
+  end
+  const detail = #self.foreign_types
+  self.foreign_types[detail+1] = self:c_row(name,tag,alias,origin,flags,rank,bits,quals,fields,size,-1)
+  const id = self:row(kind,0,-1,arguments,detail,-1)
+  if defining then self.by_origin[defining],self.active[defining] = id,nil end
+  self.c_ids[input] = id
+  return id
+end
+
+local function Arena:finish_c()
+  for row = 1, #self.foreign_types do
+    const item? = self.pending[row]
+    if item then
+      self.foreign_types[row] = self:c_row(item.spelling,-1,-1,item.origin,0,0,0,item.qualifiers,
+                                           self:span(0,0),-1,self.by_origin[item.key])
+    end
+  end
+end

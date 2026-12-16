@@ -124,6 +124,25 @@ function tail_part(n: integer, step: function(): string): integer
   else return -1 end
 end
 
+record Projection
+  const sample: foreign Sample
+  const bits: foreign Bits
+  const unsigned: foreign unsigned long long
+  const extra: foreign long double
+end
+
+function projected(): Projection
+  const result = Projection {
+    sample = foreign Sample.new(), bits = foreign Bits.new(),
+    unsigned = ffi.large_unsigned(), extra = 1.25 as foreign long double,
+  }
+  result.sample.value = 39
+  result.sample.elements[1] = 23
+  result.bits.code = 6
+  result.bits.bias = -5
+  return result
+end
+
 function missing_pointer(raw: foreign const *unsigned char): boolean return raw == nil end
 
 function alias_bytes(): owned Byte[]

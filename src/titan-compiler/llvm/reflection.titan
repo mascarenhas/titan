@@ -1,0 +1,204 @@
+-- Target-native reflection is rooted through the trusted module resolver,
+-- independently of the public compiler envelope and the runtime key graph.
+-- Local indices are zero-based; -1 is the wire-independent UINT32_MAX.
+local record DeclaredBinder
+  const scheme: types.Scheme
+  const index: integer
+  const first: integer
+end
+
+local record Arena
+  const image: Image
+  const text_ids: {string:integer}
+  const strings: {integer}
+  const refs: {integer}
+  const base_ids: {string:integer}
+  const type_ids: {types.Type:integer}
+  const erased_types: {types.Type:types.Type}
+  const c_ids: {cmodel.CType:integer}
+  const by_origin: {string:integer}
+  const active: {string:boolean}
+  const pending: {integer:Backreference}
+  const types: {integer}
+  const schemes: {string:DeclaredBinder}
+  const binders: {integer}
+  const parameters: {integer}
+  const signatures: {integer}
+  const formals: {integer}
+  const fields: {integer}
+  const variants: {integer}
+  const callables: {integer}
+  const nominal: {integer}
+  const foreign_types: {integer}
+  const c_fields: {integer}
+  const owned: {integer}
+  const member_ids: {string:integer}
+  const owners: {string:types.Export}
+  const local_surface: {string:types.Export}
+  const full: {string:types.Export}
+end
+
+local function Arena.new(image: Image): Arena
+  return {image=image, text_ids={}, strings={}, refs={}, base_ids={}, type_ids={}, erased_types={}, c_ids={}, by_origin={},
+          active={}, pending={}, types={}, schemes={}, binders={}, parameters={}, signatures={}, formals={},
+          fields={}, variants={}, callables={}, nominal={}, foreign_types={}, c_fields={}, owned={},
+          member_ids={}, owners={}, local_surface={}, full={}}
+end
+
+local function Arena:text(text: string?): integer
+  if not text then return -1 end
+  const found? = self.text_ids[text]
+  if found then return found end
+  const i, image = #self.strings, self.image
+  self.text_ids[text] = i
+  -- Don't coalesce reflection-only bytes with runtime C names or interned
+  -- strings. A linker may discard this entire projection independently.
+  const bytes = image:global(image:bytes(text), ".reflect.text." .. i, 1)
+  self.strings[i+1] = image:structure({image:size(#text),bytes})
+  return i
+end
+
+local function Arena:span(first: integer, count: integer): integer
+  return self.image:structure({self.image:int(first),self.image:int(count)})
+end
+
+local function Arena:references(ids: const? {integer}): integer
+  const first = #self.refs
+  for i = 1, #ids do self.refs[first+i] = self.image:int(ids[i]) end
+  return self:span(first,#ids)
+end
+
+local function binder_name(binder: types.Binder): string
+  const owner = binder.owner and binder.owner.name or ""
+  return binder.module .. "\0" .. owner .. "\0" .. binder_kind(binder.kind) .. "\0" .. binder.name
+end
+
+local function binder_kind(kind: types.BinderKind): integer
+  case kind
+  when nominal() then return 1
+  when func() then return 2
+  when method() then return 3
+  when static() then return 4
+  end
+end
+
+local function Arena:register(scheme: types.Scheme?): integer
+  if not scheme then return -1 end
+  const binder = scheme.binder
+  const key = binder_name(binder)
+  const previous? = self.schemes[key]
+  if previous then return previous.index end
+  const index, first, image = #self.binders,#self.parameters,self.image
+  self.schemes[key] = DeclaredBinder(scheme,index,first)
+  local owner = -1
+  if binder.owner then owner = self:text(binder.owner.name) end
+  self.binders[index+1] = image:structure({image:int(self:text(binder.module)),image:int(owner),
+    image:int(binder_kind(binder.kind)),image:int(self:text(binder.name)),self:span(first,#scheme.parameters)})
+  -- Make all parameter coordinates available before visiting an F-bound.
+  for i = 1, #scheme.parameters do self.parameters[first+i] = 0 end
+  for i = 1, #scheme.parameters do
+    const param = scheme.parameters[i]
+    self.parameters[first+i] = image:structure({image:int(self:text(param.name)),image:int(self:type_ref(param.constraint))})
+  end
+  return index
+end
+
+local function Arena:row(kind: integer, qualifier: integer, name: integer, arguments: const? {integer},
+                         detail: integer, erased: integer): integer
+  const image, id = self.image, #self.types
+  const row = image:structure({image:int(kind),image:int(qualifier),image:int(name),self:references(arguments),
+                               image:int(detail),image:int(erased)})
+  self.types[id+1] = row
+  return id
+end
+
+local function formal_flags(ty: types.Type): integer
+  case ty
+  when boolean() then return 2
+  when foreign(ct) then case cmodel.normalized(ct) when pointer() then return 4 end
+  end
+  return ty:accepts_nil() and 1 or 0
+end
+
+local function Arena:signature(sig: types.Signature, receiver: types.Type?, names: (const {string})?,
+                               variadic: boolean?): integer
+  const image = self.image
+  const formal: {integer}, values: {integer} = {}, {}
+  for i = 1, #sig.inputs do
+    const ty = sig.inputs[i]
+    const name? = names and names[i]
+    formal[i] = image:structure({image:int(self:text(name)),image:int(self:type_ref(ty)),image:int(formal_flags(ty))})
+  end
+  for i = 1, #sig.results do values[i] = self:type_ref(sig.results[i]) end
+  const self_id, vararg, flex = self:type_ref(receiver),self:type_ref(sig.vararg),self:type_ref(sig.flex)
+  const start = #self.formals
+  for i = 1, #formal do self.formals[start+i] = formal[i] end
+  const row = image:structure({image:int(self_id),self:span(start,#formal),image:int(vararg),self:references(values),
+                               image:int(flex),image:int(flag(variadic or false))})
+  const index = #self.signatures
+  self.signatures[index+1] = row
+  return index
+end
+
+local function Arena:erased(ty: types.Type): types.Type
+  const cached? = self.erased_types[ty]
+  if cached then return cached end
+  const result = self:erase_shape(ty)
+  self.erased_types[ty] = result
+  return result
+end
+
+local function Arena:erase_shape(ty: types.Type): types.Type
+  case ty
+  when parameter(binder,ordinal) then
+    const slot = self.schemes[binder_name(binder)]
+    const constraint? = slot.scheme.parameters[ordinal+1].constraint
+    if constraint then return types.Type.nominal(owner_of(constraint),{}) end
+    return types.Type.value()
+  when nominal(owner,args) then if #args > 0 then return types.Type.nominal(owner,{}) end
+  when option(base) then return self:erased(base):optional()
+  when array(q,base) then return types.Type.array(q,self:erased(base):required())
+  when map(k,v) then return types.Type.map(self:erased(k),self:erased(v):required())
+  when callable(sig) then
+    const ins: {types.Type}, outs: {types.Type} = {},{}
+    for i = 1, #sig.inputs do ins[i] = self:erased(sig.inputs[i]) end
+    for i = 1, #sig.results do outs[i] = self:erased(sig.results[i]) end
+    return types.Type.callable(types.Signature(ins as const {types.Type}, sig.vararg and self:erased(sig.vararg),
+                         outs as const {types.Type},sig.flex and self:erased(sig.flex)))
+  end
+  return ty
+end
+
+local function Arena:type_ref(ty: types.Type?): integer
+  if not ty then return -1 end
+  const cached? = self.type_ids[ty]
+  if cached then return cached end
+  case ty when foreign(ct) then return self:foreign_type(ct) end
+  const key = abi.reflection_key(ty)
+  const known? = self.base_ids[key]
+  if known then self.type_ids[ty] = known; return known end
+  local name, q, detail, erased = -1,0,-1,-1
+  const arguments: {integer} = {}
+  const carrier = self:erased(ty)
+  if not ty:same(carrier) then erased = self:type_ref(carrier) end
+  local kind = 0
+  case ty
+  when parameter(binder,index) then
+    detail, kind = self.schemes[binder_name(binder)].first + index,11
+  when nominal(id,args) then
+    kind,name = 10,self:text(record_name(id))
+    for i = 1, #args do arguments[i] = self:type_ref(args[i]) end
+  when array(mode,item) then kind,q,arguments[1] = 8,qualifier(mode),self:type_ref(item)
+  when option(item) then kind,arguments[1] = 7,self:type_ref(item)
+  when map(k,v) then kind,arguments[1],arguments[2] = 9,self:type_ref(k),self:type_ref(v)
+  when callable(sig) then kind,detail = 12,self:signature(sig,nil,nil)
+  when owned(ct) then
+    case cmodel.normalized(ct)
+    when array(item) then kind,arguments[1] = 14,self:foreign_type(item)
+    when pointer(item) then kind,arguments[1] = 13,self:foreign_type(item)
+    end
+  else kind = type_id(ty) end
+  const id = self:row(kind,q,name,arguments,detail,erased)
+  self.type_ids[ty],self.base_ids[key] = id,id
+  return id
+end

@@ -363,6 +363,8 @@ local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagn
   const resolver = self:declare(prefix .. "symbols", public, ptr, {ptr})
   self:array_writer_bodies(resolver)
   const manifest = self:manifest(name, prefix, payload, traced, symbols, resolver)
+  const reflection = self:reflection(ir, manifest, traced, prefix)
+  symbols[#symbols + 1] = Symbol("__titan_reflection", reflection)
   slots = slots + #self.owned_order
   if slots > 65535 then raise Failure("LLVMModule", "module exceeds Lua uservalue count") end
   symbols[#symbols + 1] = Symbol("__titan_transfer_manifest", manifest)

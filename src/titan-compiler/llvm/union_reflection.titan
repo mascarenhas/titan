@@ -1,0 +1,96 @@
+-- Member ordinals are one-based. The two administrative selectors return
+-- the runtime tag and the *active* arity, including a hidden variant.
+local function Image:variant_reader(owner: types.Owner, arms: const {types.Variant}, name: string, project: boolean?): integer
+  const fn = self:declare(name,internal,void,{ptr,ptr,i64,ptr})
+  self:start(fn)
+  const state, object = self:parameter(fn,0),self:parameter(fn,1)
+  const index, out = self:parameter(fn,2),self:parameter(fn,3)
+  const tag = self:load(self:payload(object,0),i32,4)
+  const selector, dispatch = self:block(fn),self:block(fn)
+  self:branch(self:binary(eq,index,self:integer(0)),selector,dispatch)
+  self:position(selector)
+  self:box(state,out,types.Type.integer(),self:cast(zext,tag,i64))
+  self:ret()
+  self:position(dispatch)
+  for i = 1, #arms do
+    const arm = arms[i]
+    const active, next = self:block(fn),self:block(fn)
+    self:branch(self:binary(eq,tag,self:int(arm.tag)),active,next)
+    self:position(active)
+    const arity, member = self:block(fn),self:block(fn)
+    self:branch(self:binary(eq,index,self:integer(-1)),arity,member)
+    self:position(arity)
+    self:box(state,out,types.Type.integer(),self:integer(#arm.parts))
+    self:ret()
+    self:position(member)
+    const storage, carriers = self:variant_layout(owner,arm), arm.constructor.erased.inputs
+    for j = 1, #arm.parts do
+      const hit, missed = self:block(fn),self:block(fn)
+      self:branch(self:binary(eq,index,self:integer(j)),hit,missed)
+      self:position(hit)
+      if project then
+        self:project_field(fn,state,object,storage.fields[j],carriers[j],out)
+        self:ret()
+      else
+        const field = arm.parts[j]
+        self:read_access(state,object,out,storage.fields[j],types.Field(field.name,carriers[j],true,field.logical_index))
+      end
+      self:position(missed)
+    end
+    self:jump(next)
+    self:position(next)
+  end
+  self:helper(abi.Helper.value_error(),{state,self:c_string("invalid union payload selector")})
+  self:command(25,"")
+  return self:address(fn)
+end
+
+-- Dynamic construction is restricted to visible arms. Unboxed inputs and
+-- newly coerced wrappers must remain live while checking later positions.
+local function Image:variant_constructor(owner: types.Owner, arms: const {types.Variant}, name: string): integer
+  const fn = self:declare(name,internal,void,{ptr,ptr,i64,ptr,ptr})
+  self:start(fn)
+  const state, module, tag = self:parameter(fn,0),self:parameter(fn,1),self:parameter(fn,2)
+  const input, result = self:parameter(fn,3),self:parameter(fn,4)
+  for i = 1, #arms do
+    const arm = arms[i]
+    const hit, next = self:block(fn),self:block(fn)
+    self:branch(self:binary(eq,tag,self:integer(arm.tag)),hit,next)
+    self:position(hit)
+    const fields, storage = arm.constructor.erased.inputs,self:variant_layout(owner,arm)
+    const base = self:helper(abi.Helper.values_open(),{state,self:int(1)})
+    const object = self:helper(abi.Helper.new_nominal(),{state,self:size(storage.size),self:int(storage.uv_count),
+        self:metatable(module,owner),base,self:int(0),self:int(arm.tag)})
+    const value = self:snapshot()
+    for j = 1, #fields do
+      self:helper(abi.Helper.projection_load(),{state,input,self:int(#fields),self:int(j),value})
+      self:construct_field(fn,state,module,object,storage.fields[j],fields[j],value)
+    end
+    self:helper(abi.Helper.gc_poll(),{state})
+    self:external("titan_value_userdata",void,{ptr,ptr,ptr},{state,result,object})
+    self:external("titan_values_close",void,{ptr,self.size_type},{state,base})
+    self:ret()
+    self:position(next)
+  end
+  self:helper(abi.Helper.value_error(),{state,self:c_string("invalid public union variant")})
+  self:command(25,"")
+  return self:address(fn)
+end
+
+local function Image:interface_projector(plan: InterfacePlan, stem: string): integer
+  const fn = self:declare(stem,internal,void,{ptr,ptr,i64,ptr})
+  self:start(fn)
+  const state, object = self:parameter(fn,0),self:parameter(fn,1)
+  const index, out = self:parameter(fn,2),self:parameter(fn,3)
+  for i = 1, #plan.fields do
+    const field = plan.fields[i]
+    const hit, next = self:block(fn),self:block(fn)
+    self:branch(self:binary(eq,index,self:integer(field.logical_index + 1)),hit,next)
+    self:position(hit)
+    self:read_access(state,object,out,types.Storage.traced(2 + field.logical_index),field)
+    self:position(next)
+  end
+  self:helper(abi.Helper.value_error(),{state,self:c_string("invalid Interface projection")})
+  self:command(25,"")
+  return self:address(fn)
+end

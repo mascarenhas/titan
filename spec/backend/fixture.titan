@@ -709,6 +709,19 @@ function array_as_value(a:{integer}):value return a end
 function contaminate(a:{value}) a[1] = "wrong" end
 function nested(a:{integer}):{{integer}} return {a} end
 
+local record ZLocal
+  local const secret: integer
+  const open: string
+end
+local record ZVisible
+  const open: integer
+end
+local union ZCase
+  local hidden(integer)
+  visible(integer)
+end
+function one_value(n: integer): {integer} return {n} end
+
 function main(args: {string}): integer
   return 63
 end

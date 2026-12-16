@@ -1,0 +1,185 @@
+-- Public members select existing immutable transfer rows, never compiler exports.
+-- Local-only bodies remain inspectable as values but never expand a nominal's
+-- visible method or variant inventory.
+local function Arena:owner(entry: types.Export, public_entry: boolean, order: {backend.Module})
+  local owner: types.Owner?
+  case entry
+  when record_type(id) then owner = id
+  when union_type(id) then owner = id
+  when interface_type(id) then owner = id
+  else return end
+  const name = record_name(owner)
+  if not self.owners[name] and not self.full[name] then order[#order+1] = backend.Module(name,nil) end
+  if public_entry then self.owners[name] = entry else self.full[name] = entry end
+  self:register(entry:scheme())
+end
+
+local function Arena:callable(entry: Entry)
+  const image, symbol = self.image, entry.symbol
+  const named = not entry.bound and strings.sub(symbol.name,1,1) ~= "<"
+  local slot, name, scheme = -1,-1,-1
+  local receiver: types.Type?
+  local names: (const {string})?
+  local declared = symbol.erased
+  if named then
+    const key = symbol:qualified_name()
+    name, slot = self:text(symbol.name),image.closures[key]
+    self.member_ids[key] = #self.callables
+    scheme = self:register(symbol.scheme)
+    receiver,names,declared = symbol.receiver,symbol.names,symbol.declared
+  end
+  const surface = self:signature(declared,receiver,names)
+  const erased = self:signature(symbol.erased,receiver and self:erased(receiver),names)
+  self.callables[#self.callables+1] = image:structure({image:int(name),image:int(scheme),image:int(surface),
+                                                      image:int(erased),image:int(slot)})
+end
+
+local function Arena:field_span(fields: const {types.Field}, access: {integer}?, readonly: boolean): integer
+  const first, image = #self.fields,self.image
+  for i = 1, #fields do
+    const field = fields[i]
+    self.fields[first+i] = image:structure({image:int(self:text(field.name)),image:int(self:type_ref(field.ty)),
+        image:int(field.logical_index),image:int(flag(readonly or field.is_const)),access and access[i] or image:none()})
+  end
+  return self:span(first,#fields)
+end
+
+local function Arena:member_span(names: {backend.Module}, owner: types.Owner): integer
+  const order = catalog_order(names as const {backend.Module})
+  const refs: {integer} = {}
+  local previous: string?
+  for i = 1, #order do
+    const name = names[order[i]].name
+    if name ~= previous then
+      refs[#refs+1] = self.member_ids[owner.name .. "." .. name]
+      previous = name
+    end
+  end
+  return self:references(refs)
+end
+
+local function Arena:nominal_row(ir: tir.TirModule, name: string, prefix: string)
+  const image = self.image
+  const visible? = self.owners[name]
+  const surface? = visible or self.local_surface[name]
+  const entry = surface or self.full[name]
+  const all = self.full[name] or entry
+  const stem = prefix .. "reflect_" .. entry:name() .. "_"
+  local registered: types.Owner?
+  local brand, slot, total = 0,0,0
+  const empty = self:span(0,0)
+  local fields, variants, methods, statics = empty,empty,empty,empty
+  local payload, project, construct = image:none(),image:none(),image:none()
+  const direct: {backend.Module}, static_members: {backend.Module} = {},{}
+  case entry
+  when record_type(owner, declarations, _, constructor) then
+    registered = owner
+    const record_plan = image.records[name]
+    brand,slot,total = 3,record_plan.metatable,#record_plan.fields
+    if surface then
+      fields = self:field_span(declarations,record_plan.accessors,false)
+      if constructor then static_members[1] = backend.Module(constructor.name,nil) end
+    end
+    project,construct = record_plan.project,record_plan.construct
+  when interface_type(owner, declarations, declared_methods) then
+    registered = owner
+    const plan = image.interfaces[name]
+    brand,slot,total = 5,plan.metatable,#declarations
+    const access: {integer}, ordinals: {integer} = {},{}
+    for i = 1, #declarations do
+      const field = plan.fields[i]
+      const frozen = types.Field(field.name,field.ty,true,field.logical_index)
+      access[i] = image:accessor(stem .. "access_" .. i,frozen,types.Storage.traced(2 + field.logical_index))
+    end
+    fields = self:field_span(declarations,access,true)
+    for i = 1, #declared_methods do ordinals[i] = self.member_ids[declared_methods[i]:qualified_name()] end
+    methods = self:references(ordinals)
+    project = image:interface_projector(plan,stem .. "project")
+  when union_type(owner, public_arms, count) then
+    registered = owner
+    const plan = image.unions[name]
+    brand,slot,total = 4,plan.metatable,count
+    local arms: const {types.Variant} = {}
+    if surface then arms = public_arms end
+    const first = #self.variants
+    for i = 1, #arms do
+      const arm = arms[i]
+      const constructor = self.member_ids[arm.constructor:qualified_name()]
+      self.variants[first+i] = image:structure({image:int(self:text(arm.name)),image:int(arm.tag),
+                                              self:field_span(arm.parts,nil,true),image:int(constructor)})
+    end
+    variants = self:span(first,#arms)
+    case all
+    when union_type(_,active) then
+      payload = image:variant_reader(owner,active,stem .. "payload")
+      project = payload
+      for i = 1, #active do
+        const fields = active[i].parts
+        for j = 1, #fields do
+          case fields[j].ty:required()
+          when foreign() then project = image:variant_reader(owner,active,stem .. "project",true); break
+          end
+        end
+        if project ~= payload then break end
+      end
+    end
+    construct = image:variant_constructor(owner,arms,stem .. "construct")
+  else raise Failure("LLVMReflection", "non-nominal declaration in reflection inventory") end
+  if brand ~= 5 and visible then
+    for i = 1, #ir.declared.exports do
+      case ir.declared.exports[i]
+      when func(symbol) then
+        if symbol.owner and symbol.owner:same(registered) then
+          if symbol.receiver then direct[#direct+1] = backend.Module(symbol.name,nil)
+          else static_members[#static_members+1] = backend.Module(symbol.name,nil) end
+        end
+      end
+    end
+    methods,statics = self:member_span(direct,registered),self:member_span(static_members,registered)
+  end
+  self.nominal[#self.nominal+1] = image:structure({image:int(self:text(name)),image:int(brand),
+        image:int(flag(visible ~= nil)),image:int(slot),image:int(self:register(entry:scheme())),image:int(total),
+        fields,variants,methods,statics,payload,project,construct})
+end
+
+local function Arena:finish(transfer: integer, prefix: string): integer
+  const image = self.image
+  const arrays = {self.strings,self.refs,self.types,self.binders,self.parameters,self.signatures,self.formals,
+                  self.fields,self.variants,self.callables,self.nominal,self.foreign_types,self.c_fields,self.owned}
+  const root = {transfer}
+  for i = 1, #arrays do
+    const rows = arrays[i]
+    root[#root+1] = image:size(#rows)
+    root[#root+1] = image:array(rows as const {integer}, prefix .. "arena_" .. i)
+  end
+  return image:global(image:structure(root as const {integer}),prefix .. "reflection",image.pointer_bytes)
+end
+
+local function Image:reflection(ir: tir.TirModule, manifest: integer, traced: {Entry}, prefix: string): integer
+  const arena = Arena(self)
+  const names: {backend.Module} = {}
+  for i = 1, #ir.declared.exports do arena:owner(ir.declared.exports[i],true,names) end
+  for i = 1, #ir.local_entries do arena:owner(ir.local_entries[i],false,names) end
+  for i = 1, #ir.local_surface do
+    const entry = ir.local_surface[i]
+    arena.local_surface[ir.name .. "." .. entry:name()] = entry
+  end
+  for i = 1, #traced do arena:callable(traced[i]) end
+  for i = 1, #self.relays do
+    const signature = arena:signature(self.relays[i].plan.target,nil,nil)
+    arena.callables[#arena.callables+1] = self:structure({self:int(-1),self:int(-1),self:int(signature),
+                                                         self:int(signature),self:int(-1)})
+  end
+  const order = catalog_order(names as const {backend.Module})
+  for i = 1, #order do arena:nominal_row(ir,names[order[i]].name,prefix) end
+  for i = 1, #self.owned_order do
+    const plan = self.owned_order[i]
+    if not plan.builtin then
+      const size = plan.stride > 0 and plan.stride or plan.minimum
+      arena.owned[#arena.owned+1] = self:structure({self:int(plan.slot),self:int(arena:type_ref(plan.ty)),
+                                                 self:int(arena:text(self:owned_name(plan))),self:size(size)})
+    end
+  end
+  arena:finish_c()
+  return arena:finish(manifest,prefix)
+end

@@ -27,6 +27,75 @@ static int fallback(lua_State *L) {
     return 1;
 }
 
+static int name_is(const TitanReflectionModule *arena, uint32_t id, const char *name) {
+    return id < arena->string_count && arena->strings[id].len == strlen(name) &&
+           !memcmp(arena->strings[id].data, name, strlen(name));
+}
+
+static int reflected(lua_State *L) {
+    const TitanReflectionModule *arena = fixture_symbols(TITAN_REFLECTION_SYMBOL);
+    CHECK(arena && arena->transfer == fixture_runtime()->transfer);
+    CHECK(arena->callable_count == arena->transfer->entry_count && arena->binder_count > 0);
+    TitanReflectView view;
+    CHECK(!titan_reflect_named(L, "fixture.NoSuch", 14, &view));
+    CHECK(titan_reflect_named(L, "fixture.Crate", 13, &view));
+    CHECK(view.arena == arena && view.module == fixture_init(L));
+    const TitanReflectNominal *crate = arena->nominals + view.index;
+    CHECK(crate->brand == TITAN_RECORD && crate->fields.count == 1 && crate->binder < arena->binder_count);
+    const TitanReflectBinder *binder = &arena->binders[crate->binder];
+    CHECK(binder->parameters.count == 1 && binder->kind == TITAN_BIND_NOMINAL);
+    const TitanReflectType *item = &arena->types[arena->fields[crate->fields.first].type_id];
+    CHECK(item->kind == TITAN_TYPE_PARAMETER && item->detail == binder->parameters.first &&
+          item->erased < arena->type_count && arena->types[item->erased].kind == TITAN_TYPE_VALUE);
+    TValue member;
+    titan_reflect_member(L, &view, TITAN_REFLECT_METHOD, 1, &member);
+    CHECK(ttisCclosure(&member));
+    TitanReflectView method;
+    CHECK(titan_reflect_callable(L, clCvalue(&member), &method) && method.arena == arena);
+    CHECK(name_is(arena, arena->callables[method.index].name, "get"));
+    CHECK(titan_reflect_named(L, "fixture.Secret", 14, &view));
+    const TitanReflectNominal *secret = &arena->nominals[view.index];
+    CHECK(secret->declared_count == 3 && secret->fields.count == 2 && !secret->construct);
+    CHECK(arena->fields[secret->fields.first].logical_index == 1);
+    CHECK(titan_reflect_named(L, "fixture.View", 12, &view));
+    const TitanReflectNominal *iface = &arena->nominals[view.index];
+    CHECK(iface->brand == TITAN_INTERFACE && iface->fields.count == 2 && iface->methods.count == 2);
+    CHECK(name_is(arena, arena->callables[arena->refs[iface->methods.first]].name, "read"));
+    CHECK(titan_reflect_named(L, "fixture.ZLocal", 14, &view));
+    const TitanReflectNominal *local = &arena->nominals[view.index];
+    CHECK(!local->flags && local->declared_count == 2 && local->fields.count == 1 && !local->construct);
+    CHECK(arena->fields[local->fields.first].logical_index == 1);
+    CHECK(titan_reflect_named(L, "fixture.ZVisible", 16, &view));
+    local = &arena->nominals[view.index];
+    CHECK(!local->flags && local->declared_count == 1 && local->fields.count == 1 && local->construct);
+    CHECK(titan_reflect_named(L, "fixture.ZCase", 13, &view));
+    local = &arena->nominals[view.index];
+    CHECK(!local->flags && local->declared_count == 2 && local->variants.count == 1);
+    CHECK(name_is(arena, arena->variants[local->variants.first].name, "visible"));
+    CHECK(titan_reflect_named(L, "fixture.Token", 13, &view));
+    const TitanReflectNominal *choice = &arena->nominals[view.index];
+    CHECK(choice->brand == TITAN_UNION && choice->variants.count == 3 && choice->declared_count == 5);
+    CHECK(name_is(arena, arena->variants[choice->variants.first].name, "lit"));
+    CHECK(luaL_dostring(L, "local f=require('fixture'); return f.Token.make(40), f.one_value(17), f.hidden('abc',11)") == LUA_OK);
+    TValue hidden = lua_totvalue(L, -3), args = lua_totvalue(L, -2), secret_value = lua_totvalue(L, -1), out;
+    lua_Integer tag, count;
+    titan_reflect_union(L, uvalue(&hidden), &tag, &count);
+    CHECK(tag == 3 && count == 1);
+    titan_reflect_field(L, uvalue(&hidden), 1, &out, 0);
+    CHECK(ttisinteger(&out) && ivalue(&out) == 40);
+    titan_reflect_project(L, uvalue(&secret_value), 1, &out);
+    CHECK(ttisstring(&out) && tsslen(tsvalue(&out)) == 3 && !memcmp(getstr(tsvalue(&out)), "abc", 3));
+    titan_reflect_construct(L, &view, 0, &args, &out);
+    lua_pushtvalue(L, out);
+    titan_reflect_union(L, uvalue(&out), &tag, &count);
+    CHECK(tag == 0 && count == 1);
+    TValue n;
+    titan_reflect_project(L, uvalue(&out), 1, &n);
+    CHECK(ttisinteger(&n) && ivalue(&n) == 17);
+    lua_pop(L, 4);
+    return 0;
+}
+
 static int consume(lua_State *L) {
     const TitanRuntimeModule *view = fixture_runtime();
     CHECK(!strcmp(view->name, "fixture") && view->abi_key.len == 32);
@@ -75,6 +144,7 @@ static int consume(lua_State *L) {
     lua_pushinteger(L, 0);
     lua_pushcclosure(L, fallback, 1);
     lua_setglobal(L, "fallback");
+    CHECK(reflected(L) == 0);
     CHECK(adjust(L, module, NULL, -13) == -6 && adjust(L, module, NULL, 19) == 12);
     CHECK(adjust(L, module, NULL, 0) == -7);
     static const char script[] =

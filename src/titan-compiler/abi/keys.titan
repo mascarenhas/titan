@@ -8,6 +8,7 @@ local record Keys
   const titan: {types.Type: integer}
   const foreign_types: {c.CType: integer}
   count: integer
+  const declared: boolean?
 end
 
 local function Keys:intern(row: string): integer
@@ -133,9 +134,21 @@ end
 local function Keys:c_id(ty: c.CType): integer
   const cached? = self.foreign_types[ty]
   if cached then return cached end
-  const base, immutable, volatile = c.normalized(ty)
-  const flags = (immutable and 1 or 0) + (volatile and 2 or 0)
-  const id = self:intern("C" .. strings.char(flags) .. self:c_shape(base))
+  local id: integer
+  if self.declared then
+    case ty
+    when typedef(origin, base) then
+      id = self:intern("D" .. strings.pack("<s4s4s4s4I4", origin.root, origin.relative_path, origin.scope,
+                                           origin.name, self:c_id(base)))
+    when qualified(base, immutable, volatile) then
+      const flags = (immutable and 1 or 0) + (volatile and 2 or 0)
+      id = self:intern("Q" .. strings.pack("<BI4", flags, self:c_id(base)))
+    else id = self:intern("C" .. self:c_shape(ty)) end
+  else
+    const base, immutable, volatile = c.normalized(ty)
+    const flags = (immutable and 1 or 0) + (volatile and 2 or 0)
+    id = self:intern("C" .. strings.char(flags) .. self:c_shape(base))
+  end
   self.foreign_types[ty] = id
   return id
 end
@@ -223,6 +236,16 @@ local function declaration_key(symbol: types.Callable): string
   const keys = Keys(rows, {}, {}, {}, 0)
   keys:declaration(out, symbol)
   return keys:finish("D", out:drain())
+end
+
+--- Unlike a physical storage key, this identity retains the declaration's
+-- C typedef spelling and the level at which each qualifier was written.
+function reflection_key(ty: types.Type): string
+  const rows = strings.writer()
+  defer rows:close()
+  const keys = Keys(rows, {}, {}, {}, 0, true)
+  const id = keys:id(ty)
+  return keys:finish("S", strings.pack("<I4", id))
 end
 
 local function type_key(kind: string, ty: types.Type): string

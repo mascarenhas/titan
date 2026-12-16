@@ -24,6 +24,49 @@ static int bind_entry(lua_State *L) {
     return 0;
 }
 
+static int text_is(const TitanReflectionModule *arena, uint32_t id, const char *expected) {
+    return id < arena->string_count && arena->strings[id].len == strlen(expected) &&
+           !memcmp(arena->strings[id].data, expected, strlen(expected));
+}
+
+static int scoped_array(lua_State *L) {
+    static const char key[] = "Titan owned C owned ffi_fixture.ffi.Sample[] metatable";
+    Table *mt = titan_registry_lookup_owned_mt(L, key, sizeof(key) - 1);
+    TitanReflectView view;
+    if (!mt || !titan_reflect_owned(L, mt, &view) || view.builtin || !view.arena)
+        return luaL_error(L, "missing scoped owned Sample[]");
+    const TitanReflectionModule *arena = view.arena;
+    const TitanReflectOwned *owned = &arena->owned[view.index];
+    const TitanReflectType *array = &arena->types[owned->type_id];
+    if (!text_is(arena, owned->surface, key) || owned->element_size != sizeof(Sample) ||
+        array->kind != TITAN_TYPE_OWNED_ARRAY || array->arguments.count != 1)
+        return luaL_error(L, "wrong owned Sample[] profile");
+    const TitanReflectType *element = &arena->types[arena->refs[array->arguments.first]];
+    if (element->kind != TITAN_TYPE_C_TYPEDEF) return luaL_error(L, "lost Sample typedef");
+    const TitanReflectForeign *alias = &arena->foreign_types[element->detail];
+    if (!text_is(arena, alias->origin, "ffi_fixture.ffi") || !text_is(arena, alias->alias, "Sample"))
+        return luaL_error(L, "wrong Sample typedef origin");
+    return 0;
+}
+
+static int project_native(lua_State *L) {
+    TValue source = lua_totvalue(L, 1), value, fields;
+    TitanReflectView view;
+    if (!ttisfulluserdata(&source) || !titan_reflect_metatable(L, uvalue(&source)->metatable, &view))
+        return luaL_error(L, "missing reflected Projection");
+    Table *args = titan_reflect_projection_array(L, 4);
+    for (int i = 1; i <= 4; ++i) {
+        titan_reflect_project(L, uvalue(&source), i, &value);
+        lua_pushtvalue(L, value);
+        titan_reflect_projection_put(L, args, i);
+    }
+    fields = lua_totvalue(L, -1);
+    lua_gc(L, LUA_GCCOLLECT);
+    titan_reflect_construct(L, &view, 0, &fields, &value);
+    lua_pushtvalue(L, value);
+    return 2;
+}
+
 static int try_bind(lua_State *L, int matching, void **cell) {
     lua_pushcfunction(L, bind_entry);
     lua_pushboolean(L, matching);
@@ -87,6 +130,10 @@ int check(void) {
     void *other = titan_cast_func(void *, luaopen_ffi_fixture);
     void *previous = other;
     if (try_bind(L, 1, &other) == LUA_OK || other != previous) return 84;
+    lua_pushcfunction(L, scoped_array);
+    lua_setglobal(L, "scoped_array");
+    lua_pushcfunction(L, project_native);
+    lua_setglobal(L, "project_native");
     int status = luaL_dostring(L,
         "local m = require('ffi_fixture')\n"
         "assert(require('byte_reader').accept(m.alias_bytes()) == 93)\n"
@@ -101,6 +148,9 @@ int check(void) {
         "assert(not pcall(m.fused,-1,step) and not pcall(m.fused,math.maxinteger,step) and calls==0)\n"
         "assert(m.fused(1,step)==42 and calls==1)\n"
         "assert(not pcall(m.tail_part,-1,step) and calls==1 and m.tail_part(3,step)==42 and calls==2) end\n"
+        "do local p,q=project_native(m.projected()); collectgarbage('collect')\n"
+        "assert(p[1][1][2]==23 and p[1][2]==39 and p[2][1]==6 and p[2][2]==-5 and p[3]==-1 and tonumber(p[4])==1.25)\n"
+        "local r=project_native(q); assert(r[1][1][2]==23 and r[1][2]==39 and r[2][2]==-5 and r[3]==-1 and r[4]==p[4]) end\n"
         "assert(m.callback(48) == 48 and m.character(13) == 31)\n"
         "assert(m.packed(52) == 61 and m.packed_output() == 830)\n"
         "assert(m.aggregate() == 35 and m.nested() == 3151)\n"
@@ -110,6 +160,7 @@ int check(void) {
         "assert(not pcall(m.nested_buffers,2,rhs) and n==0)\n"
         "assert(m.nested_buffers(1,rhs)==47 and n==1)\n"
         "assert(m.heap_buffers(2,rhs)==65 and n==2)\n"
+        "scoped_array()\n"
         "assert(m.buffer_call('A',function() collectgarbage('collect');return 'xB' end)==151)\n"
         "assert(m.bits() == 51 and m.narrow(-128) == -128 and m.narrow(127) == 127)\n"
         "for _,call in ipairs{function() m.narrow(128) end, function() m.narrow(-129) end,\n"

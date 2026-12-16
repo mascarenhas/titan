@@ -13,6 +13,9 @@ local record RecordPlan
   const statics: integer
   constructor: integer
   schema: integer
+  const accessors: {integer}
+  project: integer
+  construct: integer
 end
 
 local function record_name(id: types.Owner): string
@@ -32,7 +35,7 @@ local function Image:record_plan(id: types.Owner, fields: const {types.Field}, l
         storage[field.logical_index], carriers[field.logical_index] = layout.fields[j], field.ty
       end
       const plan = RecordPlan(id, fields, storage, carriers, layout, visible or {}, visible ~= nil and not local_only, false,
-                              slot, slot + 1, -1, 0)
+                              slot, slot + 1, -1, 0, {}, 0, 0)
       self.records[record_name(id)] = plan
       return plan
     end
@@ -308,11 +311,13 @@ local function Image:schemas(plans: const {RecordPlan}, prefix: string): integer
     for j = 1, #plan.visible do
       const field = plan.visible[j]
       const access = self:accessor(stem .. "access_" .. j, field, plan.storage[field.logical_index])
+      plan.accessors[j] = access
       fields[j] = self:structure({self:c_string(field.name), self:runtime_type(field.ty), self:int(field.logical_index),
                                   self:int(flag(field.is_const)), access})
     end
     const items = self:array(fields as const {integer}, stem .. "fields")
     const project, construct = self:projector(stem .. "project", plan), self:constructor(stem .. "construct", plan)
+    plan.project, plan.construct = project, construct
     rows[i] = self:structure({self:c_string(record_name(plan.owner)), self:size(0), self:none(), self:size(#plan.fields),
                               self:size(#fields), items, project, construct, self:none()})
   end
