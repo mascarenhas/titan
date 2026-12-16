@@ -320,6 +320,8 @@ Udata *titan_global_owner(lua_State *L, const char *name, size_t length) {
     return owner;
 }
 
+int titan_value_is_callable(const TValue *value) { return ttisfunction(value); }
+
 int titan_matches_nominal(const TValue *value, Table *expected) {
     return ttisfulluserdata(value) && uvalue(value)->metatable == expected;
 }
@@ -372,7 +374,7 @@ ptrdiff_t titan_lua_call(lua_State *L, const TValue *value, const TValue *inputs
 
 static void convert_lua_argument(lua_State *L, const TValue *input, int expected, int mode, TValue *out) {
     if (mode == 0) {
-        if (expected == TITAN_TYPE_BOOLEAN) {
+        if (expected == TITAN_TYPE_BOOLEAN || (expected == -(int)TITAN_TYPE_BOOLEAN && !ttisnil(input))) {
             titan_value_boolean(out, !l_isfalse(input));
             return;
         }

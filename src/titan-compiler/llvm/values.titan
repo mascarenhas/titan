@@ -49,6 +49,7 @@ local function type_id(ty: types.Type): integer
   when array() then return 8
   when map() then return 9
   when nominal() then return 10
+  when callable() then return 12
   else raise Failure("LLVMType", "missing runtime schema for " .. ty:display()) end
 end
 
@@ -83,6 +84,25 @@ local function Image:checked(fn: Function, state: integer, module: integer, ty: 
                              value: integer, span: source.Span?, scope: integer?): integer
   case ty
   when value() then return value
+  when option(base) then
+    -- A present Interface can allocate a distinct wrapper; do not mutate
+    -- the borrowed input (which may be an aliased local or an argument).
+    local result = value
+    case base
+    when nominal(owner) then
+      case owner.kind when interface_type() then result = self:copy(state, value) end
+    end
+    const kind = self:external("titan_value_kind", i32, {ptr}, {value})
+    const present, done = self:block(fn), self:block(fn)
+    self:branch(self:binary(eq, kind, self:int(1)), done, present)
+    self:position(present)
+    if span and scope then self:location(scope, span) end
+    const item = self:checked(fn, state, module, base, value, span, scope)
+    if result ~= value then self:box(state, result, base, item) end
+    self:jump(done)
+    self:position(done)
+    if span and scope then self:location(scope, span) end
+    return result
   when callable(sig) then
     self:helper(abi.Helper.callable_mode(), {state, value, self:call_type(sig).key})
     return value
@@ -96,17 +116,7 @@ local function Image:checked(fn: Function, state: integer, module: integer, ty: 
     end
   end
   const actual = self:external("titan_value_kind", i32, {ptr}, {value})
-  local done: integer?
-  local expected = ty
-  case ty
-  when option(base) then
-    done = self:block(fn)
-    const present = self:block(fn)
-    self:branch(self:binary(eq, actual, self:int(1)), done, present)
-    self:position(present)
-    if scope and span then self:location(scope, span) end
-    expected = base
-  end
+  const expected = ty
   self:require(fn, self:binary(eq, actual, self:int(type_id(expected))), state, value, expected:display(), span, scope)
   case expected
   when nominal(id) then
@@ -114,12 +124,6 @@ local function Image:checked(fn: Function, state: integer, module: integer, ty: 
     const have = self:pointer(object, self:field("Udata", "metatable"))
     const want = self:metatable(module, id)
     self:require(fn, self:binary(eq, have, want), state, value, expected:display(), span, scope)
-  end
-  if done then
-    self:jump(done)
-    self:position(done)
-    if scope and span then self:location(scope, span) end
-    return value
   end
   return self:unbox(expected, value)
 end

@@ -172,10 +172,31 @@ local function output_rep(op: tir.Op, span: source.Span): abi.Rep?
   return nil
 end
 
+-- A bound method still has the declaration's rigid type on the semantic
+-- edge. Its receiver-free carrier belongs to the method, not the caller's
+-- binder context. Seed both sides before declaring blocks in arbitrary order.
+local function Graph:bound_edge(body: tir.Body)
+  case body.terminator
+  when invoke(op, normal) then
+    case op
+    when bound_method(_, method) then
+      const ty = types.Type.callable(method.erased)
+      const edge, source_def = normal.continuation, normal.produced[1]
+      self.defs[source_def] = tir.Def(ty, abi.Rep.boxed(), source_def.span)
+      for i = 1, #edge.arguments do
+        if edge.arguments[i] == source_def then
+          const param = edge.target:body().parameters[i]
+          self.defs[param] = tir.Def(ty, abi.Rep.boxed(), param.span)
+        end
+      end
+    end
+  end
+end
+
 local function Graph:produced(exit: tir.ExitEdge)
   for i = 1, #exit.produced do
     const def = exit.produced[i]
-    self.defs[def] = self:definition(def)
+    if not self.defs[def] then self.defs[def] = self:definition(def) end
   end
 end
 
@@ -183,7 +204,7 @@ local function Graph:declare(block: tir.Block, body: tir.Body)
   self.blocks[block] = tir.Block(block.span)
   for i = 1, #body.parameters do
     const param = body.parameters[i]
-    self.defs[param] = self:definition(param)
+    if not self.defs[param] then self.defs[param] = self:definition(param) end
   end
   for i = 1, #body.instructions do
     const inst = body.instructions[i]
@@ -318,8 +339,14 @@ local function Graph:operation(op: tir.Op): tir.Op
   when global_read() then return op
   when instantiate(input, app) then
     const adjusted = types.erase_signature(app.applied, self.scheme, self.member_scheme)
-    if app.erased:same(app.applied) then
-      return tir.Op.convert(self.defs[input], types.Conversion.identity())
+    if app.erased:same(adjusted) then
+      if app.erased:same(app.applied) then
+        return tir.Op.convert(self.defs[input], types.Conversion.identity())
+      end
+      -- A checked instantiation with a potentially throwing adjustment
+      -- retains its exits, but needs neither a relay nor a new closure.
+      return tir.Op.adjust(self.defs[input], types.Type.callable(adjusted),
+                           types.Adjustment.scalar(types.Conversion.identity()))
     end
     const plan = types.Adjustment.callable(relay_plan(app.erased, adjusted))
     return tir.Op.adjust(self.defs[input], types.Type.callable(adjusted), plan)
@@ -721,6 +748,7 @@ local function lower_function(fn: tir.Func, destination: target.TargetSpec, owne
   const graph = Graph({}, {}, destination, fn.symbol.module, state, owner, {}, {}, {}, {}, owners, scheme,
                       fn.symbol.scheme, {}, {}, {}, nil)
   const blocks: {tir.Block} = {}
+  for i = 1, #fn.blocks do graph:bound_edge(fn.blocks[i]:body()) end
   for i = 1, #fn.blocks do
     if cancel:cancelled() then return nil end
     const block = fn.blocks[i]

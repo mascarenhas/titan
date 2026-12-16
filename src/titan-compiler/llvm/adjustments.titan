@@ -4,7 +4,7 @@ local function Image:component(fn: Function, state: integer, module: integer, fr
                               input: integer, plan: types.Adjustment?, span: source.Span?): integer
   if plan then
     case plan
-    when wrapper(actual, expected) then return self:wrap_interface(state, module, input, actual, expected)
+    when wrapper(actual, expected) then return self:wrap_interface(state, module, input, actual, expected, span)
     when callable(adapter) then
       if adapter.source:same(adapter.target) then return input end
       return self:adjust_callable(state, module, input, adapter, span)
@@ -21,18 +21,18 @@ local function Image:component(fn: Function, state: integer, module: integer, fr
           self:command(25, "")
         when keep_nil() then self:external("titan_value_nil", void, {ptr}, {result}); self:jump(done)
         when map_absent(step) then
-          const value = self:component(fn, state, module, types.Type.nil_type(), to, self:int(0), types.Adjustment.scalar(step))
+          const value = self:component(fn, state, module, types.Type.nil_type(), to, self:int(0), types.Adjustment.scalar(step), span)
           self:store_result(state, result, to, value)
           self:jump(done)
         end
         self:position(present)
-        const value = self:component(fn, state, module, from:required(), to:required(), self:unbox(from:required(), input), inner)
+        const value = self:component(fn, state, module, from:required(), to:required(), self:unbox(from:required(), input), inner, span)
         if wrap then self:box(state, result, to:required(), value) else self:store_result(state, result, to, value) end
         self:jump(done)
         self:position(done)
         return self:load_result(result, to)
       end
-      const value = self:component(fn, state, module, from, to:required(), input, inner)
+      const value = self:component(fn, state, module, from, to:required(), input, inner, span)
       return wrap and self:boxed(state, to:required(), value) or value
     when view() then return input
     when scalar(step) then
@@ -40,25 +40,47 @@ local function Image:component(fn: Function, state: integer, module: integer, fr
       when int_to_float() then return self:cast(sitofp, input, f64)
       when wrap() then return self:boxed(state, from, input)
       when test() then return self:external("titan_value_truth", i32, {ptr}, {self:boxed(state, from, input)})
-      when present() then return self:checked(fn, state, module, to, input)
-      when strict() then return self:checked(fn, state, module, to, input)
-      when dynamic() then return self:checked(fn, state, module, to, input)
+      when present() then return self:checked(fn, state, module, from:required(), input, span)
+      when strict(ty) then return self:checked(fn, state, module, ty, input, span)
+      when dynamic(ty) then return self:checked(fn, state, module, ty, input, span)
       when identity() then
       else raise Failure("LLVMAdjustment", "unsupported scalar boundary") end
     else raise Failure("LLVMAdjustment", "unsupported component adjustment") end
   end
   if from:same(to) then return input end
   case to when value() then return self:boxed(state, from, input) end
-  case from when value() then return self:checked(fn, state, module, to, input) end
+  case from
+  when value() then return self:checked(fn, state, module, to, input, span)
+  when nominal(owner) then
+    case to when nominal(other) then if owner:same(other) then return input end end
+  when array() then case to when array() then return input end
+  when map() then case to when map() then return input end
+  when option() then case to when option() then return input end
+  when callable() then case to when callable() then return input end
+  end
   raise Failure("LLVMAdjustment", "no carrier projection from " .. from:display() .. " to " .. to:display())
+end
+
+-- A witness is selected on instantiated declarations. Its storage and
+-- actual call both use erased carriers. Keep all three conversions distinct:
+-- typing an integer as value never permits a TValue* to stand for a Udata*.
+local function Image:boundary(fn: Function, state: integer, module: integer, value: integer,
+                              source_type: types.Type, from: types.Type, to: types.Type,
+                              target: types.Type, plan: types.Adjustment?, span: source.Span?): integer
+  const logical = self:component(fn, state, module, source_type, from, value, nil, span)
+  const adjusted = self:component(fn, state, module, from, to, logical, plan, span)
+  return self:component(fn, state, module, to, target, adjusted, nil, span)
 end
 
 local function Image:adapter_component(fn: Function, state: integer, module: integer, index: integer,
                                       sources: const {types.Type}, target: types.Type, inputs: {integer},
-                                      actions: (const {types.AdapterAction})?): integer
+                                      applied: const {types.Type}, destination: types.Type,
+                                      actions: (const {types.AdapterAction})?, span: source.Span?): integer
+  local at = index
+  local plan: types.Adjustment?
   if actions then
     case actions[index]
-    when slot(at, plan) then return self:component(fn, state, module, sources[at], target, inputs[at], plan)
+    when slot(position, step) then at, plan = position, step
     when fill_nil() then
       case target
       when nil_type() then return self:int(0)
@@ -66,15 +88,16 @@ local function Image:adapter_component(fn: Function, state: integer, module: int
       else return self:boxed(state, types.Type.nil_type(), self:int(0)) end
     else raise Failure("LLVMAdjustment", "invalid fixed adapter action") end
   end
-  return self:component(fn, state, module, sources[index], target, inputs[index], nil)
+  return self:boundary(fn, state, module, inputs[at], sources[at], applied[at],
+                       destination, target, plan, span)
 end
 
-local function Image:method_adapter(fn: Function, mapping: types.MethodMapping)
-  self:adaptation(fn, mapping.source.erased, mapping.target.erased, mapping.adapter, mapping.source, nil)
+local function Image:method_adapter(fn: Function, mapping: types.MethodMapping, span: source.Span?)
+  self:adaptation(fn, mapping.source.erased, mapping.target.erased, mapping.adapter, mapping.source, nil, span)
 end
 
 local function Image:adaptation(fn: Function, source_sig: types.Signature, target: types.Signature,
-                               adapter: types.CallableAdapter?, method: types.Callable?, relay: Relay?)
+                               adapter: types.CallableAdapter?, method: types.Callable?, relay: Relay?, site: source.Span?)
   self:start(fn)
   const state, module = self:parameter(fn, 0), self:parameter(fn, 1)
   if relay then self:location(relay.scope, relay.span) end
@@ -83,6 +106,9 @@ local function Image:adaptation(fn: Function, source_sig: types.Signature, targe
   end
   const base = self:helper(abi.Helper.values_open(),
                           {state, self:int(#source_sig.inputs + #source_sig.results + #target.results)})
+  const applied_source = adapter and adapter.source or method and method.declared or source_sig
+  const applied_target = adapter and adapter.target or applied_source
+  const span? = relay and relay.span or site
   const actuals: {integer} = {}
   const hidden = method and 4 or 3
   for i = 1, #target.inputs do actuals[i] = self:parameter(fn, i + hidden - 1) end
@@ -108,7 +134,8 @@ local function Image:adaptation(fn: Function, source_sig: types.Signature, targe
   end
   for i = 1, #source_sig.inputs do
     const ty = source_sig.inputs[i]
-    const value = self:adapter_component(fn, state, module, i, target.inputs, ty, actuals, adapter and adapter.inputs)
+    const value = self:adapter_component(fn, state, module, i, target.inputs, ty, actuals,
+                      applied_target.inputs, applied_source.inputs[i], adapter and adapter.inputs, span)
     self:box(state, self:root_at(state, base, i - 1), ty, value)
     args[#args + 1] = value
   end
@@ -127,7 +154,8 @@ local function Image:adaptation(fn: Function, source_sig: types.Signature, targe
   local direct: integer?
   for i = 1, #target.results do
     const ty = target.results[i]
-    const value = self:adapter_component(fn, state, module, i, source_sig.results, ty, produced, adapter and adapter.outputs)
+    const value = self:adapter_component(fn, state, module, i, source_sig.results, ty, produced,
+                      applied_source.results, applied_target.results[i], adapter and adapter.outputs, span)
     const index = #source_sig.inputs + #source_sig.results + i - 1
     self:box(state, self:root_at(state, base, index), ty, value)
     if i == 1 and fn.result ~= void then direct = value
@@ -143,6 +171,7 @@ local function Flow:predicate(input: tir.Def, target: types.Type, plan: types.Ad
   case target when value() then return image:int(1) end
   const boxed = image:boxed(self.state, input.ty, value)
   case target
+  when callable() then return image:external("titan_value_is_callable", i32, {ptr}, {boxed})
   when nominal(owner) then
     const expected = image:metatable(self.values[self.owner], owner)
     case owner.kind

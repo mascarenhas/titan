@@ -319,6 +319,64 @@ function as_int(): function(integer): integer
   return action
 end
 
+-- The witness is selected on applied types; its source storage and target
+-- wrapper may independently box or unbox each side of that conversion.
+record WitnessBox<|T|> const x: T end
+function WitnessBox:get(): T return self.x end
+record WitnessLeaf const k: integer end
+function WitnessLeaf:get(): integer return self.k end
+record WitnessHolder const x: WitnessLeaf end
+record WitnessInt const x: integer end
+record WitnessMaybe const x: integer? end
+interface Inner function get(): integer end
+interface Outer x: Inner end
+interface GenericOuter<|T|> x: T end
+interface ConcreteNumber x: float end
+interface OptionalNumber x: float? end
+interface GenericOption<|T|> x: T? end
+
+function from_erased(b: WitnessBox<|WitnessLeaf|>): Outer return b end
+function to_erased(b: WitnessHolder): GenericOuter<|Inner|> return b end
+function numeric_box(b: WitnessBox<|integer|>): ConcreteNumber return b end
+function optional_box(b: WitnessBox<|integer?|>): OptionalNumber return b end
+function numeric_both(b: WitnessBox<|integer|>): GenericOuter<|float|> return b end
+function numeric_to(b: WitnessInt): GenericOuter<|float|> return b end
+function option_to(b: WitnessInt): GenericOption<|float|> return b end
+function option_both(b: WitnessMaybe): GenericOption<|float|> return b end
+
+record WitnessDynamic const x: value end
+function WitnessDynamic:get(): value return self.x end
+function checked_result(d: WitnessDynamic): Read<|integer|> return d end
+function accept_optional(v: View?): View? return v end
+function view_optional(v: value): View?
+  local w: View? = v
+  return w
+end
+function take_optional(v: value): (function(integer): integer)?
+  local action: (function(integer): integer)? = v
+  return action
+end
+function closure_result(maker: function(integer): function(integer): integer): integer
+  local g = maker(11)
+  return g(3)
+end
+function optional_result(f: function(): integer?): integer? return f() end
+function optional_bool(f: function(): boolean?): boolean? return f() end
+function bind_box(b: WitnessBox<|integer|>): integer
+  local g = b:get
+  return g()
+end
+function bind_read(v: Read<|integer|>): integer
+  local g = v:get
+  return g()
+end
+function typed_value(x:value): integer return x end
+interface FunctionView x: function(integer): integer end
+interface FunctionMaker function make(): function(integer): integer end
+function WitnessHolder:make(): function(value): integer return typed_value end
+function field_relay(b: WitnessBox<|function(value): integer|>): FunctionView return b end
+function method_relay(h: WitnessHolder): FunctionMaker return h end
+
 const initial: integer = 13
 current: integer = 0
 message = "fresh"

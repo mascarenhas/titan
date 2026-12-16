@@ -110,8 +110,21 @@ local function Wrapper:input(ty: types.Type, index: integer, module: integer): i
     const value = image:copy(state, self:argument(index))
     image:helper(abi.Helper.callable_mode(), {state, value, image:call_type(signature).key})
     return value
-  when option() then
+  when option(base) then
     const value = image:copy(state, self:argument(index))
+    case base
+    when nominal(owner) then
+      case owner.kind
+      when interface_type() then
+        -- Reserve before a fresh wrapper exists. Keep the projection
+        -- through every later argument conversion and the native call.
+        image:external("luaL_checkstack", void, {ptr, i32, ptr},
+                       {state, image:int(1), image:c_string("anchoring an Interface argument")})
+        const item = image:checked(self.fn, state, module, ty, value, self.span, self.scope)
+        image:external("titan_value_push", void, {ptr, ptr}, {state, item})
+        return item
+      end
+    end
     return image:checked(self.fn, state, module, ty, value, self.span, self.scope)
   when array(qualifier) then
     case qualifier when mutable() then else raise located(self.span, "unsupported array qualifier at entry") end

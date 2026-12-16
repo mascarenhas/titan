@@ -17,6 +17,7 @@ local record Pair
   const create: Function
   const entries: integer
   const adapters: {integer: Function}
+  site: source.Span?
 end
 
 local function owner_of(ty: types.Type): types.Owner
@@ -189,9 +190,26 @@ local function Image:root_at(state: integer, base: integer, depth: integer): int
   return self:external("titan_value_slot", ptr, {ptr, self.size_type}, {state, offset})
 end
 
+-- A nested field conversion belongs to the same checked use, not to an
+-- unrelated function in the producer. Mark first use before recursive descent.
+local function Image:witness_site(pair: Pair, site: source.Span?)
+  if not site or pair.site then return end
+  pair.site = site
+  for i = 1, #pair.witness.fields do
+    local plan = pair.witness.fields[i].adjustment
+    while true do
+      case plan
+      when optional(_, _, inner) then plan = inner
+      when wrapper(actual, expected) then self:witness_site(self:pair(actual, expected), site); break
+      else break end
+    end
+  end
+end
+
 local function Image:wrap_interface(state: integer, module: integer, source_value: integer,
-                                   from: types.Type, to: types.Type): integer
+                                   from: types.Type, to: types.Type, span: source.Span?): integer
   const pair = self:pair(from, to)
+  self:witness_site(pair, span)
   const result = self:snapshot()
   self:call(pair.create, {state, module, source_value, result})
   return self:unbox(to, result)
@@ -210,7 +228,8 @@ local function Image:factory(pair: Pair)
     const field = plan.types[item.source.logical_index]
     const input = self:read_field(state, concrete, where, field)
     const dest = pair.target.fields[i].ty
-    const value = self:component(fn, state, module, field, dest, input, item.adjustment)
+    const value = self:boundary(fn, state, module, input, field, item.source.ty, item.target.ty,
+                                dest, item.adjustment, pair.site)
     self:box(state, self:root_at(state, base, i), dest, value)
   end
   const methods = #pair.witness.methods * self.pointer_bytes
@@ -235,7 +254,10 @@ local function Image:emit_witnesses()
     self:factory(pair)
     for j = 1, #pair.witness.methods do
       const fn? = pair.adapters[j]
-      if fn then self:method_adapter(fn, pair.witness.methods[j]) end
+      if fn then
+        const entry? = pair.target.entries[j]
+        self:method_adapter(fn, pair.witness.methods[j], pair.site or (entry and entry.span))
+      end
     end
   end
 end

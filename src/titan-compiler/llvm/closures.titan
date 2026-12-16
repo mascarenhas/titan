@@ -20,6 +20,16 @@ local function Image:upvalue(index: integer): integer
   return self:field("CClosure", "upvalue") + index * self.spec.runtime_layout:structure("TValue").size
 end
 
+-- The Lua helper adjusts only numbers and booleans. Nominals, callables
+-- and all other results go through their checked Titan projection below.
+local function lua_result_kind(ty: types.Type): integer
+  case ty:required()
+  when boolean() then return ty:accepts_nil() and -2 or 2
+  when integer() then return 3
+  when float() then return 4
+  else return 0 end
+end
+
 local function Flow:indirect(callee: tir.Def, sig: types.Signature, inputs: const {tir.Def}, outputs: const {tir.Def}): integer
   if sig.vararg or sig.flex then raise located(callee.span, "open indirect call") end
   const image, state, boxed = self.image, self.state, self.values[callee]
@@ -63,9 +73,16 @@ local function Flow:indirect(callee: tir.Def, sig: types.Signature, inputs: cons
     const value = image:snapshot()
     const offset = image:binary(add, base, image:size((i - 1) * stride))
     image:external("titan_lua_result", void, {ptr, image.size_type, i32, i32, ptr},
-                   {state, offset, image:int(type_id(ty)), mode, value})
+                   {state, offset, image:int(lua_result_kind(ty)), mode, value})
     const checked = image:checked(self.fn, state, self.values[self.owner], ty, value, callee.span, self.body_scope)
     image:store_result(state, slots[i], ty, checked)
+    -- A projected Interface result may be freshly allocated and must
+    -- stay alive while converting every later visible Lua result.
+    case ty:required()
+    when nominal(owner) then
+      case owner.kind
+      when interface_type() then image:box(state, image:root_at(state,base,i - 1), ty, checked) end
+    end
   end
   image:external("titan_values_close", void, {ptr, image.size_type}, {state, base})
   image:jump(join)

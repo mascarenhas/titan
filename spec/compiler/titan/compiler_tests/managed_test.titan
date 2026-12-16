@@ -159,6 +159,36 @@ function call(x:Reader):integer return x:get() end]], {})
   else raise "missing Interface call" end
 end
 
+function test_bound_method_erasure_is_owned_by_declaration(_: test.Context)
+  const before = semantic([[record Box<|T|> const x:T end
+function Box:get():T return self.x end
+interface Read<|T|> function get():T end
+function from_record(b:Box<|integer|>):integer local g=b:get return g() end
+function from_interface(r:Read<|integer|>):integer local g=r:get return g() end]], {})
+  const ir = take(physical.lower(before, active)).ir
+  for i = 3, 4 do
+    const body = ir.functions[i].entry:body()
+    case body.terminator
+    when invoke(op, normal) then
+      case op when bound_method(_, method) then
+        const output = normal.produced[1]
+        const call = normal.continuation.target:body()
+        const receiver_free = types.Type.callable(method.erased)
+        test.assert(output.ty:same(receiver_free) and call.parameters[1].ty:same(receiver_free))
+        test.assert(output.rep:same(abi.Rep.boxed()) and method.erased.results[1]:same(types.Type.value()))
+        case call.terminator
+        when invoke(adjust) then
+          case adjust when adjust(_, _, step) then
+            case step when callable(plan) then
+              test.assert(plan.source:same(method.erased) and plan.target.results[1]:same(types.Type.integer()))
+            else raise "lost applied signature" end
+          else raise "missing checked projection" end
+        else raise "erased return must be projected" end
+      else raise "expected method capture" end
+    else raise "expected bound-method invoke" end
+  end
+end
+
 function test_layout_guarded_import(_: test.Context)
   const id = types.Owner("dep", "Cell", types.OwnerKind.record_type())
   const field = types.Field("count", types.Type.integer(), false, 3)

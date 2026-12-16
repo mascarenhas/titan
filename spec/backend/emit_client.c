@@ -31,7 +31,7 @@ static int consume(lua_State *L) {
     const TitanRuntimeModule *view = fixture_runtime();
     CHECK(!strcmp(view->name, "fixture") && view->abi_key.len == 32);
     const TitanRuntimeMember *adjust_member = NULL;
-    CHECK(view->schema_count == 6);
+    CHECK(view->schema_count == 12);
     CHECK(!strcmp(view->schemas[0].name, "fixture.Cell"));
     CHECK(!strcmp(view->schemas[1].name, "fixture.Crate"));
     CHECK(!strcmp(view->schemas[2].name, "fixture.Maybe"));
@@ -105,6 +105,24 @@ static int consume(lua_State *L) {
         "local wrong = f.exported(1); debug.setupvalue(wrong,5,f.Token.empty())\n"
         "assert(not pcall(wrong,3))\n"
         "assert(f.constrained(54)==54)\n"
+        "local b,h=f.WitnessBox,f.WitnessHolder;local leaf=f.WitnessLeaf(33)\n"
+        "local outer1,outer2=f.from_erased(b(leaf)), f.to_erased(h(leaf));collectgarbage('collect')\n"
+        "assert(outer1.x:get()==33 and outer2.x:get()==33 and not pcall(f.from_erased,b(7)))\n"
+        "for _,item in ipairs{f.numeric_box(b(7)),f.numeric_both(b(7)),f.numeric_to(f.WitnessInt(7)),\n"
+        "    f.optional_box(b(7)),f.option_to(f.WitnessInt(7)),f.option_both(f.WitnessMaybe(7))} do\n"
+        "    assert(item.x==7 and math.type(item.x)=='float') end\n"
+        "assert(f.optional_box(b(nil)).x==nil and f.option_both(f.WitnessMaybe(nil)).x==nil)\n"
+        "local checked=f.checked_result(f.WitnessDynamic(41));assert(checked:get()==41 and f.bind_read(checked)==41)\n"
+        "local bad=f.checked_result(f.WitnessDynamic('wrong'));assert(not pcall(function()return bad:get()end))\n"
+        "assert(f.bind_box(b(42))==42 and not pcall(f.bind_box,b('bad')))\n"
+        "local callback=function(i)return i+7 end;assert(f.take_optional(callback)(2)==9 and f.take_optional(nil)==nil)\n"
+        "assert(not pcall(f.take_optional,'bad') and f.closure_result(function()return callback end)==10)\n"
+        "assert(f.optional_result(function()return 5.0 end)==5 and f.optional_bool(function()return nil end)==nil)\n"
+        "local fa=f.field_relay(b(f.typed_value));local ma=f.method_relay(h(leaf));collectgarbage('collect')\n"
+        "assert(fa.x(9)==9 and ma:make()(15)==15)\n"
+        "local maybe=f.Row('opt',31); local o1,o2=f.accept_optional(maybe),f.view_optional(maybe)\n"
+        "collectgarbage('collect');assert(o1.n==31.0 and o2:exact()=='opt')\n"
+        "assert(f.accept_optional(nil)==nil and f.view_optional(nil)==nil and not pcall(f.accept_optional,leaf))\n"
         "local row=f.Row('hello',19); local w=f.view(row); collectgarbage('collect')\n"
         "assert(not pcall(function() return f.View end) and not pcall(function() return f.Read end))\n"
         "assert(w.n==19.0 and math.type(w.n)=='float' and w.label=='hello')\n"
