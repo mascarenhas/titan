@@ -71,8 +71,11 @@ export function writePack(root, facts, build) {
   return { path, abiKey, buildKey };
 }
 
-export function createTargetPack(root, label, profile, probe, runtimeDir = resolve('titan-runtime')) {
-  const { TITAN_S0_PREFIX: sdk, WASI_SDK_PATH: wasi, LIBBT_DIR = 'libbacktrace' } = process.env;
+export function createTargetPack(root, label, profile, probe, runtimeDir = resolve('titan-runtime'), basePrefix) {
+  const { WASI_SDK_PATH: wasi, LIBBT_DIR = 'libbacktrace' } = process.env;
+  // Component tests may borrow their base from S0. An ABI 3 staging job
+  // supplies its complete prefix; never mix the two inventories.
+  const sdk = basePrefix === undefined ? process.env.TITAN_S0_PREFIX : basePrefix;
   const wasm = label === 'browser';
   assert(wasm || (label === 'linux' && process.platform === 'linux' && process.arch === 'x64'),
     'this builder requires the Linux x64 base or the browser base');
@@ -104,6 +107,17 @@ export function createTargetPack(root, label, profile, probe, runtimeDir = resol
     copy(join(runtimeDir, name), `include/runtime/${name}`);
   }
   const includes = ['include/runtime', 'include/lua'];
+  if (basePrefix !== undefined) {
+    const deps = ['titan_lpeglabel.h'];
+    if (!wasm) deps.push('backtrace.h', 'backtrace-supported.h', 'uv.h', 'llhttp.h', 'sqlite3.h');
+    for (const name of deps) copy(join(basePrefix, 'include', name), `include/deps/${name}`);
+    if (!wasm) {
+      const uv = join(root, 'include/deps/uv');
+      cpSync(join(basePrefix, 'include/uv'), uv, { recursive: true });
+      inventory(uv, headers, 'include/deps/uv');
+    }
+    includes.push('include/deps');
+  }
   const defines = ['TITAN_BUILD_ABI3'];
   const flags = ['-std=c99', '-ffunction-sections', '-fdata-sections', profile === 'validation' ? '-O0' : '-O2'];
   let luaConfig = 'lua-5.5.1;bf74ad6ef643eba5b7c9724ffc5378d295a5edef;integer=long long;number=double';
@@ -128,7 +142,9 @@ export function createTargetPack(root, label, profile, probe, runtimeDir = resol
     flags.push(`--sysroot=${join(root, sysroot)}`, '-mexception-handling', '-gdwarf-4', '-gline-tables-only');
   } else {
     defines.push('_GNU_SOURCE', 'LUA_USE_LINUX');
-    flags.push('-fPIC', '-march=x86-64', '-gdwarf-4', `-I${resolve(LIBBT_DIR)}`);
+    if (basePrefix !== undefined) defines.push('OPENSSL_API_COMPAT=30000');
+    flags.push('-fPIC', '-march=x86-64', '-gdwarf-4');
+    if (basePrefix === undefined) flags.push(`-I${resolve(LIBBT_DIR)}`);
   }
   flags.push(...defines.map(d => `-D${d}`), ...includes.map(dir => `-I${join(root, dir)}`));
   const layout = execFileSync(probe, [driver, triple, ...flags]);
