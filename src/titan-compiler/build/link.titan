@@ -1,7 +1,7 @@
 local union Command
   archive(audit: boolean)
-  shared(exported: const {types.LinkInput}, audit: boolean, archive: string?)
-  program(exported: const {types.LinkInput})
+  shared(exported: const {types.LinkInput}, native_links: const {LinkArg}, audit: boolean, archive: string?)
+  program(exported: const {types.LinkInput}, native_links: const {LinkArg})
   optimize()
 end
 
@@ -58,44 +58,46 @@ local function Transaction:inputs(paths: const {string}, support: (const {backen
 end
 
 local function Transaction:library(roots: const {string}, inputs: const {string}, cancel: diagnostic.Cancel,
-                                  exported: const {types.LinkInput}, audit: boolean)
+                                  exported: const {types.LinkInput}, native_links: const {LinkArg}, audit: boolean)
   const stem = path.join(self.root, slash(common_prefix(roots)))
   case self.host.pack.spec.object_format
-  when coff() then self:execute(Command.shared(exported, audit), inputs, self:reserve(stem .. ".dll"), cancel)
+  when coff() then self:execute(Command.shared(exported, native_links, audit), inputs, self:reserve(stem .. ".dll"), cancel)
   when wasm() then self:execute(Command.archive(audit), inputs, self:reserve(stem .. ".a"), cancel)
   else
     const archive = self:reserve(stem .. ".a")
     self:execute(Command.archive(audit), inputs, archive, cancel)
-    self:execute(Command.shared(exported, audit, archive), inputs, self:reserve(stem .. ".so"), cancel)
+    self:execute(Command.shared(exported, native_links, audit, archive), inputs, self:reserve(stem .. ".so"), cancel)
   end
 end
 
 local function Transaction:program(name: string, inputs: const {string}, cancel: diagnostic.Cancel, image_key: string?,
-                                  exported: const {types.LinkInput})
+                                  exported: const {types.LinkInput}, native_links: const {LinkArg})
   local filename = name
   case self.host.pack.spec.object_format
   when wasm() then
     if not image_key or #image_key ~= 32 then fail("ImageIdentity", "browser program needs a link key") end
     const dir = self:scratch(self.root)
     const raw, optimized = path.join(dir, "image.wasm.in"), path.join(dir, "image.wasm")
-    self:execute(Command.program(exported), inputs, raw, cancel)
+    self:execute(Command.program(exported, native_links), inputs, raw, cancel)
     self:execute(Command.optimize(), {raw}, optimized, cancel)
     self:browser(filename, optimized, image_key, cancel)
     return
   when coff() then if strings.lower(strings.sub(filename, -4)) ~= ".exe" then filename = filename .. ".exe" end
   end
-  self:execute(Command.program(exported), inputs, self:reserve(filename), cancel)
+  self:execute(Command.program(exported, native_links), inputs, self:reserve(filename), cancel)
 end
 
 function Transaction:link(product: Product, roots: const {string}, inputs: const {string}, cancel: diagnostic.Cancel,
                           image_key: string?, exported: const {types.LinkInput},
-                          support: (const {backend.ObjectFile})?): diagnostic.Result<|const {string}|>
+                          support: (const {backend.ObjectFile})?,
+                          native_links: (const {LinkArg})?): diagnostic.Result<|const {string}|>
   return guarded<|const {string}|>(diagnostic.Stage.link(), self.root, function(): const {string}
     checkpoint(cancel)
     const files = self:inputs(inputs, support)
+    const extra = native_links or {}
     case product
-    when library() then self:library(roots, files, cancel, exported, support ~= nil)
-    when program(filename) then self:program(filename, files, cancel, image_key, exported)
+    when library() then self:library(roots, files, cancel, exported, extra, support ~= nil)
+    when program(filename) then self:program(filename, files, cancel, image_key, exported, extra)
     else fail("InvalidProduct", "linking requires a program or provider") end
     checkpoint(cancel)
     return self.outputs as const {string}

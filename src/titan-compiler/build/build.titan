@@ -28,6 +28,13 @@ union Product
   infer(static_link: boolean)
 end
 
+--- Invocation-local native link flags (-L and -l). Never serialized into
+-- provider metadata or object certificates.
+union LinkArg
+  library_dir(path: string)
+  library(name: string)
+end
+
 record Request
   const roots: const {string}
   const output: string
@@ -37,14 +44,20 @@ record Request
   const exports: (const {types.LinkInput})?
   const support: string?
   const omit_source_records: boolean
+  const native_links: (const {LinkArg})?
+  const jobs: integer
 end
 
 function Request.new(roots: const {string}, output: string, product: Product, incremental: boolean,
                      source_adjacent: boolean?, exports: (const {types.LinkInput})?, support: string?,
-                     omit_source_records: boolean?): Request
+                     omit_source_records: boolean?, native_links: (const {LinkArg})?,
+                     jobs: integer?): Request
+  local concurrency = 1
+  if jobs ~= nil then concurrency = jobs end
   return {roots = roots, output = output, product = product, incremental = incremental,
           source_adjacent = source_adjacent == true, exports = exports, support = support,
-          omit_source_records = omit_source_records == true}
+          omit_source_records = omit_source_records == true, native_links = native_links,
+          jobs = concurrency}
 end
 
 record Services
@@ -63,7 +76,8 @@ interface Stage
   function launcher(file: backend.ObjectFile): diagnostic.Result<|string|>
   function link(product: Product, roots: const {string}, inputs: const {string}, cancel: diagnostic.Cancel,
                 image_key: string?, exported: const {types.LinkInput},
-                support: (const {backend.ObjectFile})?): diagnostic.Result<|const {string}|>
+                support: (const {backend.ObjectFile})?,
+                native_links: (const {LinkArg})?): diagnostic.Result<|const {string}|>
   function publish(cancel: diagnostic.Cancel): diagnostic.Result<|const {string}|>
   function close()
 end
@@ -128,58 +142,164 @@ local record Job
   link: boolean
 end
 
-local function Job:compile(item: resolver.SourceModule, recipe: Recipe?): backend.ObjectSet
+local record Work
+  const slot: integer
+  const item: resolver.SourceModule
+  const filename: string
+  const recipe: Recipe?
+end
+
+local record Built
+  const item: resolver.SourceModule
+  const mapped: backend.ObjectSet
+  const stripped: backend.ObjectSet?
+  const reused: boolean
+end
+
+local record Pool
+  const outer: diagnostic.Cancel
+  earliest: integer?
+end
+
+local record SlotCancel
+  const pool: Pool
+  const index: integer
+end
+
+function SlotCancel:cancelled(): boolean
+  if self.pool.outer:cancelled() then return true end
+  const limit? = self.pool.earliest
+  return limit ~= nil and self.index > limit
+end
+
+local function Job:compile(item: resolver.SourceModule, recipe: Recipe?, cancel: diagnostic.Cancel): backend.ObjectSet
   const checked = item.checked
   const environment? = checked.environment
   if environment then
-    take(metadata.check_c_inputs(environment.headers, checked.c_declarations, checked.target, self.reader, self.cancel))
+    take(metadata.check_c_inputs(environment.headers, checked.c_declarations, checked.target, self.reader, cancel))
   end
-  const ir = take(lower.build(item.checked, self.cancel, self.obligations:for_module(item.checked.name), self.exported))
-  const verified = take(physical.lower(ir, self.cancel))
-  const emitted = take(self.services.emitter:emit(verified, self.cancel))
-  checkpoint(self.cancel)
-  self.compiled[#self.compiled + 1] = item.checked.name
+  const ir = take(lower.build(item.checked, cancel, self.obligations:for_module(item.checked.name), self.exported))
+  const verified = take(physical.lower(ir, cancel))
+  const emitted = take(self.services.emitter:emit(verified, cancel))
+  checkpoint(cancel)
   if not recipe then return emitted end
   const source_record = recipe:certificate(item.checked, verified.ir.declared, emitted.companions)
   return take(objects.seal(emitted, source_record, self.services.pack.spec, verified.ir.declared))
 end
 
-local function Job:object(item: resolver.SourceModule)
-  const filename = item.unit.output_stem .. ".o"
-  local files: backend.ObjectSet?, recipe: Recipe?
-  if not self.request.omit_source_records then
-    recipe = self:recipe(item)
-    if self.request.incremental then files = self:restore(item, filename, recipe) end
-  end
-  const reused = files ~= nil
-  if files then self.reused[#self.reused + 1] = item.checked.name
-  else files = self:compile(item, recipe) end
-  checkpoint(self.cancel)
+local function Job:finish_object(item: resolver.SourceModule, filename: string,
+                                 files: backend.ObjectSet, reused: boolean): Built
   -- Physical producer filenames never select the cache path. Map the canonical
   -- logical stem identically for a fresh primary or a restored certificate.
   local mapped = backend.ObjectSet(backend.ObjectFile(filename, files.primary.bytes), files.companions, files.ir_text)
   local stripped: backend.ObjectSet?
   if self.link then
     stripped = take<|backend.ObjectSet|>(objects.for_link(mapped, self.services.pack.spec, item.checked.name))
-    self:hash_object(stripped)
     -- Link-only publication uses the checked public bytes, not an
     -- independently serialized (or accidentally reusable) loose object.
     if self.request.omit_source_records then mapped = stripped end
   end
-  const input = take(self.stage:object(item.checked:declared_interface(), mapped, stripped, reused))
-  if self.link then self.inputs[#self.inputs + 1] = input end
+  return Built(item, mapped, stripped, reused)
+end
+
+local function Job:compile_work(work: Work, cancel: diagnostic.Cancel): diagnostic.Result<|Built|>
+  const files = self:compile(work.item, work.recipe, cancel)
+  checkpoint(cancel)
+  return diagnostic.Result.ok(self:finish_object(work.item, work.filename, files, false))
+catch
+  if not (error is Stop) then raise end
+  case error as Stop
+  when failed(issues) then return diagnostic.Result.failed(issues)
+  when cancelled() then return diagnostic.Result.cancelled()
+  end
+end
+
+-- Cache probes and final staging stay in exact graph order. Only cache misses
+-- fan out across bounded cooperative tasks, cancelling strictly-later indices
+-- after a failure so the reported error matches sequential (-j 1) order.
+local function Job:build_objects()
+  const built: {Built}, misses: {Work} = {}, {}
+  local total = 0
+  for i = 1, #self.graph.ordered do
+    checkpoint(self.cancel)
+    const item = self.graph.ordered[i]
+    if self.obligations:check_only(item.unit.name) then
+      self.rechecked[#self.rechecked + 1] = item.unit.name
+    else
+      total = total + 1
+      const filename = item.unit.output_stem .. ".o"
+      local files: backend.ObjectSet?, recipe: Recipe?
+      if not self.request.omit_source_records then
+        recipe = self:recipe(item)
+        if self.request.incremental then files = self:restore(item, filename, recipe) end
+      end
+      if files then built[total] = self:finish_object(item, filename, files, true)
+      else misses[#misses + 1] = Work(total, item, filename, recipe) end
+    end
+  end
+  const limit = worker_limit(self.request.jobs)
+  local workers = #misses
+  if limit < workers then workers = limit end
+  if workers <= 1 then
+    for i = 1, #misses do
+      checkpoint(self.cancel)
+      const work = misses[i]
+      built[work.slot] = take<|Built|>(self:compile_work(work, self.cancel))
+    end
+  else
+    const pool = Pool(self.cancel, nil)
+    const outcomes: {diagnostic.Result<|Built|>} = {}
+    const tasks: {async.Task<|nil, nil|>} = {}
+    local next_index, joined = 1, 0
+    defer do
+      for i = joined + 1, #tasks do tasks[i]:cancel() end
+      for i = joined + 1, #tasks do async.join(tasks[i]) end
+    end
+    for i = 1, workers do
+      tasks[i] = async.run<|nil, nil|>(function(): nil
+        while next_index <= #misses do
+          const earliest? = pool.earliest
+          if pool.outer:cancelled() or (earliest ~= nil and next_index >= earliest) then break end
+          const index = next_index
+          next_index = next_index + 1
+          const outcome = self:compile_work(misses[index], SlotCancel(pool, index))
+          outcomes[index] = outcome
+          case outcome
+          when failed() then
+            const current? = pool.earliest
+            if current == nil or index < current then pool.earliest = index end
+          end
+        end
+        return nil
+      end)
+    end
+    for i = 1, #tasks do
+      joined = i
+      case async.join(tasks[i]) when failed(err) then err:raise() end
+    end
+    checkpoint(self.cancel)
+    for i = 1, #misses do
+      const outcome? = outcomes[i]
+      if outcome then built[misses[i].slot] = take<|Built|>(outcome)
+      else raise Stop.cancelled() end
+    end
+  end
+  for i = 1, total do
+    checkpoint(self.cancel)
+    const entry = built[i]
+    if entry.reused then self.reused[#self.reused + 1] = entry.item.checked.name
+    else self.compiled[#self.compiled + 1] = entry.item.checked.name end
+    if entry.stripped then self:hash_object(entry.stripped) end
+    const input = take(self.stage:object(entry.item.checked:declared_interface(), entry.mapped, entry.stripped, entry.reused))
+    if self.link then self.inputs[#self.inputs + 1] = input end
+  end
 end
 
 local function Job:finish(): Report
   self:plan()
   local support: Support?
   if self.request.support then support = self:read_support(self.request.support) end
-  for i = 1, #self.graph.ordered do
-    checkpoint(self.cancel)
-    const item = self.graph.ordered[i]
-    if self.obligations:check_only(item.unit.name) then self.rechecked[#self.rechecked + 1] = item.unit.name
-    else self:object(item) end
-  end
+  self:build_objects()
   if self.link then
     self:external_inputs()
     local key: string?
@@ -191,7 +311,7 @@ local function Job:finish(): Report
       self.inputs[#self.inputs + 1] = take<|string|>(self.stage:launcher(launcher))
     end
     take(self.stage:link(self:product(), self.roots, self.inputs as const {string}, self.cancel, key,
-                         self:exported_inputs(), support and support.members))
+                         self:exported_inputs(), support and support.members, self.request.native_links))
   end
   checkpoint(self.cancel)
   self:revalidate()
@@ -208,6 +328,7 @@ function run(files: resolver.Files, source_roots: const {string}, binary_roots: 
   const roots = unique_roots(request.roots)
   if #roots == 0 then fail("MissingRoots", "at least one module name is required") end
   if request.output == "" then fail("OutputDirectory", "output directory cannot be empty") end
+  if request.jobs < 1 then fail("InvalidJobs", "--jobs and TITAN_JOBS require a positive integer") end
   if request.omit_source_records then
     local conflicts = request.incremental
     case request.product when objects() then conflicts = true end

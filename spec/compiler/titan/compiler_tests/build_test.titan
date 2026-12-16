@@ -1,0 +1,175 @@
+local test = import "test"
+local strings = import "string"
+local timer = import "timer"
+local backend = import "titan-compiler.backend"
+local build = import "titan-compiler.build"
+local diagnostic = import "titan-compiler.diagnostic"
+local resolver = import "titan-compiler.resolver"
+local target = import "titan-compiler.target"
+local types = import "titan-compiler.types"
+local verifier = import "titan-compiler.verifier"
+
+local record Active end
+function Active:cancelled(): boolean return false end
+
+local const active = Active()
+
+local function spec(browser: boolean): target.TargetSpec
+  if browser then
+    const runtime = target.RuntimeLayout("5.5.1", "wasi", "", "c", "exnref", "static", {}, {})
+    return target.TargetSpec(target.SourceLabel.browser(), "wasm32-unknown-wasip1", "generic", {"+bulk-memory"},
+        "e-p:32:32", target.ObjectFormat.wasm(), 32, 32, true, 3, target.Profile.validation(), runtime, strings.rep("a", 32))
+  end
+  const runtime = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf", {}, {})
+  return target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), runtime, strings.rep("a", 32))
+end
+
+local function pack_for(browser: boolean): target.TargetPack
+  return target.TargetPack(spec(browser), "", "", {}, {}, {}, {}, {}, {}, strings.rep("k", 32))
+end
+
+local function label(issue: diagnostic.Issue): string
+  case issue.reason
+  when located(problem) then return problem.label
+  when external(_, code) then return code
+  end
+end
+
+local function failed<|T|>(result: diagnostic.Result<|T|>, code: string)
+  case result
+  when failed(issues) then test.assert(#issues > 0 and label(issues[1]) == code, label(issues[1]))
+  else raise "expected " .. code
+  end
+end
+
+local record MockStage end
+
+function MockStage:object(_: types.InterfaceSnapshot, files: backend.ObjectSet,
+                          _: backend.ObjectSet?, _: boolean): diagnostic.Result<|string|>
+  return diagnostic.Result.ok(files.primary.name)
+end
+
+function MockStage:launcher(file: backend.ObjectFile): diagnostic.Result<|string|>
+  return diagnostic.Result.ok(file.name)
+end
+
+function MockStage:link(_: build.Product, _: const {string}, _: const {string}, _: diagnostic.Cancel,
+                        _: string?, _: const {types.LinkInput}, _: (const {backend.ObjectFile})?,
+                        _: (const {build.LinkArg})?): diagnostic.Result<|const {string}|>
+  return diagnostic.Result.ok({})
+end
+
+function MockStage:publish(_: diagnostic.Cancel): diagnostic.Result<|const {string}|>
+  return diagnostic.Result.ok({})
+end
+
+function MockStage:close() end
+
+local record MockTools end
+
+function MockTools:lock(_: string, _: build.Product, _: diagnostic.Cancel): diagnostic.Result<|build.Stage|>
+  return diagnostic.Result.ok(MockStage())
+end
+
+function MockTools:close() end
+
+local record SlowEmitter
+  in_flight: integer
+  max_active: integer
+  const started: {string}
+  const cancelled: {string: boolean}
+end
+
+local function emit_error(code: string): diagnostic.Result<|backend.ObjectSet|>
+  const reason = diagnostic.Reason.external(nil, code, code)
+  return diagnostic.Result.failed({diagnostic.Issue(diagnostic.Stage.emit(), diagnostic.Severity.error(), reason)})
+end
+
+function SlowEmitter:emit(module: verifier.VerifiedModule, cancel: diagnostic.Cancel): diagnostic.Result<|backend.ObjectSet|>
+  const name = module.ir.name
+  self.started[#self.started + 1] = name
+  self.in_flight = self.in_flight + 1
+  if self.in_flight > self.max_active then self.max_active = self.in_flight end
+  defer do self.in_flight = self.in_flight - 1 end
+  if name == "a" then
+    timer.sleep(40)
+    self.cancelled[name] = cancel:cancelled()
+    return emit_error("FirstFailure")
+  elseif name == "b" then
+    timer.sleep(5)
+    return emit_error("SecondFailure")
+  end
+  for _ = 1, 60 do
+    if cancel:cancelled() then
+      self.cancelled[name] = true
+      return diagnostic.Result.cancelled()
+    end
+    timer.sleep(5)
+  end
+  return emit_error("LateFailure")
+end
+
+function SlowEmitter:launcher(_: string, _: const {backend.Module}, _: diagnostic.Cancel,
+                              _: string?): diagnostic.Result<|backend.ObjectFile|>
+  return diagnostic.Result.failed({diagnostic.Issue(diagnostic.Stage.emit(), diagnostic.Severity.error(),
+      diagnostic.Reason.external(nil, "UnexpectedLauncher", "unexpected launcher"))})
+end
+
+function SlowEmitter:close() end
+
+function test_parallel_emission_reports_earliest_failure_and_cancels_later_work(ctx: test.Context)
+  const files = resolver.memory({
+    ["src/a.titan"] = "function f(): integer return 1 end",
+    ["src/b.titan"] = "function f(): integer return 2 end",
+    ["src/c.titan"] = "function f(): integer return 3 end",
+    ["src/d.titan"] = "function f(): integer return 4 end",
+  })
+  const roots: const {string} = {"a", "b", "c", "d"}
+  const serial = SlowEmitter(0, 0, {}, {})
+  const seq_req = build.Request(roots, "out", build.Product.objects(), false, false, nil, nil, false, nil, 1)
+  failed(build.run(files, {"src"}, {}, nil, build.Services(pack_for(false), serial, MockTools()), seq_req, active),
+         "FirstFailure")
+  test.assert(serial.max_active == 1 and #serial.started == 1 and serial.started[1] == "a")
+
+  const parallel = SlowEmitter(0, 0, {}, {})
+  const par_req = build.Request(roots, "out", build.Product.objects(), false, false, nil, nil, false, nil, 4)
+  failed(build.run(files, {"src"}, {}, nil, build.Services(pack_for(false), parallel, MockTools()), par_req, active),
+         "FirstFailure")
+  ctx:log("max_active=" .. parallel.max_active)
+  test.assert(parallel.cancelled["a"] == false)
+  if parallel.max_active > 1 then
+    test.assert(parallel.max_active == 4)
+    test.assert(parallel.cancelled["c"] == true and parallel.cancelled["d"] == true)
+  else
+    test.assert(parallel.max_active == 1 and #parallel.started == 1 and parallel.started[1] == "a")
+  end
+end
+
+function test_build_request_rejects_invalid_jobs_and_native_link_args(_: test.Context)
+  const files = resolver.memory({
+    ["src/app.titan"] = "function main(_: {string}): integer return 0 end",
+  })
+  const services = build.Services(pack_for(false), SlowEmitter(0, 0, {}, {}), MockTools())
+  const browser = build.Services(pack_for(true), SlowEmitter(0, 0, {}, {}), MockTools())
+  const lib: const {build.LinkArg} = {build.LinkArg.library("m")}
+
+  failed(build.run(files, {"src"}, {}, nil, services,
+         build.Request({"app"}, "out", build.Product.objects(), false, false, nil, nil, false, nil, 0), active),
+         "InvalidJobs")
+  failed(build.run(files, {"src"}, {}, nil, services,
+         build.Request({"app"}, "out", build.Product.objects(), false, false, nil, nil, false, nil, -2), active),
+         "InvalidJobs")
+  failed(build.run(files, {"src"}, {}, nil, services,
+         build.Request({"app"}, "out", build.Product.objects(), false, false, nil, nil, false, lib, 1), active),
+         "LinkInputs")
+  failed(build.run(files, {"src"}, {}, nil, browser,
+         build.Request({"app"}, "out", build.Product.program("out/app.mjs", false), false, false, nil, nil, false, lib, 1),
+         active), "LinkInputs")
+  failed(build.run(files, {"src"}, {}, nil, services,
+         build.Request({"app"}, "out", build.Product.program("out/app", false), false, false, nil, nil, false,
+                       {build.LinkArg.library("")}, 1), active), "LinkInputs")
+  failed(build.run(files, {"src"}, {}, nil, services,
+         build.Request({"app"}, "out", build.Product.program("out/app", false), false, false, nil, nil, false,
+                       {build.LinkArg.library_dir("bad\0dir")}, 1), active), "LinkInputs")
+end

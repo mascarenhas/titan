@@ -115,6 +115,25 @@ local function Job:plan()
     take(metadata.check_link_group(group, spec))
     self.exported = group
   end
+  const extra? = self.request.native_links
+  if extra and #extra > 0 then
+    case self.request.product
+    when objects() then fail("LinkInputs", "-l and -L cannot be combined with --compile-only")
+    end
+    case spec.object_format
+    when wasm() then fail("LinkInputs", "-l and -L require a native target")
+    end
+    for i = 1, #extra do
+      local text: string
+      case extra[i]
+      when library_dir(dir) then text = dir
+      when library(name) then text = name
+      end
+      if #text == 0 or strings.find(text, "\0") ~= nil then
+        fail("LinkInputs", "native link argument must be a non-empty NUL-free string")
+      end
+    end
+  end
   const library = not self.entry and not static_link(self.request.product)
   self.obligations = take<|resolver.Obligations|>(self.graph:obligations(self.roots, library, self.cancel))
   case self.request.product

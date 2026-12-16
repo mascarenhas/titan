@@ -29,6 +29,11 @@ local function acquire(domains: {string}, cancel: diagnostic.Cancel): function()
   end
 end
 
+-- The Wasm compiler host uses synchronous JS worker bindings; stay sequential.
+local function worker_limit(_: integer): integer
+  return 1
+end
+
 local function code(command: Command): integer
   case command
   when archive() then return 1
@@ -53,8 +58,12 @@ local function Transaction:execute(command: Command, inputs: const {string}, out
   end
   local exports: const {types.LinkInput} = {}
   case command
-  when shared(items) then exports = items
-  when program(items) then exports = items
+  when shared(items, extra) then
+    if #extra > 0 then fail("LinkInputs", "-l and -L are not supported in the browser compiler host") end
+    exports = items
+  when program(items, extra) then
+    if #extra > 0 then fail("LinkInputs", "-l and -L are not supported in the browser compiler host") end
+    exports = items
   end
   out:write(strings.pack("<I4", #exports))
   for i = 1, #exports do

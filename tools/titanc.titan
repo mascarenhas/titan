@@ -44,6 +44,7 @@ local record Options
   const includes: {string}
   const defines: {string}
   const exports: {types.LinkInput}
+  const native_links: {build.LinkArg}
   const directives: {lint.Directive}
   const areas: {string}
   const excluded: {string}
@@ -60,6 +61,10 @@ local record Options
   incremental: boolean
   omit_source_records: boolean
   verbose: boolean
+  quiet: boolean
+  jobs_set: boolean
+  jobs_raw: string?
+  jobs: integer
   emit_ir: boolean
   check_provider: boolean
   support_only: boolean
@@ -72,6 +77,36 @@ local function add_roots(roots: {string}, names: string)
   for name in strings.split(names, ";") do
     if #name > 0 then roots[#roots + 1] = path.normalize(name) end
   end
+end
+
+local function add_libraries(items: {build.LinkArg}, raw: string)
+  if #raw == 0 then raise Usage("library list contains an empty name") end
+  if strings.find(raw, "\0") ~= nil then raise Usage("native argument must be a NUL-free string") end
+  for name in strings.split(raw, ",") do
+    if #name == 0 then raise Usage("library list contains an empty name") end
+    items[#items + 1] = build.LinkArg.library(name)
+  end
+end
+
+local function add_library_dir(items: {build.LinkArg}, dir: string, flag: string)
+  if #dir == 0 then raise Usage("expected an argument for " .. flag) end
+  if strings.find(dir, "\0") ~= nil then raise Usage("native argument must be a NUL-free string") end
+  items[#items + 1] = build.LinkArg.library_dir(dir)
+end
+
+local function parse_jobs(raw: string): integer?
+  if #raw == 0 then return nil end
+  const first = strings.byte(raw, 1)
+  if first < 49 or first > 57 then return nil end
+  local total = first - 48
+  for i = 2, #raw do
+    const b = strings.byte(raw, i)
+    if b < 48 or b > 57 then return nil end
+    const digit = b - 48
+    if total > (9223372036854775807 - digit) // 10 then return nil end
+    total = total * 10 + digit
+  end
+  return total
 end
 
 local function variable(name: string): string?
@@ -94,6 +129,13 @@ local function lint_conflict(config: Options): string?
   if config.provider_root then return "--provider-root" end
   if config.support_only then return "--support-only" end
   if #config.planned > 0 then return "--planned-member" end
+  if #config.native_links > 0 then
+    case config.native_links[1]
+    when library_dir() then return "-L/--library-dir"
+    when library() then return "-l/--link"
+    end
+  end
+  if config.jobs_set then return "-j/--jobs" end
   if #config.exports > 0 then
     case config.exports[1]
     when library() then return "--export-lib"
@@ -108,9 +150,9 @@ local function options(args: {string}): Options
     sources = {}, binaries = {}, roots = {}, includes = {}, defines = {}, source_first = false,
     output = nil, manifest = nil, destination = variable("TITAN_TARGET"), executable = nil,
     compile_only = false, static_link = false, incremental = false, omit_source_records = false,
-    verbose = false, emit_ir = false,
+    verbose = false, quiet = false, jobs_set = false, jobs_raw = nil, jobs = 4, emit_ir = false,
     check_provider = false, support_only = false, planned = {},
-    exports = {}, directives = {}, areas = {}, excluded = {}, linting = false, testing = false,
+    exports = {}, native_links = {}, directives = {}, areas = {}, excluded = {}, linting = false, testing = false,
   }
   local i = 0
   local print_root = false
@@ -161,6 +203,15 @@ local function options(args: {string}): Options
       config.exports[#config.exports + 1] = types.LinkInput.library(strings.sub(arg, 14))
     elseif strings.sub(arg, 1, 19) == "--export-framework=" then
       config.exports[#config.exports + 1] = types.LinkInput.framework(strings.sub(arg, 20))
+    elseif arg == "-l" or arg == "--link" then add_libraries(config.native_links, argument(arg))
+    elseif strings.sub(arg, 1, 7) == "--link=" then add_libraries(config.native_links, strings.sub(arg, 8))
+    elseif strings.sub(arg, 1, 2) == "-l" then add_libraries(config.native_links, strings.sub(arg, 3))
+    elseif arg == "-L" or arg == "--library-dir" then add_library_dir(config.native_links, argument(arg), arg)
+    elseif strings.sub(arg, 1, 14) == "--library-dir=" then add_library_dir(config.native_links, strings.sub(arg, 15), "--library-dir")
+    elseif strings.sub(arg, 1, 2) == "-L" then add_library_dir(config.native_links, strings.sub(arg, 3), "-L")
+    elseif arg == "-j" or arg == "--jobs" then config.jobs_set = true; config.jobs_raw = argument(arg)
+    elseif strings.sub(arg, 1, 7) == "--jobs=" then config.jobs_set = true; config.jobs_raw = strings.sub(arg, 8)
+    elseif strings.sub(arg, 1, 2) == "-j" then config.jobs_set = true; config.jobs_raw = strings.sub(arg, 3)
     elseif arg == "-I" or arg == "--include-dir" then config.includes[#config.includes + 1] = argument(arg)
     elseif arg == "-D" or arg == "--define" then config.defines[#config.defines + 1] = argument(arg)
     elseif strings.sub(arg, 1, 2) == "-I" then config.includes[#config.includes + 1] = strings.sub(arg, 3)
@@ -172,7 +223,7 @@ local function options(args: {string}): Options
     elseif arg == "--no-source-records" then config.omit_source_records = true
     elseif arg == "--emit-llvm" then config.emit_ir = true
     elseif arg == "-v" or arg == "--verbose" then config.verbose = true
-    elseif arg == "-q" or arg == "--quiet" then config.verbose = false
+    elseif arg == "-q" or arg == "--quiet" then config.quiet = true
     elseif strings.sub(arg, 1, 1) == "-" then unknown = unknown or arg
     else config.roots[#config.roots + 1] = arg end
   end
@@ -180,6 +231,7 @@ local function options(args: {string}): Options
     if config.linting then reject("unknown option: " .. unknown) end
     raise Usage("unknown option: " .. unknown)
   end
+  if config.quiet and config.verbose then reject("-q/--quiet and -v/--verbose cannot be combined") end
   -- The sole valid root query returns in the startup executable.
   if print_root then
     if config.linting then reject("--lint cannot be combined with --print-root") end
@@ -206,7 +258,8 @@ local function options(args: {string}): Options
     if config.provider_root and config.support_only then raise Usage("--provider-root conflicts with --support-only") end
     if config.executable or config.output or config.compile_only or config.static_link or config.incremental or
        config.emit_ir or config.source_first or #config.sources > 0 or #config.binaries > 0 or
-       #config.defines > 0 or #config.includes > 0 or #config.exports > 0 or config.support or config.omit_source_records then
+       #config.defines > 0 or #config.includes > 0 or #config.exports > 0 or #config.native_links > 0 or
+       config.jobs_set or config.support or config.omit_source_records then
       raise Usage("--check-provider does not accept build or search options")
     end
     return config
@@ -221,8 +274,17 @@ local function options(args: {string}): Options
     reject("--no-source-records cannot be combined with --incremental or --compile-only")
   end
   if config.compile_only and config.executable then raise Usage("--exe cannot be combined with --compile-only") end
+  if config.compile_only and #config.native_links > 0 then
+    raise Usage("-l and -L cannot be combined with --compile-only")
+  end
   if #config.exports > 0 and (config.compile_only or config.executable) then
     raise Usage("--export-lib and --export-framework require a library build")
+  end
+  if not config.linting then
+    const jobs_text = config.jobs_raw or variable("TITAN_JOBS") or "4"
+    const parsed? = parse_jobs(jobs_text)
+    if not parsed then raise Usage("--jobs and TITAN_JOBS require a positive integer") end
+    config.jobs = parsed
   end
   if #config.sources == 0 then config.sources[1] = "." end
   if #config.roots == 0 and #config.areas == 0 then reject("at least one module name is required") end
@@ -446,9 +508,11 @@ function run(args: {string}, inspected: (function(string))?): integer
   -- The LLVM printer uses the live verified module, never a cached object.
   local exports: (const {types.LinkInput})?
   if #config.exports > 0 then exports = config.exports as const {types.LinkInput} end
+  local extra: (const {build.LinkArg})?
+  if #config.native_links > 0 then extra = config.native_links as const {build.LinkArg} end
   const request = build.Request(config.roots as const {string}, config.output or ".", product(config),
                                 config.incremental and not config.emit_ir, config.output == nil, exports, config.support,
-                                config.omit_source_records)
+                                config.omit_source_records, extra, config.jobs)
   const result = take(compiler:build(request, Active()))
   if config.verbose then
     report("compiled", result.compiled); report("reused", result.reused)

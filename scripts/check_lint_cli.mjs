@@ -66,6 +66,7 @@ for (const [label, pack] of [['linux', linux], ['browser', browser]]) {
         ['-o', 'forbidden', '-o/--output'], ['--exe', 'app'], ['-c', null, '-c/--compile-only'],
         ['--static'], ['--source-first'], ['--incremental'], ['--no-source-records'],
         ['--emit-llvm'], ['--export-lib', 'm'], ['--export-framework', 'CoreFoundation'],
+        ['-l', 'm', '-l/--link'], ['-L', 'lib', '-L/--library-dir'], ['-j', '2', '-j/--jobs'],
         ['--check-provider'], ['--provider-root', 'src'], ['--planned-member', 'app.o'],
         ['--provider-support', 'app.tps'], ['--support-only'], ['--print-root'],
       ]) {
@@ -76,7 +77,7 @@ for (const [label, pack] of [['linux', linux], ['browser', browser]]) {
       for (const args of [
         ['--c-source', 'x.c'], ['-X', 'x.o'], ['--cflag=-O2'], ['--ldflag=-s'], ['--c-parts', '2'],
         ['--pretty-print'], ['--no-line-directives'], ['--print-ast'], ['--coverage'], ['--coverage-module', 'x'],
-        ['-l', 'm'], ['-L', 'lib'], ['-j', '2'], ['--no-uv-bootstrap'],
+        ['--no-uv-bootstrap'],
       ]) {
         const result = run(pack, 1, ['report', ...args]);
         assert.equal(result.stdout, '');
@@ -88,7 +89,9 @@ for (const [label, pack] of [['linux', linux], ['browser', browser]]) {
         [['--lint-deny=bogus', 'ui'], "unknown lint rule 'bogus'"],
         [['--test-dir', 'src/specs'], '--test-dir and --test-exclude require --test'],
         [['--test', '--test-exclude', 'ui', 'ui'], '--test-exclude requires --test-dir'],
+        [['-q', '-v', 'ui'], '-q/--quiet and -v/--verbose cannot be combined'],
       ]) assert(run(pack, 1, args).stderr.includes(diagnostic));
+      assert.equal(run(pack, 0, ['quiet'], true, { ...env, TITAN_JOBS: '0' }).stdout, '');
       assert.match(run(pack, 1, ['--lint-enable=all', 'ui'], false).stderr, /require --lint/);
     }],
     ['cli.lint.test_human_json_and_failure', () => {

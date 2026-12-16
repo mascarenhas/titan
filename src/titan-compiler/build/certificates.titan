@@ -34,10 +34,22 @@ local function link_key(hash: sha256.Context, group: types.LinkGroup?)
   end
 end
 
+local function native_links_key(hash: sha256.Context, items: (const {LinkArg})?)
+  if not items then count(hash, 0); return end
+  count(hash, #items)
+  for i = 1, #items do
+    case items[i]
+    when library_dir(dir) then token(hash, "L:" .. dir)
+    when library(name) then token(hash, "l:" .. name)
+    end
+  end
+end
+
 local function Job:begin_link_key()
   const hash, pack = self.link_key, self.services.pack
   token(hash, "titan.link.3.2")
   link_key(hash, self.exported)
+  native_links_key(hash, self.request.native_links)
   token(hash, pack.build_key)
   token(hash, self.entry or "")
   if self.entry then

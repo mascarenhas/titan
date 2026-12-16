@@ -59,6 +59,10 @@ local function acquire(domains: {string}, cancel: diagnostic.Cancel): function()
   end
 end
 
+local function worker_limit(requested: integer): integer
+  return requested
+end
+
 local const provider_exports: const {string} = {"_abi", "_abi_value", "_types", "_layouts", "_runtime", "_init", "_symbols"}
 
 local function Transaction:pack_assets(args: {string}, assets: const {target.Asset}, first: integer?, last: integer?)
@@ -104,6 +108,15 @@ local function link_flags(args: {string}, exports: const {types.LinkInput})
     when framework(name) then
       args[#args + 1] = "-framework"
       args[#args + 1] = name
+    end
+  end
+end
+
+local function native_link_flags(args: {string}, items: const {LinkArg})
+  for i = 1, #items do
+    case items[i]
+    when library_dir(dir) then args[#args + 1] = "-L" .. dir
+    when library(name) then args[#args + 1] = "-l" .. name
     end
   end
 end
@@ -179,7 +192,7 @@ local function Transaction:execute(command: Command, inputs: const {string}, out
     const args = {inputs[1], "-o", output}
     append_args(args, optimizer_flags(pack.spec.profile))
     execute(host.optimizer, args, cancel)
-  when program(exported) then
+  when program(exported, extra) then
     const args = {"-target", pack.spec.triple, "-o", output}
     if #pack.sysroot > 0 then args[#args + 1] = "--sysroot=" .. pack.sysroot end
     -- wasi-sdk's clang selects its matching wasm-ld; --ld-path is a native
@@ -190,10 +203,11 @@ local function Transaction:execute(command: Command, inputs: const {string}, out
     append_args(args, program_flags(pack.spec.object_format))
     self:pack_assets(args, pack.startup)
     self:program_inputs(inputs, args)
-    append_args(args, pack.link_inputs)
     link_flags(args, exported)
+    native_link_flags(args, extra)
+    append_args(args, pack.link_inputs)
     execute(host.tools.clang, args, cancel)
-  when shared(exported, audit, archive) then
+  when shared(exported, extra, audit, archive) then
     const args = {"-target", pack.spec.triple, "-shared", "-o", output}
     if #host.tools.linker > 0 then args[#args + 1] = "--ld-path=" .. host.tools.linker end
     append_args(args, inputs)
@@ -221,8 +235,9 @@ local function Transaction:execute(command: Command, inputs: const {string}, out
       args[#args + 1] = filename
     end
     self:pack_assets(args, pack.runtime)
-    append_args(args, pack.link_inputs)
     link_flags(args, exported)
+    native_link_flags(args, extra)
+    append_args(args, pack.link_inputs)
     execute(host.tools.clang, args, cancel)
     if audit then self:audit_library(output, nil, archive) end
   end
