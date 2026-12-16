@@ -386,12 +386,13 @@ exec "${realAr}" "$@"
     const shaHex = (file) => createHash('sha256').update(readFileSync(file)).digest('hex');
     const origExeSha = shaHex(exe);
     const origExeBytes = readFileSync(exe);
+    const origExeMtime = statSync(exe).mtime;
     const fixedTime = new Date(1200000000 * 1000);
     const tamperedBytes = Buffer.from(origExeBytes);
     tamperedBytes[0] = tamperedBytes[0] ^ 0x55;
     writeFileSync(exe, tamperedBytes);
     chmodSync(exe, 0o755);
-    utimesSync(exe, fixedTime, fixedTime);
+    utimesSync(exe, origExeMtime, origExeMtime);
     assert.equal(statSync(exe).size, origExeBytes.length, 'tampered exe must preserve exact byte size');
     const c1 = countLines(ccCount);
     runCli(['-t', 'src-inv', '--incremental', '-o', outDir, '--exe', exe, 'app'], 0, linuxPack, env);
@@ -515,10 +516,7 @@ exec "${realClang}" -Wl,--build-id=none "$@"
     chmodSync(mutCC, 0o755);
     utimesSync(mutCC, ccMtime, ccMtime);
     const c4c = countLines(ccCount);
-    runCli(['-t', 'src-inv', '--incremental', '-o', outDir, '--exe', exe, 'app'], 0, linuxPack, {
-      TITAN_CLANG: mutCC,
-      TITAN_LLVM_WORKER: countLlvm,
-    });
+    runCli(['-t', 'src-inv', '--incremental', '-o', outDir, '--exe', exe, 'app'], 0, linuxPack, lldEnv);
     assert.equal(countLines(ccCount), c4c + 1, 'same-path local clang replacement must invalidate final link cert');
 
     // (h) Opaque native link flag (--ldflag) bypasses final link cert and removes stale cert (#1928, L468).
