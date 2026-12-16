@@ -1894,5 +1894,41 @@ local function g(v: value): boolean return v is foreign Wide end
     "test.titan:4:15: type error: C enum type 'foreign Wide' " .. carrier .. "\n" ..
     "test.titan:5:10: type error: variable 'item' not declared\n" ..
     "test.titan:9:49: type error: C enum type 'foreign Wide' " .. carrier .. "\n", nil)
+  -- C arrays and aggregates keep a wide enum in C storage; an array decays.
+  out:module(wide .. [[
+local function decayed(box: foreign *ffi_wide_box): integer
+  return (ffi.ffi_wide_count(box.items) + ffi.ffi_wide_count(ffi.ffi_wide_global_items)) as integer
+end
+local function fixed(items: foreign ffi_wide_pair): integer return 1 end
+local record Holder items: foreign ffi_wide_pair end
+local function other(box: foreign *ffi_wide_box): integer return box.ok as integer end
+local function allocated(): integer
+  local items = foreign ffi_wide_enum.new_array(2)
+  return ffi.ffi_wide_count(items) as integer
+end
+]], "", nil)
+  -- Indexing or reading a field moves the wide value itself into Titan.
+  out:module(wide .. [[
+local function pointer_read(p: foreign *ffi_wide_enum): integer return p[0] as integer end
+local function global_index(): integer return ffi.ffi_wide_global_pointer[0] as integer end
+local function items_read(box: foreign *ffi_wide_box): integer return box.items[0] as integer end
+local function field_read(box: foreign *ffi_wide_box): integer return box.field as integer end
+local function value_field(box: foreign ffi_wide_box): integer return box.field as integer end
+local function global_field(): integer return ffi.ffi_wide_global_box.field as integer end
+local function pointer_field(): integer return ffi.ffi_wide_global_box_pointer.field as integer end
+local function field_write(box: foreign *ffi_wide_box) box.field = ffi.FFI_WIDE_ZERO end
+local function allocated(): integer
+  local items = foreign ffi_wide_enum.new_array(2)
+  return items[0] as integer
+end
+]], "test.titan:2:72: type error: C enum type 'foreign ffi_wide_enum' " .. carrier .. "\n" ..
+    "test.titan:3:47: type error: C enum type 'foreign ffi_wide_enum' " .. carrier .. "\n" ..
+    "test.titan:4:71: type error: C enum type 'foreign ffi_wide_enum' " .. carrier .. "\n" ..
+    "test.titan:5:75: type error: C enum type 'foreign ffi_wide_enum' " .. carrier .. "\n" ..
+    "test.titan:6:75: type error: C enum type 'foreign ffi_wide_enum' " .. carrier .. "\n" ..
+    "test.titan:7:71: type error: C enum type 'foreign ffi_wide_enum' " .. carrier .. "\n" ..
+    "test.titan:8:80: type error: C enum type 'foreign ffi_wide_enum' " .. carrier .. "\n" ..
+    "test.titan:9:60: type error: C enum type 'foreign ffi_wide_enum' " .. carrier .. "\n" ..
+    "test.titan:12:10: type error: C enum type 'foreign ffi_wide_enum' " .. carrier .. "\n", nil)
   if out.text ~= "" then raise out.text end
 end

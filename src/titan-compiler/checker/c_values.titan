@@ -122,6 +122,7 @@ local function Frame:c_member(base: Expression, ty: cmodel.CType, name: syntax.I
   end
   const field? = self.state:c_field(layout, ty, name)
   if not field then return nil end
+  if not self.raw and not self.state:c_carriers(field.ty, name.span) then return nil end
   if write then
     const _, immutable = cmodel.normalized(field.ty)
     if immutable then

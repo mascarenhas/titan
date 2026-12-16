@@ -90,11 +90,11 @@ local function State:carrier_fits(carrier: cmodel.CInteger, at: source.Span): bo
   return carrier.bits < lua.bits or (not lua.signed and carrier.bits <= lua.bits)
 end
 
--- Every enum a C value type carries must fit. A pointer only names its
--- pointee and an aggregate keeps its members in C.
+-- Every enum a C value type carries must fit. A pointer, a C array and an
+-- aggregate keep their pointee, elements or members in C; reading one of
+-- those into Titan checks it then.
 local function State:c_carriers(raw: cmodel.CType, at: source.Span): boolean
   case cmodel.normalized(raw)
-  when array(item) then return self:c_carriers(item, at)
   when function_type(proto) then
     for i = 1, #proto.inputs do if not self:c_carriers(proto.inputs[i], at) then return false end end
     return self:c_carriers(proto.result, at)

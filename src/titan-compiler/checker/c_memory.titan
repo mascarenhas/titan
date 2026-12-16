@@ -155,6 +155,7 @@ local function Frame:c_index(base: Expression, key: Expression, storage: cmodel.
       if not self.state:c_layout(item, base.span) then return nil end
     end
   end
+  if not self.raw and not self.state:c_carriers(item, base.span) then return nil end
   if write and immutable then self.state:problem(base.span, "ConstCElement", "cannot assign to a const C element") end
   if not integral_index(key.ty:required()) then
     self.state:problem(key.span, "CIndexType", "C indexing requires an integer index")

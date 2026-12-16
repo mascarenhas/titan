@@ -11,4 +11,11 @@ typedef ffi_wide_enum (*ffi_wide_callback)(void);
 static ffi_wide_enum ffi_wide_result(void) { return FFI_WIDE_HIGH; }
 static ffi_wide_callback ffi_wide_pointer(void) { return ffi_wide_result; }
 typedef enum { FFI_PTR_ZERO = 0, FFI_PTR_WIDE = 0x8000000000000000ULL } ffi_pointer_wide_enum;
+typedef ffi_wide_enum ffi_wide_pair[2];
+typedef struct { ffi_wide_enum field; ffi_wide_pair items; int ok; } ffi_wide_box;
+static ffi_wide_box ffi_wide_global_box;
+static ffi_wide_box *ffi_wide_global_box_pointer = &ffi_wide_global_box;
+static ffi_wide_pair ffi_wide_global_items;
+static ffi_wide_enum *ffi_wide_global_pointer = ffi_wide_global_items;
+static int ffi_wide_count(const ffi_wide_enum *items) { return items != 0; }
 #endif
