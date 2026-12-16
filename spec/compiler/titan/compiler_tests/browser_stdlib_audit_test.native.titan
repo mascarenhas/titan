@@ -268,16 +268,19 @@ for _, kind in ipairs({ "memory", "table", "global", "tag" }) do
 end
 
 -- 4. L476: fixture imports stay out of entry images and other fixtures' images.
-local fx_gate_imp
-for k, sig in pairs(by_class["fixture:gate"] or {}) do
-  local m, n = k:match("^([^.]+)%.(.+)$")
-  fx_gate_imp = { module = m, name = n, kind = "function", signature = sig }
-  break
-end
-assert(fx_gate_imp, "expected fixture:gate import")
+local gate_sig = (by_class["fixture:gate"] or {})["env.gate_timeout"]
+assert(gate_sig, "expected exclusive fixture:gate import env.gate_timeout")
+local fx_gate_imp = { module = "env", name = "gate_timeout", kind = "function", signature = gate_sig }
 assert(not check_imports({ fx_gate_imp }, { "entry" }, allow))
 assert(not check_imports({ fx_gate_imp }, { "entry", "fixture:budget" }, allow))
 assert(check_imports({ fx_gate_imp }, { "entry", "fixture:gate" }, allow))
+
+local budget_sig = (by_class["fixture:budget"] or {})["env.budget_stack_state"]
+assert(budget_sig, "expected exclusive fixture:budget import env.budget_stack_state")
+local fx_budget_imp = { module = "env", name = "budget_stack_state", kind = "function", signature = budget_sig }
+assert(not check_imports({ fx_budget_imp }, { "entry" }, allow))
+assert(not check_imports({ fx_budget_imp }, { "entry", "fixture:gate" }, allow))
+assert(check_imports({ fx_budget_imp }, { "entry", "fixture:budget" }, allow))
 
 -- 5. L489: rejects empty/unknown class list and malformed/duplicate allowlist rows.
 local ok_ec, err_ec = check_imports({}, {}, allow)
