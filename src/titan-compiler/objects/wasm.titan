@@ -306,22 +306,35 @@ local function Wasm:target_features(cur: Cursor, expected: const {string})
   self.features = true
   const seen: {string: integer} = {}
   const count = cur:count()
-  if count ~= #expected then reject("Wasm target feature count mismatch") end
+  if count > #expected + 1 or count + 1 < #expected then reject("Wasm target feature count mismatch") end
   for _ = 1, count do
     cur.data.budget:row()
     const prefix, name = cur:byte(), cur:name()
     if (prefix ~= 43 and prefix ~= 45 and prefix ~= 61) or #name == 0 or seen[name] then
       reject("invalid or duplicate Wasm feature")
     end
-    if (name == "memory64" or name == "atomics") and prefix ~= 45 then reject("unsupported Wasm memory profile") end
+    if name == "atomics" or ((name == "memory64" or name == "shared-mem") and prefix ~= 45) then
+      reject("unsupported Wasm memory profile")
+    end
     seen[name] = prefix
   end
+  -- LLVM can add this non-threaded constraint per translation unit (TLS
+  -- or SjLj). It is optional on either side, not an enabled target feature.
+  local remaining = count - (seen["shared-mem"] and 1 or 0)
+  local marker = false
   for i = 1, #expected do
     const feature = expected[i]
-    if #feature < 2 or seen[strings.sub(feature, 2)] ~= strings.byte(feature, 1) then
-      reject("Wasm target feature mismatch")
+    if feature == "-shared-mem" then
+      if marker then reject("duplicate Wasm target feature") end
+      marker = true
+    else
+      const name = strings.sub(feature, 2)
+      if #feature < 2 or seen[name] ~= strings.byte(feature, 1) then reject("Wasm target feature mismatch") end
+      seen[name] = nil
+      remaining = remaining - 1
     end
   end
+  if remaining ~= 0 then reject("Wasm target feature count mismatch") end
   cur:finish()
 end
 
