@@ -155,10 +155,22 @@ local function Image:adaptation(fn: Function, source_sig: types.Signature, targe
     args[2], args[3] = self:pointer(closure, self:upvalue(0) + data), closure
     pointer = self:pointer(closure, self:upvalue(2) + data)
   end
+  local varargs, start = 0, 0
+  if target.vararg then
+    varargs = self:parameter(fn,hidden + #target.inputs)
+    start = self:cast(zext,self:parameter(fn,hidden + #target.inputs + 1),i64)
+  end
   for i = 1, #source_sig.inputs do
     const ty = source_sig.inputs[i]
-    const value = self:adapter_component(fn, state, module, i, target.inputs, ty, actuals,
+    local value: integer
+    if i > #target.inputs and target.vararg then
+      const at = self:binary(add,start,self:integer(i - #target.inputs - 1))
+      value = self:fixed_from_tail(fn,state,module,varargs,at,target.vararg,ty,
+                                  applied_target.vararg,applied_source.inputs[i],adapter.inputs[i],span)
+    else
+      value = self:adapter_component(fn, state, module, i, target.inputs, ty, actuals,
                       applied_target.inputs, applied_source.inputs[i], adapter and adapter.inputs, span)
+    end
     if abi.traced(ty) then self:box(state, self:root_at(state, base, i - 1), ty, value) end
     args[#args + 1] = value
   end
@@ -167,17 +179,12 @@ local function Image:adaptation(fn: Function, source_sig: types.Signature, targe
     const desc = self:tail_slot(element)
     const want = self:int(-1)
     self:init_tail(desc,element,want)
-    local source, start = self:none(), self:integer(0)
-    if target.vararg then
-      source = self:parameter(fn,hidden + #target.inputs)
-      start = self:cast(zext,self:parameter(fn,hidden + #target.inputs + 1),i64)
-    end
     const root = self:binary(add,base,self:size(next_root * self.spec.runtime_layout:structure("StackValue").size))
     next_root = next_root + 200
     const items = AdapterTail(fn,state,module,root,span,adapter and adapter.inputs,element,applied_source.vararg,
                               desc,want,false)
     self:adapt_tail(items,target.inputs,actuals,applied_target.inputs,#source_sig.inputs,target.vararg,
-                    applied_target.vararg,source,start)
+                    applied_target.vararg,varargs,start)
     args[#args + 1],args[#args + 2] = desc,self:int(0)
   end
   const first = source_fn.result == void and 1 or 2
@@ -224,7 +231,7 @@ local function Image:adaptation(fn: Function, source_sig: types.Signature, targe
     const ty = target.results[i]
     local value: integer
     if i > #source_sig.results and source_sig.flex then
-      value = self:fixed_from_tail(fn,state,module,incoming,i - #source_sig.results - 1,source_sig.flex,ty,
+      value = self:fixed_from_tail(fn,state,module,incoming,self:integer(i - #source_sig.results - 1),source_sig.flex,ty,
                                   applied_source.flex,applied_target.results[i],adapter.outputs[i],span)
     else
       value = self:adapter_component(fn, state, module, i, source_sig.results, ty, produced,

@@ -46,6 +46,12 @@ local function Image:present_item(ty: types.Type, value: integer): integer
 end
 
 local function Image:absent_slot(address: integer, ty: types.Type)
+  -- A missing argument may target the nil singleton or a C pointer.
+  -- Neither slot has room for a TValue tag.
+  case ty
+  when nil_type() then self:store(address,self:int(0),4); return
+  when foreign() then self:store(address,self:none(),self.pointer_bytes); return
+  end
   const layout? = self:native_option(ty)
   if layout then self:command(40,strings.pack("<I4I4",address,layout.extent.size))
   else self:external("titan_value_nil",void,{ptr},{address}) end

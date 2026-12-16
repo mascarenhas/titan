@@ -449,6 +449,37 @@ function echo_tail(...:value):(...:value)
   return ...
 end
 
+local type Capture = function(value, ...: value): (...: value)
+local function second_input(first: value, second: value): value
+  if first ~= "x" then raise "lost first argument" end
+  return second
+end
+local function split_inputs(first: value, second: value, third: value, ...: value): (...: value)
+  return third, second, first, ...
+end
+function relay_fixed(...: value): (...: value)
+  const callback: Capture = second_input
+  return callback("x", ...)
+end
+function relay_split(...: value): (...: value)
+  const callback: Capture = split_inputs
+  return callback("a", ...)
+end
+
+local function sliced(first: value, second: value, ...: value): integer
+  if first ~= 5 then return -1 end
+  if second == nil then return #... end
+  if #... ~= 1 then return -2 end
+  return (second as integer) * 10 + (...[1] as integer)
+end
+function adapter_slice(): function(value, ...: value): integer return sliced end
+
+local function accepts_nil(other: nil): boolean return other == nil end
+function scalar_fill(...: value): boolean
+  const read: function(...: value): boolean = accepts_nil
+  return read(...)
+end
+
 function echo<|T|>(...: T): (...: T) return ... end
 
 local function project_arity<|T|>(f: function(T): T, first: T): T

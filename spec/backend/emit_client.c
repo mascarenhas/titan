@@ -151,6 +151,22 @@ static int consume(lua_State *L) {
     lua_pushcclosure(L, fallback, 1);
     lua_setglobal(L, "fallback");
     CHECK(reflected(L) == 0);
+    /* Call through the verified native signature with a nonzero start.
+     * Taking the Lua entry would instead invoke the original declaration. */
+    CHECK(luaL_dostring(L, "return require('fixture').adapter_slice()") == LUA_OK);
+    TValue callback = lua_totvalue(L, -1), inputs[4], first;
+    CHECK(ttisCclosure(&callback));
+    CClosure *adapter = clCvalue(&callback);
+    const TitanTransferEntry *token = titan_transfer_entry(L, adapter);
+    CHECK(token && !token->coercive && token->native);
+    typedef lua_Integer (*Slice)(lua_State *, Udata *, CClosure *, TValue *, TitanVargValue *, int);
+    Slice slice = titan_cast_func(Slice, token->native);
+    for (int i = 0; i < 4; ++i) setivalue(&inputs[i], i + 1);
+    setivalue(&first, 5);
+    TitanVargValue descriptor = {4, inputs};
+    CHECK(slice(L, module, adapter, &first, &descriptor, 2) == 34);
+    CHECK(slice(L, module, adapter, &first, &descriptor, 4) == 0);
+    lua_pop(L, 1);
     lua_pushcfunction(L, roundtrip);
     lua_setglobal(L, "roundtrip");
     CHECK(adjust(L, module, NULL, -13) == -6 && adjust(L, module, NULL, 19) == 12);
@@ -298,6 +314,11 @@ static int consume(lua_State *L) {
         "assert(f.bind_box(b(42))==42 and not pcall(f.bind_box,b('bad')))\n"
         "local callback=function(i)return i+7 end;assert(f.take_optional(callback)(2)==9 and f.take_optional(nil)==nil)\n"
         "assert(f.take_optional('bad')=='bad' and f.closure_result(function()return callback end)==10)\n"
+        "assert(f.relay_fixed(37)==37 and f.relay_fixed()==nil and f.relay_fixed(false,99)==false)\n"
+        "assert(f.scalar_fill() and f.scalar_fill(nil) and not pcall(f.scalar_fill,12))\n"
+        "do local r=table.pack(f.relay_split('b','c','d',nil,'f'))\n"
+        "assert(r.n==6 and r[1]=='c' and r[2]=='b' and r[3]=='a' and r[4]=='d' and r[5]==nil and r[6]=='f')\n"
+        "r=table.pack(f.relay_split('b'));assert(r.n==3 and r[1]==nil and r[2]=='b' and r[3]=='a') end\n"
         "assert(f.optional_result(function()return 5.0 end)==5 and f.optional_bool(function()return nil end)==nil)\n"
         "local fa=f.field_relay(b(f.typed_value));local ma=f.method_relay(h(leaf));collectgarbage('collect')\n"
         "assert(fa.x(9)==9 and ma:make()(15)==15)\n"

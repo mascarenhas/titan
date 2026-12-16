@@ -62,7 +62,9 @@ local function Image:adapt_tail(tail: AdapterTail, fixed: const {types.Type}, ac
       else raise Failure("LLVMAdjustment", "missing tail projection") end
     end
     local skip = start
-    if tail.output and nfixed > #fixed then skip = self:binary(add,skip,self:integer(nfixed - #fixed)) end
+    -- Fixed slots consume a prefix on either side of the call. The
+    -- caller's input slice may itself begin partway into its descriptor.
+    if nfixed > #fixed then skip = self:binary(add,skip,self:integer(nfixed - #fixed)) end
     const length = self:adapter_room(tail,self:tail_count(source),skip,used)
     const prior, base, incoming = used, skip, source_tail
     self:each_index(tail.fn,length,function(index:integer)
@@ -75,13 +77,13 @@ local function Image:adapt_tail(tail: AdapterTail, fixed: const {types.Type}, ac
 end
 
 local function Image:fixed_from_tail(fn: Function, state: integer, module: integer, source: integer,
-                                     index: integer, element: types.Type, target: types.Type,
+                                     at: integer, element: types.Type, target: types.Type,
                                      applied: types.Type, expected: types.Type, action: types.AdapterAction,
                                      span: source.Span?): integer
   case action
   when from_tail(_, plan, absent) then
     const present, missing, join = self:block(fn), self:block(fn), self:block(fn)
-    const at, slot = self:integer(index), self:result_slot(target)
+    const slot = self:result_slot(target)
     self:branch(self:binary(57,at,self:tail_count(source)),present,missing)
     self:position(missing)
     case absent
