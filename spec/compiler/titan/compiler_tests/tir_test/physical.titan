@@ -151,6 +151,39 @@ function test_lifetime_pin_cannot_be_clobbered(_: test.Context)
   test.assert(returned(fn.entry)[1] == fn.entry:body().parameters[4])
 end
 
+function test_constrained_generic_store_uses_erased_input(_: test.Context)
+  const span, spec = location(), destination()
+  const owner = types.Owner("app", "Box", types.OwnerKind.record_type())
+  const iface = types.Owner("app", "Read", types.OwnerKind.interface_type())
+  const bound = types.Type.nominal(iface, {})
+  const id = types.Binder("app", owner, types.BinderKind.nominal(), "Box", 1)
+  const scheme = types.Scheme(id, {types.Parameter("T", bound)})
+  const rigid = types.Type.parameter(id, 0, "T")
+  const field = types.Field("item", rigid, false, 0)
+  const box = types.Export.record_type(owner, {field}, false, nil, scheme)
+  const layout = abi.layout(owner, abi.storage_fields({field}, scheme), spec)
+  const declared = types.Signature({rigid}, nil, {}, nil)
+  const method = types.Callable("app", owner, "set", {"v"}, types.Type.nominal(owner, {rigid}),
+                                declared, types.erase_signature(declared, scheme, nil))
+  const receiver = tir.Def(types.Type.nominal(owner, {}), abi.Rep.collectable(), span)
+  const input = tir.Def(bound, abi.Rep.collectable(), span)
+  const params = hidden(span)
+  params[4], params[5] = receiver, input
+  const store = tir.Inst({}, tir.Op.field_write(receiver, field, input), span)
+  const barrier = tir.Inst({}, tir.Op.barrier(receiver, input, tir.Barrier.backward()), span)
+  const block = tir.Block(span)
+  block:seal(tir.Body(params as const {tir.Def}, {store, barrier}, tir.Term.ret({})))
+  const body = tir.Func(method, tir.Role.body(), abi.signature(method, spec), block, {block}, {}, {})
+  const read = types.Export.interface_type(iface, {types.Field("key", int, true, 0)}, {})
+  const view = types.InterfaceSnapshot("app", spec.abi_key, {read, box, types.Export.func(method)}, {}, {layout}, {}, {})
+  const ir = tir.TirModule("app", spec, tir.Phase.physical(), view, {}, {body}, nil, {}, {}, {}, {})
+  const verified = ok(verifier.physical(ir, After(nil)))
+  case verified.ir.functions[1].entry:body().instructions[1].op
+  when field_write(_, member, value) then
+    test.assert(member.ty:same(rigid) and value.ty:same(bound) and value.rep:same(abi.Rep.collectable()))
+  else raise "lost constrained store" end
+end
+
 local function conditional_store(both: boolean): diagnostic.Result<|verifier.VerifiedModule|>
   const span = location()
   const entry, yes, no, join = tir.Block(span), tir.Block(span), tir.Block(span), tir.Block(span)

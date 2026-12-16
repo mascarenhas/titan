@@ -63,14 +63,22 @@ local function symbol_key(symbol: types.Callable): string
   return qualify(symbol.module, symbol.name)
 end
 
+local function same_scheme(a: types.Scheme?, b: types.Scheme?): boolean
+  return a == b or (a ~= nil and b ~= nil and a:same(b))
+end
+
+local function same_binders(a: types.Callable, b: types.Callable): boolean
+  if #a.names ~= #b.names then return false end
+  for i = 1, #a.names do if a.names[i] ~= b.names[i] then return false end end
+  return same_scheme(a.scheme, b.scheme)
+end
+
 local function same_callable(a: types.Callable, b: types.Callable): boolean
   if a == b then return true end
   if (a.owner == nil) ~= (b.owner == nil) or (a.receiver == nil) ~= (b.receiver == nil) then return false end
-  if #a.names ~= #b.names then return false end
-  for i = 1, #a.names do if a.names[i] ~= b.names[i] then return false end end
   if a.owner and not a.owner:same(b.owner) then return false end
   if a.receiver and not a.receiver:same(b.receiver) then return false end
-  if a.scheme ~= b.scheme and (not a.scheme or not b.scheme or not a.scheme:same(b.scheme)) then return false end
+  if not same_binders(a, b) then return false end
   return a.name == b.name and a.module == b.module and a.erased:same(b.erased) and a.declared:same(b.declared)
 end
 

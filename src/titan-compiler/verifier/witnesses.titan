@@ -25,7 +25,8 @@ end
 local function matches_method(item: types.Callable, original: types.Callable, ctx: types.Substitution?): boolean
   if not item.receiver or not original.receiver then return false end
   if not ctx then return same_callable(item, original) end
-  return item.module == original.module and item.name == original.name and item.owner:same(original.owner) and
+  return same_binders(item, original) and item.module == original.module and item.name == original.name and
+         item.owner:same(original.owner) and
          item.receiver:same(ctx:rewrite(original.receiver)) and item.declared:same(ctx:signature(original.declared)) and
          item.erased:same(original.erased)
 end

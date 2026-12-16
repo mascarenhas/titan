@@ -37,6 +37,9 @@ local function Module:source_overlays()
       raise problem(nil, "SourceShape", "missing or duplicate direct source evidence for " .. key)
     end
     owners[key] = true
+    if (self.records[key] ~= nil or self.unions[key] ~= nil) and not same_scheme(self.schemes[key], item:scheme()) then
+      raise problem(nil, "SourceShape", "private owner has a different scheme: " .. key)
+    end
     case item
     when record_type(_, fields, literal, _, scheme) then
       const public? = self.records[key]
@@ -52,6 +55,11 @@ local function Module:source_overlays()
       end
       self.records[key], self.literals[key], self.schemes[key] = fields, literal, scheme
     when union_type(_, variants, total, scheme) then
+      for j = 1, #variants do
+        if variants[j].tag < 0 or variants[j].tag >= total then
+          raise problem(nil, "SourceShape", "private variant tag outside " .. key)
+        end
+      end
       const public? = self.unions[key]
       if public then
         if public.closed_count and public.closed_count ~= total then

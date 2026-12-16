@@ -79,7 +79,7 @@ local function Graph:check_sequence(node: Node, inst: tir.Inst, index: integer)
     end
   when field_write(owner, field, input) then
     carrier(owner, collectable_rep)
-    carrier(input, abi.parameter(field.ty))
+    carrier(input, abi.parameter(input.ty))
     case self.module:storage(owner, field, inst.span)
     when traced() then
       const next_inst? = code[index + 1]
