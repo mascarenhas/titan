@@ -189,3 +189,14 @@ end]])
   end
   test.assert(adapters == 3, "expected three callable adjustments, got " .. adapters)
 end
+
+-- A forwarded `...` keeps a maybe-const view behind an Option through lowering.
+function test_forwarded_option_views_lower(_: test.Context)
+  const actual = verify([[local function take(...: (const? {integer})?): ((const? {integer})?, (const? {integer})?)
+  return ...
+end
+function forward(...: {integer}?): ((const? {integer})?, (const? {integer})?)
+  return take(...)
+end]])
+  test.assert(#actual.ir.functions == 2)
+end

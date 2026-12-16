@@ -219,6 +219,15 @@ local function open_source(input: Expression, bare: boolean): string
   return "open result"
 end
 
+-- A forwarded `...` keeps its elements: their type is consistent with the
+-- sink, or the sink views it as maybe-const, also when both are Options.
+-- Forwarding neither introduces nor removes presence.
+local function State:forwardable(from: types.Type, to: types.Type): boolean
+  if self:consistent(from, to) then return true end
+  const a, b = from:required(), to:required()
+  return (a == from) == (b == to) and self:widening(a, b)
+end
+
 local function Values:finish(state: State, target: types.Type?, forwarding: string?, project_all: boolean?,
                              container: string?): boolean
   const expansion? = self.expansion
@@ -229,7 +238,7 @@ local function Values:finish(state: State, target: types.Type?, forwarding: stri
   if expansion.dynamic then
     const source_type = expansion.dynamic
     const sink = target or source_type
-    if forwarding and expansion.bare and not state:consistent(source_type, sink) and not state:widening(source_type, sink) then
+    if forwarding and expansion.bare and not state:forwardable(source_type, sink) then
       state:problem(input.span, "VarargForward", "'...' element type " .. source_type:display() ..
                     " is not compatible with the '...' element type " .. sink:display() .. " of function '" .. forwarding .. "'")
       return false

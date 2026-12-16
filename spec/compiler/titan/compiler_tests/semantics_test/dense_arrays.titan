@@ -518,3 +518,28 @@ end
     strings.format(cast, 14, "const? { integer }", "const? { value }?") ..
     strings.format(cast, 15, "{ integer }?", "const? { integer }?"), nil)
 end
+
+-- A forwarded `...` keeps a maybe-const view behind an Option; forcing the
+-- Option or narrowing the view stays refused (S0 coder/dense_arrays_spec.lua
+-- @2029).
+function test_forwards_maybe_const_option_views(_: test.Context)
+  diagnoses([[local function take(...: (const? {integer})?): ((const? {integer})?, (const? {integer})?)
+  return ...
+end
+function forward(...: {integer}?): ((const? {integer})?, (const? {integer})?)
+  return take(...)
+end
+function spread(first: {integer}, second: {integer}): ((const? {integer})?, (const? {integer})?)
+  local arrays = {first, second}
+  return take(...arrays)
+end
+]], [[]], nil)
+  diagnoses([[local function take(...: const? {integer}): integer return 1 end
+local function strict(...: {integer}): integer return 1 end
+function force(...: {integer}?): integer return take(...) end
+function plain(...: {integer}): integer return take(...) end
+function narrowing(...: const? {integer}): integer return strict(...) end
+]], [[test.titan:3:54: type error: '...' element type { integer }? is not compatible with the '...' element type const? { integer } of function 'take'
+test.titan:5:66: type error: '...' element type const? { integer } is not compatible with the '...' element type { integer } of function 'strict'
+]], nil)
+end
