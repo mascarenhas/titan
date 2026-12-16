@@ -2234,6 +2234,82 @@ int errorhandler(lua_State *L) {
 #endif
 }
 
+/* Keep the only returns-twice call in this live runtime frame. A body can
+** grow the Lua stack, so no saved value here points into it. As in
+** luaD_rawrunprotected, only the volatile jump status changes on a throw. */
+int titan_protect(lua_State *L, titan_protected_body body, void *env,
+                  int cleanup) {
+  lua_longjmp *previous = L->errorJmp;
+  l_uint32 calls = L->nCcalls;
+  CallInfo *ci = L->ci;
+  lu_byte allowhook = L->allowhook;
+  ptrdiff_t errfunc = L->errfunc;
+  lua_longjmp lj;
+  lj.previous = previous;
+  lj.status = cleanup ? TITAN_STATUS_FINALLY : LUA_OK;
+  L->errorJmp = &lj;
+  if (TITAN_SETJMP(lj.b) == 0) {
+    body(L, env);
+    L->errorJmp = previous;
+    L->nCcalls = calls;
+    return LUA_OK;
+  }
+  L->errorJmp = previous;
+  L->nCcalls = calls;
+  L->ci = ci;
+  L->allowhook = allowhook;
+  L->errfunc = errfunc;
+  return lj.status;
+}
+
+typedef struct {
+  ptrdiff_t level;
+  TStatus status;
+} TitanProtectedClose;
+
+static void titan_protect_close_body(lua_State *L, void *env) {
+  TitanProtectedClose *close = env;
+  close->status = luaD_closeprotected(L, close->level, close->status);
+}
+
+int titan_protect_close(lua_State *L, ptrdiff_t level, int status, int cleanup) {
+  ptrdiff_t errfunc = L->errfunc;
+  TitanProtectedClose close = {level, (TStatus)status};
+  /* Lua catches closer errors itself, but its unmarked jump records are
+  ** skipped by the abandonment walker. Give pending cleanup a fresh landing
+  ** for the entire interval in which a closer can suspend. */
+  if (cleanup) {
+    int result = titan_protect(L, titan_protect_close_body, &close, 1);
+    if (result != LUA_OK) return result;
+  } else {
+    titan_protect_close_body(L, &close);
+  }
+  L->errfunc = errfunc;
+  return close.status;
+}
+
+void titan_protect_snapshot(lua_State *L, ptrdiff_t level, int status,
+    ptrdiff_t error_slot, ptrdiff_t trace_slot, TString *trace_key,
+    TString *pin_key, TString *empty_trace) {
+  Table *registry = hvalue(&G(L)->l_registry);
+  TValue nil = {0};
+  if (status != TITAN_STATUS_UNWIND) {
+    TValue trace;
+    luaD_seterrorobj(L, (TStatus)status, restorestack(L, level));
+    setobjs2s(L, restorestack(L, error_slot), L->top.p - 1);
+    L->top.p = restorestack(L, level);
+    lu_byte tag = luaH_getstr(registry, trace_key, &trace);
+    if (tagisempty(tag) || !ttisstring(&trace))
+      setsvalue(L, &trace, empty_trace);
+    setobj2s(L, restorestack(L, trace_slot), &trace);
+  }
+  /* A nil store either updates an existing slot or has nothing to do.
+  ** In particular, don't intern strings or insert absent keys after OOM. */
+  setnilvalue(&nil);
+  (void)luaH_psetstr(registry, trace_key, &nil);
+  (void)luaH_psetstr(registry, pin_key, &nil);
+}
+
 /*
 ** ===========================================================================
 ** Abandoned-coroutine unwinding

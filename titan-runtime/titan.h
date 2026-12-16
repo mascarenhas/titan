@@ -102,6 +102,28 @@ typedef struct lua_longjmp {
 #define TITAN_STATUS_UNWIND ((TStatus)0x55)
 #define TITAN_STATUS_FLOOR ((TStatus)0x56)
 
+/* Outlined protection. The calling frame owns env and every recoverable
+** home; body may suspend but neither it nor env may escape. No Lua call
+** frame is pushed. Returns LUA_OK, a Lua error status, or TITAN_STATUS_UNWIND
+** (only when cleanup is nonzero). The caller rebases and publishes mutable
+** address-exposed roots, including nil, before any collecting recovery. */
+typedef void (*titan_protected_body)(lua_State *L, void *env);
+TITAN_RUNTIME_FUNC TITAN_NOINLINE int titan_protect(lua_State *L,
+    titan_protected_body body, void *env, int cleanup);
+/* For an ordinary error, close at the entry top, protecting a pending
+** cleanup against abandonment during __close. Returns the possibly
+** replaced error status, or TITAN_STATUS_UNWIND. On that jump republish
+** roots and discard the trace before titan_unwind_close. */
+TITAN_RUNTIME_FUNC TITAN_COLD int titan_protect_close(lua_State *L,
+    ptrdiff_t level, int status, int cleanup);
+/* All offsets are savestack bytes. The two distinct output slots below
+** level and the three interned strings must be rooted before entry.
+** No allocation. On abandonment during close, clear only the dropped trace
+** and pin; the remaining open Lua frames still need their stack slots. */
+TITAN_RUNTIME_FUNC TITAN_COLD void titan_protect_snapshot(lua_State *L,
+    ptrdiff_t level, int status, ptrdiff_t error_slot, ptrdiff_t trace_slot,
+    TString *trace_key, TString *pin_key, TString *empty_trace);
+
 /* The jump paired with TITAN_SETJMP, mirroring LUAI_THROW's selection: it must
 ** not restore a signal mask that TITAN_SETJMP did not save. glibc declares
 ** _longjmp only for __USE_MISC/__USE_XOPEN, unlike _setjmp, so a strict-ISO
