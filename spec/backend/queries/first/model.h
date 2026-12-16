@@ -41,4 +41,13 @@ typedef struct __attribute__((packed)) {
         long long bits;
     };
 } Promoted;
+
+struct HiddenPointee { int omitted; };
+typedef struct {
+    struct {
+        struct { unsigned short value; } leaf;
+    } children[3];
+    struct HiddenPointee *pointer_only;
+    Choice first, second;
+} Nested;
 #endif

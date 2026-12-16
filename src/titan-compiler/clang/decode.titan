@@ -1,4 +1,4 @@
--- Version 2 of the local service protocol. This transient format does not
+-- Version 3 of the local service protocol. This transient format does not
 -- describe provider metadata. All lengths and indexes are little-endian u32.
 local record Reader
   const data: string
@@ -124,6 +124,19 @@ local function Reader:floating(): cmodel.FloatKind
   raise Failure("ClangProtocol", "unknown C floating-point kind")
 end
 
+local function Reader:tag_type(): cmodel.CType
+  const origin, tag, complete = self:origin(), self:tag(), self:flag()
+  local builtin: cmodel.Builtin?
+  if complete and origin.relative_path == "titan/scope.h" and origin.scope == "file" and
+     strings.sub(origin.root, 33, 37) == "pack:" then
+    case tag when c_struct() then
+      if origin.name == "titan_scope" then builtin = cmodel.Builtin.scope_storage()
+      elseif origin.name == "titan_scope_token" then builtin = cmodel.Builtin.scope_token() end
+    end
+  end
+  return cmodel.CType.tag(origin, tag, complete, builtin)
+end
+
 -- TypeTag in src/bridge/query.cpp. Nominal tags terminate recursive types.
 local function Reader:ctype(depth: integer): cmodel.CType
   if depth > 48 then raise Failure("ClangProtocol", "C type nesting exceeds 48") end
@@ -142,18 +155,7 @@ local function Reader:ctype(depth: integer): cmodel.CType
     if self:flag() then count = self:wide() end
     return cmodel.CType.array(self:ctype(depth + 1), count)
   end
-  if kind == 7 then
-    const origin, tag, complete = self:origin(), self:tag(), self:flag()
-    local builtin: cmodel.Builtin?
-    if complete and origin.relative_path == "titan/scope.h" and origin.scope == "file" and
-       strings.sub(origin.root, 33, 37) == "pack:" then
-      case tag when c_struct() then
-        if origin.name == "titan_scope" then builtin = cmodel.Builtin.scope_storage()
-        elseif origin.name == "titan_scope_token" then builtin = cmodel.Builtin.scope_token() end
-      end
-    end
-    return cmodel.CType.tag(origin, tag, complete, builtin)
-  end
+  if kind == 7 then return self:tag_type() end
   if kind == 8 then return cmodel.CType.typedef(self:origin(), self:ctype(depth + 1)) end
   if kind == 9 then return cmodel.CType.function_type(self:prototype(depth)) end
   if kind == 10 then return cmodel.CType.plain_char(self:flag()) end
@@ -227,6 +229,19 @@ local function Reader:answer(questions: const {cmodel.Query}): cmodel.Answer
     if q.value_only and not category then raise Failure("ClangProtocol", "missing C value witness") end
     if q.type_only and category then raise Failure("ClangProtocol", "expected a type, not a value") end
     declarations[i] = cmodel.Declaration(origin, ty, layout, bits, category, macro)
+  end
+  const nested = self:count()
+  if nested > 65535 - #questions then raise Failure("ClangProtocol", "too many C declarations") end
+  for i = 1, nested do
+    const ty, layout? = self:tag_type(), self:layout()
+    case ty
+    when tag(origin, kind, complete) then
+      if not layout or not complete or namespace_code(origin.namespace) ~= 1 then
+        raise Failure("ClangProtocol", "incomplete nested C layout")
+      end
+      case kind when c_enum() then raise Failure("ClangProtocol", "enum used as C record layout") end
+      declarations[#questions + i] = cmodel.Declaration(origin, ty, layout, nil)
+    end
   end
   const observations: {cmodel.Observation} = {}
   for i = 1, self:count() do

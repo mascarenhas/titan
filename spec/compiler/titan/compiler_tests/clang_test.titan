@@ -306,6 +306,33 @@ function test_ordered_typed_aliases(_: test.Context)
   typed_alias(true)
 end
 
+local function nested(browser: boolean)
+  const p = pack(browser)
+  const client = service(p)
+  defer client:close()
+  const where = query("Nested", c.Namespace.ordinary()).span
+  const root = c.Query.type_name("Nested", where)
+  const facts = get(client:resolve(p.spec, environment(), {root}, Cancel())).declarations
+  test.assert(#facts == 4 and facts[1].origin.name == "Nested")
+  case c.normalized(facts[1].layout.fields[1].ty)
+  when array(item, size) then test.assert(size == 3 and item:same(facts[2].ty))
+  else raise "lost fixed aggregate array" end
+  test.assert(facts[2].layout.fields[1].ty:same(facts[4].ty) and facts[4].layout.size == 2)
+  test.assert(facts[1].layout.fields[3].ty:same(facts[3].ty) and facts[1].layout.fields[4].ty:same(facts[3].ty))
+  test.assert(facts[2].origin.name ~= facts[4].origin.name and not facts[2].ty:same(facts[4].ty))
+  for i = 2, #facts do
+    test.assert(facts[i].category == nil and facts[i].origin.name ~= "HiddenPointee")
+  end
+  const again = get(client:resolve(p.spec, environment(), {root, c.Query.type_name("Choice", where)}, Cancel()))
+  test.assert(#again.declarations == 4 and again.declarations[2].origin.name == "Choice")
+  test.assert(again.declarations[3].ty:same(facts[2].ty) and again.declarations[4].ty:same(facts[4].ty))
+end
+
+function test_nested_layout_closure(_: test.Context)
+  nested(false)
+  nested(true)
+end
+
 function test_character_identity(_: test.Context)
   const p = pack(false)
   const client = service(p)

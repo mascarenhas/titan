@@ -7,6 +7,7 @@
 #include <clang/Frontend/CompilerInstance.h>
 #include <clang/Lex/PPCallbacks.h>
 #include <clang/Lex/Preprocessor.h>
+#include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/StringSet.h>
 #include <llvm/Support/Endian.h>
 #include <llvm/Support/Path.h>
@@ -89,6 +90,8 @@ class Facts {
     const titan_clang_request &request;
     std::string &data;
     std::string &error;
+    llvm::DenseSet<const RecordDecl *> emitted, queued;
+    std::vector<const RecordDecl *> pending;
 
     void append(const char *bytes, size_t size) {
         if (size > QueryState::limit - data.size()) {
@@ -246,6 +249,7 @@ class Facts {
         if (!record || !record->getDefinition()) { byte(0); return; }
         byte(1);
         record = record->getDefinition();
+        emitted.insert(record);
         const auto &layout = ctx.getASTRecordLayout(record);
         wide(layout.getSize().getQuantity());
         number(layout.getAlignment().getQuantity());
@@ -282,6 +286,16 @@ class Facts {
                     align = std::min<unsigned>(align, ctx.getDeclAlign(step, true).getQuantity());
             }
             while (align > 1 && (offset % (uint64_t(align) * 8))) align >>= 1;
+            // Materializing a record by value needs every reachable
+            // by-value layout, even if the child tag has no C spelling.
+            // getBaseElementType strips arrays but never follows a pointer.
+            if (auto *child = ctx.getBaseElementType(ty)->getAsRecordDecl()) {
+                auto *definition = child->getDefinition();
+                if (definition && !emitted.contains(definition) && queued.insert(definition).second) {
+                    if (pending.size() == 65535) { error = "too many nested C layouts"; return; }
+                    pending.push_back(definition);
+                }
+            }
             text(field->getName());
             type(ty);
             wide(offset);
@@ -417,6 +431,25 @@ public:
             declaration(batch.questions[i], i + 1);
             if (!error.empty()) { out.failed_question = i + 1; return false; }
         }
+        // The explicit prefix is indexed by the caller. Append a separate
+        // deterministic breadth-first closure, not synthetic C queries.
+        const size_t start = data.size();
+        number(0);
+        if (!error.empty()) return false;
+        uint32_t extra = 0;
+        for (size_t i = 0; i < pending.size(); ++i) {
+            auto *record = pending[i];
+            if (emitted.contains(record)) continue;
+            if (batch.question_count + extra >= 65535) {
+                error = "too many C declarations";
+                return false;
+            }
+            tag(record);
+            layout(ctx.getCanonicalTagType(record));
+            if (!error.empty()) return false;
+            ++extra;
+        }
+        llvm::support::endian::write32le(data.data() + start, extra);
         number(observations.size());
         for (const auto &item : observations) {
             text(item.candidate);
