@@ -77,13 +77,5 @@ local function Image:variant_layout(owner: types.Owner, variant: types.Variant):
 end
 
 local function Flow:allocate_variant(owner: types.Owner, variant: types.Variant, parts: const {tir.Def}): integer
-  const image = self.image
-  const layout = image:variant_layout(owner, variant)
-  const object = image:helper(abi.Helper.new_nominal(), {self.state, image:size(layout.size), image:int(layout.uv_count),
-      image:metatable(self.values[self.owner], owner), self.base, image:int(0), image:int(variant.tag)})
-  for i = 1, #parts do
-    image:write_field(self.state, object, layout.fields[i], parts[i].ty, self.values[parts[i]])
-  end
-  image:helper(abi.Helper.gc_poll(), {self.state})
-  return object
+  return self:nominal(owner, variant.tag, self.image:variant_layout(owner, variant), parts)
 end

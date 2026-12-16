@@ -192,6 +192,7 @@ static int consume(lua_State *L) {
         "local wrong = f.exported(1); debug.setupvalue(wrong,5,f.Token.empty())\n"
         "assert(not pcall(wrong,3))\n"
         "assert(f.constrained(54)==54)\n"
+        "do local r=f.Row('receiver',21); assert(f.bound_field(r)==r and f.generic_arity()==42) end\n"
         "local route=f.routing(f.Row('routing',75)); assert(f.route(route,195)==195 and route:route('text', 2)=='text')\n"
         "local b,h=f.WitnessBox,f.WitnessHolder;local leaf=f.WitnessLeaf(33)\n"
         "local outer1,outer2=f.from_erased(b(leaf)), f.to_erased(h(leaf));collectgarbage('collect')\n"

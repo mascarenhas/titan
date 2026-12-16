@@ -1,0 +1,89 @@
+-- Only the immediate normal successor can hold a cursor, and the verifier
+-- proves the final allocation consumes exactly one chain in written order.
+-- A cursor records the cumulative size and (for a tail) the aligned offset.
+local record Placement
+  const tail: boolean
+  last: boolean
+end
+
+local function Image:tail_layout(payload: cmodel.CType): (integer, integer, integer, integer)
+  case cmodel.normalized(payload)
+  when tag() then
+    const layout? = self:c_layout(payload)
+    if layout then
+      const field? = layout.fields[layout:physical_count()]
+      if field and field.is_flexible then
+        case cmodel.normalized(field.ty)
+        when array(element) then
+          return layout.size, field.bit_offset // 8, self:c_object(element).size, layout.alignment
+        end
+      end
+    end
+  end
+  -- A zero-count array still needs its own aligned, non-null address.
+  const object = self:c_object(payload)
+  return object.size, 0, object.size, object.align
+end
+
+local function Flow:preflight(result: tir.Def, payload: cmodel.CType, count: tir.Def?, storage: types.CStorage,
+                              previous: tir.Def?, owner: types.Owner, tag: types.Variant?, span: source.Span): integer
+  const image = self.image
+  if not self.placements then self.placements = {} end
+  const layout = tag and image:variant_layout(owner, tag) or image.records[record_name(owner)].layout
+  local total: integer
+  if previous then
+    self.placements[previous].last = false
+    total = image:load(self.values[previous], image.size_type, image.pointer_bytes)
+  else total = image:size(layout.size) end
+  case storage
+  when inline_field() then
+    self.placements[result] = Placement(false, true)
+    const cursor = image:storage(image.pointer_bytes, image.pointer_bytes)
+    image:store(cursor, total, image.pointer_bytes)
+    return cursor
+  when inline_tail() then
+    self.placements[result] = Placement(true, true)
+    const minimum, prefix, stride, alignment = image:tail_layout(payload)
+    if alignment > image.spec.runtime_layout:structure("UValue").alignment then
+      raise located(span, "tail alignment exceeds the Lua payload alignment")
+    end
+    const cursor = image:storage(2 * image.pointer_bytes, image.pointer_bytes)
+    const line, column = span:line_column()
+    image:helper(abi.Helper.nominal_tail(), {self.state, cursor, total, image:int(layout.uv_count),
+                 self:integer_operand(count, true), image:size(minimum), image:size(prefix), image:size(stride),
+                 image:size(alignment), image:c_string(span.file.display_path), image:int(line), image:int(column)})
+    return cursor
+  else raise located(span, "expected a checked field or tail allocation") end
+end
+
+local function Flow:nominal(owner: types.Owner, tag: integer, layout: types.Layout, fields: const {tir.Def}): integer
+  const image, placements? = self.image, self.placements
+  local total: integer?
+  if placements then
+    for i = 1, #fields do
+      const field = fields[i]
+      const cursor? = placements[field]
+      if cursor and cursor.last then
+        total = image:load(self.values[field], image.size_type, image.pointer_bytes)
+        break
+      end
+    end
+  end
+  const object = image:helper(abi.Helper.new_nominal(), {self.state, total or image:size(layout.size),
+      image:int(layout.uv_count), image:metatable(self.values[self.owner], owner), self.base, image:int(0), image:int(tag)})
+  -- The final owner is rooted and zeroed. No allocating call is permitted
+  -- between that allocation and the last fresh-white store.
+  for i = 1, #fields do
+    const field = fields[i]
+    const cursor? = placements and placements[field]
+    if not cursor then image:write_field(self.state, object, layout.fields[i], field.ty, self.values[field])
+    elseif cursor.tail then
+      const slot = image:offset(self.values[field], image.pointer_bytes)
+      const offset = image:load(slot, image.size_type, image.pointer_bytes)
+      const pointer = image:binary(gep, image:payload(object, 0), offset)
+      image:write_field(self.state, object, layout.fields[i], field.ty, pointer)
+    end
+  end
+  image:helper(abi.Helper.gc_poll(), {self.state})
+  return object
+end

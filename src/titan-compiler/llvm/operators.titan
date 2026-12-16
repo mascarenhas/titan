@@ -68,6 +68,8 @@ local function c_operand(ty: types.Type): (integer, boolean, integer)
     case cmodel.normalized(ct)
     when c_bool() then return 32, true, 0
     when plain_char() then return 32, true, 0
+    when tag(_, _, _, _, carrier) then
+      if carrier then return c_operand(types.Type.foreign(carrier:ty())) end
     when integer(_, bits, signed) then return bits < 32 and 32 or bits, signed or bits < 32, 0
     when floating(kind) then
       case kind when f32() then return 0, true, 1 when f64() then return 0, true, 2 else return 0, true, 3 end
@@ -169,6 +171,7 @@ local function Flow:for_init(index: tir.Def, limit: tir.Def, step: tir.Def, outp
   const line, column = span:line_column()
   const file = image:c_string(span.file.display_path)
   case index.ty
+  when foreign(ct) then return image:c_for_test(ct, from, stop, by)
   when integer() then
     const slot = image:storage(8,8)
     const active = image:helper(abi.Helper.integer_for(), {self.state,from,stop,by,slot,file,image:int(line),image:int(column)})
@@ -182,6 +185,16 @@ end
 local function Flow:for_step(index: tir.Def, limit: tir.Def, step: tir.Def, count: tir.Def?,
                              outputs: const {tir.Def}): integer
   const image, cursor, by = self.image, self.values[index], self.values[step]
+  case index.ty
+  when foreign(ct) then
+    local advanced = self:c_binary(tir.Arithmetic.add(), index, step)
+    const object = image:c_object(ct)
+    if object.memory == i8 or object.memory == i16 then
+      advanced = image:cast(object.signed and sext or zext, image:cast(trunc,advanced,object.memory), i32)
+    end
+    self.values[outputs[2]] = advanced
+    return image:c_for_test(ct, advanced, self.values[limit], by)
+  end
   if count then
     const remaining = self.values[count]
     self.values[outputs[2]] = image:binary(add, cursor, by)

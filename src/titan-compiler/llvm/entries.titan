@@ -59,6 +59,9 @@ local function scalar_boundary(ct: cmodel.CType, span: source.Span): types.Type
   when plain_char() then return types.Type.integer()
   when floating() then return types.Type.float()
   when c_bool() then return types.Type.boolean()
+  when tag(_, _, _, _, carrier) then
+    if carrier then return types.Type.integer() end
+    raise located(span, "unsupported direct C aggregate entry")
   else raise located(span, "unsupported direct C scalar entry") end
 end
 
@@ -67,6 +70,16 @@ local function Wrapper:input(ty: types.Type, index: integer, module: integer): i
   const arg = image:int(index)
   case ty
   when foreign(ct) then
+    if abi.traced(ty) then
+      return image:checked(self.fn,state,module,ty,image:copy(state,self:argument(index)),self.span,self.scope)
+    end
+    case cmodel.normalized(ct)
+    when array() then
+      self:tag(index, 2, "C pointer")
+      return image:external("lua_touserdata", ptr, {ptr, i32}, {state, arg})
+    when pointer() then
+      return image:external("titan_checked_pointer",ptr,{ptr,ptr},{state,self:argument(index)})
+    end
     const source_type = scalar_boundary(ct, self.span)
     return self:numeric():to_c(source_type, self:input(source_type, index, module), ct, self.span)
   when nil_type() then self:tag(index, 0, "nil"); return image:int(0)
@@ -155,6 +168,14 @@ local function Wrapper:output(ty: types.Type, result: integer)
   const image, state = self.image, self.state
   case ty
   when foreign(ct) then
+    if abi.traced(ty) then
+      image:external("titan_value_push",void,{ptr,ptr},{state,image:boxed(state,ty,result)})
+      return
+    end
+    case cmodel.normalized(ct)
+    when pointer() then image:external("lua_pushlightuserdata", void, {ptr, ptr}, {state, result}); return
+    when array() then image:external("lua_pushlightuserdata", void, {ptr, ptr}, {state, result}); return
+    end
     const target = scalar_boundary(ct, self.span)
     self:output(target, self:numeric():from_c(ct, result, target, self.span))
   when nil_type() then image:external("lua_pushnil", void, {ptr}, {state})
@@ -181,9 +202,38 @@ local function Image:wrapper(entry: Entry, display: string, payload: integer, st
   self:stack_call(wrapper, carrier, entry.native, receiver, entry.symbol.erased)
 end
 
+local function nonboxable(ty: types.Type): boolean
+  case ty
+  when foreign(ct) then
+    case cmodel.normalized(ct)
+    when tag(_, _, _, _, carrier) then
+      case abi.parameter(ty) when boxed() then return false end
+      return carrier == nil
+    when array(_, count) then return count ~= nil
+    end
+  end
+  return false
+end
+
 local function Image:stack_call(wrapper: Wrapper, carrier: integer, native: Function, receiver: types.Type?,
                                 shape: types.Signature)
   const state, hidden = wrapper.state, flag(wrapper.strict)
+  for i = 1, #shape.results do
+    if nonboxable(shape.results[i]) then
+      self:helper(abi.Helper.value_error(), {state, self:c_string("return " .. i .. " has type '" ..
+                  shape.results[i]:display() .. "', which has no Lua/TValue representation")})
+      self:command(25, "")
+      return
+    end
+  end
+  for i = 1, #shape.inputs do
+    if nonboxable(shape.inputs[i]) then
+      self:helper(abi.Helper.value_error(), {state, self:c_string("parameter " .. i .. " has type '" ..
+                  shape.inputs[i]:display() .. "', which has no Lua/TValue representation")})
+      self:command(25, "")
+      return
+    end
+  end
   const count = #shape.inputs + flag(receiver ~= nil)
   local n, want = 0, 0
   if shape.vararg then n = self:helper(abi.Helper.argument_count(), {state,self:int(count + hidden)}) end

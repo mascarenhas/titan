@@ -31,7 +31,32 @@ local function Image:c_object(ct: cmodel.CType): CObject
   const base = cmodel.normalized(ct)
   const found? = self.c_extents[base]
   if found then return found end
-  const size, align = abi.c_storage(base, self.spec, self.c_declarations)
+  -- Borrowed raw arguments use the destination Lua representation. They
+  -- remain traced at managed Titan boundaries, not inside a C descriptor.
+  case abi.parameter(types.Type.foreign(base))
+  when boxed() then
+    const layout = self.spec.runtime_layout:structure("TValue")
+    const slot = CObject(layout.size, layout.alignment, void, false)
+    self.c_extents[base] = slot
+    return slot
+  when collectable() then
+    const slot = CObject(self.pointer_bytes, self.pointer_bytes, ptr, false)
+    self.c_extents[base] = slot
+    return slot
+  end
+  -- An existing C lvalue can be a flexible header. Clang's sizeof is the
+  -- fixed header extent; a copy never includes its trailing allocation.
+  case base
+  when tag(_, _, _, _, carrier) then
+    if carrier then return self:c_object(carrier:ty()) end
+    const aggregate? = self:c_layout(base)
+    if aggregate then
+      const slot = CObject(aggregate.size,aggregate.alignment,void,false)
+      self.c_extents[base] = slot
+      return slot
+    end
+  end
+  const size, align = abi.allocated_storage(base, self.spec, self.c_declarations)
   local memory, signed = void, false
   case base
   when integer(_, bits, sign) then memory, signed = width(bits), sign
@@ -89,6 +114,8 @@ local function Image:store_c(address: integer, slot: CObject, input: integer, al
 end
 
 local function Image:load_member(base: integer, field: cmodel.CField): integer
+  -- A flexible array is storage beginning at offsetof, not a stored pointer.
+  if field.is_flexible then return self:offset(base, field.bit_offset // 8) end
   const layout = self:c_object(field.ty)
   if field.bit_width then
     const bits = self:external("titan_c_read_bits", i64, {ptr, self.size_type, i32, i32},

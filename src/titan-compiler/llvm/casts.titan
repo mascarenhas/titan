@@ -22,21 +22,23 @@ local function Wrapper:numeric(): Numeric
   return Numeric(self.image, self.fn, self.state, self.scope, false)
 end
 
-local function Numeric:c_guard(valid: integer, span: source.Span, message: string)
+local function Numeric:c_guard(valid: integer, span: source.Span?, message: string)
   const image = self.image
   const pass, fail = image:block(self.fn), image:block(self.fn)
   image:branch(valid, pass, fail)
   image:position(fail)
-  if self.body_scope then image:location(self.body_scope, span) end
-  const line, column = span:line_column()
-  image:helper(abi.Helper.c_conversion_error(), {self.state, image:c_string(span.file.display_path),
-               image:int(line), image:int(column), image:c_string(message)})
+  if span then
+    if self.body_scope then image:location(self.body_scope, span) end
+    const line, column = span:line_column()
+    image:helper(abi.Helper.c_conversion_error(), {self.state, image:c_string(span.file.display_path),
+                 image:int(line), image:int(column), image:c_string(message)})
+  else image:helper(abi.Helper.value_error(), {self.state, image:c_string(message)}) end
   image:command(25, "")
   image:position(pass)
-  if self.body_scope then image:location(self.body_scope, span) end
+  if self.body_scope and span then image:location(self.body_scope, span) end
 end
 
-local function Numeric:range(valid: integer, target: types.Type, span: source.Span)
+local function Numeric:range(valid: integer, target: types.Type, span: source.Span?)
   self:c_guard(valid, span, "type error, numeric value is outside the range of " .. target:display())
 end
 
@@ -47,7 +49,7 @@ end
 -- A test returns the same condition that guards the conversion, without
 -- performing any partial cast (notably LLVM fptosi/fptoui).
 local function Numeric:to_integer(input: integer, dest: cmodel.CType, bits: integer, signed: boolean,
-                                 checked: boolean, span: source.Span, test: boolean?): integer
+                                 checked: boolean, span: source.Span?, test: boolean?): integer
   const image = self.image
   local narrowed = input
   if bits < 64 then narrowed = image:cast(trunc, input, width(bits)) end
@@ -80,6 +82,9 @@ local function Numeric:from_c(ct: cmodel.CType, value: integer, target: types.Ty
                               test: boolean?): integer
   const image = self.image
   const base = cmodel.normalized(ct)
+  case base when tag(_, _, _, _, carrier) then
+    if carrier then return self:from_c(carrier:ty(), value, target, span, test) end
+  end
   if test then
     case base
     when integer(_, bits, signed) then
@@ -102,13 +107,23 @@ local function Numeric:from_c(ct: cmodel.CType, value: integer, target: types.Ty
   else raise located(span, "unsupported C scalar projection") end
 end
 
-local function Numeric:to_c(source_type: types.Type, value: integer, destination: cmodel.CType, span: source.Span,
+local function Numeric:to_c(source_type: types.Type, value: integer, destination: cmodel.CType, span: source.Span?,
                             test: boolean?): integer
   const image = self.image
   const base = cmodel.normalized(destination)
+  case base when tag(_, _, _, _, carrier) then
+    if carrier then return self:to_c(source_type, value, carrier:ty(), span, test) end
+  end
   if test then case base when pointer() then return image:int(1) end end
   local integral, signed, checked = true, true, not self.raw
   case source_type
+  when nominal() then return value
+  when map() then return value
+  when array() then return value
+  when callable() then
+    const line, column = span:line_column()
+    return image:external("titan_function_identity",ptr,{ptr,ptr,ptr,i32,i32},
+        {self.state,value,image:c_string(span.file.display_path),image:int(line),image:int(column)})
   when nil_type() then return image:none()
   when boolean() then return test and image:int(1) or value
   when float() then integral = false
@@ -119,6 +134,9 @@ local function Numeric:to_c(source_type: types.Type, value: integer, destination
     -- pointee evidence, not LLVM's opaque pointer carrier.
     case base when pointer() then if c_pointee(source_type) then return value end end
     case cmodel.normalized(ct)
+    when tag(_, _, _, _, carrier) then
+      if carrier then return self:to_c(types.Type.foreign(carrier:ty()), value, destination, span, test) end
+      raise located(span, "unsupported C aggregate conversion")
     when integer(_, bits, sign) then
       signed, checked = sign, false
       if bits < 64 then value = image:cast(sign and sext or zext, value, i64) end

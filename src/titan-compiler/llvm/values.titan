@@ -22,6 +22,11 @@ local function Image:box(state: integer, destination: integer, ty: types.Type, v
   when owned() then self:external("titan_value_userdata", void, {ptr, ptr, ptr}, {state, destination, value})
   when map() then self:external("titan_value_map", void, {ptr, ptr, ptr}, {state, destination, value})
   when array() then self:external("titan_value_array", void, {ptr, ptr, ptr}, {state, destination, value})
+  when foreign() then
+    case abi.parameter(ty)
+    when boxed() then self:external("titan_value_copy", void, {ptr,ptr,ptr}, {state,destination,value})
+    when collectable() then self:external("titan_value_udata_pointer", void, {ptr,ptr,ptr}, {state,destination,value})
+    else self:box_capture(state,destination,ty,value) end
   else
     case abi.parameter(ty)
     when boxed() then self:external("titan_value_copy", void, {ptr, ptr, ptr}, {state, destination, value})
@@ -51,6 +56,18 @@ local function type_id(ty: types.Type): integer
   when map() then return 9
   when nominal() then return 10
   when callable() then return 12
+  when foreign(ct) then
+    case ct
+    when typedef() then return 23
+    when qualified(item) then return type_id(types.Type.foreign(item))
+    when tag(_, kind) then
+      case kind when c_struct() then return 21 when c_union() then return 22 when c_enum() then return 25 end
+    when void_type() then return 15
+    when floating() then return 18
+    when pointer() then return 19
+    when array() then return 20
+    when function_type() then return 24
+    else return 17 end
   when owned(storage) then
     case cmodel.normalized(storage) when array() then return 14 else return 13 end
   else raise Failure("LLVMType", "missing runtime schema for " .. ty:display()) end
@@ -76,6 +93,10 @@ local function Image:unbox(ty: types.Type, value: integer): integer
   case ty
   when nil_type() then return self:int(0)
   when boolean() then return self:external("titan_value_truth", i32, {ptr}, {value})
+  when foreign() then
+    case abi.parameter(ty)
+    when collectable() then return self:external("titan_raw_udata", ptr, {ptr}, {value})
+    end
   when array() then
     const proxy = self:pointer(value, self:field("TValue", "value_"))
     return self:object_at(proxy, 0)
@@ -112,6 +133,17 @@ local function Image:checked(fn: Function, state: integer, module: integer, ty: 
                              value: integer, span: source.Span?, scope: integer?): integer
   case ty
   when value() then return value
+  when foreign(ct) then
+    case abi.parameter(ty)
+    when boxed() then return value
+    when collectable() then return self:external("titan_checked_udata",ptr,{ptr,ptr},{state,value})
+    end
+    case cmodel.normalized(ct)
+    when pointer() then return self:external("titan_checked_pointer",ptr,{ptr,ptr},{state,value})
+    when array(_, count) then
+      if not count then return self:external("titan_checked_pointer",ptr,{ptr,ptr},{state,value}) end
+    end
+    return Numeric(self,fn,state,scope,false):capture_value(module,value,ty,span)
   when array(q) then return self:check_array(fn, state, value, q, span, scope)
   when owned(storage) then
     const object = self:owned_match(module, storage, value)
@@ -212,6 +244,14 @@ local function Flow:managed(inst: tir.Inst): integer
   when convert(input, plan) then
     case plan
     when wrap() then return image:boxed(state, input.ty, values[input])
+    when to_tvalue() then return image:boxed(state, input.ty, values[input])
+    when from_tvalue(ty) then return image:checked(self.fn,state,module,ty,values[input],inst.span,self.body_scope)
+    when to_udata() then
+      case input.ty
+      when array() then return image:external("titan_array_proxy",ptr,{ptr},{values[input]})
+      else return values[input] end
+    when from_udata(ty) then
+      return image:checked(self.fn,state,module,ty,image:boxed(state,input.ty,values[input]),inst.span,self.body_scope)
     when test() then
       const boxed = image:boxed(state, input.ty, values[input])
       return image:external("titan_value_truth", i32, {ptr}, {boxed})

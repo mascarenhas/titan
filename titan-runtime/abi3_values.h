@@ -15,6 +15,8 @@ TITAN_RUNTIME_FUNC void titan_long_double_mul(void *out, const void *a, const vo
 TITAN_RUNTIME_FUNC void titan_long_double_div(void *out, const void *a, const void *b);
 TITAN_RUNTIME_FUNC void titan_long_double_neg(void *out, const void *a);
 TITAN_RUNTIME_FUNC int titan_long_double_truth(const void *a);
+TITAN_RUNTIME_FUNC int titan_long_double_for(const void *first, const void *last, const void *step);
+TITAN_RUNTIME_FUNC int titan_raw_float_for(double first, double last, double step);
 TITAN_RUNTIME_FUNC void titan_values_close(lua_State *L, ptrdiff_t base);
 TITAN_RUNTIME_FUNC lua_Unsigned titan_run_distance(lua_Integer first, lua_Integer last);
 TITAN_RUNTIME_FUNC lua_Integer titan_dots_index(lua_State *L, lua_Integer index, lua_Integer start,
@@ -32,6 +34,12 @@ TITAN_RUNTIME_FUNC void titan_cell_new(lua_State *L, ptrdiff_t root, const TValu
 TITAN_RUNTIME_FUNC Udata *titan_checked_cell(lua_State *L, const TValue *value);
 TITAN_RUNTIME_FUNC void titan_capture_pointer(TValue *out, void *pointer);
 TITAN_RUNTIME_FUNC void *titan_read_pointer(lua_State *L, const TValue *value);
+TITAN_RUNTIME_FUNC void *titan_checked_pointer(lua_State *L, const TValue *value);
+TITAN_RUNTIME_FUNC Udata *titan_checked_udata(lua_State *L, const TValue *value);
+TITAN_RUNTIME_FUNC Udata *titan_raw_udata(const TValue *value);
+TITAN_RUNTIME_FUNC void *titan_function_identity(lua_State *L, const TValue *value, const char *file, int line, int column);
+TITAN_RUNTIME_FUNC Udata *titan_array_proxy(Table *array);
+TITAN_RUNTIME_FUNC void titan_value_udata_pointer(lua_State *L, TValue *out, Udata *value);
 TITAN_RUNTIME_FUNC double titan_capture_long_double(lua_State *L, const void *input);
 TITAN_RUNTIME_FUNC void titan_capture_unsigned(lua_State *L, lua_Unsigned value);
 TITAN_RUNTIME_FUNC void titan_lambda_new(lua_State *L, Udata *module, lua_CFunction lua,
@@ -72,6 +80,9 @@ TITAN_RUNTIME_FUNC TString *titan_byte_copy(lua_State *L, const void *base, lua_
     lua_Integer capacity, int counted, const char *file, int line, int column);
 TITAN_RUNTIME_FUNC void titan_c_index_check(lua_State *L, const void *base, lua_Integer index,
     lua_Integer length, const char *file, int line, int column);
+TITAN_RUNTIME_FUNC void titan_nominal_tail(lua_State *L, size_t *cursor, size_t total, int nuv,
+    lua_Integer count, size_t minimum, size_t prefix, size_t stride, size_t alignment,
+    const char *file, int line, int column);
 TITAN_RUNTIME_FUNC void titan_owned_install(lua_State *L, Udata *module, int slot,
     const char *builtin, const char *name, const TitanStringConst *key, lua_Integer stride);
 TITAN_RUNTIME_FUNC Udata *titan_owned_new(lua_State *L, Table *mt, lua_Integer count,
@@ -163,6 +174,14 @@ TITAN_RUNTIME_FUNC void titan_value_member(lua_State *L, Udata *module, int meta
     const char *name, int closure, int method);
 TITAN_RUNTIME_FUNC void titan_bind_union(lua_State *L, Udata *consumer, int slot, Udata *owner,
     const TitanRuntimeMember *member);
+TITAN_RUNTIME_FUNC Table *titan_projection_array(lua_State *L, lua_Unsigned count);
+TITAN_RUNTIME_FUNC void titan_projection_append(lua_State *L, Table *array, lua_Integer index, const TValue *item);
+TITAN_RUNTIME_FUNC void titan_projection_result(lua_State *L, TValue *out);
+TITAN_RUNTIME_FUNC lua_Integer titan_projection_integer(lua_State *L, const TValue *value, int bits, int sign, int width);
+TITAN_RUNTIME_FUNC double titan_projection_float(lua_State *L, const TValue *value, int single);
+TITAN_RUNTIME_FUNC void *titan_projection_pointer(lua_State *L, const TValue *value);
+TITAN_RUNTIME_FUNC void titan_projection_format(lua_State *L, const void *input, TValue *out);
+TITAN_RUNTIME_FUNC void titan_projection_parse(lua_State *L, const TValue *value, void *out);
 TITAN_RUNTIME_FUNC void titan_projection_load(lua_State *L, const TValue *source, int arity, int index, TValue *out);
 TITAN_RUNTIME_FUNC void titan_trace_function(lua_State *L, const char *symbol, const char *name,
     lua_CFunction coercive, lua_CFunction strict);

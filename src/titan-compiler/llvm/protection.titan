@@ -62,7 +62,23 @@ local function Image:result_alignment(ty: types.Type): integer
   else return self.pointer_bytes end
 end
 
+-- Only a by-value C aggregate uses a caller-owned byte destination. A
+-- pointer result is a scalar even when it is the second or later result.
+local function Image:aggregate_result(ty: types.Type): CObject?
+  case ty
+  when foreign(ct) then
+    case abi.parameter(ty)
+    when pointer() then
+      const object = self:c_object(ct)
+      if object.memory == void then return object end
+    end
+  end
+  return nil
+end
+
 local function Image:result_slot(ty: types.Type): integer
+  const object? = self:aggregate_result(ty)
+  if object then return self:storage(object.size, object.align) end
   const carrier = abi.parameter(ty)
   case carrier when boxed() then return self:snapshot() end
   const rep = self:carrier(carrier)
@@ -72,12 +88,15 @@ local function Image:result_slot(ty: types.Type): integer
 end
 
 local function Image:load_result(address: integer, ty: types.Type): integer
+  if self:aggregate_result(ty) then return address end
   const carrier = abi.parameter(ty)
   case carrier when boxed() then return address end
   return self:load(address, self:carrier(carrier), self:result_alignment(ty))
 end
 
 local function Image:store_result(state: integer, address: integer, ty: types.Type, value: integer)
+  const object? = self:aggregate_result(ty)
+  if object then self:copy_bytes(address, value, object.size); return end
   case abi.parameter(ty)
   when boxed() then self:external("titan_value_copy", void, {ptr, ptr, ptr}, {state, address, value})
   else self:store(address, value, self:result_alignment(ty)) end
@@ -114,13 +133,21 @@ local function activation(image: Image, ir: tir.Func, fn: Function): Activation
   local start = (shape.vararg or shape.flex) and 64 or 32
   case ir.role when adopt() then start = 40 end
   const result_offsets: {integer} = {}
+  local align = 8
   if #ir.regions > 0 then
-    for i = 1, #ir.symbol.erased.results do
+    for i = 1, #shape.results do
+      const ty = shape.results[i]
+      const aggregate? = image:aggregate_result(ty)
+      local size = 8
+      if aggregate then
+        if aggregate.align > align then align = aggregate.align end
+        start = (start + aggregate.align - 1) & -aggregate.align
+        size = aggregate.size
+      else
+        case abi.parameter(ty) when boxed() then size = image.spec.runtime_layout:structure("TValue").size end
+      end
       result_offsets[i] = start
-      case abi.parameter(ir.symbol.erased.results[i])
-      when boxed() then start = start + image.spec.runtime_layout:structure("TValue").size
-      else start = start + 8 end
-      start = (start + 7) & -8
+      start = (start + size + 7) & -8
     end
   end
   local bytes = start + #ir.regions * 8
@@ -128,7 +155,6 @@ local function activation(image: Image, ir: tir.Func, fn: Function): Activation
   -- roots and the three interned keys required by titan_protect_snapshot.
   local depth = #ir.regions > 0 and 6 or 1
   const slots: {tir.Home: integer}, locals: {tir.Home: integer} = {}, {}
-  local align = 8
   local raw, adopted = false, false
   case ir.role when raw() then raw = true when adopt() then adopted = true end
   local extents: {tir.Home: integer}?

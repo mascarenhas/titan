@@ -10,6 +10,32 @@ local record Owned
   const stride: integer
 end
 
+local function Image:c_layout(ty: cmodel.CType): cmodel.CRecordLayout?
+  for i = 1, #self.c_declarations do
+    const fact = self.c_declarations[i]
+    if fact.layout and fact.ty:same(ty) then return fact.layout end
+  end
+  return nil
+end
+
+local function Image:ffi_scope(origin: cmodel.Origin): string
+  if strings.sub(origin.root, 1, 7) == "module:" then return strings.sub(origin.root, 8) .. ".ffi" end
+  return self.name .. ".ffi"
+end
+
+local function Image:owned_name(plan: Owned): string
+  case plan.ty
+  when owned(storage) then
+    case cmodel.normalized(storage)
+    when array(item) then
+      case item
+      when typedef(origin) then return "Titan owned C owned " .. self:ffi_scope(origin) .. "." .. origin.name .. "[] metatable"
+      end
+    end
+  end
+  return "Titan owned C " .. plan.ty:display() .. " metatable"
+end
+
 local function primitive_array(item: cmodel.CType): string?
   const base, immutable, volatile = cmodel.normalized(item)
   if immutable or volatile then return nil end
@@ -34,16 +60,16 @@ local function Image:owned_spec(storage: cmodel.CType): Owned
   case cmodel.normalized(storage)
   when array(item) then
     builtin = primitive_array(item)
-    prefix, stride = 0, self:c_object(item).size
+    prefix, stride = 0, (abi.allocated_storage(item, self.spec, self.c_declarations))
   when pointer(item) then
     case cmodel.normalized(item)
     when tag() then
       for i = 1, #self.c_declarations do
         const decl = self.c_declarations[i]
         const layout? = decl.layout
-        if layout and decl.ty:same(item) and #layout.fields > 0 then
-          const tail = layout.fields[#layout.fields]
-          if tail.is_flexible then
+        if layout and decl.ty:same(item) then
+          const tail? = layout.fields[layout:physical_count()]
+          if tail and tail.is_flexible then
             case cmodel.normalized(tail.ty)
             when array(element) then
               minimum, prefix, stride = layout.size, tail.bit_offset // 8, self:c_object(element).size
@@ -53,7 +79,7 @@ local function Image:owned_spec(storage: cmodel.CType): Owned
         end
       end
     end
-    if prefix < 0 then minimum = self:c_object(item).size end
+    if prefix < 0 then minimum = abi.allocated_storage(item, self.spec, self.c_declarations) end
   else raise Failure("LLVMStorage", "owned storage needs a pointer or an Array") end
   const plan = Owned(self.owned_start + #self.owned_order, ty, key, builtin, minimum, prefix, stride)
   self.owned_order[#self.owned_order + 1], self.owned_types[key] = plan, plan
@@ -66,7 +92,7 @@ local function Image:install_storage(state: integer, module: integer)
     const key = self:global(self:counted(plan.key), ".titan.owned." .. i, self.pointer_bytes)
     const spelling = plan.builtin and self:c_string(plan.builtin) or self:none()
     self:helper(abi.Helper.storage_install(), {state, module, self:int(plan.slot), spelling,
-                self:c_string(plan.ty:display()), key, self:integer(plan.stride)})
+                self:c_string(self:owned_name(plan)), key, self:integer(plan.stride)})
   end
 end
 

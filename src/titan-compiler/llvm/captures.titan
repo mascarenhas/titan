@@ -3,8 +3,10 @@
 local function Image:box_capture(state: integer, out: integer, ty: types.Type, value: integer)
   case ty
   when foreign(ct) then
+    if abi.traced(ty) then self:box(state,out,ty,value); return end
     case cmodel.normalized(ct)
     when pointer() then self:external("titan_capture_pointer", void, {ptr,ptr}, {out,value}); return
+    when array() then self:external("titan_capture_pointer", void, {ptr,ptr}, {out,value}); return
     when c_bool() then self:box(state, out, types.Type.boolean(), value); return
     when floating(kind) then
       case kind
@@ -41,10 +43,11 @@ local function Flow:cell_item(home: tir.Home): integer
   return self.image:offset(cell, self.image:uv(0))
 end
 
-local function Numeric:capture_value(module: integer, address: integer, ty: types.Type, span: source.Span): integer
+local function Numeric:capture_value(module: integer, address: integer, ty: types.Type, span: source.Span?): integer
   const image = self.image
   case ty
   when foreign(ct) then
+    if abi.traced(ty) then return image:checked(self.fn,self.state,module,ty,address,span,self.body_scope) end
     case cmodel.normalized(ct)
     when pointer() then return image:external("titan_read_pointer", ptr, {ptr,ptr}, {self.state,address})
     when c_bool() then return image:checked(self.fn, self.state, module, types.Type.boolean(), address, span, self.body_scope)

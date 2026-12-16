@@ -24,6 +24,8 @@ typedef int (*ReadChar)(const char *);
 typedef Packed (*Repack)(Packed);
 typedef struct { unsigned code:3; signed bias:5; unsigned char tag; } Bits;
 typedef struct { int elements[4]; int value; } Sample;
+typedef struct { int n; double data[]; } Batch;
+typedef int Fixed[3];
 static inline int from_views(const unsigned char *a, const char *b, int *item) {
     return a[0] + b[1] + ++item[0];
 }

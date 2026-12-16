@@ -86,6 +86,46 @@ function nested_buffers(index: integer, next: function(): integer): integer
   return cells[index].value as integer + cells[0].elements[1] as integer
 end
 
+local record TailOwner
+  local const fixed: foreign Sample
+  local const numbers: foreign *int
+  local const empty: foreign *int
+  local const more: foreign *int
+  const label: string
+end
+
+function fused(n: integer, step: function(): string): integer
+  const owner = TailOwner {
+    more = foreign int.new_array(0),
+    numbers = foreign int.new_array(n),
+    label = step(),
+    fixed = foreign Sample.new(),
+    empty = foreign int.new_array(0),
+  }
+  if owner.more == owner.empty or owner.empty == nil then return -1 end
+  owner.fixed.value = 21
+  owner.numbers[0] = 19
+  return owner.fixed.value as integer + owner.numbers[0] as integer + #owner.label
+end
+
+local union Bundle
+  packed(fixed: foreign Fixed, numbers: foreign *Batch)
+  idle()
+end
+
+function tail_part(n: integer, step: function(): string): integer
+  const owner = Bundle.packed { numbers = foreign Batch.new(n), fixed = foreign int.new_array(3) }
+  case owner
+  when packed(fixed, batch) then
+    batch.n = n
+    batch.data[n - 1] = 37.0
+    const label = step()
+    return fixed[2] as integer + batch.n as integer + (batch.data[n - 1] as float) as integer + #label
+  else return -1 end
+end
+
+function missing_pointer(raw: foreign const *unsigned char): boolean return raw == nil end
+
 function alias_bytes(): owned Byte[]
   local bytes: owned Byte[] = foreign Byte.new_array(2)
   bytes[1] = 93

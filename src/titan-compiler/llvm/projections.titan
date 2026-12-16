@@ -1,0 +1,171 @@
+-- Storage projections preserve the complete bits of native integers. They
+-- never expose padding, reinterpret an embedded object as a pointer or follow
+-- a pointer. The same typed walk serves construction and codec handoffs.
+local record Projection
+  const image: Image
+  const fn: Function
+  const state: integer
+  const writing: boolean
+end
+
+local function Projection:unsupported(ct: cmodel.CType)
+  self.image:helper(abi.Helper.value_error(), {self.state,self.image:c_string(
+      "unsupported reflected native storage: " .. types.Type.foreign(ct):display())})
+end
+
+local function Projection:aggregate(value: integer, count: integer,
+                                     visit: function(integer, integer))
+  const image, state = self.image, self.state
+  local array = 0
+  if not self.writing then
+    array = image:external("titan_projection_array",ptr,{ptr,i64},{state,image:integer(count)})
+  end
+  const item = image:snapshot()
+  visit(item,array)
+  if not self.writing then image:external("titan_projection_result",void,{ptr,ptr},{state,value}) end
+end
+
+local function Projection:member(ct: cmodel.CType, address: integer, parent: integer, child: integer,
+                                 array: integer, count: integer, index: integer, field: cmodel.CField?)
+  const image = self.image
+  if self.writing then
+    image:helper(abi.Helper.projection_load(), {self.state,parent,image:int(count),image:cast(trunc,index,i32),child})
+  end
+  self:walk(ct,address,child,field)
+  if not self.writing then
+    image:external("titan_projection_append",void,{ptr,ptr,i64,ptr},{self.state,array,index,child})
+  end
+end
+
+local function Projection:walk(ct: cmodel.CType, address: integer, value: integer, field: cmodel.CField?)
+  const image, state = self.image, self.state
+  const base = cmodel.normalized(ct)
+  const width = field and field.bit_width or 0
+  if field and not field.bit_width then address = image:offset(address, field.bit_offset // 8) end
+  case base
+  when array(element, count) then
+    if not count or count > 0x7fffffff then self:unsupported(ct); return end
+    const item = image:c_object(element)
+    self:aggregate(value,count,function(child: integer, array: integer)
+      image:each_index(self.fn,image:integer(count),function(i: integer)
+        const location = image:index(address,i,item.size)
+        self:member(element,location,value,child,array,count,image:binary(add,i,image:integer(1)))
+      end)
+    end)
+    return
+  when tag(_, kind, _, _, carrier) then
+    if not carrier then
+      case kind when c_union() then self:unsupported(ct); return end
+      const layout? = image:c_layout(ct)
+      if not layout then self:unsupported(ct); return end
+      const count = layout:physical_count()
+      for i = 1, count do
+        const member = layout.fields[i]
+        if member.name == "" or member.is_flexible or member.bit_width == 0 then self:unsupported(ct); return end
+      end
+      self:aggregate(value,count,function(child: integer, array: integer)
+        for i = 1, count do
+          const member = layout.fields[i]
+          self:member(member.ty,address,value,child,array,count,image:integer(i),member)
+        end
+      end)
+      return
+    end
+  when pointer() then
+    if self.writing then
+      const pointer = image:external("titan_projection_pointer",ptr,{ptr,ptr},{state,value})
+      image:store(address,pointer,1)
+    else image:external("titan_capture_pointer",void,{ptr,ptr},{value,image:load(address,ptr,1)}) end
+    return
+  when floating(kind) then
+    local single = false
+    case kind
+    when long_double() then
+      if self.writing then image:external("titan_projection_parse",void,{ptr,ptr,ptr},{state,value,address})
+      else image:external("titan_projection_format",void,{ptr,ptr,ptr},{state,address,value}) end
+      return
+    when f32() then single = true
+    end
+    if self.writing then
+      const n = image:external("titan_projection_float",f64,{ptr,ptr,i32},{state,value,image:int(flag(single))})
+      image:store(address,single and image:unary(42,n) or n,1)
+    else
+      const n = single and image:unary(43,image:load(address,i32,1)) or image:load(address,f64,1)
+      image:box(state,value,types.Type.float(),n)
+    end
+    return
+  when integer(_, bits) then if bits > 64 then self:unsupported(ct); return end
+  end
+  const slot = image:c_object(ct)
+  local bits = slot.size * 8
+  case base when c_bool() then bits = 1 end
+  if self.writing then
+    local n = image:external("titan_projection_integer",i64,{ptr,ptr,i32,i32,i32},
+                             {state,value,image:int(bits),image:int(flag(slot.signed)),image:int(width)})
+    if width > 0 then
+      image:external("titan_c_write_bits",void,{ptr,image.size_type,i32,i64},
+                     {address,image:size(field.bit_offset),image:int(width),n})
+    else
+      if slot.memory ~= i64 then n = image:cast(trunc,n,slot.memory) end
+      image:store(address,n,1)
+    end
+  else
+    local n: integer
+    if width > 0 then
+      n = image:external("titan_c_read_bits",i64,{ptr,image.size_type,i32,i32},
+                         {address,image:size(field.bit_offset),image:int(width),image:int(flag(slot.signed))})
+    else
+      n = image:load(address,slot.memory,1)
+      if slot.memory ~= i64 then n = image:cast(slot.signed and sext or zext,n,i64) end
+    end
+    image:box(state,value,types.Type.integer(),n)
+  end
+end
+
+local function Projection:field(object: integer, storage: types.Storage, ty: types.Type, value: integer): boolean
+  case storage
+  when native(offset) then
+    const base = ty:required()
+    case base
+    when foreign(ct) then
+      const image = self.image
+      const address = image:payload(object,offset)
+      if base == ty then self:walk(ct,address,value); return true end
+      const present, done = image:block(self.fn), image:block(self.fn)
+      const int, slot = image.spec.runtime_layout:scalar("int"), image:c_object(ct)
+      local exists: integer
+      if self.writing then
+        exists = image:binary(ne,image:external("titan_value_kind",i32,{ptr},{value}),image:int(1))
+        image:store(address,image:cast(zext,exists,i32),int.alignment)
+      else
+        image:external("titan_value_nil",void,{ptr},{value})
+        exists = image:binary(ne,image:load(address,i32,int.alignment),image:int(0))
+      end
+      image:branch(exists,present,done)
+      image:position(present)
+      self:walk(ct,image:offset(address,(int.bits // 8 + slot.align - 1) & -slot.align),value)
+      image:jump(done)
+      image:position(done)
+      return true
+    end
+  end
+  return false
+end
+
+local function Image:project_field(fn: Function, state: integer, object: integer, storage: types.Storage,
+                                   ty: types.Type, out: integer)
+  if not Projection(self,fn,state,false):field(object,storage,ty,out) then
+    self:box(state,out,ty,self:read_field(state,object,storage,ty))
+  end
+end
+
+local function Image:construct_field(fn: Function, state: integer, module: integer, object: integer,
+                                     storage: types.Storage, ty: types.Type, value: integer)
+  if Projection(self,fn,state,true):field(object,storage,ty,value) then return end
+  const item = self:dynamic(fn,state,module,ty,value)
+  self:write_field(state,object,storage,ty,item)
+  case storage
+  when traced(slot) then
+    self:external("titan_value_barrier",void,{ptr,ptr,ptr},{state,object,self:offset(object,self:uv(slot))})
+  end
+end

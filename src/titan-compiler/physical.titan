@@ -113,7 +113,7 @@ local function Graph:definition(def: tir.Def, rep: abi.Rep?): tir.Def
   return tir.Def(ty, rep or abi.parameter(ty), def.span)
 end
 
-local function check_entry(fn: tir.Func, sig: abi.Signature)
+local function check_entry(fn: tir.Func)
   case fn.role
   when raw() then return
   when adopt() then return
@@ -121,14 +121,6 @@ local function check_entry(fn: tir.Func, sig: abi.Signature)
   when body() then
   when lambda() then
   else raise unsupported(fn.entry.span, "this entry role")
-  end
-  const shape = fn.symbol.erased
-  local first = 2
-  if not sig.result then first = 1 end
-  for i = first, #shape.results do
-    case abi.parameter(shape.results[i])
-    when pointer() then raise unsupported(fn.entry.span, "indirect aggregate result transport")
-    end
   end
 end
 
@@ -189,6 +181,7 @@ local function output_rep(op: tir.Op, span: source.Span): abi.Rep?
   when is_nil() then
   when length() then
   when array_init() then
+  when for_init() then
   when for_step() then
   when instantiate() then
   when case_part() then
@@ -288,6 +281,7 @@ local function Graph:declare(block: tir.Block, body: tir.Body)
     when array_get() then
     when gc_poll() then
     when allocate_c() then
+    when inline_storage() then
     when c_index() then
     when scope_publish() then
     when instantiate() then
@@ -423,10 +417,78 @@ local function Graph:run(run: tir.Run): tir.Run
   return tir.Run(self:source_run(run.source),self:erase(run.element),self.defs[run.first],self.defs[run.count])
 end
 
+-- Erasure changes the endpoint types, not the checker's arity schedule.
+-- In particular a discarded surplus argument must not be projected, and
+-- a missing fixed result may consume an element of the source's open tail.
+local function Graph:adapter_actions(actions: const {types.AdapterAction}, sources: const {types.Type},
+                                      source_tail: types.Type?, targets: const {types.Type},
+                                      target_tail: types.Type?): const {types.AdapterAction}
+  local rewritten: {types.AdapterAction}?
+  for i = 1, #actions do
+    const action = actions[i]
+    local next = action
+    case action
+    when slot(index, plan) then
+      const erased = self:adjustment(plan,sources[index],targets[index])
+      if erased ~= plan then next = types.AdapterAction.slot(index,erased) end
+    when fill_nil(index, target) then
+      if targets[index] ~= target then next = types.AdapterAction.fill_nil(index,targets[index]) end
+    when into_tail(index, plan) then
+      const erased = self:adjustment(plan,sources[index],target_tail)
+      if erased ~= plan then next = types.AdapterAction.into_tail(index,erased) end
+    when from_tail(index, plan, absent) then
+      const erased = self:adjustment(plan,source_tail,targets[index])
+      if erased ~= plan then next = types.AdapterAction.from_tail(index,erased,absent) end
+    when tail(plan) then
+      const erased = self:adjustment(plan,source_tail,target_tail)
+      if erased ~= plan then next = types.AdapterAction.tail(erased) end
+    end
+    if not rewritten and next ~= action then
+      rewritten = {}
+      for j = 1, i - 1 do rewritten[j] = actions[j] end
+    end
+    if rewritten then rewritten[i] = next end
+  end
+  if rewritten then
+    const result: {types.AdapterAction} = rewritten
+    return result as const {types.AdapterAction}
+  end
+  return actions
+end
+
+local function Graph:adjustment(plan: types.Adjustment, from: types.Type, to: types.Type): types.Adjustment
+  case plan
+  when callable(adapter) then
+    if from:same(to) then return types.Adjustment.scalar(types.Conversion.identity()) end
+    if not from:same(types.Type.callable(adapter.source)) or not to:same(types.Type.callable(adapter.target)) then
+      const source_sig = types.erase_signature(adapter.source,self.scheme,self.member_scheme)
+      const target_sig = types.erase_signature(adapter.target,self.scheme,self.member_scheme)
+      const incoming = self:adapter_actions(adapter.inputs,target_sig.inputs,target_sig.vararg,
+                                           source_sig.inputs,source_sig.vararg)
+      const outgoing = self:adapter_actions(adapter.outputs,source_sig.results,source_sig.flex,
+                                           target_sig.results,target_sig.flex)
+      return types.Adjustment.callable(types.CallableAdapter(source_sig,target_sig,incoming,outgoing))
+    end
+  when view() then
+    if from:same(to) then return types.Adjustment.scalar(types.Conversion.identity()) end
+    return types.Adjustment.view(to)
+  when optional(absent, _, inner) then
+    if from == from:required() and to == to:required() then return self:adjustment(inner,from,to) end
+    return types.Adjustment.optional(absent,to ~= to:required(),self:adjustment(inner,from:required(),to:required()))
+  when scalar(step) then
+    case step
+    when strict() then return types.Adjustment.scalar(types.Conversion.strict(to))
+    when dynamic() then return types.Adjustment.scalar(types.Conversion.dynamic(to))
+    when wrap() then return types.Adjustment.scalar(types.Conversion.wrap(to))
+    end
+  end
+  return plan
+end
+
 local function Graph:projected(p: types.Projection): types.Projection
   const from, to = self:erase(p.source_type), self:erase(p.target_type)
   if p.source_type == from and p.target_type == to then return p end
-  return types.Projection(from,to,p.adjustment,p.nil_fill)
+  return types.Projection(from,to,self:adjustment(p.adjustment,from,to),p.nil_fill)
 end
 
 local function Graph:suffix(rest: tir.Append?): tir.Append?
@@ -493,11 +555,15 @@ local function Graph:operation(op: tir.Op): tir.Op
       if actual.ty:same(expected) then return tir.Op.convert(actual, types.Conversion.identity()) end
       return tir.Op.adjust(actual, expected, types.Adjustment.view(expected))
     end
-    return tir.Op.adjust(actual, expected, plan)
-  when type_test(input, ty, plan) then return tir.Op.type_test(self.defs[input], self:erase(ty), plan)
+    return tir.Op.adjust(actual, expected, self:adjustment(plan,actual.ty,expected))
+  when type_test(input, ty, plan) then
+    const actual, expected = self.defs[input],self:erase(ty)
+    return tir.Op.type_test(actual,expected,self:adjustment(plan,actual.ty,expected))
   when c_bytes(input, count, test) then return tir.Op.c_bytes(self.defs[input], count and self.defs[count], test)
   when borrow(owner, ty) then return tir.Op.borrow(self.defs[owner], ty)
   when allocate_c(ty, count, storage) then return tir.Op.allocate_c(ty, count and self.defs[count], storage)
+  when inline_storage(ty, count, storage, previous, owner, tag) then
+    return tir.Op.inline_storage(ty, count and self.defs[count], storage, previous and self.defs[previous], owner, tag)
   when root_clear(slot) then return tir.Op.root_clear(self.storage[slot])
   when keep_alive(input) then return tir.Op.keep_alive(self.defs[input])
   when c_storage(home, path) then return tir.Op.c_storage(self.storage[home], path)
@@ -544,12 +610,26 @@ local function Graph:operation(op: tir.Op): tir.Op
   when field_read(owner, field) then return tir.Op.field_read(self.defs[owner], field)
   when string_length(input) then return tir.Op.string_length(self.defs[input])
   when number_text(input) then return tir.Op.number_text(self.defs[input])
-  when alloc_map() then return op
+  when alloc_map(key, item) then return tir.Op.alloc_map(self:erase(key),self:erase(item):required())
   when convert(input, plan) then
     local next_plan = plan
     case plan
+    when present() then
+      const actual = self.defs[input]
+      if actual.ty == actual.ty:required() then
+        return tir.Op.adjust(actual, actual.ty, types.Adjustment.scalar(types.Conversion.identity()))
+      end
     when strict(ty) then next_plan = types.Conversion.strict(self:erase(ty))
     when dynamic(ty) then next_plan = types.Conversion.dynamic(self:erase(ty))
+    when from_tvalue(ty) then
+      const erased = self:erase(ty)
+      next_plan = types.Conversion.from_tvalue(erased)
+      if not ty:same(erased) and erased:same(object) then
+        -- Preserve the checked operation's guard exits even when erasure
+        -- leaves a complete TValue snapshot with no conversion to do.
+        return tir.Op.adjust(self.defs[input],erased,types.Adjustment.scalar(next_plan))
+      end
+    when from_udata(ty) then next_plan = types.Conversion.from_udata(self:erase(ty))
     when wrap(ty) then next_plan = types.Conversion.wrap(self:erase(ty))
     end
     return tir.Op.convert(self.defs[input], next_plan)
@@ -613,11 +693,38 @@ local function Graph:failure(scope: tir.Region?, span: source.Span): tir.ExitEdg
 end
 
 local function projection(input: tir.Def, output: tir.Def, span: source.Span): tir.Op
+  -- A constrained parameter is stored as its bound Interface. Recover the
+  -- underlying receiver through the same checked identity projection as a
+  -- written downcast; an optional carrier must preserve nil on both sides.
+  const source_type, target_type = input.ty:required(), output.ty:required()
+  case source_type
+  when nominal(owner) then
+    case owner.kind
+    when interface_type() then
+      case target_type
+      when nominal(concrete) then
+        case concrete.kind
+        when interface_type() then
+        else
+          local plan = types.Adjustment.unwrap(target_type)
+          if source_type ~= input.ty or target_type ~= output.ty then
+            const wrap = target_type ~= output.ty
+            const absent = wrap and types.Absence.keep_nil() or types.Absence.require_present()
+            plan = types.Adjustment.optional(absent,wrap,plan)
+          end
+          return tir.Op.adjust(input,output.ty,plan)
+        end
+      end
+    end
+  end
   case output.ty
   when value() then return tir.Op.convert(input, types.Conversion.wrap(object))
   end
   case input.ty
   when value() then return tir.Op.convert(input, types.Conversion.strict(output.ty))
+  when array() then case output.ty when array() then return tir.Op.adjust(input,output.ty,types.Adjustment.view(output.ty)) end
+  when map() then case output.ty when map() then return tir.Op.adjust(input,output.ty,types.Adjustment.view(output.ty)) end
+  when option() then case output.ty when option() then return tir.Op.adjust(input,output.ty,types.Adjustment.view(output.ty)) end
   when callable(actual) then
     case output.ty
     when callable(expected) then return tir.Op.adjust(input, output.ty, types.Adjustment.callable(relay_plan(actual, expected)))
@@ -835,6 +942,9 @@ local function Graph:terminator(term: tir.Term, segment: Segment): tir.Term
 end
 
 local function Graph:publish(input: tir.Def, instructions: {tir.Inst})
+  -- A raw foreign body has no Titan state or root frame. Borrowed copies
+  -- of TValue and Udata* remain under the enclosing C callback's authority.
+  if not self.state then return end
   case input.rep
   when collectable() then
   when boxed() then
@@ -898,7 +1008,7 @@ local function Graph:append(inst: tir.Inst, segment: Segment)
     op = tir.Op.field_write(self.defs[owner], field, stored)
   when convert(input, plan) then
     case plan
-    when wrap() then op = tir.Op.convert(self:pass(input, instructions), plan)
+    when wrap(ty) then op = tir.Op.convert(self:pass(input, instructions), types.Conversion.wrap(self:erase(ty)))
     when test() then op = tir.Op.convert(self:pass(input, instructions), plan)
     else op = self:operation(inst.op) end
   else op = self:operation(inst.op)
@@ -966,7 +1076,7 @@ local function lower_function(fn: tir.Func, destination: target.TargetSpec, owne
     sig = abi.signature(fn.symbol, destination)
     state, owner = tir.Def(address, sig.parameters[1], fn.entry.span), tir.Def(object, sig.parameters[2], fn.entry.span)
   end
-  check_entry(fn, sig)
+  check_entry(fn)
   local scheme: types.Scheme?
   if fn.symbol.owner then scheme = owners.declarations[coordinate(fn.symbol.owner)].scheme end
   local method_scheme? = fn.symbol.scheme
@@ -1043,7 +1153,8 @@ local function planned(ir: tir.TirModule, functions: const {tir.Func}): tir.TirM
                                        visible as const {types.Layout}, original.obligations, original.docs, original.link)
   return tir.TirModule(ir.name, ir.target, tir.Phase.physical(), view, ir.requirements, functions,
                        ir.environment, ir.adapters, ir.local_entries, imported as const {types.Layout},
-                       private as const {types.Layout}, ir.c_declarations, ir.source_shapes, ir.witnesses, ir.method_sites)
+                       private as const {types.Layout}, ir.c_declarations, ir.source_shapes, ir.witnesses,
+                       ir.method_sites, ir.local_surface)
 end
 
 function lower(ir: tir.TirModule, cancel: diagnostic.Cancel): diagnostic.Result<|verifier.VerifiedModule|>

@@ -88,6 +88,7 @@ local record Flow
   const is_cleanup: boolean
   environment: integer
   inline_frame: tir.InlineFrame?
+  placements: {tir.Def: Placement}?
 end
 
 -- Breadth-first discovery puts every strict dominator before its uses, with
@@ -282,6 +283,10 @@ local function Flow:operation(inst: tir.Inst): integer
     return self:allocate_c(payload, count, storage, inst.outputs[1].ty, inst.span)
   when c_bytes(input, count, test) then return self:c_bytes(input, count, test, inst.span)
   when borrow(owner) then return self:borrow(owner)
+  when embedded(owner, field) then
+    case image:field_storage(owner.ty, field)
+    when native(offset) then return image:payload(values[owner], offset)
+    else raise located(inst.span, "embedded object requires a native field") end
   when keep_alive() then
     -- Liveness has already forced the exact owner into a caller root;
     -- the instruction imposes no additional runtime operation.
@@ -313,6 +318,20 @@ local function Flow:operation(inst: tir.Inst): integer
   when scope_publish(place) then return self:publish_scope(place, inst.outputs[1])
   when scope_retract(_, token) then return self:retract_scope(token)
   when scope_token(place) then return self:scope_token(place, inst.outputs[1].ty)
+  when record_field(object, owner, field) then
+    const plan = image.records[record_name(owner)]
+    const address = values[object]
+    const storage = plan.storage[field.logical_index]
+    case storage
+    when traced(slot) then
+      const snapshot = image:snapshot()
+      image:copy_bytes(snapshot, image:offset(address,image:uv(slot)), image.spec.runtime_layout:structure("TValue").size)
+      return snapshot
+    when native(offset, _, alignment) then
+      const addr = image:payload(address,offset)
+      if nonboxable(field.ty) then return addr end
+      return image:load_c(addr,image:c_object(c_type_of(inst.outputs[1].ty)),alignment)
+    end
   when lua_state() then return self.state
   when module_self() then return values[self.owner]
   when c_member(base, field) then return image:load_member(values[base],field)
@@ -423,6 +442,10 @@ local function Flow:exit(block: tir.Block, term: tir.Term)
     image:location(self.body_scope, span)
     case op
     when protect(region) then self:protect(self.frame.regions[region], failure, abandon, span)
+    when inline_storage(payload, count, storage, previous, owner, tag) then
+      const cursor = normal.continuation.target:body().parameters[1]
+      self.values[normal.produced[1]] = self:preflight(cursor, payload, count, storage, previous, owner, tag, span)
+      image:jump(self:edge(image.current, normal.continuation))
     else
       const result = self:operation(tir.Inst(normal.produced, op, span))
       if #normal.produced > 0 then self.values[normal.produced[1]] = result end

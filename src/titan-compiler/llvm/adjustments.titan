@@ -48,6 +48,11 @@ local function Image:component(fn: Function, state: integer, module: integer, fr
     when scalar(step) then
       case step
       when int_to_float() then return self:cast(sitofp, input, f64)
+      when from_tvalue(ty) then return self:checked(fn,state,module,ty,input,span)
+      when to_tvalue() then return self:boxed(state,from,input)
+      when from_udata(ty) then return self:checked(fn,state,module,ty,self:boxed(state,from,input),span)
+      when to_udata() then
+        case from when array() then return self:external("titan_array_proxy",ptr,{ptr},{input}) else return input end
       when wrap() then return self:boxed(state, from, input)
       when test() then return self:external("titan_value_truth", i32, {ptr}, {self:boxed(state, from, input)})
       when present() then return self:checked(fn, state, module, from:required(), input, span)

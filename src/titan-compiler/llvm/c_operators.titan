@@ -105,6 +105,27 @@ local function Flow:c_compare(op: tir.Predicate, left: tir.Def, right: tir.Def):
   return image:cast(zext,image:integer_compare(relation,x,y,true),i32)
 end
 
+-- C loops use the control variable's original width at every increment.
+-- In particular, zero chooses the ascending comparison; raw code cannot
+-- raise a Titan step error or inspect a state.
+local function Image:c_for_test(ct: cmodel.CType, cursor: integer, limit: integer, step: integer): integer
+  const slot = self:c_object(ct)
+  case cmodel.normalized(ct)
+  when floating(format) then
+    case format
+    when f32() then cursor, limit, step = self:unary(43,cursor), self:unary(43,limit), self:unary(43,step)
+    when long_double() then return self:external("titan_long_double_for", i32, {ptr,ptr,ptr}, {cursor,limit,step})
+    end
+    return self:external("titan_raw_float_for", i32, {f64,f64,f64}, {cursor,limit,step})
+  end
+  const ascending = self:integer_compare(2,cursor,limit,not slot.signed)
+  if not slot.signed then return self:cast(zext,ascending,i32) end
+  const negative = self:binary(slt,step,self:c_int(slot.memory,0))
+  const descending = self:integer_compare(2,limit,cursor,false)
+  const flip = self:binary(54,negative,self:binary(56,ascending,descending))
+  return self:cast(zext,self:binary(56,ascending,flip),i32)
+end
+
 local function Flow:c_truth(input: tir.Def): integer
   const image, value = self.image, self.values[input]
   if c_pointee(input.ty) then return image:cast(zext,image:binary(ne,value,image:none()),i32) end

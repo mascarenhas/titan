@@ -90,6 +90,7 @@ union Helper
   scope_retract()
   adopt_invoke()
   storage_install()
+  nominal_tail()
   owned_new()
   byte_copy()
   c_index_check()
@@ -220,6 +221,7 @@ function Helper:effects(): Effects
   when scope_retract() then return snapshot
   when adopt_invoke() then return protected_call
   when storage_install() then return installation
+  when nominal_tail() then return poll
   when owned_new() then return installation
   when byte_copy() then return poll
   when c_index_check() then return poll
@@ -305,6 +307,7 @@ function Helper:symbol(): string
   when scope_retract() then return "titan_scope_unpublish"
   when adopt_invoke() then return "titan_adopt_invoke"
   when storage_install() then return "titan_owned_install"
+  when nominal_tail() then return "titan_nominal_tail"
   when owned_new() then return "titan_owned_new"
   when byte_copy() then return "titan_byte_copy"
   when c_index_check() then return "titan_c_index_check"
@@ -475,6 +478,9 @@ local function Helper:signature(target: targets.TargetSpec): Signature
   when scope_retract() then return scope_retract
   when adopt_invoke() then return adopt_invoke
   when storage_install() then return storage_install
+  when nominal_tail() then
+    const size = target.pointer_bits == 32 and i32 or i64
+    return Signature({pointer, pointer, size, i32, i64, size, size, size, size, pointer, i32, i32}, nil)
   when owned_new() then return owned_new
   when byte_copy() then return byte_copy
   when c_index_check() then return c_index_check

@@ -7,7 +7,6 @@ local record RecordPlan
   const types: {integer: types.Type}
   const layout: types.Layout
   const visible: const {types.Field}
-  const constructible: boolean
   const is_public: boolean
   required: boolean
   const metatable: integer
@@ -21,7 +20,8 @@ local function record_name(id: types.Owner): string
 end
 
 local function Image:record_plan(id: types.Owner, fields: const {types.Field}, layouts: const {types.Layout},
-                                 visible: const {types.Field}?, constructible: boolean, slot: integer): RecordPlan
+                                 visible: const {types.Field}?, slot: integer,
+                                 local_only: boolean?): RecordPlan
   const storage: {integer: types.Storage} = {}
   const carriers: {integer: types.Type} = {}
   for i = 1, #layouts do
@@ -31,7 +31,7 @@ local function Image:record_plan(id: types.Owner, fields: const {types.Field}, l
         const field = fields[j]
         storage[field.logical_index], carriers[field.logical_index] = layout.fields[j], field.ty
       end
-      const plan = RecordPlan(id, fields, storage, carriers, layout, visible or {}, constructible, visible ~= nil, false,
+      const plan = RecordPlan(id, fields, storage, carriers, layout, visible or {}, visible ~= nil and not local_only, false,
                               slot, slot + 1, -1, 0)
       self.records[record_name(id)] = plan
       return plan
@@ -42,19 +42,26 @@ end
 
 local function Image:plans(ir: tir.TirModule, slot: integer): (const {RecordPlan}, const {RecordPlan})
   const public_fields: {string: const {types.Field}} = {}
-  const constructible: {string: boolean} = {}
   for i = 1, #ir.declared.exports do
     case ir.declared.exports[i]
-    when record_type(id, fields, literal, _, scheme) then
-      public_fields[id.name], constructible[id.name] = abi.storage_fields(fields, scheme), literal
+    when record_type(id, fields, _, _, scheme) then
+      public_fields[id.name] = abi.storage_fields(fields, scheme)
+    end
+  end
+  const local_fields: {string: const {types.Field}} = {}
+  for i = 1, #ir.local_surface do
+    case ir.local_surface[i]
+    when record_type(id, fields, _, _, scheme) then
+      local_fields[id.name] = abi.storage_fields(fields, scheme)
     end
   end
   const plans: {RecordPlan} = {}
   for i = 1, #ir.local_entries do
     case ir.local_entries[i]
     when record_type(id, fields, _, _, scheme) then
-      const plan = self:record_plan(id, abi.storage_fields(fields, scheme), ir.local_layouts, public_fields[id.name],
-                                    constructible[id.name] or false, slot + #plans * 2)
+      const plan = self:record_plan(id, abi.storage_fields(fields, scheme), ir.local_layouts,
+                                    public_fields[id.name] or local_fields[id.name],
+                                    slot + #plans * 2, local_fields[id.name] ~= nil)
       plans[#plans + 1] = plan
     end
   end
@@ -62,10 +69,10 @@ local function Image:plans(ir: tir.TirModule, slot: integer): (const {RecordPlan
   -- authority. All-public records are complete in the interface itself.
   for i = 1, #ir.declared.exports do
     case ir.declared.exports[i]
-    when record_type(id, _, literal) then
+    when record_type(id) then
       if not self.records[record_name(id)] then
         const fields = public_fields[id.name]
-        plans[#plans + 1] = self:record_plan(id, fields, ir.declared.layouts, fields, literal, slot + #plans * 2)
+        plans[#plans + 1] = self:record_plan(id, fields, ir.declared.layouts, fields, slot + #plans * 2)
       end
     end
   end
@@ -78,21 +85,21 @@ local function Image:plans(ir: tir.TirModule, slot: integer): (const {RecordPlan
   end
   for i = 1, #ir.requirements do
     case ir.requirements[i]
-    when record_shape(id, members, literal, scheme) then
+    when record_shape(id, members, _, scheme) then
       const fields = abi.storage_fields(members, scheme)
       const offset = slot + #plans * 2 + #imported_records
       imported_records[#imported_records + 1] = self:record_plan(id, complete[record_name(id)] or fields,
-          ir.imported_layouts, fields, literal, offset)
+          ir.imported_layouts, fields, offset)
     end
   end
   for i = 1, #ir.source_shapes do
     case ir.source_shapes[i]
-    when record_type(id, _, literal) then
+    when record_type(id) then
       const key = record_name(id)
       if not self.records[key] then
         const offset = slot + #plans * 2 + #imported_records
         imported_records[#imported_records + 1] = self:record_plan(id, complete[key], ir.imported_layouts,
-                                                                  nil, literal, offset)
+                                                                  nil, offset)
       end
     end
   end
@@ -101,13 +108,18 @@ end
 
 local function Image:metatable(module: integer, id: types.Owner): integer
   case id.kind
-  when interface_type() then return self:object_at(module, self.interfaces[record_name(id)].metatable)
+  when interface_type() then
+    const iface? = self.interfaces[record_name(id)]
+    if not iface then raise Failure("LLVMLayout", "missing Interface metatable for " .. record_name(id)) end
+    return self:object_at(module, iface.metatable)
   when union_type() then
-    const union_plan = self.unions[record_name(id)]
+    const union_plan? = self.unions[record_name(id)]
+    if not union_plan then raise Failure("LLVMLayout", "missing union metatable for " .. record_name(id)) end
     union_plan.required = true
     return self:object_at(module, union_plan.metatable)
   end
-  const plan = self.records[record_name(id)]
+  const plan? = self.records[record_name(id)]
+  if not plan then raise Failure("LLVMLayout", "missing record metatable for " .. record_name(id)) end
   plan.required = true
   return self:object_at(module, plan.metatable)
 end
@@ -160,7 +172,10 @@ local function Image:read_field(state: integer, object: integer, storage: types.
     case abi.parameter(ty) when boxed() then return self:copy(state, value) end
     return self:unbox(ty, value)
   when native(offset, _, alignment) then
-    case ty when option(base) then return self:optional_field(state, object, offset, alignment, base) end
+    case ty
+    when option(base) then return self:optional_field(state, object, offset, alignment, base)
+    when foreign(ct) then return self:load_c(self:payload(object, offset), self:c_object(ct), alignment)
+    end
     return self:load(self:payload(object, offset), self:carrier(abi.parameter(ty)), alignment)
   end
 end
@@ -171,28 +186,13 @@ local function Image:write_field(state: integer, object: integer, storage: types
   when native(offset, _, alignment) then
     case ty
     when option(base) then self:optional_field(state, object, offset, alignment, base, item)
+    when foreign(ct) then self:store_c(self:payload(object, offset), self:c_object(ct), item, alignment)
     else self:store(self:payload(object, offset), item, alignment) end
   end
 end
 
-local function Image:allocate(state: integer, module: integer, base: integer, plan: RecordPlan,
-                             items: const {integer}): integer
-  const layout = plan.layout
-  const object = self:helper(abi.Helper.new_nominal(),
-      {state, self:size(layout.size), self:int(layout.uv_count), self:metatable(module, plan.owner), base,
-       self:int(0), self:int(-1)})
-  -- The primitive rooted a fresh-white object. No call here may collect until
-  -- the final field is installed; later mutable writes have explicit barriers.
-  for i = 1, #items do self:write_field(state, object, layout.fields[i], plan.fields[i].ty, items[i]) end
-  self:helper(abi.Helper.gc_poll(), {state})
-  return object
-end
-
 local function Flow:allocate(id: types.Owner, fields: const {tir.Def}): integer
-  const items: {integer} = {}
-  for i = 1, #fields do items[i] = self.values[fields[i]] end
-  return self.image:allocate(self.state, self.values[self.owner], self.base, self.image.records[record_name(id)],
-                             items as const {integer})
+  return self:nominal(id, -1, self.image.records[record_name(id)].layout, fields)
 end
 
 local function Image:runtime_type(ty: types.Type): integer
@@ -212,6 +212,14 @@ local function Image:runtime_type(ty: types.Type): integer
 end
 
 local function Image:read_access(state: integer, object: integer, out: integer, storage: types.Storage, field: types.Field)
+  case storage
+  when native(offset) then
+    if nonboxable(field.ty) then
+      self:external("titan_capture_pointer",void,{ptr,ptr},{out,self:payload(object,offset)})
+      self:ret()
+      return
+    end
+  end
   const item = self:read_field(state, object, storage, field.ty)
   self:box(state, out, field.ty, item)
   self:ret()
@@ -229,8 +237,11 @@ local function Image:accessor(name: string, field: types.Field, storage: types.S
   if field.is_const then
     self:helper(abi.Helper.value_error(), {state, self:c_string("cannot assign to const field '" .. field.name .. "'")})
     self:command(25, "")
+  elseif nonboxable(field.ty) then
+    self:helper(abi.Helper.value_error(), {state, self:c_string("cannot assign an embedded C object from Lua")})
+    self:command(25, "")
   else
-    const item = self:checked(fn, state, module, field.ty, out)
+    const item = self:dynamic(fn, state, module, field.ty, out)
     self:write_field(state, object, storage, field.ty, item)
     case storage
     when traced(slot) then
@@ -251,7 +262,8 @@ local function Image:projector(name: string, plan: RecordPlan): integer
     const position = self:constant(i64, strings.pack("<i8", field.logical_index + 1))
     self:branch(self:binary(eq, index, position), read, next_item)
     self:position(read)
-    self:read_access(state, object, out, plan.storage[field.logical_index], field)
+    self:project_field(fn,state,object,plan.storage[field.logical_index],field.ty,out)
+    self:ret()
     self:position(next_item)
   end
   self:helper(abi.Helper.value_error(), {state, self:c_string("invalid record projection")})
@@ -260,25 +272,24 @@ local function Image:projector(name: string, plan: RecordPlan): integer
 end
 
 local function Image:constructor(name: string, plan: RecordPlan): integer
-  if not plan.constructible then return self:none() end
+  if #plan.visible ~= #plan.fields then return self:none() end
   const fn = self:declare(name, internal, void, {ptr, ptr, i64, ptr, ptr})
   self:start(fn)
   const state, module, tag = self:parameter(fn, 0), self:parameter(fn, 1), self:parameter(fn, 2)
   const input, result = self:parameter(fn, 3), self:parameter(fn, 4)
   self:require(fn, self:binary(eq, tag, self:constant(i64, strings.pack("<i8", 0))), state, input, "record tag 0")
-  -- Slot zero receives the fresh record. An earlier field conversion can
-  -- allocate an Interface wrapper not held by the original input Array.
-  const items: {integer} = {}
-  const base = self:helper(abi.Helper.values_open(), {state, self:int(1 + #plan.fields)})
+  -- Construction bypasses any user-defined new. Anchor the unfinished
+  -- object before its first conversion; a later conversion can collect.
+  const base = self:helper(abi.Helper.values_open(), {state,self:int(1)})
+  const layout = plan.layout
+  const object = self:helper(abi.Helper.new_nominal(), {state,self:size(layout.size),self:int(layout.uv_count),
+      self:metatable(module,plan.owner),base,self:int(0),self:int(-1)})
+  const snapshot = self:snapshot()
   for i = 1, #plan.fields do
-    const snapshot = self:snapshot()
-    self:helper(abi.Helper.projection_load(),
-                  {state, input, self:int(#plan.fields), self:int(i), snapshot})
-    const ty = plan.fields[i].ty
-    items[i] = self:checked(fn, state, module, ty, snapshot)
-    self:box(state, self:root_at(state, base, i), ty, items[i])
+    self:helper(abi.Helper.projection_load(), {state,input,self:int(#plan.fields),self:int(i),snapshot})
+    self:construct_field(fn,state,module,object,layout.fields[i],plan.fields[i].ty,snapshot)
   end
-  const object = self:allocate(state, module, base, plan, items as const {integer})
+  self:helper(abi.Helper.gc_poll(),{state})
   self:external("titan_value_userdata", void, {ptr, ptr, ptr}, {state, result, object})
   self:external("titan_values_close", void, {ptr, self.size_type}, {state, base})
   self:ret()

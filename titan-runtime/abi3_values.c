@@ -5,6 +5,7 @@
 #include "lfunc.h"
 #include "lauxlib.h"
 #include "lvm.h"
+#include <errno.h>
 #include <float.h>
 #include <math.h>
 
@@ -36,6 +37,34 @@ void titan_capture_pointer(TValue *out, void *pointer) { setpvalue(out, pointer)
 void *titan_read_pointer(lua_State *L, const TValue *value) {
     if (!ttislightuserdata(value)) luaL_error(L, "invalid C pointer capture");
     return pvalue(value);
+}
+
+void *titan_checked_pointer(lua_State *L, const TValue *value) {
+    if (ttisnil(value)) return NULL;
+    if (!ttislightuserdata(value)) luaL_error(L, "type error, expected C pointer");
+    return pvalue(value);
+}
+
+Udata *titan_raw_udata(const TValue *value) {
+    return ttisnil(value) ? NULL : uvalue(value);
+}
+
+Udata *titan_checked_udata(lua_State *L, const TValue *value) {
+    if (!ttisnil(value) && !ttisfulluserdata(value)) luaL_error(L, "type error, expected C userdata pointer");
+    return titan_raw_udata(value);
+}
+
+void *titan_function_identity(lua_State *L, const TValue *value, const char *file, int line, int column) {
+    if (!iscollectable(value)) titan_c_conversion_error(L, file, line, column, "type error, function value has no GC identity");
+    return gcvalue(value);
+}
+
+Udata *titan_array_proxy(Table *array) { return titan_array_require_proxy(array); }
+
+void titan_value_udata_pointer(lua_State *L, TValue *out, Udata *value) {
+    (void)L;
+    if (value) { setuvalue(L, out, value); }
+    else setnilvalue(out);
 }
 
 double titan_capture_long_double(lua_State *L, const void *input) {
@@ -130,6 +159,18 @@ LONG_BIN(div, /)
 void titan_long_double_neg(void *out, const void *a) {
     long double value; memcpy(&value, a, sizeof(value));
     value = -value; memcpy(out, &value, sizeof(value));
+}
+
+int titan_long_double_for(const void *first, const void *last, const void *step) {
+    long double x, y, by;
+    memcpy(&x, first, sizeof(x));
+    memcpy(&y, last, sizeof(y));
+    memcpy(&by, step, sizeof(by));
+    return by >= 0 ? x <= y : x >= y;
+}
+
+int titan_raw_float_for(double first, double last, double step) {
+    return step >= 0 ? first <= last : first >= last;
 }
 
 int titan_long_double_truth(const void *a) {
@@ -315,10 +356,43 @@ void titan_owned_install(lua_State *L, Udata *module, int slot, const char *buil
             lua_pop(L, 1);
         }
         mt = hvalue(s2v(L->top.p - 1));
+        if (stride > 0) {
+            lua_pushstring(L, name);
+            if (lua_rawget(L, LUA_REGISTRYINDEX) == LUA_TNIL) {
+                lua_pop(L, 1);
+                lua_pushstring(L, name);
+                lua_pushvalue(L, -2);
+                lua_rawset(L, LUA_REGISTRYINDEX);
+            } else {
+                if (!lua_rawequal(L, -1, -2)) luaL_error(L, "conflicting owned C array registry name '%s'", name);
+                lua_pop(L, 1);
+            }
+        }
         lua_pop(L, 1);
     }
     sethvalue(L, &module->uv[slot].uv, mt);
     luaC_barrierback(L, obj2gco(module), &module->uv[slot].uv);
+}
+
+/* Each written tail advances a checked cursor before any later argument
+ * executes. The final userdata owns both the prefix and all aligned tails. */
+void titan_nominal_tail(lua_State *L, size_t *cursor, size_t total, int nuv, lua_Integer count,
+                        size_t minimum, size_t prefix, size_t stride, size_t alignment,
+                        const char *file, int line, int column) {
+    if (count < 0) luaL_error(L, "%s:%d:%d: C allocation count cannot be negative", file, line, column);
+    const size_t limit = MAX_SIZE - udatamemoffset(nuv);
+    const size_t pad = (0 - total) & (alignment - 1);
+    if (total > limit - pad || l_castS2U(count) > (SIZE_MAX - prefix) / stride)
+        goto overflow;
+    const size_t start = total + pad;
+    size_t bytes = prefix + (size_t)count * stride;
+    if (bytes < minimum) bytes = minimum;
+    if (bytes > limit - start) goto overflow;
+    cursor[0] = start + bytes;
+    cursor[1] = start;
+    return;
+overflow:
+    luaL_error(L, "%s:%d:%d: C nominal allocation size overflow", file, line, column);
 }
 
 static int owned_bytes(lua_Integer count, lua_Integer minimum, lua_Integer prefix,
@@ -1142,8 +1216,75 @@ void titan_bind_union(lua_State *L, Udata *consumer, int slot, Udata *owner, con
     luaC_barrierback(L, obj2gco(consumer), &result);
 }
 
+Table *titan_projection_array(lua_State *L, lua_Unsigned count) {
+    return titan_reflect_projection_array(L, count);
+}
+
+void titan_projection_append(lua_State *L, Table *array, lua_Integer index, const TValue *item) {
+    titan_value_push(L, item);
+    titan_reflect_projection_put(L, array, index);
+}
+
+void titan_projection_result(lua_State *L, TValue *out) {
+    setobj(L, out, s2v(L->top.p - 1));
+    lua_pop(L, 1);
+}
+
+static int fits_projection(lua_Integer value, int bits, int sign) {
+    if (bits == 64) return 1; /* the complete bit pattern, including uint64_t */
+    if (!sign) return l_castS2U(value) <= (UINT64_MAX >> (64 - bits));
+    lua_Integer limit = INT64_MAX >> (64 - bits);
+    return value >= -limit - 1 && value <= limit;
+}
+
+lua_Integer titan_projection_integer(lua_State *L, const TValue *value, int bits, int sign, int width) {
+    if (!ttisinteger(value)) luaL_error(L, "native integer projection requires integer bits");
+    lua_Integer n = ivalue(value);
+    if (!fits_projection(n, bits, sign))
+        luaL_error(L, bits == 1 ? "native boolean projection out of range" : "native integer projection out of range");
+    if (width && !fits_projection(n, width, sign)) luaL_error(L, "native bitfield projection out of range");
+    return n;
+}
+
+double titan_projection_float(lua_State *L, const TValue *value, int single) {
+    if (!ttisfloat(value)) luaL_error(L, "native float projection requires float");
+    double n = fltvalue(value);
+    if (single && isfinite(n) && !titan_c_fits_float(n)) luaL_error(L, "native float projection out of range");
+    return n;
+}
+
+void *titan_projection_pointer(lua_State *L, const TValue *value) {
+    if (!ttislightuserdata(value)) luaL_error(L, "native pointer projection requires a raw pointer");
+    return pvalue(value);
+}
+
+void titan_projection_format(lua_State *L, const void *input, TValue *out) {
+    long double value;
+    char text[128];
+    memcpy(&value, input, sizeof(value));
+    int count = titan_reflect_format_long_double(text, sizeof(text), value);
+    if (count < 0 || (size_t)count >= sizeof(text))
+        luaL_error(L, "long double projection exceeds its text buffer");
+    TString *result = luaS_newlstr(L, text, (size_t)count);
+    setsvalue(L, out, result);
+}
+
+void titan_projection_parse(lua_State *L, const TValue *value, void *out) {
+    if (!ttisstring(value)) luaL_error(L, "long double projection requires hexadecimal text");
+    const char *text = getstr(tsvalue(value));
+    char *end;
+    errno = 0;
+    long double number = titan_reflect_parse_long_double(text, &end);
+    if (end == text || (size_t)(end - text) != tsslen(tsvalue(value)) ||
+        (errno == ERANGE && (number == 0 || isinf(number))))
+        luaL_error(L, "invalid or out-of-range long double projection");
+    memcpy(out, &number, sizeof(number));
+}
+
 void titan_projection_load(lua_State *L, const TValue *source, int arity, int index, TValue *out) {
-    Table *items = titan_reflect_projection_input(L, source, (lua_Unsigned)arity);
+    Table *items = titan_vector_backing(L, source, 2);
+    if (!items) luaL_error(L, "reflected construction requires an Array projection");
+    if (titan_array_length(items) > (lua_Unsigned)arity) luaL_error(L, "reflected construction has too many values");
     if (tagisempty(titan_array_get(items, index, out))) setnilvalue(out);
 }
 
