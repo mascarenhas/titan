@@ -1,0 +1,21 @@
+-- Cross-module provider A for first_class_functions_spec.lua (@481..@588).
+
+function dbl(x: integer): integer
+  return x * 2
+end
+
+function inc(x: integer): integer
+  return x + 1
+end
+
+function twice(f: function (integer): integer, x: integer): integer
+  return f(f(x))
+end
+
+function compose2(f: function (integer): integer, x: integer): integer
+  return f(x) + f(x)
+end
+
+function inner(p: function (): integer): integer
+  return p()
+end

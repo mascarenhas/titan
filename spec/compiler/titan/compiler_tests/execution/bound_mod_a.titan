@@ -1,0 +1,19 @@
+-- Cross-module provider A for bound_methods_spec.lua@168 and @195.
+
+record Counter
+  n: integer
+end
+
+function Counter:bump(): integer
+  self.n = self.n + 1
+  return self.n
+end
+
+function newc(start: integer): Counter
+  return { n = start }
+end
+
+function inner(g: function (function (): integer): integer,
+               p: function (): integer): integer
+  return g(p)
+end

@@ -1,0 +1,154 @@
+-- Portable ABI 3 execution suite for spec/coder/closure_adjustment_wrappers_spec.lua.
+
+local test = import "test"
+local lua = import "lua"
+local _m = import "compiler_tests.execution.adj_wrappers_mod"
+local _s = import "compiler_tests.execution.adj_wrappers_scale_mod"
+
+local const DEPTH_PROBE = [[
+local function depth()
+  local n = 1
+  while debug.getinfo(n, "n") do n = n + 1 end
+  return n
+end
+local function slow_g(p) local r = p() return r end
+]]
+
+local function run_lua(chunk: string)
+  const fn = lua.load(chunk, "=adj_wrappers_test", nil)
+  const _ = fn()
+end
+
+function test_adjustment_wrappers_cloning_matrix_nil_and_ordering(_: test.Context)
+  -- @140, @392, @417, @549, @603, @665
+  test.assert(_m.direct_call() == 42)
+  test.assert(_m.chained_call() == 42)
+  test.assert(_m.erased_call() == 42)
+  test.assert(_m.evaluated_once() == 1)
+  test.assert(not _m.typed_rejects_float())
+  test.assert(_m.input_matrix() == 91)
+  test.assert(_m.result_matrix() == 255)
+  test.assert(_m.nil_representations())
+  test.assert(_m.interface_nil())
+  test.assert(_m.argument_guard(true) == "ASRF")
+  test.assert(_m.argument_guard(false) == "ACF")
+  test.assert(_m.result_guard() == "ASCF")
+  test.assert(_m.nested_arguments() == 5)
+  test.assert(_m.nested_results() == 7)
+  test.assert(_m.open_constructor() == 32)
+  test.assert(_m.open_forward() == 32)
+  run_lua(DEPTH_PROBE .. [[
+    local m = require "compiler_tests.execution.adj_wrappers_mod"
+
+    local function upvalues(fn)
+      local values = {}
+      local index = 1
+      while true do
+        local name, val = debug.getupvalue(fn, index)
+        if name == nil then break end
+        values[index] = val
+        index = index + 1
+      end
+      return values
+    end
+
+    -- @140
+    local src = m.source_fn()
+    assert(rawequal(m.exact_fn(), src))
+    local first = m.view_fn()
+    local second = m.view_fn()
+    assert(not rawequal(first, src) and not rawequal(first, second))
+
+    local src_uv, f_uv, s_uv = upvalues(src), upvalues(first), upvalues(second)
+    assert(#src_uv == 5 and #f_uv == 6 and #s_uv == 6)
+    assert(rawequal(f_uv[1], src_uv[1]))
+    assert(not rawequal(f_uv[2], src_uv[2]))
+    assert(not rawequal(f_uv[3], src_uv[3]))
+    assert(rawequal(f_uv[4], src_uv[4]))
+    assert(rawequal(f_uv[5], src))
+    assert(not rawequal(f_uv[6], src_uv[5]))
+    assert(rawequal(f_uv[2], s_uv[2]))
+    assert(rawequal(f_uv[3], s_uv[3]))
+    assert(rawequal(f_uv[6], s_uv[6]))
+    assert(first(41.0) == 42)
+
+    local fastd = m.wrapper_depth(depth)
+    local slowd = m.fallback_depth(slow_g, depth)
+    assert(slowd > fastd, "fast=" .. fastd .. " slow=" .. slowd)
+
+    -- @392
+    assert(select("#", m.run_zero_lambda()) == 1)
+    assert(m.run_zero_lambda() == nil)
+    assert(m.observed_zero() == 42)
+  ]])
+end
+
+function test_adjustment_wrappers_open_runs_gc_and_fallbacks(_: test.Context)
+  -- @733, @795, @845, @919, @976 (non-Titan/mistagged/deferred fallbacks)
+  test.assert(_s.at_limit200() == 200)
+  test.assert(_s.over_limit201())
+  run_lua([[
+    local m = require "compiler_tests.execution.adj_wrappers_mod"
+    local s = require "compiler_tests.execution.adj_wrappers_scale_mod"
+
+    -- @733
+    for _, mode in ipairs({"incremental", "generational"}) do
+      collectgarbage("collect")
+      if mode == "incremental" then collectgarbage("incremental", 1, 1, 1)
+      else collectgarbage("generational", 1, 1) end
+      for _ = 1, 15 do
+        assert(s.from_dots80() == 3320)
+        assert(s.from_flexible80() == 3320)
+      end
+    end
+
+    -- @795
+    collectgarbage("collect")
+    collectgarbage("generational", 1, 1)
+    for _ = 1, 10 do
+      local cbs = s.open_target200()
+      assert(#cbs == 200)
+      assert(not rawequal(cbs[1], cbs[2]))
+      collectgarbage("collect")
+      assert(cbs[1](11, "ignored") == 11)
+      assert(cbs[200](22, "ignored") == 22)
+    end
+
+    -- @919
+    for _, mode in ipairs({"incremental", "generational"}) do
+      collectgarbage(mode)
+      for i = 1, 30 do
+        local cap = m.captured_wrapper(i)
+        local bnd = m.bound_wrapper(i)
+        local ibnd = m.interface_bound_wrapper(i)
+        collectgarbage("collect")
+        assert(cap(1, "ignored") == i + 1)
+        assert(cap(2, "ignored") == i + 3)
+        assert(bnd(3, "ignored") == i + 3)
+        assert(ibnd(4, "ignored") == i + 4)
+      end
+    end
+
+    -- @976 non-Titan, mistagged, deferred fallbacks
+    local lua_fn = function (x) return x end
+    local cfn = math.abs
+    local callable = setmetatable({}, { __call = function (_, x) return x end })
+    local deferred = {}
+    assert(rawequal(m.adapt_dynamic(lua_fn), lua_fn))
+    assert(m.adapt_dynamic(lua_fn)(41) == 41)
+    assert(m.invoke_dynamic(lua_fn, 41) == 41)
+    assert(rawequal(m.adapt_dynamic(cfn), cfn))
+    assert(m.adapt_dynamic(cfn)(-7) == 7)
+    assert(m.invoke_dynamic(cfn, -7) == 7)
+    assert(rawequal(m.adapt_dynamic(callable), callable))
+    assert(m.adapt_dynamic(callable)("kept") == "kept")
+    assert(m.invoke_dynamic(callable, "kept") == "kept")
+    local bad = m.adapt_dynamic(deferred)
+    assert(rawequal(bad, deferred))
+    assert(not pcall(bad, 1))
+    assert(not pcall(m.invoke_dynamic, deferred, 1))
+    assert(rawequal(m.mistagged_source(), m.mistagged_view()))
+    assert(m.mistagged_view()("kept") == "kept!")
+    assert(m.invoke_mistagged() == "kept!")
+  ]])
+end

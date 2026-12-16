@@ -1,0 +1,203 @@
+-- Portable dual-host compiler IR/verifier invariants for Batch 2b:
+-- - immediate_functions_spec.lua@48, @63, @81 (no closure/lambda for direct IIFE,
+--   bounded storage for finite flexible projection, 1 allocation for escaping lambda)
+-- - first_class_functions_spec.lua@23 (exact fast-path indirect call in physical TIR)
+-- - closure_adjustment_wrappers_spec.lua@116 (verifier refuses C-function callable adjustment)
+
+local test = import "test"
+local strings = import "string"
+local source = import "titan-compiler.source"
+local diagnostic = import "titan-compiler.diagnostic"
+local target = import "titan-compiler.target"
+local types = import "titan-compiler.types"
+local cmodel = import "titan-compiler.cmodel"
+local parser = import "titan-compiler.parser"
+local checker = import "titan-compiler.checker"
+local tir = import "titan-compiler.tir"
+local lower = import "titan-compiler.lower"
+local physical = import "titan-compiler.physical"
+local verifier = import "titan-compiler.verifier"
+
+local record Active
+end
+
+function Active:cancelled(): boolean
+  return false
+end
+
+local const running = Active()
+
+local function spec(): target.TargetSpec
+  const runtime = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf",
+      { target.Scalar("int", 32, 4, 3, true), target.Scalar("lua_Integer", 64, 8, 5, true) },
+      { target.RecordLayout("UValue", 16, 8, {}), target.RecordLayout("TValue", 16, 8, {}) })
+  return target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), runtime,
+      strings.rep("a", 32))
+end
+
+local function ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(item) then return item
+  when failed(issues) then
+    case issues[1].reason
+    when located(item) then raise item.label .. ": " .. item:format()
+    when external(_, label, msg) then raise label .. ": " .. msg
+    end
+  when cancelled() then raise "unexpected cancellation"
+  end
+end
+
+local function lower_physical(text: string): tir.TirModule
+  const file = source.SourceFile("test.titan", "/src/test.titan", text, 1)
+  const tree = ok(parser.parse_request(file, running))
+  const assembled = ok(checker.assemble("test", { tree }))
+  const result = ok(checker.check(assembled, {}, spec(), nil, running))
+  test.assert(#result.issues == 0 and result.checked ~= nil)
+  const sem = ok(lower.build(result.checked as checker.CheckedModule, running))
+  const phys = ok(physical.lower(sem, running)).ir
+  ok(verifier.physical(phys, running))
+  return phys
+end
+
+local function count_closures(ir: tir.TirModule): (integer, integer)
+  local lambda_fns, make_ops = 0, 0
+  for i = 1, #ir.functions do
+    const fn = ir.functions[i]
+    case fn.role when lambda() then lambda_fns = lambda_fns + 1 end
+    for j = 1, #fn.blocks do
+      case fn.blocks[j]:body().terminator
+      when invoke(op) then
+        case op when closure() then make_ops = make_ops + 1 end
+      end
+    end
+  end
+  return lambda_fns, make_ops
+end
+
+function test_immediate_literals_emit_zero_closures_and_bounded_storage(_: test.Context)
+  -- @48: direct immediate literal emits 0 lambda functions and 0 make_closure ops
+  const direct = lower_physical([[
+function choose(flag: boolean): integer
+  const result = (function (n: integer): integer
+    if flag then return n + 1 end
+    return n - 1
+  end)(41)
+  return result + 1
+end
+]])
+  const dl, dm = count_closures(direct)
+  test.assert(dl == 0 and dm == 0)
+
+  -- @63: finite flexible projection emits 0 lambdas, 0 closures, 0 tail_roots,
+  -- and bounds its inline flexible output strictly to want == 1 (never open).
+  const finite = lower_physical([[
+function finite(full: boolean): (integer, integer?)
+  const head: integer, next: integer? =
+    (function (): (integer, ...: integer)
+      if full then return 7, 8, 9 end
+      return 7
+    end)()
+  return head, next
+end
+]])
+  const fl, fm = count_closures(finite)
+  test.assert(fl == 0 and fm == 0)
+  local saw_bounded_output = false
+  for i = 1, #finite.functions do
+    const fn = finite.functions[i]
+    for j = 1, #fn.homes do
+      case fn.homes[j].kind
+      when tail_roots() then raise "finite integer projection allocated tail_roots"
+      end
+    end
+    for j = 1, #fn.blocks do
+      const frame? = fn.blocks[j]:body().inline_frame
+      if frame and frame.output then
+        const output = frame.output as tir.Flex
+        test.assert(output.want == 1)
+        saw_bounded_output = true
+      end
+    end
+  end
+  test.assert(saw_bounded_output)
+
+  -- @81: nested escaping lambda inside IIFE keeps exactly 1 lambda function & 1 make_closure
+  const escaping = lower_physical([[
+function make(n: integer): function (): integer
+  return (function (): function (): integer
+    local count = n
+    return function (): integer
+      count = count + 1
+      return count
+    end
+  end)()
+end
+]])
+  const el, em = count_closures(escaping)
+  test.assert(el == 1 and em == 1)
+end
+
+function test_indirect_call_keeps_ssa_inputs_without_eager_stack_transport(_: test.Context)
+  -- first_class_functions_spec.lua@23: indirect call takes SSA defs directly
+  -- without copying arguments through temporary stack homes.
+  const phys = lower_physical([[
+function invoke(f: function (string): string, text: string): string
+  return f(text)
+end
+]])
+  local saw_indirect = false
+  for i = 1, #phys.functions do
+    const fn = phys.functions[i]
+    if fn.symbol.name == "invoke" then
+      const params = fn.entry:body().parameters
+      test.assert(#params >= 2)
+      const f_def = params[#params - 1]
+      const text_def = params[#params]
+      for j = 1, #fn.blocks do
+        case fn.blocks[j]:body().terminator
+        when invoke(op) then
+          case op
+          when indirect(callee, _, args, _, input_tail) then
+            saw_indirect = true
+            test.assert(callee == f_def)
+            test.assert(#args == 1 and args[1] == text_def)
+            test.assert(input_tail == nil)
+          end
+        end
+      end
+    end
+  end
+  test.assert(saw_indirect)
+end
+
+function test_verifier_rejects_c_function_in_callable_adjustment(_: test.Context)
+  -- closure_adjustment_wrappers_spec.lua@116: a C function type cannot cross
+  -- the callable adjustment boundary in TIR.
+  const target_spec = spec()
+  const file = source.SourceFile("bad.titan", "/src/bad.titan", "function f() end", 1)
+  const span = source.Span(file, 1, 1)
+  const cint = cmodel.CType.integer(3, 32, true)
+  const proto = cmodel.Prototype({ cint }, { "x" }, cint, false, cmodel.CallConv.c(), {})
+  const cfn_t = types.Type.foreign(cmodel.CType.function_type(proto))
+  const int_t = types.Type.integer()
+  const tsig = types.Signature({ int_t }, nil, { int_t }, nil)
+  const tfn_t = types.Type.callable(tsig)
+  const sig = types.Signature({ cfn_t }, nil, { tfn_t }, nil)
+  const sym = types.Callable("bad", nil, "f", { "x" }, nil, sig, sig, nil)
+  const block = tir.Block(span)
+  const p = tir.Def(cfn_t, nil, span)
+  const out = tir.Def(tfn_t, nil, span)
+  const adapter = types.CallableAdapter(tsig, tsig, {}, {})
+  block:seal(tir.Body({ p }, {
+    tir.Inst({ out }, tir.Op.adjust(p, tfn_t, types.Adjustment.callable(adapter)), span),
+  }, tir.Term.ret({ out }), nil, nil))
+  const fn = tir.Func(sym, tir.Role.body(), nil, block, { block }, {}, {})
+  const view = types.InterfaceSnapshot("bad", target_spec.abi_key, {}, {}, {}, {}, {})
+  const mod = tir.TirModule("bad", target_spec, tir.Phase.semantic(), view, {},
+                            { fn }, nil, {}, {}, {}, {}, {}, {})
+  case verifier.semantic(mod, running)
+  when failed(issues) then test.assert(#issues >= 1)
+  else raise "expected verifier to reject C function callable adjustment"
+  end
+end

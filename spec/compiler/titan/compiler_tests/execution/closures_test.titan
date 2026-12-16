@@ -1,0 +1,237 @@
+-- Portable ABI 3 execution suite for spec/coder/closures_spec.lua (42 portable rows).
+
+local test = import "test"
+local lua = import "lua"
+local _m = import "compiler_tests.execution.closures_mod"
+local _max = import "compiler_tests.execution.closures_max_mod"
+local _b = import "compiler_tests.execution.closures_mod_b"
+
+local const DEPTH_PROBE = [[
+local function depth()
+  local n = 1
+  while debug.getinfo(n, "n") do n = n + 1 end
+  return n
+end
+local function slow_g(p) local r = p() return r end
+]]
+
+local function run_lua(chunk: string)
+  const fn = lua.load(chunk, "=closures_test", nil)
+  const _ = fn()
+end
+
+function test_closures_captures_params_loops_and_inference(_: test.Context)
+  -- @98, @115, @123, @143, @160, @175, @199, @219, @234, @256, @293, @308, @322,
+  -- @339, @356, @455, @470, @481, @498, @517, @537, @749, @767
+  const c250 = _max.make_250()
+  test.assert(c250() == 31375)
+  test.assert(_m.run_infer_param_ret() == 42)
+  test.assert(_m.run_infer_with_capture(5) == 15)
+  test.assert(_m.run_infer_with_capture(100) == 110)
+  test.assert(_m.run_zero_ret_lambda() == 17)
+  test.assert(_m.run_iife_paren() == 42)
+  run_lua(DEPTH_PROBE .. [[
+    local m = require "compiler_tests.execution.closures_mod"
+
+    local c = m.make_counter()
+    assert(c() == 1 and c() == 2 and c() == 3)
+    local a, b = m.make_counter(), m.make_counter()
+    assert(a() == 1 and a() == 2 and b() == 1 and a() == 3 and b() == 2)
+
+    local add = m.make_adder_boxed(100)
+    assert(add(1) == 101 and add(2) == 103 and add(10) == 113)
+
+    local bp = m.bump_param(10)
+    assert(bp() == 15 and bp() == 20)
+
+    local sp = m.shared_boxed_param(10)
+    assert(sp(5) == 27 and sp(5) == 32)
+    local sp2 = m.shared_boxed_param(100)
+    assert(sp2(1) == 203 and sp(0) == 32)
+
+    local cs = m.collect_string_param("a")
+    assert(cs("b") == "ab" and cs("c") == "abc")
+    local cs2 = m.collect_string_param("X")
+    assert(cs2("y") == "Xy" and cs("d") == "abcd")
+
+    local add30 = m.make_adder_byval(3)
+    assert(add30(5) == 35 and add30(7) == 37)
+
+    local fns = m.make_while_closures()
+    assert(fns[1](7) == 107 and fns[2](7) == 207 and fns[3](7) == 307)
+
+    assert(m.run_probe_fast(function () return 5 end) == 5)
+    local fastd = m.run_probe_fast(depth)
+    local slowd = m.run_probe_slow(slow_g, depth)
+    assert(slowd > fastd, "fast=" .. fastd .. " slow=" .. slowd)
+
+    local tag = m.make_tagger("log")
+    assert(tag("hi") == "log:hi" and tag("bye") == "log:bye")
+    local gr = m.greeter("world")
+    assert(gr() == "world" and gr() == "world")
+    local acc = m.accum_str("")
+    assert(acc("a") == "a" and acc("b") == "ab" and acc("c") == "abc")
+    local psh = m.pusher(false)
+    assert(psh(10) == 1 and psh(20) == 2 and psh(30) == 3)
+    local tr = m.transitive_3level(7)
+    assert(tr() == 7001 and tr() == 7002 and tr() == 7003)
+
+    local mid = m.escape_two_frames()
+    local esc = mid()
+    assert(esc() == 42 and esc() == 43)
+
+    local rbv = m.make_record_byval()
+    assert(rbv(10) == 10 and rbv(5) == 15)
+    local rbx = m.make_record_boxed()
+    assert(rbx(10) == 11 and rbx(100) == 111)
+
+    local ff = m.make_for_closures()
+    assert(ff[1]() == 100 and ff[2]() == 200 and ff[3]() == 300)
+  ]])
+end
+
+function test_closures_gc_stress_boxes_and_option_cells(_: test.Context)
+  -- @380, @407, @430, @557, @581, @601, @640, @677, @722, @778, @914
+  run_lua([[
+    local m = require "compiler_tests.execution.closures_mod"
+
+    -- @380 hard GC across collector modes
+    collectgarbage("generational")
+    local cs = {}
+    for i = 1, 50 do cs[i] = m.make_counter() end
+    collectgarbage(); collectgarbage()
+    for i = 1, 50 do assert(cs[i]() == 1 and cs[i]() == 2) end
+    collectgarbage("collect")
+    collectgarbage("incremental")
+    for i = 1, 50 do assert(cs[i]() == 3) end
+
+    -- @407 & @557 generational string box stress
+    collectgarbage("generational")
+    local sfs = {}
+    for i = 1, 40 do sfs[i] = m.accum_str("start:") end
+    collectgarbage()
+    for i = 1, 40 do assert(sfs[i]("x") == "start:x") end
+    collectgarbage()
+    for i = 1, 40 do assert(sfs[i]("y") == "start:xy") end
+    collectgarbage("collect")
+    for i = 1, 40 do assert(sfs[i]("z") == "start:xyz") end
+
+    -- @430 & @581 generational array box stress
+    local afs = {}
+    for i = 1, 40 do afs[i] = m.pusher(true) end
+    collectgarbage("collect")
+    for i = 1, 40 do assert(afs[i](3) == 9 and afs[i](4) == 16) end
+    collectgarbage("collect")
+    for i = 1, 40 do assert(afs[i](5) == 25) end
+
+    -- @601 integer? raw box
+    local ifs = {}
+    for i = 1, 40 do ifs[i] = m.make_opt_int() end
+    collectgarbage()
+    for i = 1, 40 do assert(ifs[i](7) == -1) end
+    collectgarbage()
+    for i = 1, 40 do assert(ifs[i](0) == 7) end
+    collectgarbage("collect")
+    for i = 1, 40 do assert(ifs[i](13) == -1) end
+    collectgarbage()
+    for i = 1, 40 do assert(ifs[i](99) == 13) end
+
+    -- @640 float? raw box
+    local ffs = {}
+    for i = 1, 40 do ffs[i] = m.make_opt_float() end
+    collectgarbage()
+    for i = 1, 40 do assert(ffs[i](2.5) == -1.0) end
+    collectgarbage()
+    for i = 1, 40 do assert(ffs[i](0.0) == 2.5) end
+    collectgarbage("collect")
+    for i = 1, 40 do assert(ffs[i](7.25) == -1.0) end
+    collectgarbage()
+    for i = 1, 40 do assert(ffs[i](99.0) == 7.25) end
+
+    -- @677 boolean? raw box
+    local bfs = {}
+    for i = 1, 40 do bfs[i] = m.make_opt_bool(nil) end
+    collectgarbage()
+    for i = 1, 40 do assert(bfs[i](true) == 0) end
+    collectgarbage()
+    for i = 1, 40 do assert(bfs[i](false) == 1) end
+    collectgarbage("collect")
+    for i = 1, 40 do assert(bfs[i](nil) == 2) end
+    collectgarbage()
+    for i = 1, 40 do assert(bfs[i](true) == 0) end
+
+    -- @722 nil-typed raw box
+    local nfs = {}
+    for i = 1, 40 do nfs[i] = m.make_nil_cell() end
+    collectgarbage()
+    for i = 1, 40 do assert(nfs[i](10) == 11) end
+    collectgarbage("collect")
+    for i = 1, 40 do assert(nfs[i](41) == 42) end
+
+    -- @778 lambda in record field across GC
+    local h = m.make_fn_holder()
+    collectgarbage(); collectgarbage("collect")
+    assert(h.f() == 101 and h.f() == 102)
+
+    -- @914 directly constructed callables across collector modes
+    for _, mode in ipairs({"incremental", "generational"}) do
+      collectgarbage(mode)
+      for i = 1, 30 do
+        local lam = m.make_direct_lambda(i)
+        local bnd = m.make_direct_bound(i)
+        collectgarbage("collect")
+        assert(lam(1) == i + 1 and lam(2) == i + 3)
+        assert(bnd(3) == i + 3 and bnd(4) == i + 7)
+      end
+    end
+  ]])
+end
+
+function test_closures_module_vars_init_methods_cross_module_and_accounting(_: test.Context)
+  -- @803, @954, @967, @1025, @1061, @1082, @1116, @1316
+  test.assert(_m.apply_const_bound(5) == 105)
+  test.assert(_m.apply_const_bound(7) == 107)
+  test.assert(_b.run() == 204)
+  run_lua([[
+    local m = require "compiler_tests.execution.closures_mod"
+
+    -- @803 replaceable module var lambda
+    assert(m.apply_replaceable(10) == 20)
+    m.set_replaceable(function (x) return x + 100 end)
+    assert(m.apply_replaceable(10) == 110)
+
+    -- @967 delayed initialization nested lambdas & bindings
+    collectgarbage("collect")
+    local vals = table.pack(m.read_all_delayed())
+    assert(vals.n == 8)
+    for i = 1, 6 do assert(vals[i] == 42) end
+    assert(vals[7] == 43 and vals[8] == 44)
+
+    -- @1025 init-time branding before use
+    assert(not pcall(m.call_init_brand_lambda_as_int))
+    assert(not pcall(m.call_init_brand_bound_as_int))
+
+    -- @1061 & @1082 method self by-val and boxed self reassignment
+    local bmp = m.make_method_bumper()
+    collectgarbage()
+    assert(bmp() == 11 and bmp() == 12 and bmp() == 13)
+    local wlk = m.build_method_walker()
+    collectgarbage()
+    assert(wlk() == 10 and wlk() == 20 and wlk() == 30 and wlk() == 30)
+
+    -- @1316 Lua byte accounting balanced across 20000 rounds
+    local rounds = 20000
+    local function measure(label, work)
+      collectgarbage("collect"); collectgarbage("collect")
+      local before = collectgarbage("count")
+      work()
+      collectgarbage("collect"); collectgarbage("collect")
+      local drift = collectgarbage("count") - before
+      assert(drift > -64, label .. " drifted by " .. drift .. " KiB")
+    end
+    measure("capture boxes", function () assert(m.churn_boxes(rounds) > 0) end)
+    measure("Lua-called variadic entry", function ()
+      for _ = 1, rounds do assert(m.vararg_entry(1, 2, 3, 4, 5, 6, 7, 8) == 8) end
+    end)
+  ]])
+end

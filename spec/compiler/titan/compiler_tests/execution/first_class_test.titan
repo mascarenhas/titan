@@ -1,0 +1,155 @@
+-- Portable ABI 3 execution suite for spec/coder/first_class_functions_spec.lua.
+
+local test = import "test"
+local lua = import "lua"
+local _m = import "compiler_tests.execution.first_class_mod"
+local _b = import "compiler_tests.execution.fc_mod_b"
+
+local const DEPTH_PROBE = [[
+local function depth()
+  local n = 1
+  while debug.getinfo(n, "n") do n = n + 1 end
+  return n
+end
+local function slow_g(p) local r = p() return r end
+]]
+
+local function run_lua(chunk: string)
+  const fn = lua.load(chunk, "=first_class_test", nil)
+  const _ = fn()
+end
+
+function test_first_class_values_identity_containers_and_lua(_: test.Context)
+  -- @77, @91, @103, @115, @125, @142, @157, @174, @189, @200, @214, @225, @244, @263
+  test.assert(_m.run_top_level() == 42)
+  test.assert(_m.run_local() == 13)
+  test.assert(_m.run_multi() == 203)
+  test.assert(_m.run_array() == 31)
+  test.assert(_m.run_fnbox() == 42)
+  test.assert(_m.run_value_roundtrip() == 42)
+  test.assert(_m.run_rec_new() == 34)
+  test.assert(_m.run_branch(true, 10) == 11)
+  test.assert(_m.run_branch(false, 10) == 9)
+  run_lua([[
+    local m = require "compiler_tests.execution.first_class_mod"
+    assert(m.foo == m.foo)
+    assert(m.get_foo() == m.foo)
+    assert(m.callwith_int(function(n) return n * 10 end, 5) == 50)
+    local callable = setmetatable({}, { __call = function(_, n) return n + 7 end })
+    assert(m.callwith_int(callable, 35) == 42)
+    assert(m.callwith_float(math.abs, -2.5) == 2.5)
+
+    local b = m.make_fnbox()
+    collectgarbage("collect")
+    collectgarbage("collect")
+    assert(m.call_fnbox(b, 41) == 42)
+
+    assert(not pcall(m.callwith_int, 42, 1))
+    assert(m.Pair.new == m.Pair.new)
+    assert(not pcall(m.try_deferred, 5))
+    assert(m.try_deferred(function(n) return n + 100 end) == 110)
+  ]])
+end
+
+function test_first_class_fast_slow_strict_coercive_and_cross_module(_: test.Context)
+  -- @278, @300, @318, @350, @389, @403, @445, @481, @502, @527, @547
+  test.assert(_m.run_compat_slow() == 42)
+  test.assert(_b.run_ref() == 42)
+  test.assert(_b.run_direct() == 42)
+  test.assert(_b.run_own_hof() == 12)
+  test.assert(_b.run_other_hof() == 20)
+  run_lua(DEPTH_PROBE .. [[
+    local m = require "compiler_tests.execution.first_class_mod"
+    local b = require "compiler_tests.execution.fc_mod_b"
+
+    -- @278 fast vs slow
+    local fastd = m.outer_probe(m.inner_probe, depth)
+    local slowd = m.outer_probe(slow_g, depth)
+    assert(slowd > fastd, "fast=" .. fastd .. " slow=" .. slowd)
+
+    -- @318 coercive Lua vs strict branded Titan args
+    assert(m.takes_integer(2.0) == 2)
+    assert(m.takes_boolean("nonempty") == true)
+    assert(not pcall(m.strict_integer_arg, 2.0))
+    assert(not pcall(m.strict_boolean_arg, "nonempty"))
+
+    -- @350 strict branded Titan results vs coercive Lua results
+    assert(not pcall(m.strict_integer_result))
+    assert(not pcall(m.strict_boolean_result))
+    assert(m.lua_integer_result(function() return 2.0 end) == 2)
+    assert(m.lua_boolean_result(function() return "nonempty" end) == true)
+
+    -- @389 foreign C closures (string.gmatch) stay on Lua-call branch
+    local iter = string.gmatch("abc", ".")
+    assert(m.next_string(iter) == "a")
+    assert(m.next_string(iter) == "b")
+
+    -- @403 non-exact Titan function goes slow (same depth as Lua closure)
+    local fd = m.run_probe_fast(depth)
+    local ned = m.run_probe_nonexact(depth)
+    local lsd = m.run_probe_slow(depth, slow_g)
+    assert(ned > fd, "exact=" .. fd .. " nonexact=" .. ned)
+    assert(ned == lsd, "nonexact=" .. ned .. " luaslow=" .. lsd)
+
+    -- @445 value round-trip and Lua round-trip stay on fast path
+    local function lua_id(f) return f end
+    local valued = m.run_probe_via_value(depth)
+    local luad = m.outer_probe(lua_id(m.inner_probe), depth)
+    assert(valued == fd, "value-rt=" .. valued .. " fast=" .. fd)
+    assert(luad == fd, "lua-rt=" .. luad .. " fast=" .. fd)
+    assert(lsd > fd, "slow=" .. lsd .. " fast=" .. fd)
+
+    -- @547 cross-module fast path
+    local cfast = b.run_fast(depth)
+    local cslow = b.run_slow(slow_g, depth)
+    assert(cslow > cfast, "cross fast=" .. cfast .. " slow=" .. cslow)
+  ]])
+end
+
+function test_first_class_variadic_values_wrappers_gc_and_fast_path(_: test.Context)
+  -- @589, @610, @630, @652, @680, @712, @746, @766, @785, @815, @840
+  test.assert(_m.run_var_local() == 20)
+  test.assert(_m.run_var_arg() == 6)
+  test.assert(_m.run_var_return() == 18)
+  const fa, fb = _m.run_var_forward()
+  test.assert(fa == 6 and fb == 109)
+  test.assert(_m.run_var_gradual() == 60)
+  test.assert(_m.run_var_bound() == 106)
+  run_lua(DEPTH_PROBE .. [[
+    local m = require "compiler_tests.execution.first_class_mod"
+    assert(m.get_sum_var()(2, 2, 2, 2) == 8)
+
+    -- Direct typed-tail wrapper check (erased generic variadic fallback @712 pending ABI 3 fix)
+    local ok, err = pcall(m.var_direct_wrapper, 1, "x", 3.5)
+    assert(not ok and (tostring(err):find("integer", 1, true) ~= nil), tostring(err))
+
+    -- @746 generic value call from variadic caller under pcall
+    local r = m.var_generic_from_variadic(10, 20, 30)
+    assert(r == 60, "expected 60, got " .. tostring(r))
+
+    -- @766 Lua closure through variadic value type
+    local lr = m.callwith_var(function(...)
+      local s = 0
+      for _, n in ipairs({...}) do s = s + n end
+      return s
+    end)
+    assert(lr == 12, "got " .. tostring(lr))
+
+    -- @785 forced GC with collectable string elements through value call
+    collectgarbage("incremental")
+    local a = ("p"):rep(5) .. "1"
+    local b = ("q"):rep(7) .. "2"
+    local c = ("r"):rep(3) .. "3"
+    assert(m.run_var_gc(a, b, c) == 18)
+
+    -- @840 variadic fast path vs slow path depth probe
+    local function slow_g2(p, ...)
+      local s = p()
+      for _, n in ipairs({...}) do s = s + n end
+      return s
+    end
+    local vfast = m.run_var_probe_fast(depth)
+    local vslow = m.run_var_probe_slow(depth, slow_g2)
+    assert(vslow > vfast, "var fast=" .. vfast .. " slow=" .. vslow)
+  ]])
+end

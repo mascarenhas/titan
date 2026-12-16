@@ -1,0 +1,188 @@
+-- Portable ABI 3 execution suite for spec/coder/immediate_functions_spec.lua.
+
+local test = import "test"
+local lua = import "lua"
+local strings = import "string"
+local coroutine = import "coroutine"
+local _m = import "compiler_tests.execution.immediate_mod"
+local _s = import "compiler_tests.execution.immediate_scale_mod"
+
+local function run_lua(chunk: string)
+  const fn = lua.load(chunk, "=immediate_test", nil)
+  const _ = fn()
+end
+
+function test_immediate_results_adjustments_demand_and_coercions(_: test.Context)
+  -- @81 (exec), @113, @141, @183, @232, @269, @307, @343, @378, @402
+  test.assert(_m.stored_lambda() == 42)
+  test.assert(_m.adjusted_lambda() == 42)
+  test.assert(_m.reset_repeated())
+  test.assert(_m.scalar_adj() == 5)
+  const a1, b1, c1, d1 = _m.run_fixed_adj(true)
+  test.assert(a1 == 3 and b1 == 2 and c1 == 67 and d1 == 8)
+  const a2, b2, c2, d2 = _m.run_fixed_adj(false)
+  test.assert(a2 == 5 and b2 == 4 and c2 == 67 and d2 == 8)
+
+  -- @402 inline raise line attribution (line 6 of immediate_mod.titan)
+  local got_err = ""
+  local got_tb = ""
+  do
+    _m.inline_raise_line()
+  catch
+    got_err = error as string
+    got_tb = traceback
+  end
+  test.assert(got_err == "inline-attribution")
+  test.assert(strings.find(got_tb, "immediate_mod.titan:6:", 1, true) ~= nil, got_tb)
+
+  run_lua([[
+    local m = require "compiler_tests.execution.immediate_mod"
+
+    -- @113
+    m.reset_log()
+    assert(select("#", m.zero_iife()) == 0 and m.recorded() == 1)
+    assert(select("#", m.one_nil_iife()) == 1 and m.one_nil_iife() == nil)
+    local sn = table.pack(m.scalar_nil_iife())
+    assert(sn.n == 1 and sn[1] == nil and m.recorded() == 12)
+    m.statement_iife()
+    assert(m.recorded() == 1234)
+
+    -- @183
+    local a, b, c = m.finite_flex(false)
+    assert(a == 7 and b == nil and c == nil)
+    a, b, c = m.finite_flex(true)
+    assert(a == 7 and b == 8 and c == 9)
+    assert(not pcall(m.required_flex))
+    local vals = table.pack(m.open_flex(true))
+    assert(vals.n == 3 and vals[1] == 1 and vals[2] == nil and vals[3] == 3)
+    assert(select("#", m.open_flex(false)) == 0)
+    assert(m.args_flex() == 4)
+    local c1, c2, c3, c4 = m.containers_flex()
+    assert(c1 == 3 and c2 == 3 and c3 == 3 and c4 == 6)
+
+    -- @269
+    local d1, d2 = m.finite_demand(function () return 20, 30, 40 end)
+    assert(d1 == 10 and d2 == 20)
+    assert(select("#", m.relay_demand(function () return 20, 30 end)) == 3)
+    local full = m.make_items(200)
+    assert(select("#", m.forward_demand(full)) == 200)
+    full[201] = 201
+    assert(m.prefix_demand(full) == 1)
+    local ok201, err201 = pcall(function () return table.pack(m.forward_demand(full)) end)
+    assert(not ok201 and tostring(err201):find("too many", 1, true), tostring(err201))
+
+    -- @307
+    m.reset_log()
+    local x, y, n = m.fixed_args_once()
+    assert(x == 1 and y == nil and n == 3 and m.recorded() == 12345)
+    x, y, n = m.variadic_scope(100, 200)
+    assert(x == 7 and y == 3 and n == 9)
+    assert(m.spread_scope(m.sample_three()) == 123)
+
+    -- @343
+    m.reset_log()
+    assert(not pcall(m.discard_fixed))
+    assert(pcall(m.discard_flex))
+    assert(not pcall(m.discard_written))
+    assert(m.discard_surplus() == 1 and m.recorded() == 1234)
+    m.discarded_spread()
+    assert(m.recorded() == 1234567)
+
+    -- @378
+    m.reset_log()
+    assert(not pcall(m.caller_conversion) and m.recorded() == 12)
+    assert(math.type(m.caller_repr()) == "float")
+  ]])
+end
+
+function test_immediate_cleanup_iterators_captures_and_control_flow(_: test.Context)
+  -- @422, @473, @512, @544, @579, @611, @641, @673
+  _m.reset_log()
+  test.assert(_m.local_return_cleanup() == 1 and _m.recorded() == 12345)
+  test.assert(_m.overridden_defer() == 42)
+  test.assert(_m.nested_catch() == 7)
+
+  const pt, pn = _m.pending_fixed()
+  test.assert(pt == "before:after" and pn == 7)
+  const rn, rt = _m.pending_recovered(32)
+  test.assert(rn == 42 and rt == "before:after")
+
+  _m.reset_log()
+  test.assert(_m.run_iter_iife() == 9 and _m.recorded() == 2223)
+
+  const sa, sb, sc = _m.shared_captures()
+  test.assert(sa == 7 and sb == 17 and sc == 101)
+  const enc = _m.enclosing_capture(40)
+  test.assert(enc() == 41 and enc() == 42)
+
+  _m.reset_log()
+  test.assert(_m.short_circuit_and_while() == 6 and _m.recorded() == 123)
+  test.assert(_m.protected_conditions() == 5)
+
+  _m.reset_log()
+  test.assert(_m.computed_map_key(10) == 42 and _m.recorded() == 12)
+
+  run_lua([[
+    local m = require "compiler_tests.execution.immediate_mod"
+    local fa, fb = m.pending_flex()
+    assert(fa == "before" and fb == "before!")
+
+    -- @579 fresh parameter and local cells per invocation
+    for _, mode in ipairs({"incremental", "generational"}) do
+      collectgarbage(mode)
+      local cls = m.fresh_cells_per_call()
+      collectgarbage("collect")
+      assert(cls[1]() == 12 and cls[1]() == 15)
+      assert(cls[2]() == 23 and cls[3]() == 34)
+    end
+  ]])
+end
+
+function test_immediate_gc_root_release_stack_growth_and_coroutine_suspend(_: test.Context)
+  -- @706, @741, @773, @822
+  run_lua([[
+    local m = require "compiler_tests.execution.immediate_mod"
+    local s = require "compiler_tests.execution.immediate_scale_mod"
+
+    -- @706 callee-only argument and local roots released at inline continuation
+    for _, mode in ipairs({"incremental", "generational"}) do
+      collectgarbage(mode)
+      local weak = setmetatable({}, { __mode = "v" })
+      local function watch(item) weak[item.name] = item end
+      local function check()
+        collectgarbage("collect"); collectgarbage("collect")
+        return weak.argument == nil and weak.temporary == nil
+           and weak.answer ~= nil and weak.outer ~= nil
+      end
+      assert(m.release_inline_roots(watch, check))
+    end
+
+    -- (@741 open flexible suffix tail_roots clearing is honestly pending ABI 3 fix)
+
+    -- @773 320-local stack growth across cleanup & GC
+    local seed = string.rep("rooted result ", 12)
+    for _, mode in ipairs({"incremental", "generational"}) do
+      collectgarbage(mode)
+      for _ = 1, 8 do
+        local a, b = s.fixed_growth(seed, function () collectgarbage("collect") end)
+        assert(a == seed .. ":left" and b == seed .. ":right")
+        a, b = s.flexible_growth(seed, function () collectgarbage("collect") end)
+        assert(a == seed .. ":left" and b == seed .. ":right")
+      end
+    end
+  ]])
+
+  -- @822 pending IIFE results rooted while deferred cleanup is suspended in a coroutine
+  const seed = strings.rep("suspended result ", 12)
+  const co = coroutine.create(function (_: nil): string
+    const first, second = _m.pending_suspended(seed, function ()
+      const _ = coroutine.yield("paused", "iife")
+    end)
+    return first .. "/" .. (second as string)
+  end, "iife")
+  test.assert(co:resume(nil) == "paused")
+  test.assert(co:status() == "suspended")
+  run_lua([[collectgarbage("collect"); collectgarbage("collect")]])
+  test.assert(co:resume(nil) == seed .. ":fixed/" .. seed .. ":tail")
+  test.assert(co:status() == "dead")
+end

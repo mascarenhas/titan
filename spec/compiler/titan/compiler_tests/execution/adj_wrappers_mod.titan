@@ -1,0 +1,403 @@
+-- Execution module for spec/coder/closure_adjustment_wrappers_spec.lua.
+
+foreign import "adj_wrappers_runtime.h"
+
+-- @140 FIXED_SOURCE
+local function actual(x: integer): integer
+  return x + 1
+end
+
+function source_fn(): function (integer): integer
+  return actual
+end
+
+function exact_fn(): function (integer): integer
+  const same: function (integer): integer = actual
+  return same
+end
+
+function view_fn(): function (value): value
+  const adjusted: function (value): value = actual
+  return adjusted
+end
+
+function direct_call(): integer
+  const adjusted: function (integer, value): value = actual
+  return adjusted(41, "ignored") as integer
+end
+
+function chained_call(): integer
+  const first: function (integer, value): value = actual
+  const second: function (integer, value, value): value = first
+  return second(41, "a", "b") as integer
+end
+
+function erased_call(): integer
+  const first: function (integer, value): value = actual
+  const dynamic: value = first
+  const second: function (integer, value, value): value = dynamic
+  return second(41, "a", "b") as integer
+end
+
+local constructions = 0
+
+local function make_source(): function (integer): integer
+  constructions = constructions + 1
+  return actual
+end
+
+function evaluated_once(): integer
+  constructions = 0
+  const adjusted: function (integer, value): value = make_source()
+  const _ = adjusted(1, "ignored")
+  return constructions
+end
+
+function typed_rejects_float(): boolean
+  const adjusted: function (value): value = actual
+  const dynamic: value = 41.0
+  local succeeded = true
+  do
+    const _ = adjusted(dynamic)
+  catch
+    succeeded = false
+  end
+  return succeeded
+end
+
+local function invoke_probe(probe: function (): integer): integer
+  return probe()
+end
+
+function wrapper_depth(probe: function (): integer): integer
+  const adjusted: function (function (): integer, value): value = invoke_probe
+  return adjusted(probe, nil) as integer
+end
+
+function fallback_depth(carrier: value, probe: function (): integer): integer
+  const alleged: function (function (): integer): integer = carrier
+  const adjusted: function (function (): integer, value): value = alleged
+  return adjusted(probe, nil) as integer
+end
+
+-- @392 zero-result lambda
+local zero_seen = 0
+
+local function invoke_zero(callback: function (): value): value
+  return callback()
+end
+
+function run_zero_lambda(): value
+  zero_seen = 0
+  return invoke_zero(function (): ()
+    zero_seen = 42
+  end)
+end
+
+function observed_zero(): integer
+  return zero_seen
+end
+
+-- @417 complete fixed, tail, flexible, and nil-result action matrix
+local mat_seen = 0
+
+local function ignore_actual(x: integer)
+  mat_seen = x
+end
+
+local function fill_actual(x: integer, missing: integer?)
+  mat_seen = x
+  if missing ~= nil then
+    mat_seen = mat_seen + (missing as integer)
+  end
+end
+
+local function variadic_actual(x: integer, ...: integer)
+  mat_seen = x
+  for i = 1, #... do mat_seen = mat_seen + ...[i] end
+end
+
+local function tail_actual(...: integer)
+  mat_seen = 0
+  for i = 1, #... do mat_seen = mat_seen + ...[i] end
+end
+
+function input_matrix(): integer
+  local score = 0
+  const ignore: function (integer, string): () = ignore_actual
+  ignore(1, "ignored")
+  score = score + mat_seen
+
+  const fill: function (integer): () = fill_actual
+  fill(2)
+  score = score + mat_seen
+
+  const tailfill: function (integer, ...: value): () = fill_actual
+  tailfill(3)
+  score = score + mat_seen
+  tailfill(4, 5)
+  score = score + mat_seen
+  tailfill(6, 7, "ignored")
+  score = score + mat_seen
+
+  const gather: function (integer, integer): () = variadic_actual
+  gather(8, 9)
+  score = score + mat_seen
+
+  const passthrough: function (...: value): () = tail_actual
+  passthrough(10, 11)
+  score = score + mat_seen
+
+  const empty: function (integer): () = variadic_actual
+  empty(12)
+  score = score + mat_seen
+
+  const discard: function (integer, ...: string): () = ignore_actual
+  discard(13, "a", "b")
+  score = score + mat_seen
+  return score
+end
+
+local function res_zero()
+end
+
+local function res_one(): integer
+  return 14
+end
+
+local function res_fixed(): (integer, integer)
+  return 15, 16
+end
+
+local function res_flexible(): (...: integer)
+  return 17, 18
+end
+
+function result_matrix(): integer
+  local score = 0
+
+  const nilfirst: function (): value = res_zero
+  if nilfirst() == nil then score = score + 1 end
+
+  const nilout: function (): (integer, value) = res_one
+  const a: integer, b: value = nilout()
+  if a == 14 and b == nil then score = score + 2 end
+
+  const finite: function (): (integer?, integer) = res_flexible
+  const c: integer?, d: integer = finite()
+  if (c as integer) == 17 and d == 18 then score = score + 4 end
+
+  const toflex: function (): (integer, ...: value) = res_fixed
+  const e: integer, f: value = toflex()
+  if e == 15 and (f as integer) == 16 then score = score + 8 end
+
+  const passthrough: function (): (...: value) = res_flexible
+  const g: value, h_: value = passthrough()
+  if (g as integer) == 17 and (h_ as integer) == 18 then score = score + 16 end
+
+  const hidefixed: function (): () = res_one
+  hidefixed()
+  score = score + 32
+
+  const hideflex: function (): () = res_flexible
+  hideflex()
+  score = score + 64
+
+  const endflex: function (): (...: value) = res_zero
+  const absent: value = endflex()
+  if absent == nil then score = score + 128 end
+  return score
+end
+
+-- @549 nil-fill every admitted representation & shared Interface results
+interface NilCallback
+  function invoke(): value
+end
+
+record NilEmpty
+end
+
+function NilEmpty:invoke()
+end
+
+function nil_representations(): boolean
+  const as_nil: function (): nil = res_zero
+  const as_value: function (): value = res_zero
+  const as_option: function (): integer? = res_zero
+  const as_cpointer: function (): (foreign adj_wrapper_pointer) = res_zero
+  return as_nil() == nil
+     and as_value() == nil
+     and as_option() == nil
+     and ffi.adj_wrapper_is_null(as_cpointer()) == 1
+end
+
+function interface_nil(): boolean
+  const callback: NilCallback = NilEmpty()
+  return callback:invoke() == nil
+end
+
+-- @603 ordering + catch + defer cleanup
+local events = ""
+
+local function note(event: string)
+  events = events .. event
+end
+
+local function make_arg(valid: boolean): value
+  note("A")
+  if valid then return 7 end
+  return {}
+end
+
+local function checked_source(x: integer): value
+  note("S")
+  return x
+end
+
+local function bad_result(_: value): value
+  note("S")
+  return {}
+end
+
+function argument_guard(valid: boolean): string
+  events = ""
+  do
+    defer note("F")
+    do
+      const adjusted: function (value): integer = checked_source
+      const result = adjusted(make_arg(valid))
+      if result == 7 then note("R") end
+    catch
+      note("C")
+    end
+  end
+  return events
+end
+
+function result_guard(): string
+  events = ""
+  do
+    defer note("F")
+    do
+      const adjusted: function (value): integer = bad_result
+      const _ = adjusted(make_arg(true))
+    catch
+      note("C")
+    end
+  end
+  return events
+end
+
+-- @665 nested callable components & runtime-open runs
+local function invoke_wide(callback: function (integer, integer): ())
+  callback(5, 999)
+end
+
+local function make_narrow(): function (integer): integer
+  return function (x: integer): integer return x + 1 end
+end
+
+local function produce_pair(): (...: function (integer): integer)
+  return actual, actual
+end
+
+local function use_open(...: function (integer, value): value): integer
+  const first = ...[1]
+  const second = ...[2]
+  return (first(10, "a") as integer) + (second(20, "b") as integer)
+end
+
+local function forward_open(...: function (integer): integer): integer
+  return use_open(...)
+end
+
+function nested_arguments(): integer
+  const adjusted: function (function (integer): ()): () = invoke_wide
+  local total = 0
+  adjusted(function (x: integer) total = total + x end)
+  return total
+end
+
+function nested_results(): integer
+  const adjusted: function (): (function (integer, value): value) = make_narrow
+  const callback = adjusted()
+  return callback(6, "ignored") as integer
+end
+
+function open_constructor(): integer
+  const callbacks: {function (integer, value): value} = { produce_pair() }
+  return (callbacks[1](10, "a") as integer) + (callbacks[2](20, "b") as integer)
+end
+
+function open_forward(): integer
+  return forward_open(actual, actual)
+end
+
+-- @919 captured, bound, and interface-bound sources alive across both collectors
+record AdjCounter
+  count: integer
+end
+
+function AdjCounter:add(amount: integer): integer
+  self.count = self.count + amount
+  return self.count
+end
+
+interface AdjAdder
+  function add(amount: integer): integer
+end
+
+function captured_wrapper(start: integer): function (integer, value): value
+  local count = start
+  const src = function (amount: integer): integer
+    count = count + amount
+    return count
+  end
+  const adjusted: function (integer, value): value = src
+  return adjusted
+end
+
+function bound_wrapper(start: integer): function (integer, value): value
+  const src: function (integer): integer = AdjCounter(start):add
+  const adjusted: function (integer, value): value = src
+  return adjusted
+end
+
+function interface_bound_wrapper(start: integer): function (integer, value): value
+  const counter: AdjAdder = AdjCounter(start)
+  const src: function (integer): integer = counter:add
+  const adjusted: function (integer, value): value = src
+  return adjusted
+end
+
+-- @976 non-Titan, mistagged, and deferred fallbacks
+local function text_fn(v: string): string
+  return v .. "!"
+end
+
+function adapt_dynamic(v: value): function (value): value
+  const src: function (integer): integer = v
+  const adjusted: function (value): value = src
+  return adjusted
+end
+
+function mistagged_source(): function (string): string
+  return text_fn
+end
+
+function mistagged_view(): function (value): value
+  const dynamic: value = text_fn
+  const alleged: function (integer): integer = dynamic
+  const adjusted: function (value): value = alleged
+  return adjusted
+end
+
+function invoke_dynamic(carrier: value, arg: value): value
+  const adjusted = adapt_dynamic(carrier)
+  return adjusted(arg)
+end
+
+function invoke_mistagged(): value
+  const adjusted = mistagged_view()
+  return adjusted("kept")
+end
