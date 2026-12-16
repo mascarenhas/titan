@@ -4,6 +4,32 @@ local function next_normal(block: tir.Block): (tir.Op, tir.Block)
   else raise "missing demanded effect" end
 end
 
+function test_first_projection_retains_implicit_sink_conversion(_: test.Context)
+  const ir = compile([[interface I n:integer end
+    record R const n:integer end
+    local function call():value return 3 end
+    function scalar():integer return call() end
+    function wrap():I return R(2) end
+    function optional():R? return R(1) end
+    function fill(xs:{R}) xs[1]=R(3) end]])
+  const _, project = next_normal(ir.functions[3].entry)
+  const guard, after = next_normal(project)
+  case guard when convert(_, step) then case step when strict(ty) then test.assert(ty:same(int))
+    else raise "raw first result escaped" end
+  else raise "missing sink projection" end
+  test.assert(returned(after)[1] == after:body().parameters[1])
+  const _, adapt = next_normal(ir.functions[4].entry)
+  const op, bound = next_normal(adapt)
+  case op when adjust(_, target) then test.assert(target:display() == "app.I") else raise "lost wrapper" end
+  test.assert(returned(bound)[1].ty:display() == "app.I")
+  const _, inject = next_normal(ir.functions[5].entry)
+  test.assert(returned(inject)[1].ty:display() == "app.R?")
+  const _, insert = next_normal(ir.functions[6].entry)
+  case next_normal(insert)
+  when array_set(_, _, input) then test.assert(input.ty:display() == "app.R?")
+  else raise "missing array destination" end
+end
+
 function test_input_range_and_variadic_call_share_one_normalization(_: test.Context)
   const module = compile([[function sum(x:integer,...:integer):integer return x+#... end
   function pass(...:integer):integer return sum(...) end

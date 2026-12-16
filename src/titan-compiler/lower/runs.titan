@@ -126,7 +126,15 @@ local function Builder:flatten(expr: checker.Expression, bindings: (const {check
   end
   const binding? = bindings and bindings[offset]
   const value?, tuple? = self:expression(expr, binding and binding.borrow)
-  if tuple then return tuple, nil end
+  -- A checked conversion changes the first projection, not the callee's
+  -- immutable result tuple. Retain that conversion (and not its raw input)
+  -- while preserving additional projections without replaying the producer.
+  if tuple then
+    if tuple[1] == value then return tuple, nil end
+    const adjusted = {value as tir.Def}
+    for i = 2, #tuple do adjusted[i] = tuple[i] end
+    return adjusted as const {tir.Def}, nil
+  end
   if value then return {value}, nil end
   return {}, nil
 end
