@@ -1,0 +1,38 @@
+// Shared by direct replay and portable compiler checks. Keep libLLVM and
+// libclang-cpp out of the compiler image and build a replaceable host tool.
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+
+export function buildWorker(root) {
+  mkdirSync(root, { recursive: true });
+  const config = (...args) => execFileSync('llvm-config', args, { encoding: 'utf8' }).trim().split(/\s+/);
+  const [version] = config('--version');
+  assert.match(version, /^23\.1\./);
+  const [bin] = config('--bindir');
+  const clang = join(bin, 'clang');
+  const clangxx = join(bin, 'clang++');
+  const out = join(root, 'llvm-worker');
+  const warnings = ['-Wall', '-Wextra', '-Werror'];
+  const objects = [];
+  for (const unit of ['llvm', 'llvm_main', 'llvm_replay', 'clang', 'query']) {
+    const obj = join(root, `${unit}.o`);
+    const cxx = unit === 'clang' || unit === 'query';
+    const flags = cxx ? [...config('--cxxflags').filter(flag => !flag.startsWith('-I')),
+      '-isystem', ...config('--includedir'), '-fexceptions'] : [...config('--cflags'), '-std=c11'];
+    execFileSync(cxx ? clangxx : clang, [...flags, ...warnings, '-O1', '-c',
+      `src/bridge/${unit}.${cxx ? 'cpp' : 'c'}`, '-o', obj]);
+    objects.push(obj);
+  }
+  execFileSync(clangxx, [...objects, ...config('--ldflags'), '-lclang-cpp',
+    ...config('--libs', '--system-libs'), `-Wl,-rpath,${config('--libdir')[0]}`, '-o', out]);
+  console.log(`LLVM ${version}, Node ${process.version}`);
+  return out;
+}
+
+export function dataLayout(triple) {
+  const ir = execFileSync('clang', ['-target', triple, '-ffreestanding', '-x', 'c', '-S', '-emit-llvm',
+    '-o', '-', '-'], { input: '', encoding: 'utf8' });
+  return ir.match(/^target datalayout = "([^"]+)"/m)[1];
+}
