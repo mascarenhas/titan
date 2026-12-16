@@ -166,6 +166,7 @@ for (const triple of [linux, wasm]) {
 const layout = dataLayout(linux);
 const invalid = [
   ['opcode', module({ offset: op(255) }), /opcode/],
+  ['hidden internal', module({ callback: op(1, words(2), field('adjust'), bytes(1, 16, i32, 0), words(0)) }), /function flags/],
   ['count', module({}, words(2, 5, 0xffffffff, 9)), /count/],
   ['parameter', module({ a: param(1, 4) }), /parameter/],
   ['repeated value', module({ b: param(1, 1) }), /parameter/],

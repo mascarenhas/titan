@@ -319,6 +319,15 @@ function as_int(): function(integer): integer
   return action
 end
 
+const initial: integer = 13
+current: integer = 0
+message = "fresh"
+
+function state(): integer return current end
+function set_current(n: integer) current = n end
+
 function main(args: {string}): integer
   return 63
 end
+
+do current = initial + 2 end

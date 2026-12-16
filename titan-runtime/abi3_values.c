@@ -286,6 +286,40 @@ static void finish_nominal(lua_State *L, Udata *module, int metatable, int stati
     lua_setiuservalue(L, owner, metatable + 1);
 }
 
+Udata *titan_source_import(lua_State *L, const TitanRuntimeImport *edge,
+                           const TitanRuntimeModule *owner, const TitanRuntimeMember **bindings) {
+    TitanRuntimeImport direct = *edge;
+    direct.direct = owner;
+    return titan_runtime_import(L, &direct, bindings);
+}
+
+const TitanRuntimeMember *titan_source_member(lua_State *L, Udata *owner, const char *symbol,
+                                              const TitanRuntimeMember *want) {
+    TitanModuleSymbols resolve = ((TitanModuleData *)getudatamem(owner))->symbols;
+    const TitanRuntimeMember *row = resolve(symbol);
+    if (!row || strcmp(row->name, want->name) || row->kind != want->kind ||
+        row->flags != want->flags || !titan_runtime_key_equal(&row->key, &want->key) ||
+        row->slot >= owner->nuvalue)
+        luaL_error(L, "source import has no compatible private member '%s'", want->name);
+    if (want->kind == TITAN_RUNTIME_FUNCTION) {
+        if (!row->native || !row->callable_key || !want->callable_key ||
+            !titan_runtime_key_equal(row->callable_key, want->callable_key))
+            luaL_error(L, "incompatible private callable '%s'", want->name);
+        CClosure *closure = titan_checked_callable(L, &owner->uv[row->slot].uv, row->callable_key);
+        if (uvalue(&closure->upvalue[0]) != owner || pvalue(&closure->upvalue[2]) != row->native)
+            luaL_error(L, "wrong source-private callable owner for '%s'", want->name);
+    }
+    return row;
+}
+
+Udata *titan_global_owner(lua_State *L, const char *name, size_t length) {
+    if (!titan_path_push_canonical_module(L, name, length) || !lua_rawequal(L, 1, -1))
+        luaL_error(L, "invalid module receiver for '%s'", name);
+    Udata *owner = uvalue(s2v(L->top.p - 1));
+    lua_pop(L, 1);
+    return owner;
+}
+
 int titan_matches_nominal(const TValue *value, Table *expected) {
     return ttisfulluserdata(value) && uvalue(value)->metatable == expected;
 }
@@ -336,8 +370,7 @@ ptrdiff_t titan_lua_call(lua_State *L, const TValue *value, const TValue *inputs
     return base;
 }
 
-void titan_lua_result(lua_State *L, ptrdiff_t offset, int expected, int mode, TValue *out) {
-    const TValue *input = s2v(restorestack(L, offset));
+static void convert_lua_argument(lua_State *L, const TValue *input, int expected, int mode, TValue *out) {
     if (mode == 0) {
         if (expected == TITAN_TYPE_BOOLEAN) {
             titan_value_boolean(out, !l_isfalse(input));
@@ -356,6 +389,15 @@ void titan_lua_result(lua_State *L, ptrdiff_t offset, int expected, int mode, TV
         }
     }
     setobj(L, out, input);
+}
+
+void titan_lua_result(lua_State *L, ptrdiff_t offset, int expected, int mode, TValue *out) {
+    convert_lua_argument(L, s2v(restorestack(L, offset)), expected, mode, out);
+}
+
+void titan_lua_argument(lua_State *L, int index, int expected, TValue *out) {
+    TValue value = lua_totvalue(L, index);
+    convert_lua_argument(L, &value, expected, 0, out);
 }
 
 /* The capture belongs to the actual declaring module, even when a different

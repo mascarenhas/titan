@@ -137,16 +137,22 @@ local function Image:initialize(init: Function, resolver: Function, view: intege
     const plan = required[i]
     if plan.required then
       const owner = self:pointer(module, self.modules[plan.owner.module])
-      const offset = self.payload_offset + self.bindings[record_name(plan.owner)]
-      self:helper(abi.Helper.record_bind(), {state, module, self:int(plan.metatable), owner, self:pointer(module, offset)})
+      if plan.is_public then
+        const offset = self.payload_offset + self.bindings[record_name(plan.owner)]
+        self:helper(abi.Helper.record_bind(), {state, module, self:int(plan.metatable), owner, self:pointer(module, offset)})
+      else self:helper(abi.Helper.bind_metatable(), {state, module, self:int(plan.metatable), owner,
+             self:c_string(mt_name(plan.owner)), self:int(3)}) end
     end
   end
   for i = 1, #union_imports do
     const plan = union_imports[i]
     if plan.required then
       const owner = self:pointer(module, self.modules[plan.owner.module])
-      const offset = self.payload_offset + self.bindings[record_name(plan.owner)]
-      self:helper(abi.Helper.union_bind(), {state, module, self:int(plan.metatable), owner, self:pointer(module, offset)})
+      if plan.is_public then
+        const offset = self.payload_offset + self.bindings[record_name(plan.owner)]
+        self:helper(abi.Helper.union_bind(), {state, module, self:int(plan.metatable), owner, self:pointer(module, offset)})
+      else self:helper(abi.Helper.bind_metatable(), {state, module, self:int(plan.metatable), owner,
+             self:c_string(mt_name(plan.owner)), self:int(4)}) end
     end
   end
   if #pool > 0 then
@@ -190,6 +196,7 @@ local function Image:initialize(init: Function, resolver: Function, view: intege
                                               self:int(i - 1), self:int(flag(symbol.receiver ~= nil))})
     end
   end
+  if self.initializer then self:call(self.initializer, {state, module, self:none()}) end
   self:ret(self:external("titan_runtime_publish", ptr, {ptr, ptr, ptr}, {state, view, module}))
 end
 
@@ -208,6 +215,7 @@ local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagn
     case fn.role
     when raw(raw) then
       self:declare_raw(fn, raw, symbols)
+    when initializer() then self.initializer = self:native(prefix .. "initialize", fn.signature, internal, #fn.regions > 0)
     else
       const member = qualified(fn.symbol)
       entries[member] = self:entry(fn, prefix, member)
@@ -236,11 +244,33 @@ local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagn
       closures[#closures + 1] = entry
     end
   end
-  local slots = #closures
+  for i = self.public_count + 1, #closures do
+    const entry = closures[i]
+    const member = entry.symbol:qualified_name()
+    const descriptor = self:structure({self:c_string(member), self:counted(abi.export_key(types.Export.func(entry.symbol))),
+        self:int(1), self:int(0), self:int(i - 1), self:address(entry.native), nothing, entry.key})
+    const address = self:global(descriptor, ".titan.private." .. i, self.pointer_bytes)
+    symbols[#symbols + 1] = Symbol(source_member(ir.name, member), address)
+  end
+  local slots = self:variable_slots(ir, #closures, symbols)
   const plans, required = self:plans(ir, slots)
   slots = slots + 2 * #plans + #required
   const unions, union_imports = self:union_plans(ir, slots)
   slots = slots + 2 * #unions + #union_imports
+  for i = 1, #plans do
+    const plan = plans[i]
+    if not plan.is_public then
+      const key = mt_name(plan.owner)
+      symbols[#symbols + 1] = Symbol(key, self:global(self:int(plan.metatable), key, 4))
+    end
+  end
+  for i = 1, #unions do
+    const plan = unions[i]
+    if not plan.is_public then
+      const key = mt_name(plan.owner)
+      symbols[#symbols + 1] = Symbol(key, self:global(self:int(plan.metatable), key, 4))
+    end
+  end
   slots = self:interface_slots(slots, symbols)
   const pool = self:string_pool(ir, slots)
   if #pool > 0 then slots = slots + 1 end
@@ -261,6 +291,11 @@ local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagn
       if owner and entry.symbol.name == "new" then
         case owner.kind when record_type() then self.records[record_name(owner)].constructor = slot end
       end
+    elseif row.kind == 2 then
+      slot = self.variables[row.name]
+      if row.flags & 1 == 0 then
+        native = self:variable_accessor(prefix, row.name, slot, self.variable_types[row.name])
+      end
     elseif row.kind == 3 then
       const plan = self.records[ir.name .. "." .. row.name]
       schema, slot = plan.schema, plan.statics
@@ -277,6 +312,8 @@ local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagn
     when raw(raw) then
       const native = self.declarations[fn.symbol.name]
       if not self:body(fn, native, raw.module .. "." .. raw.name, cancel) then return false end
+    when initializer() then
+      if not self:body(fn, self.initializer, ir.name .. " initialization", cancel) then return false end
     else
       const member = qualified(fn.symbol)
       const entry = entries[member]
@@ -296,6 +333,9 @@ local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagn
   const info = self:structure({name, self:counted(self.spec.abi_key), self:address(init), self:size(#members),
                                table, self:size(#plans), schemas, manifest})
   const view = self:global(info, prefix .. "view", self.pointer_bytes)
+  const physical = self:declare(prefix .. "source_owner", public, ptr, {}, hidden_symbol)
+  self:start(physical)
+  self:ret(view)
   const runtime = self:declare(prefix .. "runtime", public, ptr, {})
   self:start(runtime)
   self:ret(view)

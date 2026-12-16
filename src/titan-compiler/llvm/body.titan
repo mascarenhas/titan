@@ -171,14 +171,14 @@ local function Flow:operation(inst: tir.Inst): integer
       return image:object_at(pool, image.pool[text])
     end
   when global_read(module, name) then
-    const owner = values[self.owner]
-    if module == image.name then return image:copy(self.state, image:offset(owner, image:uv(image.closures[name]))) end
-    const provider = image:pointer(owner, image.modules[module])
-    const binding = image:pointer(owner, image.payload_offset + image.bindings[global_key(module, name)])
-    const index = image:load(image:offset(binding, image:field("TitanRuntimeMember", "slot")), i32, 4)
-    const stride = image.spec.runtime_layout:structure("UValue").size
-    const field = image:binary(gep, image:offset(provider, image:uv(0)), image:binary(37, index, image:int(stride)))
-    return image:copy(self.state, field)
+    const _, address = image:global_slot(values[self.owner], module, name)
+    const ty = inst.outputs[1].ty
+    case abi.parameter(ty) when boxed() then return image:copy(self.state, address) end
+    return image:unbox(ty, address)
+  when global_write(module, name, input) then
+    const owner, address = image:global_slot(values[self.owner], module, name)
+    image:write_global(self.state, owner, address, input.ty, values[input])
+    return 0
   when bound_method(receiver, method) then
     const result = image:snapshot()
     local module = values[self.owner]

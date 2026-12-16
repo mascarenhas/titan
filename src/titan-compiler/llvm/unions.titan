@@ -38,6 +38,16 @@ local function Image:union_plans(ir: tir.TirModule, slot: integer): (const {Unio
       slot = slot + 1
     end
   end
+  for i = 1, #ir.source_shapes do
+    case ir.source_shapes[i]
+    when union_type(id) then
+      if not self.unions[record_name(id)] then
+        const plan = UnionPlan(id, false, slot, -1, false)
+        self.unions[record_name(id)], imports[#imports + 1] = plan, plan
+        slot = slot + 1
+      end
+    end
+  end
   return plans as const {UnionPlan}, imports as const {UnionPlan}
 end
 

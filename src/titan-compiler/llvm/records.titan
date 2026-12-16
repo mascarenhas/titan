@@ -85,6 +85,17 @@ local function Image:plans(ir: tir.TirModule, slot: integer): (const {RecordPlan
           ir.imported_layouts, fields, literal, offset)
     end
   end
+  for i = 1, #ir.source_shapes do
+    case ir.source_shapes[i]
+    when record_type(id, _, literal) then
+      const key = record_name(id)
+      if not self.records[key] then
+        const offset = slot + #plans * 2 + #imported_records
+        imported_records[#imported_records + 1] = self:record_plan(id, complete[key], ir.imported_layouts,
+                                                                  nil, literal, offset)
+      end
+    end
+  end
   return plans as const {RecordPlan}, imported_records as const {RecordPlan}
 end
 

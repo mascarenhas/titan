@@ -5,6 +5,9 @@ local record Import
   const slot: integer
   const descriptor: integer
   const bindings: integer
+  const direct: boolean
+  const count: integer
+  const hidden: const {types.Requirement}
 end
 
 local function global_key(module: string, name: string): string
@@ -22,6 +25,28 @@ local function requirement(item: types.Requirement): (string, string, integer, i
   end
 end
 
+local function source_only(item: types.Requirement): boolean
+  case item
+  when callable(_, private) then return private or false
+  when variable(_, _, _, _, private) then return private or false
+  else return false end
+end
+
+local function Image:bind_at(item: types.Requirement, offset: integer)
+  case item
+  when callable(symbol) then
+    self.bindings[body_name(symbol)] = offset
+    self.bindings[global_key(symbol.module, symbol:qualified_name())] = offset
+  when variable(owner, name) then self.bindings[global_key(owner, name)] = offset
+  when record_shape(id) then self.bindings[record_name(id)] = offset
+  when union_shape(id) then self.bindings[record_name(id)] = offset
+  end
+end
+
+local function source_member(module: string, name: string): string
+  return "titan.private." .. module .. "." .. name
+end
+
 local function Image:import_plan(ir: tir.TirModule, first_slot: integer): (const {Import}, integer)
   const rows: {Import} = {}
   const groups: {string: {types.Requirement}} = {}
@@ -31,6 +56,11 @@ local function Image:import_plan(ir: tir.TirModule, first_slot: integer): (const
     if not groups[owner] then groups[owner] = {} end
     const group = groups[owner]
     group[#group + 1] = item
+  end
+  const direct: {string: boolean} = {}
+  for i = 1, #ir.declared.imports do
+    const edge = ir.declared.imports[i]
+    if edge.source_required then direct[edge.name] = true end
   end
   const runtime = self.spec.runtime_layout
   local payload = runtime:structure("TitanModuleData").size
@@ -43,31 +73,32 @@ local function Image:import_plan(ir: tir.TirModule, first_slot: integer): (const
       const slot = first_slot + #rows
       self.modules[name] = uv + slot * stride
       const offset = payload
-      const items: {integer} = {}
+      const items: {integer}, hidden: {types.Requirement} = {}, {}
       const group? = groups[name]
       if group then
         for j = 1, #group do
           const item = group[j]
-          const _, member, kind, flags = requirement(item)
-          case item
-          when callable(symbol) then
-            self.bindings[body_name(symbol)] = payload
-            self.bindings[global_key(symbol.module, member)] = payload
-          when record_shape(id) then self.bindings[record_name(id)] = payload
-          when union_shape(id) then self.bindings[record_name(id)] = payload
-          end
-          items[#items + 1] = self:structure({self:c_string(member), self:counted(abi.requirement_key(item)),
-                                             self:int(kind), self:int(flags), self:none()})
-          payload = payload + self.pointer_bytes
-          case item
-          when union_shape(_, _, total) then
-            if total ~= nil then
-              items[#items + 1] = self:structure({self:c_string(member), self:counted(abi.closed_count_key(total)),
-                                                 self:int(8), self:int(0), self:none()})
-              payload = payload + self.pointer_bytes
+          if source_only(item) then hidden[#hidden + 1] = item
+          else
+            const _, member, kind, flags = requirement(item)
+            self:bind_at(item, payload)
+            items[#items + 1] = self:structure({self:c_string(member), self:counted(abi.requirement_key(item)),
+                                               self:int(kind), self:int(flags), self:none()})
+            payload = payload + self.pointer_bytes
+            case item
+            when union_shape(_, _, total) then
+              if total ~= nil then
+                items[#items + 1] = self:structure({self:c_string(member), self:counted(abi.closed_count_key(total)),
+                                                   self:int(8), self:int(0), self:none()})
+                payload = payload + self.pointer_bytes
+              end
             end
           end
         end
+      end
+      for j = 1, #hidden do
+        self:bind_at(hidden[j], payload)
+        payload = payload + self.pointer_bytes
       end
       const prefix = mangle(name) .. "_"
       const requirements = self:array(items as const {integer}, ".titan.required." .. i)
@@ -76,7 +107,8 @@ local function Image:import_plan(ir: tir.TirModule, first_slot: integer): (const
       const row = self:structure({self:c_string(name), self:c_string(""), self:c_string(prefix .. "abi"),
           self:c_string(prefix .. "runtime"), self:counted(self.spec.abi_key), self:none(), self:size(#items), requirements})
       const descriptor = self:global(row, ".titan.import." .. i, self.pointer_bytes)
-      rows[#rows + 1] = Import(name, slot, descriptor, offset)
+      rows[#rows + 1] = Import(name, slot, descriptor, offset, direct[name] or false, #items,
+                               hidden as const {types.Requirement})
     end
   end
   if first_slot + #rows > 65535 then raise Failure("LLVMModule", "module exceeds Lua uservalue count") end
@@ -88,7 +120,32 @@ local function Image:bind(state: integer, module: integer, rows: const {Import})
   for i = 1, #rows do
     const row = rows[i]
     const bindings = self:offset(module, self.payload_offset + row.bindings)
-    self:external("titan_runtime_import", ptr, {ptr, ptr, ptr}, {state, row.descriptor, bindings})
+    if row.direct then
+      -- A hidden definition must be present in this same binary image.
+      -- Ordinary provider imports never acquire this private capability.
+      const identity = self:declare(mangle(row.name) .. "_source_owner", imported, ptr, {}, hidden_symbol)
+      const physical = self:call(identity, {})
+      const count = row.count + #row.hidden
+      local staged = self:none()
+      if count > 0 then staged = self:storage(count * self.pointer_bytes, self.pointer_bytes) end
+      const elected = self:helper(abi.Helper.source_import(), {state, row.descriptor, physical, staged})
+      for j = 1, #row.hidden do
+        const item = row.hidden[j]
+        const _, name, kind, flags = requirement(item)
+        local callable = self:none()
+        case item
+        when callable(fn) then
+          callable = self:global(self:counted(abi.callable_key(fn)), ".private.expected." .. i .. "." .. j, self.pointer_bytes)
+        end
+        const key = self:counted(abi.requirement_key(item))
+        const wanted = self:structure({self:c_string(name), key, self:int(kind), self:int(flags), self:int(-1),
+                                       self:none(), self:none(), callable})
+        const target = self:global(wanted, ".private.required." .. i .. "." .. j, self.pointer_bytes)
+        const member = self:helper(abi.Helper.source_member(), {state, elected, self:c_string(source_member(row.name, name)), target})
+        self:store(self:offset(staged, (row.count + j - 1) * self.pointer_bytes), member, self.pointer_bytes)
+      end
+      if count > 0 then self:copy_bytes(bindings, staged, count * self.pointer_bytes) end
+    else self:external("titan_runtime_import", ptr, {ptr, ptr, ptr}, {state, row.descriptor, bindings}) end
     -- A successful import has already re-elected and checked this canonical
     -- value. Publish it through Lua's barriered API, keeping the owner rooted.
     self:external("titan_path_push_canonical_module", i32, {ptr, ptr, self.size_type},

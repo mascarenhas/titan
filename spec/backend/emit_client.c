@@ -79,6 +79,11 @@ static int consume(lua_State *L) {
     CHECK(adjust(L, module, NULL, 0) == -7);
     static const char script[] =
         "local f = require('fixture')\n"
+        "assert(f.initial==13 and f.state()==15 and f.current==15 and f.message=='fresh')\n"
+        "f.current=42.0; assert(f.state()==42); f.set_current(19); assert(f.current==19)\n"
+        "assert(not pcall(function() f.current='13' end) and f.state()==19)\n"
+        "assert(not pcall(function() f.initial=88 end) and f.initial==13)\n"
+        "f.message=string.rep('rooted',6000);collectgarbage('collect');assert(#f.message==36000)\n"
         "assert(f == require('fixture'))\n"
         "local lit, label, empty = f.Token.lit(21), f.Token.label('abcd',33), f.Token.empty()\n"
         "assert(lit:score(7)==28 and label:score(2)==39 and empty:score(13)==13)\n"

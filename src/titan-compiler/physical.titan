@@ -114,6 +114,7 @@ end
 local function check_entry(fn: tir.Func, sig: abi.Signature)
   case fn.role
   when raw() then return
+  when initializer() then
   when body() then
   else raise unsupported(fn.entry.span, "this entry role")
   end
@@ -145,6 +146,7 @@ local function output_rep(op: tir.Op, span: source.Span): abi.Rep?
   when save_exit() then
   when resume_exit() then
   when global_read() then
+  when global_write() then
   when instantiate() then
   when case_part() then
   when type_test() then
@@ -656,6 +658,8 @@ local function Graph:append(inst: tir.Inst, segment: Segment)
       self:project(segment, raw, outputs[1], inst.span)
       return
     end
+  when global_write(module, name, input) then
+    op = tir.Op.global_write(module, name, self:pass(input, instructions))
   when field_write(owner, field, input) then
     const stored = self:adapt(segment, self:pass(input, instructions), self:stored_type(owner, field), inst.span)
     instructions = segment.code

@@ -56,6 +56,12 @@ TITAN_RUNTIME_FUNC void titan_map_store(lua_State *L, Table *table, const TValue
     const TValue *value, int raw);
 TITAN_RUNTIME_FUNC void titan_value_record(lua_State *L, Udata *module, const TitanRuntimeSchema *schema,
     int metatable, int statics, int constructor, int visible);
+TITAN_RUNTIME_FUNC Udata *titan_source_import(lua_State *L, const TitanRuntimeImport *edge,
+    const TitanRuntimeModule *owner, const TitanRuntimeMember **bindings);
+TITAN_RUNTIME_FUNC const TitanRuntimeMember *titan_source_member(lua_State *L, Udata *owner,
+    const char *symbol, const TitanRuntimeMember *want);
+TITAN_RUNTIME_FUNC Udata *titan_global_owner(lua_State *L, const char *name, size_t length);
+TITAN_RUNTIME_FUNC void titan_lua_argument(lua_State *L, int index, int expected, TValue *out);
 TITAN_RUNTIME_FUNC int titan_matches_nominal(const TValue *value, Table *expected);
 TITAN_RUNTIME_FUNC int titan_callable_mode(lua_State *L, const TValue *value, const TitanStringConst *key);
 TITAN_RUNTIME_FUNC void titan_adjust_callable(lua_State *L, Udata *module, const TValue *input,

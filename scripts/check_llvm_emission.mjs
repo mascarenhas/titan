@@ -55,9 +55,10 @@ function main(args: {string}): integer
   instance:tune(1)
   local method = bound(0)
   local generic = calc.identity(calc.Crate(19):get())
+  calc.current = calc.current + 1
   local wrapper:calc.View = calc.Row("other", 6)
   local read = wrapper:read
-  return increment(calc.adjust(cell.count)) + #calc.label(copy) - #hidden.text + n + secret + method + generic + read(7) - 86
+  return increment(calc.adjust(cell.count)) + #calc.label(copy) - #hidden.text + n + secret + method + generic + read(7) + calc.state() - 102
 end
 `);
 const word = n => { const b = Buffer.alloc(4); b.writeUInt32LE(n); return b; };

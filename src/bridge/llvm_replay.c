@@ -152,7 +152,8 @@ static const char *declare(Job *j, Reader *r) {
     uint32_t n = word(r);
     REQUIRE(id && id <= j->function_count && !j->functions[id].ref, "invalid or duplicate function ID");
     REQUIRE(valid_name(j, name), "invalid or duplicate function name");
-    REQUIRE(linkage <= TLB_IMPORT && !(flags & ~(TLB_UWTABLE | TLB_NOINLINE | TLB_NOMERGE | TLB_NO_TAIL)),
+    REQUIRE(linkage <= TLB_IMPORT && !(flags & ~(TLB_UWTABLE | TLB_NOINLINE | TLB_NOMERGE | TLB_NO_TAIL | TLB_HIDDEN)) &&
+            !(linkage == TLB_LOCAL && (flags & TLB_HIDDEN)),
             "invalid function flags");
     REQUIRE(result < TLB_TYPE_COUNT && valid_extension(result, ext), "invalid function return type or extension");
     REQUIRE(n <= 65535 && r->left == 2 * n && !r->bad, "invalid function arity");
@@ -170,6 +171,7 @@ static const char *declare(Job *j, Reader *r) {
     LLVMValueRef fn = LLVMAddFunction(j->module, s, signature);
     free(s);
     visibility(j, fn, linkage);
+    if (flags & TLB_HIDDEN) LLVMSetVisibility(fn, LLVMHiddenVisibility);
     /* A program must be able to drop compiler accessors without also
      * dropping the native bodies and runtime resolver in the same object. */
     const char *triple = LLVMGetTarget(j->module);

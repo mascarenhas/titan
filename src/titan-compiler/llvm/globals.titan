@@ -1,0 +1,68 @@
+-- Public and direct-source global slots are looked up on the selected owner.
+-- Only that owner may choose an ordinal, even within one linked application.
+local function Image:variable_slots(ir: tir.TirModule, first: integer, symbols: {Symbol}): integer
+  local slot = first
+  for i = 1, #ir.declared.exports do
+    case ir.declared.exports[i]
+    when variable(name, ty) then
+      self.variables[name], self.variable_types[name] = slot, types.erase(ty, nil, nil)
+      slot = slot + 1
+    end
+  end
+  for i = 1, #ir.local_entries do
+    const item = ir.local_entries[i]
+    case item
+    when variable(name, ty, immutable) then
+      self.variables[name], self.variable_types[name] = slot, types.erase(ty, nil, nil)
+      const row = self:structure({self:c_string(name), self:counted(abi.export_key(item)), self:int(2),
+          self:int(flag(immutable)), self:int(slot), self:none(), self:none(), self:none()})
+      const pointer = self:global(row, ".titan.private.variable." .. i, self.pointer_bytes)
+      symbols[#symbols + 1] = Symbol(source_member(ir.name, name), pointer)
+      slot = slot + 1
+    end
+  end
+  return slot
+end
+
+local function Image:global_slot(module: integer, owner: string, name: string): (integer, integer)
+  if owner == self.name then
+    const index = self.variables[name] or self.closures[name]
+    return module, self:offset(module, self:uv(index))
+  end
+  const provider = self:pointer(module, self.modules[owner])
+  const binding = self:pointer(module, self.payload_offset + self.bindings[global_key(owner, name)])
+  const index = self:load(self:offset(binding, self:field("TitanRuntimeMember", "slot")), i32, 4)
+  const stride = self.spec.runtime_layout:structure("UValue").size
+  const field = self:binary(gep, self:offset(provider, self:uv(0)), self:binary(37, index, self:int(stride)))
+  return provider, field
+end
+
+local function Image:write_global(state: integer, module: integer, address: integer, ty: types.Type, value: integer)
+  self:box(state, address, ty, value)
+  case abi.parameter(ty)
+  when boxed() then self:external("titan_value_barrier", void, {ptr, ptr, ptr}, {state, module, address})
+  when collectable() then self:external("titan_value_barrier", void, {ptr, ptr, ptr}, {state, module, address})
+  end
+end
+
+-- Lua `__newindex` performs its complete dynamic adjustment before touching
+-- the published home. A failed write must leave the previous value visible.
+local function Image:variable_accessor(prefix: string, name: string, slot: integer, ty: types.Type): integer
+  const fn = self:declare(prefix .. "set_" .. name, internal, i32, {ptr}, uwtable)
+  self:start(fn)
+  const state = self:parameter(fn, 0)
+  const write, read = self:block(fn), self:block(fn)
+  const count = self:external("lua_gettop", i32, {ptr}, {state})
+  self:branch(self:binary(eq, count, self:int(3)), write, read)
+  self:position(read)
+  self:external("lua_getiuservalue", i32, {ptr, i32, i32}, {state, self:int(1), self:int(slot + 1)})
+  self:ret(self:int(1))
+  self:position(write)
+  const module = self:helper(abi.Helper.global_owner(), {state, self:c_string(self.name), self:size(#self.name)})
+  const input = self:snapshot()
+  self:external("titan_lua_argument", void, {ptr, i32, i32, ptr}, {state, self:int(3), self:int(type_id(ty)), input})
+  const item = self:checked(fn, state, module, ty, input)
+  self:write_global(state, module, self:offset(module, self:uv(slot)), ty, item)
+  self:ret(self:int(0))
+  return self:address(fn)
+end

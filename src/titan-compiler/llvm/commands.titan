@@ -15,6 +15,7 @@ local const uwtable = 1
 local const noinline = 2
 local const nomerge = 4
 local const no_tail = 8
+local const hidden_symbol = 16
 local const add = 8
 local const sub = 9
 local const slt = 10
@@ -55,6 +56,9 @@ local record Image
   const adjustments: {types.CallableAdapter: Relay}
   const relays: {Relay}
   const closures: {string: integer}
+  const variables: {string: integer}
+  const variable_types: {string: types.Type}
+  initializer: Function?
   public_count: integer
   const interfaces: {string: InterfacePlan}
   const interface_order: {InterfacePlan}
@@ -84,6 +88,7 @@ local function Image.new(name: string, spec: targets.TargetSpec): Image
            out = strings.writer(), declarations = {}, addresses = {}, literals = {}, files = {},
            modules = {}, bindings = {}, records = {}, unions = {}, variants = {}, call_types = {}, closures = {},
            public_count = 0, interfaces = {}, interface_order = {}, pairs = {}, pool = {}, pool_slot = -1,
+           variables = {}, variable_types = {},
            adjustments = {}, relays = {},
            payload_offset = 0, current = 0,
            c_declarations = {}, c_extents = {}, raw_bindings = {}, raw_imports = {}, foreign_entries = {},

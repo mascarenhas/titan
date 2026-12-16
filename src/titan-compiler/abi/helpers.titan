@@ -36,6 +36,9 @@ union Helper
   union_install()
   union_bind()
   nominal_member()
+  source_import()
+  source_member()
+  global_owner()
   interface_install()
   bind_metatable()
   interface_argument()
@@ -134,6 +137,9 @@ function Helper:effects(): Effects
   when union_install() then return installation
   when union_bind() then return poll
   when nominal_member() then return poll
+  when source_import() then return lookup
+  when source_member() then return poll
+  when global_owner() then return poll
   when interface_install() then return installation
   when bind_metatable() then return poll
   when interface_argument() then return poll
@@ -187,6 +193,9 @@ function Helper:symbol(): string
   when union_install() then return "titan_value_union"
   when union_bind() then return "titan_bind_union"
   when nominal_member() then return "titan_value_member"
+  when source_import() then return "titan_source_import"
+  when source_member() then return "titan_source_member"
+  when global_owner() then return "titan_global_owner"
   when interface_install() then return "titan_value_interface"
   when bind_metatable() then return "titan_bind_metatable"
   when interface_argument() then return "titan_interface_argument"
@@ -241,6 +250,8 @@ local const record_install = Signature({pointer, collectable, pointer, i32, i32,
 local const record_bind = Signature({pointer, collectable, i32, collectable, pointer}, nil)
 local const union_install = Signature({pointer, collectable, pointer, i32, i32, i32}, nil)
 local const nominal_member = Signature({pointer, collectable, i32, pointer, i32, i32}, nil)
+local const source_import = Signature({pointer, pointer, pointer, pointer}, collectable)
+local const source_member = Signature({pointer, collectable, pointer, pointer}, pointer)
 local const interface_install = Signature({pointer, collectable, pointer, i32, pointer, i32}, nil)
 local const bind_metatable = Signature({pointer, collectable, i32, collectable, pointer, i32}, nil)
 local const interface_argument = Signature({pointer, boxed, collectable}, collectable)
@@ -294,6 +305,9 @@ local function Helper:signature(target: targets.TargetSpec): Signature
   when union_install() then return union_install
   when union_bind() then return record_bind
   when nominal_member() then return nominal_member
+  when source_import() then return source_import
+  when source_member() then return source_member
+  when global_owner() then return Signature({pointer, pointer, target.pointer_bits == 32 and i32 or i64}, collectable)
   when interface_install() then return interface_install
   when bind_metatable() then return bind_metatable
   when interface_argument() then return interface_argument

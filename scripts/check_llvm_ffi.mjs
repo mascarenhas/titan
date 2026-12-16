@@ -28,6 +28,12 @@ const cases = [
   ['ffi_fixture', resolve('spec/backend'), '', readFileSync('spec/backend/foreign_fixture.titan')],
   ['dep', checks, '', `foreign import "./counter.h"
     local foreign function increment(): int return ffi.next_val() end
+    local record LocalBox item: integer end
+    local function LocalBox:read(): integer return self.item end
+    local union LocalToken hidden(integer) empty() end
+    union Open local hidden(integer) visible() end
+    local hidden_count = 3
+    local function secret(n:integer):integer return hidden_count + n end
     function by_owner(): integer return increment() as integer end`],
   ['consumer', checks, 'dep', `local dep = import "dep.titan"
     function main(_: {string}): integer
@@ -41,6 +47,17 @@ const cases = [
       local first = fn() as integer
       local second = dep.by_owner()
       return first * 10 + second
+    end`],
+  ['collaborator', checks, 'dep', `local dep = import "dep.titan"
+    function main(_: {string}): integer
+      dep.hidden_count = dep.hidden_count + 1
+      local n = dep.LocalBox(21)
+      local read = n:read
+      local more: integer
+      case dep.LocalToken.hidden(7) when hidden(i) then more=i when empty() then more=0 end
+      case dep.Open.hidden(11)
+      when hidden(i) then return dep.secret(i) + more + read()
+      when visible() then return 0 end
     end`],
   ['headerless', checks, '', `local foreign function nothing(x: int): int return x end
     function main(_: {string}): integer return nothing(39) as integer end`],
@@ -97,6 +114,9 @@ function decode(dir, bytes) {
   assert.match(jobs.get('consumer').ir, /titan_copy_/);
   assert.match(jobs.get('via_address').ir, /titan_bind_raw_checked/);
   assert.doesNotMatch(jobs.get('consumer').ir, /titan_bind_raw_checked/);
+  assert.match(jobs.get('collaborator').ir, /titan_source_member/);
+  assert.match(jobs.get('collaborator').ir, /call .*@dep_source_owner\(\)/);
+  assert.match(jobs.get('dep').ir, /define hidden .*@dep_source_owner\(\)/);
   return jobs;
 }
 function nativeLink(dir, jobs) {
@@ -106,7 +126,12 @@ function nativeLink(dir, jobs) {
   const client = join(dir, 'client');
   cmd(driver, [...flags, 'spec/backend/ffi_client.c', jobs.get('ffi_fixture').object, ...libs, '-o', client]);
   cmd(client, []);
-  for (const [name, expected] of [['consumer',11], ['via_address',12], ['headerless',39]]) {
+  const dso = join(dir, 'copy.so'), authority = join(dir, 'election');
+  cmd(driver, [...flags, '-shared', jobs.get('dep').object, ...libs, '-o', dso]);
+  cmd(driver, [...flags, 'spec/backend/foreign_owner.c', jobs.get('dep').object, jobs.get('collaborator').object,
+    ...libs, '-o', authority]);
+  cmd(authority, [dso]);
+  for (const [name, expected] of [['consumer',11], ['via_address',12], ['collaborator',43], ['headerless',39]]) {
     const current = jobs.get(name), exe = join(dir, name);
     cmd(driver, [...flags, current.launcher, current.object, ...(name === 'headerless' ? [] : [jobs.get('dep').object]), ...libs, '-o', exe]);
     const run = spawnSync(exe, [], {stdio:'inherit'});
@@ -116,7 +141,7 @@ function nativeLink(dir, jobs) {
 async function browserLink(dir, jobs) {
   const client = join(dir, 'client.o');
   cmd(wasi.cc, [...wasi.flags, '-Wall', '-Wextra', '-Werror', '-DTITAN_BUILD_ABI3', '-c', 'spec/backend/ffi_client.c', '-o', client]);
-  for (const [name, expected] of [['ffi_fixture',37], ['consumer',11], ['via_address',12], ['headerless',39]]) {
+  for (const [name, expected] of [['ffi_fixture',37], ['consumer',11], ['via_address',12], ['collaborator',43], ['headerless',39]]) {
     const current = jobs.get(name), wasm = join(dir, `${name}.wasm`);
     const extra = name === 'ffi_fixture' ? [client, '-Wl,--export=check'] : name === 'headerless' ? [] : [jobs.get('dep').object];
     cmd(wasi.cc, [current.launcher, current.object, ...extra, `${dir}/lib/titan-runtime.a`, `${dir}/lib/liblua.a`,
@@ -150,6 +175,6 @@ for (const label of ['linux', 'browser']) {
     const jobs = decode(dir, native);
     if (label === 'linux') nativeLink(dir, jobs); else await browserLink(dir, jobs);
     console.log(`${label} ${profile}: ${native.length} bytes; native/JSPI parity; C and Lua calls, packed + variadic, ` +
-                'aliased nonlocal transfer, private binding refusal, direct 11, address 12, headerless 39');
+                'aliased nonlocal transfer, private binding refusal, direct 11, address 12, collaborator 43, headerless 39');
   }
 }
