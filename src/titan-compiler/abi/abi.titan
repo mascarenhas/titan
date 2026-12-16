@@ -81,6 +81,7 @@ local function foreign_carrier(ty: c.CType): (Rep, boolean)
   const base = c.normalized(ty)
   case base
   when c_bool() then return i32, false
+  when plain_char() then return i32, false
   when integer(_, bits) then
     if bits <= 32 then return i32, false end
     if bits <= 64 then return i64, false end
@@ -108,6 +109,7 @@ local function native_option(ty: types.Type): boolean
   when foreign(ct) then
     case c.normalized(ct)
     when c_bool() then return true
+    when plain_char() then return true
     when integer() then return true
     when floating() then return true
     end

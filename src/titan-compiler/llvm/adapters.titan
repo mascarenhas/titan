@@ -24,6 +24,7 @@ local function c_type(out: strings.StringWriter, ty: cmodel.CType, depth: intege
   case ty
   when void_type() then out:write("\0")
   when c_bool() then out:write("\1")
+  when plain_char(signed) then out:write(strings.char(10, flag(signed)))
   when integer(rank, width, signed) then out:write(strings.pack("<BBI4B", 2, rank, width, flag(signed)))
   when floating(format) then
     case format

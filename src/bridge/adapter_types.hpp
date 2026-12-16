@@ -109,6 +109,7 @@ class AdapterTypes {
         case 7: return named(false);
         case 8: return named(true);
         case 9: return prototype(depth + 1);
+        case 10: return flag() == ctx.CharTy->isSignedIntegerType() ? QualType(ctx.CharTy) : QualType{};
         default: return {};
         }
     }

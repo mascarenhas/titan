@@ -69,8 +69,13 @@ void raw_packed(Packed *out, const Packed *value, int *const *address) {
 
 void raw_notify(int *const *address) { **address += 8; }
 
+extern void call_text(int *dst, const char *const *message);
+
 int check(void) {
     int from = -4, to = 0;
+    const char *text = "Ac";
+    call_text(&to, &text);
+    if (to != 'A' + 2 * 'c') return 45;
     anonymous_pointer(fresh_entry, &to, &from);
     if (to != -2 || fresh_entry(19) != 21) return 44;
     Pair input = {22, 6}, output;

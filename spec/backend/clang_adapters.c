@@ -21,6 +21,13 @@ static const uint8_t extras[] = {
 static const uint8_t unary[] = {
     1, 0, 0, 2, 3, 32, 0, 0, 0, 1, 1, 0, 0, 0, 2, 3, 32, 0, 0, 0, 1, 0, 0, 0, 0
 };
+/* int(const char *) -- char is not signed or unsigned char. */
+static uint8_t text_signature[] = {
+    1, 0, 0, 2, 3, 32, 0, 0, 0, 1, 1, 0, 0, 0, 4, 5, 1, 0, 10, 1, 0, 0, 0, 0
+};
+static const uint8_t bytes_signature[] = {
+    1, 0, 0, 2, 3, 32, 0, 0, 0, 1, 1, 0, 0, 0, 4, 5, 1, 0, 2, 1, 8, 0, 0, 0, 1, 0, 0, 0, 0
+};
 static const titan_clang_adapter adapters[] = {
     {TITAN_CLANG_FORWARD, "combine", "call_pair", NULL, 0},
     {TITAN_CLANG_INDIRECT, "Transform", "call_indirect", NULL, 0},
@@ -37,6 +44,7 @@ static const titan_clang_adapter adapters[] = {
     {TITAN_CLANG_FORWARD, "callback_address", "get_callback", NULL, 0},
     {TITAN_CLANG_INDIRECT, "", "anonymous_pointer", unary, COUNT(unary)},
     {TITAN_CLANG_REVERSE, "fresh_entry", "raw_fresh", unary, COUNT(unary)},
+    {TITAN_CLANG_FORWARD, "take_str", "call_text", text_signature, COUNT(text_signature)},
 };
 
 static void fail(const char *why) {
@@ -115,6 +123,18 @@ int main(int argc, char **argv) {
            "invalid C adapter signature");
     reject(request, (titan_clang_adapter){TITAN_CLANG_FORWARD, "combine", "wrong", unary, COUNT(unary)},
            "does not match checked signature");
+    uint8_t variant[COUNT(bytes_signature)];
+    memcpy(variant, bytes_signature, sizeof(variant));
+    for (int sign = 0; sign <= 1; ++sign) {
+        variant[24] = (uint8_t)sign;
+        reject(request, (titan_clang_adapter){TITAN_CLANG_FORWARD, "take_str", "wrong", variant, COUNT(variant)},
+               "does not match checked signature");
+    }
+    text_signature[19] = strcmp(argv[3], "O0") == 0;
+    text_signature[19] ^= 1;
+    reject(request, (titan_clang_adapter){TITAN_CLANG_FORWARD, "take_str", "wrong", text_signature, COUNT(text_signature)},
+           "invalid C adapter signature");
+    text_signature[19] ^= 1;
     titan_clang_result result;
     if (titan_clang_run(&request, &result)) fail(result.error);
     titan_clang_dispose(&result);

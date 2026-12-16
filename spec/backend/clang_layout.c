@@ -9,6 +9,8 @@
 
 static const char *const types[] = {
     "Packed", "Bits", "Word", "Character", "Pointer",
+    "Bool", "SChar", "UChar", "SShort", "UShort", "SInt", "UInt",
+    "SLong", "ULong", "SLongLong", "ULongLong",
     "lua_Integer", "lua_Unsigned", "lua_Number", "lu_byte", "ls_byte", "TStatus",
     "Value", "TValue", "StackValue", "StkIdRel", "GCObject", "TString", "UValue",
     "Udata", "Udata0", "Proto", "UpVal", "CClosure", "LClosure", "Closure", "Node",
@@ -25,6 +27,11 @@ static const char source[] =
     "typedef struct __attribute__((packed)) { char c; long n; } Packed;\n"
     "typedef struct { signed a:3; unsigned b:5; unsigned char bytes[]; } Bits;\n"
     "typedef long Word; typedef char Character; typedef void *Pointer;\n"
+    "typedef _Bool Bool; typedef signed char SChar; typedef unsigned char UChar;\n"
+    "typedef short SShort; typedef unsigned short UShort;\n"
+    "typedef int SInt; typedef unsigned int UInt;\n"
+    "typedef long SLong; typedef unsigned long ULong;\n"
+    "typedef long long SLongLong; typedef unsigned long long ULongLong;\n"
     "#ifdef WITH_RUNTIME\n#include <titan.h>\n#endif\n";
 
 static int check_error(titan_clang_request request, const char *text, const char *part) {
@@ -46,7 +53,7 @@ int main(int argc, char **argv) {
         .driver = argv[1], .triple = argv[2], .filename = "layout.c",
         .source = source, .source_length = sizeof(source) - 1,
         .args = (const char *const *)(argv + 4), .arg_count = (size_t)argc - 4,
-        .types = types, .type_count = runtime ? COUNT(types) : 5,
+        .types = types, .type_count = runtime ? COUNT(types) : 16,
     };
     if (!check_error(request, "typedef struct Packed Packed;", "complete C object type: Packed") ||
         !check_error(request, "typedef int ; @", "layout.c:1:")) return 1;
@@ -69,10 +76,14 @@ int main(int argc, char **argv) {
     puts("#define SIGN(E) _Generic((E), char: ((char)-1 < 0 ? 1 : 2), signed char: 1, "
          "short: 1, int: 1, long: 1, long long: 1, unsigned char: 2, unsigned short: 2, "
          "unsigned int: 2, unsigned long: 2, unsigned long long: 2, _Bool: 2, default: 0)");
+    puts("#define RANK(E) _Generic((E), char: 1, signed char: 1, unsigned char: 1, "
+         "short: 2, unsigned short: 2, int: 3, unsigned int: 3, long: 4, unsigned long: 4, "
+         "long long: 5, unsigned long long: 5, _Bool: 0, float: 1, double: 2, long double: 3, default: 0)");
     for (size_t i = 0; i < result.type_count; i++) {
         const titan_clang_layout *type = &result.types[i];
         const char *n = type->name;
-        if (strcmp(n, types[i]) || (i >= 11 && !type->field_count)) return 1;
+        if (strcmp(n, types[i]) || (i >= 22 && !type->field_count)) return 1;
+        printf("_Static_assert(RANK(*(%s *)0) == %u, \"%s rank\");\n", n, type->rank, n);
         printf("_Static_assert(sizeof(%s) * 8 == %" PRIu64 ", \"%s size\");\n", n, type->size_bits, n);
         printf("_Static_assert(_Alignof(%s) * 8 == %u, \"%s align\");\n", n, type->alignment_bits, n);
         printf("_Static_assert(SIGN(*(%s *)0) == %u, \"%s signedness\");\n", n, type->signedness, n);

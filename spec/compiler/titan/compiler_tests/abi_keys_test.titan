@@ -71,6 +71,13 @@ function test_foreign_key_normalization(_: test.Context)
   test.assert(variable(types.Type.foreign(tag1)) ~= variable(types.Type.foreign(tag2)))
 end
 
+function test_character_type_keys(_: test.Context)
+  const plain = variable(types.Type.foreign(c.CType.plain_char(true)))
+  const unsigned = variable(types.Type.foreign(c.CType.plain_char(false)))
+  test.assert(plain ~= unsigned and plain ~= variable(types.Type.foreign(c.CType.integer(1, 8, true))))
+  test.assert(unsigned ~= variable(types.Type.foreign(c.CType.integer(1, 8, false))))
+end
+
 function test_shared_type_graph(_: test.Context)
   local ty = types.Type.integer()
   for _ = 1, 20 do ty = types.Type.map(ty, ty) end

@@ -80,7 +80,7 @@ public:
 };
 
 // Wire tags are independent of Clang enum ordinals. See clang/decode.titan.
-enum TypeTag : uint8_t { Void, Bool, Integer, Floating, Pointer, Qualified, Array, Tag, Alias, Function };
+enum TypeTag : uint8_t { Void, Bool, Integer, Floating, Pointer, Qualified, Array, Tag, Alias, Function, PlainChar };
 
 class Facts {
     CompilerInstance &ci;
@@ -154,6 +154,7 @@ class Facts {
         case BuiltinType::Void: byte(Void); return;
         case BuiltinType::Bool: byte(Bool); return;
         case BuiltinType::Char_S: case BuiltinType::Char_U:
+            byte(PlainChar); byte(q->isSignedIntegerType()); return;
         case BuiltinType::SChar: case BuiltinType::UChar: rank = 1; break;
         case BuiltinType::Short: case BuiltinType::UShort: rank = 2; break;
         case BuiltinType::Int: case BuiltinType::UInt: rank = 3; break;

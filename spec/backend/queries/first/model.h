@@ -4,6 +4,7 @@
 #include <choice.h>
 
 typedef unsigned long Count;
+extern int compare_chars(const char *a, const signed char *b, const unsigned char *c);
 struct Named { signed char byte; };
 extern int Named(void);
 struct Count { int ignored; };

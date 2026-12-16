@@ -78,12 +78,15 @@ titan_clang_sign signedness(QualType type) {
 
 unsigned conversionRank(ASTContext &ctx, QualType type) {
     if (type->isIntegerType() && !type->isBooleanType()) {
-        if (ctx.getIntegerTypeOrder(type, ctx.SignedCharTy) == 0) return 1;
-        if (ctx.getIntegerTypeOrder(type, ctx.ShortTy) == 0) return 2;
-        if (ctx.getIntegerTypeOrder(type, ctx.IntTy) == 0) return 3;
-        if (ctx.getIntegerTypeOrder(type, ctx.LongTy) == 0) return 4;
-        if (ctx.getIntegerTypeOrder(type, ctx.LongLongTy) == 0) return 5;
-        if (ctx.getIntegerTypeOrder(type, ctx.Int128Ty) == 0) return 6;
+        // Clang's usual arithmetic ordering breaks equal-rank ties in
+        // favour of unsigned. Compare within the destination's sign family.
+        bool sign = type->isSignedIntegerType();
+        if (ctx.getIntegerTypeOrder(type, sign ? ctx.SignedCharTy : ctx.UnsignedCharTy) == 0) return 1;
+        if (ctx.getIntegerTypeOrder(type, sign ? ctx.ShortTy : ctx.UnsignedShortTy) == 0) return 2;
+        if (ctx.getIntegerTypeOrder(type, sign ? ctx.IntTy : ctx.UnsignedIntTy) == 0) return 3;
+        if (ctx.getIntegerTypeOrder(type, sign ? ctx.LongTy : ctx.UnsignedLongTy) == 0) return 4;
+        if (ctx.getIntegerTypeOrder(type, sign ? ctx.LongLongTy : ctx.UnsignedLongLongTy) == 0) return 5;
+        if (ctx.getIntegerTypeOrder(type, sign ? ctx.Int128Ty : ctx.UnsignedInt128Ty) == 0) return 6;
     } else if (type->isRealFloatingType()) {
         if (ctx.getFloatingTypeOrder(type, ctx.FloatTy) == 0) return 1;
         if (ctx.getFloatingTypeOrder(type, ctx.DoubleTy) == 0) return 2;

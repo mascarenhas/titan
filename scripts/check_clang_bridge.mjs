@@ -65,7 +65,9 @@ for (const [triple, format, pointers, longs] of targets) {
     `${assertions.match(/^_Static_assert/gm).length} static assertions (${runtime ? 'Lua/Titan + model' : 'freestanding model'})`);
   for (const level of ['O0', 'O2']) {
     const path = join(root, `${triple}-${level}`);
-    const options = [`-${level}`, '-ffreestanding', '-nostdinc', '-Ispec/backend'];
+    // Exercise the distinct plain-char type with both target signednesses.
+    const options = [`-${level}`, '-ffreestanding', '-nostdinc', '-Ispec/backend',
+                     level === 'O0' ? '-fsigned-char' : '-funsigned-char'];
     if (triple === linux) options.push('-fPIC');
     if (triple === browser) options.push('-mexception-handling');
     run(adapters, [driver, triple, level, `${path}.ll`, `${path}.o`, ...options]);
@@ -104,7 +106,7 @@ for (const [triple, format, pointers, longs] of targets) {
       api._initialize();
       assert.equal(api.check(), 0, `${triple} ${level}: C adapter checks`);
     }
-    console.log(`${triple} ${level}: 15 adapters, 6 rejected requests, verified IR` +
+    console.log(`${triple} ${level}: 16 adapters, 9 rejected requests, verified IR` +
       (level === 'O0' ? ', 3 independent signatures' : '') + (runtime ? ', executed' : ''));
   }
 }

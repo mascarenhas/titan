@@ -35,6 +35,10 @@ local function Plan:c_extent(ty: c.CType, depth: integer): Extent?
   const base = c.normalized(ty)
   case base
   when c_bool() then return scalar_extent(self.facts, "_Bool")
+  when plain_char(signed) then
+    const row? = self.facts:scalar("char")
+    if not row or row.signed ~= signed then raise LayoutError("plain char differs from destination") end
+    return Extent(row.bits // 8, row.alignment)
   when integer(rank, bits, signed) then
     for i = 1, #self.facts.scalars do
       const row = self.facts.scalars[i]

@@ -20,6 +20,8 @@ void notify(int *address);
 
 static inline Transform callback_address(void) { return callback; }
 
+static inline int take_str(const char *s) { return s[0] + 2 * s[1]; }
+
 static inline int next_count(void) {
     static int count;
     return ++count;

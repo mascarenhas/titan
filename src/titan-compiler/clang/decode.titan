@@ -131,6 +131,7 @@ local function Reader:ctype(depth: integer): cmodel.CType
   if kind == 7 then return cmodel.CType.tag(self:origin(), self:tag(), self:flag()) end
   if kind == 8 then return cmodel.CType.typedef(self:origin(), self:ctype(depth + 1)) end
   if kind == 9 then return cmodel.CType.function_type(self:prototype(depth)) end
+  if kind == 10 then return cmodel.CType.plain_char(self:flag()) end
   raise Failure("ClangProtocol", "unknown C type tag")
 end
 

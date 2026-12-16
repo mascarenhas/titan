@@ -149,6 +149,7 @@ union CType
   tag(origin: Origin, kind: TagKind, complete: boolean)
   typedef(origin: Origin, base: CType)
   function_type(Prototype)
+  plain_char(signed: boolean)
 end
 
 record Prototype
@@ -331,6 +332,7 @@ function CType:same(other: CType): boolean
   case a
   when void_type() then case b when void_type() then return true end
   when c_bool() then case b when c_bool() then return true end
+  when plain_char(signed) then case b when plain_char(other_sign) then return signed == other_sign end
   when integer(rank, bits, signed) then
     case b when integer(r, n, s) then return rank == r and bits == n and signed == s end
   when floating(format) then

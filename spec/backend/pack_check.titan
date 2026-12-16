@@ -14,6 +14,18 @@ local function check(pack: target.TargetPack, label: string)
      long.rank ~= 4 or long.bits ~= spec.long_bits or num.signed ~= nil or num.bits ~= 64 then
     raise "mismatched scalar layout"
   end
+  const ranks = {"char", "short", "int", "long", "long long"}
+  for i = 1, #ranks do
+    const name = ranks[i]
+    const signed = layout:scalar(i == 1 and "signed char" or name)
+    const unsigned = layout:scalar("unsigned " .. name)
+    if signed.rank ~= i or unsigned.rank ~= i or signed.signed ~= true or unsigned.signed ~= false or
+       signed.bits ~= unsigned.bits then raise "mismatched integer conversion rank: " .. name end
+  end
+  if layout:scalar("_Bool").rank ~= 0 or layout:scalar("char").rank ~= 1 or layout:scalar("lu_byte").rank ~= 1 or
+     layout:scalar("lua_Unsigned").rank ~= word.rank or layout:scalar("size_t").rank ~= layout:scalar("ptrdiff_t").rank then
+    raise "mismatched character or typedef rank"
+  end
   const pointer = spec.pointer_bits // 8
   const module = layout:structure("TitanRuntimeModule")
   if module:offset("abi_key") ~= pointer or module:offset("init") ~= 3 * pointer or

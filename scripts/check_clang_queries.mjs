@@ -15,9 +15,10 @@ function dataLayout(driver, triple) {
 
 function checkResults(text) {
   process.stdout.write(text);
-  assert.match(text, /\[  PASSED  \] 7 tests\./);
+  assert.match(text, /\[  PASSED  \] 8 tests\./);
   for (const name of ['linux_c_environment', 'wasm_c_environment', 'query_lifetime',
-                       'rejection_and_recovery', 'header_only_query', 'quoted_header_owner', 'foreign_type_lookup']) {
+                       'rejection_and_recovery', 'header_only_query', 'quoted_header_owner', 'foreign_type_lookup',
+                       'character_identity']) {
     assert(text.includes(`[       OK ] compiler_tests.clang_test.test_${name} `), name);
   }
 }

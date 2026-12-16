@@ -71,6 +71,7 @@ local function Keys:c_shape(ty: c.CType): string
   case ty
   when void_type() then return "v"
   when c_bool() then return "b"
+  when plain_char(signed) then return signed and "h\1" or "h\0"
   when integer(rank, bits, signed) then return "i" .. strings.pack("<I4I4B", rank, bits, signed and 1 or 0)
   when floating(format) then
     case format

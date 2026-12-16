@@ -149,6 +149,24 @@ local function inspect(p: target.TargetPack)
   test.assert(missed and found, "incomplete ordered include search")
 end
 
+function test_character_identity(_: test.Context)
+  const p = pack(false)
+  const client = service(p)
+  defer client:close()
+  const answer = get(client:resolve(p.spec, environment(), {query("compare_chars", c.Namespace.ordinary())}, Cancel(nil)))
+  case answer.declarations[1].ty
+  when function_type(proto) then
+    const qualified = function(ty: c.CType): c.CType
+      return c.CType.pointer(c.CType.qualified(ty, true, false))
+    end
+    test.assert(proto.inputs[1]:same(qualified(c.CType.plain_char(true))))
+    test.assert(proto.inputs[2]:same(qualified(c.CType.integer(1, 8, true))))
+    test.assert(proto.inputs[3]:same(qualified(c.CType.integer(1, 8, false))))
+    test.assert(not proto.inputs[1]:same(proto.inputs[2]) and not proto.inputs[1]:same(proto.inputs[3]))
+    test.assert(not c.CType.plain_char(true):same(c.CType.plain_char(false)))
+  else raise "lost character pointer prototype" end
+end
+
 function test_linux_c_environment(_: test.Context) inspect(pack(false)) end
 function test_wasm_c_environment(_: test.Context) inspect(pack(true)) end
 
