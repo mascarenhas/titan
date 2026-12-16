@@ -147,7 +147,14 @@ end
 
 local function Module:adjustment(from: types.Type, to: types.Type, plan: types.Adjustment, test_only: boolean, span: source.Span?)
   case plan
-  when scalar(step) then if scalar_shape(from, to, step) then return end
+  when scalar(step) then
+    if scalar_shape(from, to, step) then return end
+    if test_only then
+      case step
+      when foreign(pointer) then
+        if to:required():same(types.Type.foreign(pointer)) and can_borrow(from:required(), pointer) then return end
+      end
+    end
   when from_foreign(target) then
     if target:same(to) and from_c(from, to) then return end
   when view(target) then

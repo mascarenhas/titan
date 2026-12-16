@@ -1,0 +1,207 @@
+-- A lexical home, a raw pointer and a counted owner are different proofs.
+-- In particular, decay does not turn a raw pointer back into a bounded view.
+local function element_of(ty: cmodel.CType): cmodel.CType?
+  case cmodel.normalized(ty)
+  when pointer(item) then return item
+  when array(item) then return item
+  else return nil end
+end
+
+local function compatible_element(item: cmodel.CType, target: cmodel.CType): boolean
+  const a, ac, av = cmodel.normalized(item)
+  const b, bc, bv = cmodel.normalized(target)
+  if (ac and not bc) or (av and not bv) then return false end
+  case b when void_type() then return true end
+  return a:same(b)
+end
+
+local function can_borrow(owner: types.Type, target: cmodel.CType): boolean
+  case cmodel.normalized(target)
+  when array(_, extent) then if extent then return false end
+  end
+  const dest? = element_of(target)
+  if not dest then return false end
+  case owner
+  when string() then return character_buffer(dest)
+  when owned(storage) then
+    const base? = element_of(storage)
+    if base then return compatible_element(base, dest) end
+  when foreign(storage) then
+    case cmodel.normalized(storage)
+    when array(item) then return compatible_element(item, dest)
+    end
+  end
+  return false
+end
+
+local function integral(ty: types.Type): boolean
+  case ty
+  when integer() then return true
+  when foreign(raw) then
+    case cmodel.normalized(raw)
+    when integer() then return true
+    when plain_char() then return true
+    end
+  end
+  return false
+end
+
+local function pointer_item(value: tir.Def): cmodel.CType
+  case value.ty
+  when foreign(ty) then
+    case cmodel.normalized(ty)
+    when pointer(item) then return item
+    end
+  end
+  raise problem(value.span, "CAddress", "expected a C element address")
+end
+
+local function index_shape(storage: cmodel.CType, counted: boolean, element: cmodel.CType,
+                           bounds: types.IndexBounds?): boolean
+  case cmodel.normalized(storage)
+  when pointer(item) then
+    if not item:same(element) then return false end
+    if not bounds then return true end
+    case bounds when unchecked() then return true end
+  when array(item, extent) then
+    if not item:same(element) then return false end
+    if not bounds then return true end
+    case bounds
+    when unchecked() then return not counted and extent == nil
+    when fixed(count) then return not counted and extent == count and count > 0
+    when owned() then return counted
+    end
+  end
+  return false
+end
+
+local function Graph:element_address(owner: tir.Def, key: tir.Def, element: cmodel.CType,
+                                      bounds: types.IndexBounds?, outputs: const {tir.Def}, span: source.Span)
+  local valid = false
+  case self.fn.role
+  when raw() then if bounds then raise problem(span, "RawOperation", "raw C indexing cannot invoke a Titan guard") end
+  else if not bounds then raise problem(span, "IndexBounds", "unchecked C arithmetic outside a raw body") end end
+  case owner.ty
+  when foreign(storage) then valid = index_shape(storage, false, element, bounds)
+  when owned(storage) then valid = bounds ~= nil and index_shape(storage, true, element, bounds)
+  end
+  case cmodel.normalized(element)
+  when void_type() then valid = false
+  when function_type() then valid = false
+  when tag(_, _, complete) then valid = valid and complete
+  end
+  if not valid or not integral(key.ty) then raise problem(span, "IndexBounds", "C index lost its base, element or bounds") end
+  if self.module.physical then ordinary_carrier(owner); ordinary_carrier(key) end
+  self:result(outputs, types.Type.foreign(cmodel.CType.pointer(element)), span)
+end
+
+local function Graph:checked_address(value: tir.Def, span: source.Span): cmodel.CType
+  const op? = self:producer(value)
+  if op then
+    case op when raw_index() then return pointer_item(value) end
+  end
+  const producer? = self:allocation(value)
+  if producer then case producer when c_index() then return pointer_item(value) end end
+  raise problem(span, "CAddress", "element access bypassed its checked address")
+end
+
+local function Module:path_type(ty: types.Type, fields: const {cmodel.CField}, span: source.Span,
+                                writing: boolean): types.Type
+  dense(fields, span)
+  local current = ty
+  for i = 1, #fields do
+    self:check_field(current, fields[i], span, writing)
+    current = c_value(fields[i].ty)
+  end
+  return current
+end
+
+local function Graph:array_storage(base: types.Type, path: const {cmodel.CField}, outputs: const {tir.Def}, span: source.Span)
+  const ty = self.module:path_type(base, path, span, false)
+  case ty
+  when foreign(raw) then
+    case cmodel.normalized(raw)
+    when array(_, size) then if size then self:result(outputs, ty, span); return end
+    end
+  end
+  raise problem(span, "CStorage", "expected a fixed C array in persistent storage")
+end
+
+local function allocation_type(payload: cmodel.CType, storage: types.CStorage, ty: types.Type, count: tir.Def?): boolean
+  case storage
+  when owned() then
+    case ty
+    when owned(raw) then
+      case cmodel.normalized(raw)
+      when array(item, extent) then return item:same(payload) and count ~= nil and not extent
+      when pointer(item) then return item:same(payload)
+      end
+    end
+  when automatic_object() then return count == nil and ty:same(types.Type.foreign(payload))
+  when automatic_array(size) then
+    return count ~= nil and size > 0 and ty:same(types.Type.foreign(cmodel.CType.array(payload, size)))
+  when automatic_view(size) then
+    if not count or size < 1 then return false end
+    case ty
+    when foreign(raw) then
+      case cmodel.normalized(raw)
+      when pointer(item) then return compatible_element(payload, item)
+      when array(item, extent) then return not extent and compatible_element(payload, item)
+      end
+    end
+  end
+  return false
+end
+
+local function Graph:allocation_plan(payload: cmodel.CType, count: tir.Def?, storage: types.CStorage,
+                                      outputs: const {tir.Def}, span: source.Span)
+  const result = single(outputs, span)
+  if (count and not integral(count.ty)) or not allocation_type(payload, storage, result.ty, count) then
+    raise problem(span, "CStorage", "allocation storage does not match the destination type or count")
+  end
+  local automatic: integer?
+  case storage
+  when automatic_array(n) then automatic = n
+  when automatic_view(n) then automatic = n
+  end
+  if automatic then
+    local declared: integer?
+    const op? = self:producer(count)
+    if op then case op when constant(item) then case item when integer(n) then declared = n end end end
+    if automatic ~= declared then raise problem(span, "CExtent", "automatic extent differs from its checked constant") end
+  end
+  local aggregate, flexible = false, false
+  case cmodel.normalized(payload)
+  when void_type() then raise problem(span, "CStorage", "cannot allocate void storage")
+  when function_type() then raise problem(span, "CStorage", "cannot allocate a function")
+  when tag(_, kind, complete) then
+    case kind
+    when c_enum() then
+    else
+      if not complete then raise problem(span, "CStorage", "incomplete C allocation") end
+      const layout = self.module:c_layout(types.Type.foreign(payload), span, false)
+      aggregate = true
+      flexible = #layout.fields > 0 and layout.fields[#layout.fields].is_flexible
+    end
+  end
+  case storage
+  when automatic_object() then
+    if not aggregate or flexible then raise problem(span, "CStorage", "automatic object requires a complete fixed aggregate") end
+  when owned() then
+    case result.ty when owned(raw) then
+      case cmodel.normalized(raw)
+      when pointer() then
+        if flexible ~= (count ~= nil) then raise problem(span, "CStorage", "wrong count for owned pointer storage") end
+      when array() then if flexible then raise problem(span, "CStorage", "array element contains a flexible member") end
+      end
+    end
+  else if flexible then raise problem(span, "CStorage", "array element contains a flexible member") end end
+  if self.module.physical then
+    if count then ordinary_carrier(count) end
+    ordinary_carrier(result)
+    if not flexible then abi.c_storage(payload, self.module.ir.target, self.module.ir.c_declarations) end
+  end
+catch
+  if not (error is abi.LayoutError) then raise end
+  raise problem(span, "CStorage", (error as abi.LayoutError).message)
+end

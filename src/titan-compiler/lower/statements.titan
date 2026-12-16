@@ -4,7 +4,8 @@ local union Place
   binding(checker.Binding)
   global(module: string, name: string)
   field(owner: tir.Def, field: types.Field)
-  c_field(home: tir.Home, path: const {cmodel.CField})
+  c_field(base: CBase, path: const {cmodel.CField})
+  c_index(base: tir.Def, key: tir.Def, element: cmodel.CType, bounds: types.IndexBounds, span: source.Span)
   array(owner: tir.Def, key: tir.Def)
   map(owner: tir.Def, key: tir.Def)
 end
@@ -16,10 +17,15 @@ local function Builder:place(plan: checker.PlacePlan): Place
   when field(receiver, field) then return Place.field(self:expression(receiver), field)
   when c_field(receiver, field) then
     const path: {cmodel.CField} = {}
-    const home = self:c_place(receiver, path)
+    const base = self:c_place(receiver, path)
     path[#path + 1] = field
-    self:use_home(home)
-    return Place.c_field(home, path as const {cmodel.CField})
+    return Place.c_field(base, path as const {cmodel.CField})
+  when c_index(receiver, index, element, bounds) then
+    -- Freeze receiver and key before any RHS. The final bounds or NULL
+    -- check belongs to this particular store, not to place preparation.
+    const base = self:c_base(receiver)
+    const key = self:expression(index)
+    return Place.c_index(base, key, element, bounds, index.span)
   when index(receiver, index) then
     const owner, key = self:expression(receiver), (self:expression(index))
     case receiver.ty
@@ -36,6 +42,11 @@ local function Builder:read(plan: checker.PlacePlan, ty: types.Type, span: sourc
   end
   case self:place(plan)
   when c_field() then raise "C reads must use a snapshot"
+  when c_index(base, key, element, bounds, at) then
+    const address = self:index_address(base, key, element, bounds, at)
+    const result = self:define(tir.Op.c_load(address), ty, span)
+    self:keep_owner(address, span)
+    return result
   when binding(binding) then
     const home? = self.locations[binding]
     if home then return self:load(home, span) end
@@ -52,7 +63,13 @@ local function Builder:write(place: Place, input: tir.Def, span: source.Span)
   when binding(binding) then self:bind(binding, input)
   when global(module, name) then self:emit(tir.Op.global_write(module, name, input), {}, span)
   when field(owner, field) then self:emit(tir.Op.field_write(owner, field, input), {}, span)
-  when c_field(home, path) then self:emit(tir.Op.c_write(home, path, input), {}, span)
+  when c_field(base, path) then
+    case base
+    when home(home) then self:emit(tir.Op.c_write(home, path, input), {}, span)
+    when address(pointer) then self:store_at(pointer, path, input, span)
+    end
+  when c_index(base, key, element, bounds, at) then
+    self:store_at(self:index_address(base, key, element, bounds, at), {}, input, span)
   when array(owner, key) then self:emit(tir.Op.array_set(owner, key, input), {}, span)
   when map(owner, key) then self:emit(tir.Op.map_set(owner, key, input), {}, span)
   end
@@ -92,7 +109,7 @@ local function Builder:statement(stmt: checker.Statement)
         end
       end
     else
-      const values = self:values(expressions, #bindings)
+      const values = self:values(expressions, #bindings, bindings)
       for i = 1, #bindings do self:bind(bindings[i], values[i]) end
     end
   when assign(plans, expressions) then
@@ -107,6 +124,7 @@ local function Builder:statement(stmt: checker.Statement)
   when numeric_for(index, first, last, step, body, mode) then self:numeric_for(index, first, last, step, body, mode, span)
   when iterate(plan, body) then self:iterate(plan, body, span)
   when break_loop() then self:break_loop(span)
+  when scope(body) then self:statements(body)
   when evaluate(expr) then self:expression(expr)
   when return_values(expressions) then
     const values = self:values(expressions, #self.results)
@@ -128,7 +146,8 @@ local record Pending
   const next: integer
 end
 
-local function Builder:statements(block: checker.Block)
+local function Builder:statements(block: checker.Block, keep_anchors: boolean?)
+  const outer? = self.anchors
   local pending: {Pending}?
   local current, i = block, 1
   while not self.stopped do
@@ -151,6 +170,7 @@ local function Builder:statements(block: checker.Block)
       pending[#pending] = nil
       self:cleanup(item.boundary, item.cleanup)
       current, i = item.parent, item.next
-    else return end
+    else break end
   end
+  if not keep_anchors then self:release(outer, block.span) end
 end

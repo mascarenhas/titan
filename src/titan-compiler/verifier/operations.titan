@@ -159,12 +159,29 @@ local function Graph:operation(op: tir.Op, outputs: const {tir.Def}, span: sourc
   when c_write(home, path, input) then
     self:home(home, false)
     if #path == 0 then raise problem(span, "CField", "C store is missing its field path") end
-    local ty = home.ty
-    for i = 1, #path do
-      self.module:check_field(ty, path[i], span, true)
-      ty = c_value(path[i].ty)
-    end
-    expect(input, ty); no_result(outputs, span)
+    expect(input, self.module:path_type(home.ty, path, span, true))
+    no_result(outputs, span)
+  when borrow(owner, target) then
+    if not can_borrow(owner.ty, target) then raise problem(span, "CBorrow", "incompatible owner for borrowed C view") end
+    if physical_phase then ordinary_carrier(owner) end
+    self:result(outputs, types.Type.foreign(target), span)
+  when allocate_c(payload, count, storage) then self:allocation_plan(payload, count, storage, outputs, span)
+  when c_storage(home, path) then
+    self:home(home, false)
+    self:array_storage(home.ty, path, outputs, span)
+  when c_subarray(address, path) then
+    const item = self:checked_address(address, span)
+    self:array_storage(c_value(item), path, outputs, span)
+  when c_index(owner, index, element, bounds) then self:element_address(owner, index, element, bounds, outputs, span)
+  when raw_index(owner, index, element) then self:element_address(owner, index, element, nil, outputs, span)
+  when c_load(address) then self:result(outputs, c_value(self:checked_address(address, span)), span)
+  when c_store(address, path, input) then
+    const item = self:checked_address(address, span)
+    const _, immutable = cmodel.normalized(item)
+    if immutable then raise problem(span, "ConstCElement", "cannot store through a const C address") end
+    operand(self.module:path_type(c_value(item), path, span, true), physical_phase, input)
+    no_result(outputs, span)
+  when root_clear(slot) then self:home(slot, true); no_result(outputs, span)
   when foreign(adapter, pointer, args) then
     if not self.module.bridges[adapter] then raise problem(span, "MissingAdapter", "foreign call uses an unregistered adapter") end
     case adapter
@@ -460,7 +477,6 @@ local function Graph:physical_op(op: tir.Op, outputs: const {tir.Def}, span: sou
     carriers(args, signature.parameters, span); physical_result(outputs, signature.result, span)
     self:state_argument(args[1], span)
   when root_publish(slot, input) then self:home(slot, true); expect(input, slot.ty); no_result(outputs, span)
-  when root_clear(slot) then self:home(slot, true); no_result(outputs, span)
   when stack_save() then carrier(single(outputs, span), offset_rep)
   when stack_rebase(offset) then carrier(offset, offset_rep); carrier(single(outputs, span), address_rep)
   when barrier(owner) then carrier(owner, collectable_rep); no_result(outputs, span)

@@ -241,6 +241,11 @@ local function raw_instruction(inst: tir.Inst)
   when c_constant() then return
   when c_cast() then return
   when c_literal() then return
+  when c_storage() then return
+  when c_subarray() then return
+  when raw_index() then return
+  when c_load() then return
+  when c_store() then return
   when c_read() then return
   when c_write() then return
   when raw_address() then return

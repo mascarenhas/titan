@@ -35,7 +35,23 @@ local function c_numeric(ty: types.Type): boolean
   case ty when foreign(ct) then return numeric(ct) else return false end
 end
 
-local function valid_comparison(op: tir.Predicate, mode: types.Comparison, a: types.Type, b: types.Type): boolean
+local function Module:comparable_owners(owner: types.Owner, a: const {types.Type}, b: const {types.Type}): boolean
+  if #a ~= #b then return false end
+  for i = 1, #a do
+    if not a[i]:same(b[i]) then
+      const scheme? = self.schemes[qualify(owner.module, owner.name)]
+      if scheme then
+        if not scheme.parameters[i] then return false end
+        const constraint? = scheme.parameters[i].constraint
+        const carrier = constraint and types.erase(constraint, scheme, nil) or value_type
+        if not a[i]:same(carrier) and not b[i]:same(carrier) then return false end
+      elseif owner.module == self.ir.name then return false end
+    end
+  end
+  return true
+end
+
+local function Module:valid_comparison(op: tir.Predicate, mode: types.Comparison, a: types.Type, b: types.Type): boolean
   const x, y = a:required(), b:required()
   if not equality(op) and (a ~= x or b ~= y) then return false end
   case mode
@@ -43,7 +59,16 @@ local function valid_comparison(op: tir.Predicate, mode: types.Comparison, a: ty
   when bytes() then return x:same(string_type) and y:same(string_type)
   when foreign() then
     if (c_numeric(x) and (c_numeric(y) or number(y))) or (number(x) and c_numeric(y)) then return true end
-    case x when foreign() then return equality(op) and x:same(y) end
+    if equality(op) and x:same(y) then
+      case x
+      when foreign(raw) then
+        case cmodel.normalized(raw)
+        when pointer() then return true
+        when array() then return true
+        when tag(_, kind) then case kind when c_enum() then return true end
+        end
+      end
+    end
     return false
   end
   if not equality(op) then return false end
@@ -55,7 +80,8 @@ local function valid_comparison(op: tir.Predicate, mode: types.Comparison, a: ty
     return not is_map(x) and not is_map(y) and (x:same(y) or x:same(value_type) or y:same(value_type))
   when identity() then
     case x
-    when nominal(id) then case y when nominal(other) then return id:same(other) end
+    when nominal(id, args) then
+      case y when nominal(other, values) then return id:same(other) and self:comparable_owners(id, args, values) end
     when array() then case y when array() then return true end
     when callable() then case y when callable() then return true end
     end
@@ -65,7 +91,7 @@ end
 
 local function Graph:compare(op: tir.Predicate, a: tir.Def, b: tir.Def, mode: types.Comparison,
                              out: const {tir.Def}, span: source.Span)
-  if not valid_comparison(op, mode, a.ty, b.ty) then
+  if not self.module:valid_comparison(op, mode, a.ty, b.ty) then
     raise problem(span, "Comparison", "comparison policy does not match operand representations")
   end
   if self.module.physical then ordinary_carrier(a); ordinary_carrier(b) end

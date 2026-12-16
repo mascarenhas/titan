@@ -49,18 +49,3 @@ local function Unit:raw_function(fn: checker.RawFunction, cancel: diagnostic.Can
   return function_body(checked, tir.Role.raw(raw), self, cancel)
 end
 
--- Preserve the base storage rather than assigning to a snapshot produced by
--- reading an aggregate value. Nested projections are ordered outermost first.
-local function Builder:c_place(receiver: checker.Expression, fields: {cmodel.CField}): tir.Home
-  case receiver.kind
-  when read(place) then
-    case place
-    when binding(binding) then return self.locations[binding]
-    when c_field(outer, field) then
-      const home = self:c_place(outer, fields)
-      fields[#fields + 1] = field
-      return home
-    end
-  end
-  raise "checked C field write must have a stable storage root"
-end

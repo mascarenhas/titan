@@ -15,11 +15,12 @@ local record Loop
   const outer: Loop?
   const scope: Boundary?
   const exits: {Draft}
+  const mark: Anchor?
   poll: boolean
 end
 
 local function Builder:open_loop(): Loop
-  const loop = Loop(self.loop, self.scope, {}, false)
+  const loop = Loop(self.loop, self.scope, {}, self.anchors, false)
   self.loop = loop
   return loop
 end
@@ -62,6 +63,13 @@ end
 local function Builder:break_loop(span: source.Span)
   const loop = self.loop
   local boundary? = self.scope
+  -- Preserve outer owners visible to any still-pending cleanup.
+  const saved? = self.anchors
+  local stop? = boundary
+  while stop ~= loop.scope and not stop.cleanup do stop = stop.outer end
+  if stop == loop.scope then self:release(loop.mark, span)
+  else self:release(stop.mark, span) end
+  self.anchors = saved
   local node = self.current
   while boundary ~= loop.scope do
     if boundary.cleanup then
@@ -126,21 +134,25 @@ end
 local function Builder:repeat_loop(body: checker.Block, condition: checker.Expression, span: source.Span)
   const loop = self:open_loop()
   const rec = self:cycle(self.current, {}, span)
-  self:statements(body)
+  self:statements(body, true)
   if not self.current.exit then
-    if literal(condition, true) then loop.exits[#loop.exits + 1] = self.current
+    if literal(condition, true) then
+      self:release(loop.mark, span)
+      loop.exits[#loop.exits + 1] = self.current
     else
       if not literal(condition, false) then
         const flag = self:expression(condition)
+        self:release(loop.mark, span)
         const done = self:block(span, Incoming.path(self.current))
         const more = self:block(span, Incoming.path(self.current))
         self.current.exit = tir.Term.branch(flag, tir.Edge(done.block, {}), tir.Edge(more.block, {}))
         loop.exits[#loop.exits + 1] = done
         self.current = more
-      end
+      else self:release(loop.mark, span) end
       self:latch(rec, loop, span)
     end
   end
+  self.anchors = loop.mark
   self:close_loop(loop, span)
 end
 

@@ -50,6 +50,14 @@ function Op:each_input(visit: function(Def))
   when adjust(input) then visit(input)
   when type_test(input) then visit(input)
   when c_bytes(input, count) then visit(input); if count then visit(count) end
+  when borrow(owner) then visit(owner)
+  when allocate_c(_, count) then if count then visit(count) end
+  when c_storage() then
+  when c_subarray(address) then visit(address)
+  when c_index(owner, key) then visit(owner); visit(key)
+  when raw_index(owner, key) then visit(owner); visit(key)
+  when c_load(address) then visit(address)
+  when c_store(address, _, input) then visit(address); visit(input)
   when field_read(owner) then visit(owner)
   when field_write(owner, _, input) then visit(owner); visit(input)
   when alloc_array() then

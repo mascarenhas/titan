@@ -101,6 +101,8 @@ local record Builder
   stopped: boolean
   loop: Loop?
   const assigned: {checker.Binding: boolean}
+  borrows: {tir.Def: tir.Def}?
+  anchors: Anchor?
 end
 
 local function Builder:block(span: source.Span, incoming: Incoming): Draft

@@ -18,6 +18,7 @@ local record Boundary
   const seen: {tir.Home: boolean}
   returning: tir.Action?
   breaking: tir.Action?
+  const mark: Anchor?
 end
 
 local function Builder:home(ty: types.Type, kind: tir.HomeKind, span: source.Span): tir.Home
@@ -64,6 +65,7 @@ local function Builder:storage_in(block: checker.Block, pending: {checker.Block}
       for j = 1, #places do
         case places[j] when binding(binding) then self.assigned[binding] = true end
       end
+    when scope(body) then if self:storage_in(body, pending) then crosses = true end
     when while_loop(_, body) then if self:storage_in(body, pending) then crosses = true end
     when repeat_loop(body) then
       if self:storage_in(body, pending) then crosses = true; self:repeat_tail(body) end
@@ -191,7 +193,7 @@ local function Builder:enter(body: checker.Block, handler: checker.Handler?, cle
   const region = tir.Region(parent.scope, handler and failure.block, start and start.block, nil)
   self.regions[#self.regions + 1] = region
   const abandon = unwind and tir.Edge(unwind.block, {}) or self:abandon_exit(span)
-  const boundary = Boundary(region, outer, failure, abandon, start, saved, {}, live, {}, nil, nil)
+  const boundary = Boundary(region, outer, failure, abandon, start, saved, {}, live, {}, nil, nil, self.anchors)
   if unwind then
     boundary:save(failure, boundary:action(tir.Action.propagate(saved.payload, saved.trace)), span)
     boundary:save(unwind, boundary:action(tir.Action.unwind()), span)

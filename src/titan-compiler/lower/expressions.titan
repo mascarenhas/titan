@@ -97,12 +97,15 @@ local function Builder:call(plan: checker.CallPlan, span: source.Span): const {t
   for i = 1, count do results[i] = tir.Def(fixed[i] or plan.results.tail:optional(), nil, span) end
   const outputs = results as const {tir.Def}
   self:emit(op, outputs, span)
+  if self.borrows then
+    op:each_input(function(def: tir.Def) self:keep_owner(def, span) end)
+  end
   return outputs
 end
 
 -- The second return preserves other fixed projections if an inserted
 -- conversion wraps the first result of an ungrouped final call.
-local function Builder:expression(expr: checker.Expression): (tir.Def?, (const {tir.Def})?)
+local function Builder:expression(expr: checker.Expression, anchor: checker.Binding?): (tir.Def?, (const {tir.Def})?)
   const ty, span = expr.ty, expr.span
   const token = expr.operator_span or span
   case expr.kind
@@ -126,8 +129,12 @@ local function Builder:expression(expr: checker.Expression): (tir.Def?, (const {
     const a, b = self:expression(left), (self:expression(right))
     return self:define(tir.Op.arithmetic(arithmetic(operator), a, b), ty, token), nil
   when compare(operator, left, right, mode) then
-    const a, b = self:expression(left), (self:expression(right))
-    return self:define(tir.Op.compare(predicate(operator), a, b, mode), ty, token), nil
+    -- A direct fixed C array comparison uses the actual address, not a
+    -- fresh by-value snapshot for each appearance of the same variable.
+    const a, b = self:c_base(left), self:c_base(right)
+    const result = self:define(tir.Op.compare(predicate(operator), a, b, mode), ty, token)
+    self:keep_owner(a, token); self:keep_owner(b, token)
+    return result, nil
   when unary(operator, input) then
     return self:define(tir.Op.unary(unary(operator), (self:expression(input))), ty, token), nil
   when logical(left, right, is_and, short_nil) then
@@ -145,11 +152,18 @@ local function Builder:expression(expr: checker.Expression): (tir.Def?, (const {
     return self:define(tir.Op.adjust(input, ty, plan), ty, span), run
   when type_test(inner, target, plan) then
     return self:define(tir.Op.type_test(self:expression(inner), target, plan), boolean_type, span), nil
+  when borrow(owner, target) then return self:borrow(owner, target, anchor, span), nil
+  when allocate_c(payload, count, storage) then
+    local n: tir.Def?
+    if count then n = self:expression(count) end
+    return self:define(tir.Op.allocate_c(payload, n, storage), ty, span), nil
   when c_bytes(inner, count, test_only) then
     const input = self:expression(inner)
     local length: tir.Def?
     if count then length = self:expression(count) end
-    return self:define(tir.Op.c_bytes(input, length, test_only), ty, span), nil
+    const result = self:define(tir.Op.c_bytes(input, length, test_only), ty, span)
+    self:keep_owner(input, span)
+    return result, nil
   when construct_variant(owner, variant, parts) then
     const args = self:values(parts, #parts)
     return self:define(tir.Op.alloc_variant(owner, variant, args), ty, span), nil
@@ -183,8 +197,10 @@ local function Builder:expression(expr: checker.Expression): (tir.Def?, (const {
     const fields = self:project(actuals, slots, span)
     return self:define(tir.Op.alloc_record(owner, fields), ty, span), nil
   when convert(inner, plan) then
-    const input, run? = self:expression(inner)
-    return self:adjust(input, plan, span), run
+    const input, run? = self:expression(inner, anchor)
+    const output = self:adjust(input, plan, span)
+    if self.borrows and self.borrows[input] then self.borrows[output] = self.borrows[input] end
+    return output, run
   when call(plan) then
     const outputs = self:call(plan, span)
     return outputs[1], outputs
@@ -194,10 +210,12 @@ local function Builder:expression(expr: checker.Expression): (tir.Def?, (const {
   end
 end
 
-local function Builder:values(expressions: const {checker.Expression}, wanted: integer): const {tir.Def}
+local function Builder:values(expressions: const {checker.Expression}, wanted: integer,
+                              bindings: (const {checker.Binding})?): const {tir.Def}
   const values: {tir.Def} = {}
   for i = 1, #expressions do
-    const first?, run? = self:expression(expressions[i])
+    const binding? = bindings and bindings[i]
+    const first?, run? = self:expression(expressions[i], binding and binding.borrow)
     if i <= wanted then values[i] = first end
     if run and i == #expressions then
       for j = 2, #run do

@@ -150,6 +150,25 @@ local function Printer:operation(op: Op): string
   when adjust(_, target) then return "adjust " .. target:display()
   when type_test(_, target) then return "is " .. target:display()
   when c_bytes(_, _, test_only) then return test_only and "test.c.bytes" or "copy.c.bytes"
+  when borrow() then return "borrow.c"
+  when allocate_c(_, _, storage) then
+    case storage
+    when owned() then return "allocate.c.owned"
+    when automatic_object() then return "allocate.c.object"
+    when automatic_array(n) then return "allocate.c.array " .. n
+    when automatic_view(n) then return "allocate.c.view " .. n
+    end
+  when c_storage(home) then return "storage.c h" .. self.homes[home]
+  when c_subarray() then return "subarray.c"
+  when c_index(_, _, _, bounds) then
+    case bounds
+    when owned() then return "index.c.counted"
+    when fixed(n) then return "index.c.fixed " .. n
+    when unchecked() then return "index.c.pointer"
+    end
+  when raw_index() then return "index.c.raw"
+  when c_load() then return "load.c"
+  when c_store() then return "store.c"
   when from_foreign(_, target) then return "from.foreign " .. target:display()
   when c_constant(item) then return "constant.c " .. literal(item)
   when c_cast() then return "cast.c"

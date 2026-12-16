@@ -119,6 +119,15 @@ function effects(op: Op): abi.Effects
     else return construction end
   when type_test() then return read
   when c_bytes(_, _, test_only) then return test_only and read or poll:effects()
+  when borrow() then return read
+  when allocate_c(_, _, storage) then
+    case storage when owned() then return construction else return write end
+  when c_storage() then return read
+  when c_subarray() then return read
+  when c_index() then return guard
+  when raw_index() then return pure
+  when c_load() then return read
+  when c_store() then return write
   when field_read() then return read
   when field_write() then return write
   when alloc_array() then return construction

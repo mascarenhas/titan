@@ -1,0 +1,118 @@
+-- Only lexical borrows need independent homes. A direct argument instead
+-- gives the owner a last use beyond all later arguments and the call itself.
+local record Anchor
+  const slot: tir.Home
+  const outer: Anchor?
+end
+
+local union CBase
+  home(tir.Home)
+  address(tir.Def)
+end
+
+local function Builder:release(mark: Anchor?, span: source.Span)
+  while self.anchors ~= mark do
+    const item = self.anchors
+    if not self.current.exit then
+      self:use_home(item.slot)
+      self:emit(tir.Op.root_clear(item.slot), {}, span)
+    end
+    self.anchors = item.outer
+  end
+end
+
+local function Builder:companion(view: tir.Def, owner: tir.Def)
+  if not self.borrows then self.borrows = {} end
+  self.borrows[view] = owner
+end
+
+local function Builder:keep_owner(view: tir.Def, span: source.Span)
+  const owner? = self.borrows and self.borrows[view]
+  if owner then self:emit(tir.Op.keep_alive(owner), {}, span) end
+end
+
+local function Builder:borrow(expr: checker.Expression, target: cmodel.CType, anchor: checker.Binding?,
+                               span: source.Span): tir.Def
+  const owner = self:c_base(expr)
+  if anchor then
+    -- Never republish the replaceable variable or re-evaluate the owner.
+    -- It may already have changed by the time the binding tuple commits.
+    const slot = self:home(anchor.ty, tir.HomeKind.root_slot(), anchor.span)
+    self.locations[anchor] = slot
+    self:store(slot, owner, span)
+    self.anchors = Anchor(slot, self.anchors)
+  end
+  const view = self:define(tir.Op.borrow(owner, target), types.Type.foreign(target), span)
+  if not anchor then
+    case owner.ty
+    when foreign() then
+      if self.borrows and self.borrows[owner] then self:companion(view, self.borrows[owner]) end
+    else self:companion(view, owner) end
+  end
+  return view
+end
+
+-- Follow nested aggregate fields back to the real local storage, or to a
+-- pointer already checked while preparing an intermediate indexed place.
+local function Builder:c_place(receiver: checker.Expression, fields: {cmodel.CField}): CBase?
+  case receiver.kind
+  when read(place) then
+    case place
+    when binding(binding) then
+      const slot? = self.locations[binding]
+      if slot then self:use_home(slot); return CBase.home(slot) end
+    when c_field(outer, field) then
+      const base? = self:c_place(outer, fields)
+      if base then fields[#fields + 1] = field; return base end
+    when c_index(outer, index, element, bounds) then
+      const input = self:c_base(outer)
+      const key = self:expression(index)
+      return CBase.address(self:index_address(input, key, element, bounds, index.span))
+    end
+  end
+  return nil
+end
+
+local function Builder:c_base(expr: checker.Expression): tir.Def
+  case expr.ty
+  when foreign(raw) then
+    case cmodel.normalized(raw)
+    when array(_, extent) then
+      if extent then
+        const fields: {cmodel.CField} = {}
+        const base? = self:c_place(expr, fields)
+        if base then
+          const path = fields as const {cmodel.CField}
+          case base
+          when home(slot) then return self:define(tir.Op.c_storage(slot, path), expr.ty, expr.span)
+          when address(address) then
+            const view = self:define(tir.Op.c_subarray(address, path), expr.ty, expr.span)
+            if self.borrows and self.borrows[address] then self:companion(view, self.borrows[address]) end
+            return view
+          end
+        end
+      end
+    end
+  end
+  return (self:expression(expr))
+end
+
+local function Builder:index_address(owner: tir.Def, index: tir.Def, element: cmodel.CType,
+                                      bounds: types.IndexBounds, span: source.Span): tir.Def
+  const ty = types.Type.foreign(cmodel.CType.pointer(element))
+  case self.role
+  when raw() then return self:define(tir.Op.raw_index(owner, index, element), ty, span)
+  end
+  const address = self:define(tir.Op.c_index(owner, index, element, bounds), ty, span)
+  case owner.ty
+  when owned() then self:companion(address, owner)
+  else
+    if self.borrows and self.borrows[owner] then self:companion(address, self.borrows[owner]) end
+  end
+  return address
+end
+
+local function Builder:store_at(pointer: tir.Def, fields: const {cmodel.CField}, input: tir.Def, span: source.Span)
+  self:emit(tir.Op.c_store(pointer, fields, input), {}, span)
+  self:keep_owner(pointer, span)
+end
