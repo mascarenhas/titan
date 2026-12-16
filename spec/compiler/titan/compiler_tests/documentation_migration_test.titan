@@ -1,0 +1,517 @@
+-- Dual-host documentation metadata migration regressions for spec/documentation_spec.lua
+-- (12 ported rows: L124, L134, L152, L161, L200, L221, L234, L294, L305, L325, L336, L350)
+-- and spec/util_spec.lua L39 (bytewise string ordering).
+local strings = import "string"
+local test = import "test"
+local abi = import "titan-compiler.abi"
+local analysis = import "titan-compiler.analysis"
+local checker = import "titan-compiler.checker"
+local diagnostic = import "titan-compiler.diagnostic"
+local driver = import "titan-compiler.driver"
+local metadata = import "titan-compiler.metadata"
+local parser = import "titan-compiler.parser"
+local resolver = import "titan-compiler.resolver"
+local sha256 = import "titan-compiler.sha256"
+local source = import "titan-compiler.source"
+local targets = import "titan-compiler.target"
+local types = import "titan-compiler.types"
+
+local record Cancel
+  const stopped: boolean
+end
+function Cancel:cancelled(): boolean return self.stopped end
+local const running = Cancel(false)
+
+local record LockedFiles
+  const inner: resolver.Files
+  const forbidden: string
+  forbidden_hits: integer
+end
+function LockedFiles:inspect(filename: string): diagnostic.Result<|resolver.Entry|>
+  if strings.find(filename, self.forbidden, 1, true) ~= nil then self.forbidden_hits = self.forbidden_hits + 1 end
+  return self.inner:inspect(filename)
+end
+function LockedFiles:read(filename: string, limit: integer): diagnostic.Result<|string|>
+  if strings.find(filename, self.forbidden, 1, true) ~= nil then self.forbidden_hits = self.forbidden_hits + 1 end
+  return self.inner:read(filename, limit)
+end
+function LockedFiles:list(directory: string): diagnostic.Result<|const {string}|>
+  return self.inner:list(directory)
+end
+
+local function ok<|T|>(r: diagnostic.Result<|T|>): T
+  case r
+  when ok(v) then return v
+  when cancelled() then raise "unexpected cancellation"
+  when failed(issues) then
+    case issues[1].reason
+    when located(p) then raise p:format()
+    when external(_, code, msg) then raise code .. ": " .. msg
+    end
+  end
+end
+
+local function wasm_spec(): targets.TargetSpec
+  const rt = targets.RuntimeLayout("5.5.1", "wasi", "browser", "wasm32", "wasm", "static", {}, {})
+  return targets.TargetSpec(targets.SourceLabel.browser(), "wasm32-unknown-wasip1", "generic", {"+bulk-memory"},
+      "e-p:32:32", targets.ObjectFormat.wasm(), 32, 32, true, 3, targets.Profile.validation(),
+      rt, strings.rep("d", 32))
+end
+
+local function leb(n: integer): string
+  local out = ""
+  local v = n
+  repeat
+    local b = v & 0x7f
+    v = v >> 7
+    if v ~= 0 then b = b | 0x80 end
+    out = out .. strings.char(b)
+  until v == 0
+  return out
+end
+
+local function section(id: integer, body: string): string
+  return strings.char(id) .. leb(#body) .. body
+end
+
+local function wasm_str(s: string): string
+  return leb(#s) .. s
+end
+
+local function wasm_archive(member_name: string, module_name: string, public_meta: string): string
+  const mangled = (strings.gsub(module_name, "[.-]", function(_: string): string return "_" end))
+  const syms = {"luaopen_" .. mangled, mangled .. "_abi", mangled .. "_abi_value",
+                mangled .. "_types", mangled .. "_layouts", mangled .. "_runtime",
+                mangled .. "_init", mangled .. "_symbols"}
+  const n = #syms
+  const sec_type = section(1, "\1\96\0\0")
+  const sec_fn = section(3, leb(n) .. strings.rep("\0", n))
+  const sec_code = section(10, leb(n) .. strings.rep("\2\0\11", n))
+  const sec_data = section(11, "\1\0\65\0\11" .. leb(#public_meta) .. public_meta)
+  const seg_info = "\1" .. leb(11) .. ".titan.meta\0\0"
+  const sym_buf = strings.writer()
+  defer sym_buf:close()
+  sym_buf:write(leb(n))
+  for i = 1, n do sym_buf:write("\0\0" .. leb(i - 1) .. wasm_str(syms[i])) end
+  const sym_table = sym_buf:drain()
+  const linking = wasm_str("linking") .. "\2" .. "\5" .. leb(#seg_info) .. seg_info .. "\8" .. leb(#sym_table) .. sym_table
+  const feat = wasm_str("target_features") .. "\1+\11bulk-memory"
+  const obj = "\0asm\1\0\0\0" .. sec_type .. sec_fn .. sec_code .. sec_data .. section(0, linking) .. section(0, feat)
+  const header = strings.format("%-16s%-12d%-6d%-6d%-8s%-10d`\n", member_name .. "/", 0, 0, 0, "100644", #obj)
+  return "!<arch>\n" .. header .. obj .. (#obj % 2 == 1 and "\n" or "")
+end
+
+local function find_doc(docs: const {types.NamedDoc}, key: types.DocKey): types.Document?
+  const want = key:pack()
+  for i = 1, #docs do
+    if docs[i].key == want then return docs[i].document end
+  end
+  return nil
+end
+
+local function check_one(name: string, text: string, spec: targets.TargetSpec): checker.CheckedModule
+  const file = source.SourceFile(name .. ".titan", name .. ".titan", text, 1)
+  const tree = ok(parser.parse_request(file, running))
+  const mod = ok(checker.assemble(name, {tree}))
+  const res = ok(checker.check(mod, {}, spec, nil, running))
+  test.assert(#res.issues == 0, "unexpected checker issues in " .. name)
+  return res.checked as checker.CheckedModule
+end
+
+local const SAMPLE = [==[--- A documented module. Module details.
+-- @module sample
+
+--- An alias with its own meaning.
+type Count = integer
+--- A private alias.
+local type Hidden = integer
+--- A constant value.
+const count: Count = 1
+--- A generic box.
+-- @usage containers.md#box
+-- @see Container guide.
+-- @field item The stored value.
+record Box<|T|> item: T end
+--- Create a box.
+-- @param item Initial value.
+-- @return New box.
+-- @usage containers.md#box
+function Box.new(item: T): Box<|T|> return {item = item} end
+--- Read a box.
+function Box:get(): T return self.item end
+--- An interface view.
+interface View
+    --- The visible item.
+    item: integer
+    --- Read through the view.
+    function get(): integer
+end
+--- A choice.
+union Choice
+    --- A successful choice.
+    Some(item: integer)
+    None()
+end
+--- A top-level function.
+-- @param val A count.
+-- @return The same value.
+-- @return An extra value.
+function echo(val: Count): integer return val end
+]==]
+
+-- Covers L124, L134, L152, L350: summaries, paragraphs, repeated/multiline/custom tags,
+-- lexical attachment (standalone, copyright gap, block docs, body ignored), large runs, @dts_origin.
+function test_parsing_lexical_attachment_and_fast_scanning(_: test.Context)
+  const spec = wasm_spec()
+
+  -- L124: summaries, paragraphs, repeated tags, @param[opt] without space, multiline @usage, @custom
+  const rich = [==[--- Summary? More detail.
+--
+-- Another paragraph.
+-- @param[opt] input first
+--   continued
+-- @return one
+-- @return two
+-- @usage
+--     echo(1)
+-- @custom unknown
+function rich_fn(): integer return 1 end
+]==]
+  const c_rich = check_one("rich", rich, spec)
+  const d_rich? = find_doc(c_rich:declared_interface().docs, types.DocKey.named("rich_fn"))
+  test.assert(d_rich ~= nil)
+  const dr = d_rich as types.Document
+  test.assert(dr.summary == "Summary?", dr.summary)
+  test.assert(dr.description == "More detail.\n\nAnother paragraph.", dr.description)
+  test.assert(#dr.tags == 5)
+  test.assert(dr.tags[1].name == "param" and dr.tags[1].value == "[opt] input first\n  continued", dr.tags[1].value)
+  test.assert(dr.tags[2].name == "return" and dr.tags[2].value == "one")
+  test.assert(dr.tags[3].name == "return" and dr.tags[3].value == "two")
+  test.assert(dr.tags[4].name == "usage" and dr.tags[4].value == "\n    echo(1)", dr.tags[4].value)
+  test.assert(dr.tags[5].name == "custom" and dr.tags[5].value == "unknown")
+
+  -- L134: lexical attachment, standalone without @module, copyright gap, block docs, body local ignored
+  const c_s = check_one("sample", SAMPLE, spec)
+  const docs = c_s:declared_interface().docs
+  const mdoc? = find_doc(docs, types.DocKey.module_doc())
+  test.assert(mdoc ~= nil and (mdoc as types.Document).summary == "A documented module.")
+  const cdoc? = find_doc(docs, types.DocKey.type_name("Count"))
+  test.assert(cdoc ~= nil and (cdoc as types.Document).summary == "An alias with its own meaning.")
+  const vget? = find_doc(docs, types.DocKey.member("View", "get"))
+  test.assert(vget ~= nil and (vget as types.Document).summary == "Read through the view.")
+
+  const standalone_src = "--- First declaration.\nx = 1\nlocal s = [=[--- False doc.]=]\n-- ordinary\ny = 2\n"
+  const c_st = check_one("standalone", standalone_src, spec)
+  const st_docs = c_st:declared_interface().docs
+  test.assert(find_doc(st_docs, types.DocKey.module_doc()) == nil)
+  const st_x? = find_doc(st_docs, types.DocKey.named("x"))
+  test.assert(st_x ~= nil and (st_x as types.Document).summary == "First declaration.")
+  test.assert(find_doc(st_docs, types.DocKey.named("y")) == nil)
+
+  const copy_src = "--- A module.\n-- @module copyright\n-- @usage guide.md\n\n-- Copyright notice.\nconst x: integer = 1\n"
+  const c_cp = check_one("copyright", copy_src, spec)
+  const cp_mod? = find_doc(c_cp:declared_interface().docs, types.DocKey.module_doc())
+  test.assert(cp_mod ~= nil and (cp_mod as types.Document).tags[2].value == "guide.md")
+
+  const body_src = "--[=[-- Block summary. Block details.\n@param x input\n]=]\nfunction f(x:integer): integer\n--- Body annotation.\nlocal y=1\nreturn x + y\nend\nfunction g() end\n"
+  const c_body = check_one("body", body_src, spec)
+  const bf? = find_doc(c_body:declared_interface().docs, types.DocKey.named("f"))
+  test.assert(bf ~= nil and (bf as types.Document).summary == "Block summary." and (bf as types.Document).description == "Block details.")
+  test.assert(find_doc(c_body:declared_interface().docs, types.DocKey.named("g")) == nil)
+
+  -- L152: 8192 ordinary comments + 8192 doc-looking long string runs without false attachment
+  const large = strings.rep("-- ordinary @param text.\n", 8192) ..
+    "local literal=[=[" .. strings.rep("--- False documentation.\n", 8192) .. "]=]\n" ..
+    "--- The final declaration.\nfunction final_fn(): integer return #literal end\n"
+  const c_lg = check_one("large", large, spec)
+  const lg_docs = c_lg:declared_interface().docs
+  test.assert(find_doc(lg_docs, types.DocKey.module_doc()) == nil)
+  const fdoc? = find_doc(lg_docs, types.DocKey.named("final_fn"))
+  test.assert(fdoc ~= nil and (fdoc as types.Document).summary == "The final declaration.")
+
+  -- L350: strings, long strings, ordinary block comments, blank-line breaks, @dts_origin
+  const fast = [===[--- Module summary.
+-- @module fastscan
+
+local fake_quote = "--- not a doc \" still not"
+local fake_long = [==[
+--- still inside long string
+]==]
+--[=[ ordinary block comment, not a doc comment ]=]
+ignored: integer = 1
+
+--- Detached doc followed by blank line.
+
+--[[-- Block doc comment.
+@dts_origin ui/widget.d.ts:12:5:11
+]]
+function widget(x: integer): integer
+    return x + #fake_quote + #fake_long
+end
+
+--- Line doc with inline `code`.
+-- Second line.
+-- @dts_origin ui/widget.d.ts:20:5:12
+function render()
+end
+]===]
+  const c_fs = check_one("fastscan", fast, spec)
+  const fs_docs = c_fs:declared_interface().docs
+  const fm? = find_doc(fs_docs, types.DocKey.module_doc())
+  test.assert(fm ~= nil and (fm as types.Document).summary == "Module summary.")
+  test.assert(find_doc(fs_docs, types.DocKey.named("ignored")) == nil)
+  const wd? = find_doc(fs_docs, types.DocKey.named("widget"))
+  test.assert(wd ~= nil and (wd as types.Document).summary == "Block doc comment.")
+  test.assert((wd as types.Document).tags[1].name == "dts_origin" and (wd as types.Document).tags[1].value == "ui/widget.d.ts:12:5:11")
+  const rd? = find_doc(fs_docs, types.DocKey.named("render"))
+  test.assert(rd ~= nil and (rd as types.Document).summary == "Line doc with inline `code`." and (rd as types.Document).description == "Second line.")
+  test.assert((rd as types.Document).tags[1].name == "dts_origin" and (rd as types.Document).tags[1].value == "ui/widget.d.ts:20:5:12")
+end
+
+-- Covers L161, L200, L221, L234, L294: hover/identities, generic specialization & unsaved completion,
+-- binary metadata round-trip (public vs hidden), source-free provider & sibling docs, synthesized ctors.
+function test_identities_completion_providers_and_synthesized_constructors(_: test.Context)
+  const spec = wasm_spec()
+  const lib_src = (strings.gsub(SAMPLE, "@module sample", function(_: string): string return "@module lib" end))
+  const cons_src = [==[local lib = import "lib"
+function use(v: lib.Count, box: lib.Box<|integer|>, view: lib.View): integer
+  local a = box:get()
+  local b = view:get()
+  return lib.echo(v) + a + b + box.item
+end
+]==]
+  const sfiles: {string: string} = {
+    ["src/lib.titan"] = lib_src,
+    ["src/consumer.titan"] = cons_src,
+  }
+  const sess = ok(driver.open(driver.Config({"src"}, {}, nil, nil, nil), resolver.memory(sfiles), spec))
+  defer sess:close()
+  const an = ok(sess:analyze(analysis.Request({"consumer"}, {}), running))
+  test.assert(#an.issues == 0)
+
+  -- L161: constant doc, @field doc with inherited @usage/@see, Box:get, View:get, imported alias & module hover
+  const c_lib = ok(an:checked("lib"))
+  const ldocs = c_lib:declared_interface().docs
+  const const_doc? = find_doc(ldocs, types.DocKey.named("count"))
+  test.assert(const_doc ~= nil and (const_doc as types.Document).summary == "A constant value.")
+  const item_doc? = find_doc(ldocs, types.DocKey.member("Box", "item"))
+  test.assert(item_doc ~= nil and (item_doc as types.Document).summary == "The stored value.")
+  test.assert((item_doc as types.Document).tags[1].name == "usage" and (item_doc as types.Document).tags[1].value == "containers.md#box")
+  test.assert((item_doc as types.Document).tags[2].name == "see" and (item_doc as types.Document).tags[2].value == "Container guide.")
+
+  const hover_at = function(generation: analysis.Analysis, filename: string, text: string, needle: string): analysis.Hover
+    const pos? = strings.find(text, needle, 1, true)
+    test.assert(pos ~= nil, "missing needle " .. needle)
+    const h? = generation:hover(analysis.Point(filename, 0, pos as integer))
+    test.assert(h ~= nil, "missing hover at " .. needle)
+    return h as analysis.Hover
+  end
+  const h_imp = hover_at(an, "src/consumer.titan", cons_src, "lib =")
+  test.assert(h_imp.documentation ~= nil and (h_imp.documentation as types.Document).summary == "A documented module.")
+  const h_alias = hover_at(an, "src/consumer.titan", cons_src, "Count")
+  test.assert(h_alias.documentation ~= nil and (h_alias.documentation as types.Document).summary == "An alias with its own meaning.")
+  const h_bget = hover_at(an, "src/consumer.titan", cons_src, "box:get")
+  const bget_pos = (strings.find(cons_src, "box:get", 1, true) as integer) + 4
+  const h_bmeth? = an:hover(analysis.Point("src/consumer.titan", 0, bget_pos))
+  test.assert(h_bget.range.first > 0 and h_bmeth ~= nil and (h_bmeth as analysis.Hover).documentation ~= nil)
+  test.assert(((h_bmeth as analysis.Hover).documentation as types.Document).summary == "Read a box.")
+  const vget_pos = (strings.find(cons_src, "view:get", 1, true) as integer) + 5
+  const h_vmeth? = an:hover(analysis.Point("src/consumer.titan", 0, vget_pos))
+  test.assert(h_vmeth ~= nil and (h_vmeth as analysis.Hover).documentation ~= nil)
+  test.assert(((h_vmeth as analysis.Hover).documentation as types.Document).summary == "Read through the view.")
+
+  -- L221 + L200: generic specialization & unsaved member completion preserves method & field docs
+  const unsaved_m = lib_src .. "\nfunction probe(box: Box<|integer|>) box: end\n"
+  const caret_m = (strings.find(unsaved_m, "box: end", 1, true) as integer) + 4
+  const comp_m = ok(sess:complete(analysis.CompletionRequest(
+      an, {analysis.Overlay.replace(source.SourceFile("src/lib.titan", "src/lib.titan", unsaved_m, 2))},
+      analysis.Point("src/lib.titan", 2, caret_m)), running))
+  local found_get = false
+  for i = 1, #comp_m.candidates do
+    const c = comp_m.candidates[i]
+    if c.name == "get" then
+      found_get = true
+      test.assert(c.documentation ~= nil and (c.documentation as types.Document).summary == "Read a box.")
+      test.assert(strings.find(c.detail, "integer", 1, true) ~= nil, c.detail)
+    end
+  end
+  test.assert(found_get, "missing specialized Box:get completion with documentation")
+
+  const unsaved_f = lib_src .. "\nfunction probe_f(box: Box<|integer|>): integer return box. end\n"
+  const caret_f = (strings.find(unsaved_f, "box. end", 1, true) as integer) + 4
+  const comp_f = ok(sess:complete(analysis.CompletionRequest(
+      an, {analysis.Overlay.replace(source.SourceFile("src/lib.titan", "src/lib.titan", unsaved_f, 2))},
+      analysis.Point("src/lib.titan", 2, caret_f)), running))
+  local found_item = false
+  for i = 1, #comp_f.candidates do
+    const c = comp_f.candidates[i]
+    if c.name == "item" then
+      found_item = true
+      test.assert(c.documentation ~= nil and (c.documentation as types.Document).summary == "The stored value.")
+    end
+  end
+  test.assert(found_item, "missing Box.item completion with documentation")
+
+  -- L200 + L234: TTMD binary metadata round-trip retains public docs, omits Hidden, and serves source-free consumer & sibling
+  const pub_bytes = ok(metadata.encode_public(c_lib:declared_interface(), spec))
+  const decoded = ok(metadata.read_public(pub_bytes, "lib", spec, metadata.reader(), running))
+  test.assert(find_doc(decoded.docs, types.DocKey.module_doc()) ~= nil)
+  test.assert(find_doc(decoded.docs, types.DocKey.type_name("Count")) ~= nil)
+  test.assert(find_doc(decoded.docs, types.DocKey.type_name("Hidden")) == nil)
+  test.assert(find_doc(decoded.docs, types.DocKey.member("View", "get")) ~= nil)
+
+  const sib_src = "--- Sibling module.\n-- @module sib\n--- Sibling helper.\nfunction ping(): integer return 1 end\n"
+  const c_sib = check_one("sib", sib_src, spec)
+  const sib_bytes = ok(metadata.encode_public(c_sib:declared_interface(), spec))
+
+  const use_text = [==[local lib = import "lib"
+local sib = import "sib"
+function go(v: lib.Count, box: lib.Box<|integer|>): integer
+  local created = lib.Box<|integer|>.new(1)
+  local bound = box:get
+  return lib.echo(v) + bound() + created.item + sib.ping()
+end
+]==]
+  const bin_files: {string: string} = {
+    ["bin/lib.a"] = wasm_archive("lib.o", "lib", pub_bytes),
+    ["bin/sib.a"] = wasm_archive("sib.o", "sib", sib_bytes),
+    ["app/use.titan"] = use_text,
+  }
+  const locked = LockedFiles(resolver.memory(bin_files), "lib.titan", 0)
+  const bsess = ok(driver.open(driver.Config({"app"}, {"bin"}, nil, nil, nil), locked, spec))
+  defer bsess:close()
+  const ban = ok(bsess:analyze(analysis.Request({"use"}, {}), running))
+  if #ban.issues > 0 then
+    const w = strings.writer()
+    defer w:close()
+    for i = 1, #ban.issues do
+      if i > 1 then w:write("; ") end
+      case ban.issues[i].reason
+      when located(p) then w:write(p:format())
+      when external(_, code, msg) then w:write(code .. ": " .. msg)
+      end
+    end
+    raise "unexpected ban issues: " .. w:drain()
+  end
+
+  const check_hover_doc = function(needle: string, offset: integer, expected: string)
+    const pos = (strings.find(use_text, needle, 1, true) as integer) + offset
+    const h? = ban:hover(analysis.Point("app/use.titan", 0, pos))
+    test.assert(h ~= nil and (h as analysis.Hover).documentation ~= nil, "missing hover doc for " .. needle)
+    test.assert(((h as analysis.Hover).documentation as types.Document).summary == expected,
+                needle .. ": " .. ((h as analysis.Hover).documentation as types.Document).summary)
+  end
+  check_hover_doc("Count", 0, "An alias with its own meaning.")
+  check_hover_doc("lib.Box<", 4, "A generic box.")
+  check_hover_doc(">.new", 2, "Create a box.")
+  check_hover_doc("box:get", 4, "Read a box.")
+  check_hover_doc("lib.echo", 4, "A top-level function.")
+  check_hover_doc("sib.ping", 4, "Sibling helper.")
+  check_hover_doc("local sib =", 6, "Sibling module.")
+  test.assert(locked.forbidden_hits == 0, "source-free provider hover must not touch lib.titan")
+
+  -- L294: synthesized public record & union constructors inherit @field and @usage
+  const synth_src = [==[--- A record.
+-- @field item Stored count.
+-- @usage records.md
+record Item item: integer end
+--- A choice.
+-- @usage choices.md
+union Choice
+  --- A populated choice.
+  Some(item: integer)
+  None()
+end
+]==]
+  const c_syn = check_one("synth", synth_src, spec)
+  const sdocs = c_syn:declared_interface().docs
+  const inew? = find_doc(sdocs, types.DocKey.member("Item", "new"))
+  test.assert(inew ~= nil and (inew as types.Document).summary == "Create a new Item.")
+  test.assert((inew as types.Document).tags[1].name == "param" and (inew as types.Document).tags[1].value == "item Stored count.")
+  test.assert((inew as types.Document).tags[3].name == "usage" and (inew as types.Document).tags[3].value == "records.md")
+  const csome? = find_doc(sdocs, types.DocKey.constructor("Choice", "Some"))
+  test.assert(csome ~= nil and (csome as types.Document).summary == "A populated choice.")
+  test.assert((csome as types.Document).tags[3].name == "usage" and (csome as types.Document).tags[3].value == "choices.md")
+  test.assert(find_doc(sdocs, types.DocKey.constructor("Choice", "None")) ~= nil)
+end
+
+-- Covers L305, L325, L336 & util_spec L39:
+-- private alias and private function docs each invalidate SourceRecord without changing public TTMD;
+-- public module and function docs stay outside ABI/runtime inventory keys while changing full TTMD bytes;
+-- empty/duplicate doc keys, empty private_docs, and tampered TTMD DocumentPage are rejected; bytewise ordering.
+function test_digests_abi_invariance_malformed_decode_and_bytewise_order(_: test.Context)
+  const spec = wasm_spec()
+
+  -- L305: private alias edit AND private function edit each invalidate SourceRecord separately
+  const p1 = "--- Private alias A.\nlocal type Hidden = integer\n--- Private fn A.\nlocal function hidden(x: integer): integer return x end\n--- Public fn.\nfunction pub_fn(x: integer): integer return hidden(x) end\n"
+  const p2 = "--- Private alias B.\nlocal type Hidden = integer\n--- Private fn A.\nlocal function hidden(x: integer): integer return x end\n--- Public fn.\nfunction pub_fn(x: integer): integer return hidden(x) end\n"
+  const p3 = "--- Private alias B.\nlocal type Hidden = integer\n--- Private fn B.\nlocal function hidden(x: integer): integer return x end\n--- Public fn.\nfunction pub_fn(x: integer): integer return hidden(x) end\n"
+  const c1 = check_one("privmod", p1, spec)
+  const c2 = check_one("privmod", p2, spec)
+  const c3 = check_one("privmod", p3, spec)
+  const pub1 = ok(metadata.encode_public(c1:declared_interface(), spec))
+  const pub2 = ok(metadata.encode_public(c2:declared_interface(), spec))
+  const pub3 = ok(metadata.encode_public(c3:declared_interface(), spec))
+  test.assert(pub1 == pub2 and pub2 == pub3, "private doc edits must not change public TTMD")
+
+  local pd1: (const {types.NamedDoc})?, pd2: (const {types.NamedDoc})?, pd3: (const {types.NamedDoc})?
+  case c1:source_view() when source(_, _, _, _, d) then pd1 = d end
+  case c2:source_view() when source(_, _, _, _, d) then pd2 = d end
+  case c3:source_view() when source(_, _, _, _, d) then pd3 = d end
+  test.assert(pd1 ~= nil and pd2 ~= nil and pd3 ~= nil)
+  const enc1 = ok(metadata.encode_source(metadata.SourceRecord("privmod", strings.rep("r", 32), {}, {}, {}, {}, {}, nil, pd1, nil), spec, sha256.digest(pub1), strings.rep("o", 32)))
+  const enc2 = ok(metadata.encode_source(metadata.SourceRecord("privmod", strings.rep("r", 32), {}, {}, {}, {}, {}, nil, pd2, nil), spec, sha256.digest(pub2), strings.rep("o", 32)))
+  const enc3 = ok(metadata.encode_source(metadata.SourceRecord("privmod", strings.rep("r", 32), {}, {}, {}, {}, {}, nil, pd3, nil), spec, sha256.digest(pub3), strings.rep("o", 32)))
+  test.assert(enc1 ~= enc2, "private alias doc edit must invalidate SourceRecord")
+  test.assert(enc2 ~= enc3, "private function doc edit must invalidate SourceRecord")
+
+  -- L325: public doc edits keep runtime ABI & inventory keys identical while changing full TTMD bytes
+  const pub_a = "--- Doc A.\n-- @module dmod\n--- Fn A.\nfunction echo(x: integer): integer return x end\n"
+  const pub_b = "--- Doc B.\n-- @module dmod\n--- Fn B.\nfunction echo(x: integer): integer return x end\n"
+  const ca = check_one("dmod", pub_a, spec)
+  const cb = check_one("dmod", pub_b, spec)
+  const inv_a = metadata.inventory(ca:declared_interface())
+  const inv_b = metadata.inventory(cb:declared_interface())
+  test.assert(#inv_a == #inv_b and #inv_a > 0)
+  for i = 1, #inv_a do
+    test.assert(inv_a[i].name == inv_b[i].name and inv_a[i].key == inv_b[i].key and inv_a[i].callable_key == inv_b[i].callable_key)
+  end
+  test.assert(abi.export_key(ca:declared_interface().exports[1]) == abi.export_key(cb:declared_interface().exports[1]))
+  const ttmd_a = ok(metadata.encode_public(ca:declared_interface(), spec))
+  const ttmd_b = ok(metadata.encode_public(cb:declared_interface(), spec))
+  test.assert(ttmd_a ~= ttmd_b, "public doc change must update full TTMD bytes")
+
+  -- L336: malformed documentation metadata rejected cleanly (empty key, duplicate key, empty private_docs, tampered TTMD, plain nil)
+  const doc_val = types.Document("Summary.", "", {types.Tag("return", "result")})
+  const reject_encode = function(docs: const {types.NamedDoc})
+    const bad_view = types.InterfaceSnapshot("bad", "0.7", {}, {}, {}, {}, docs, nil)
+    case metadata.encode_public(bad_view, spec)
+    when failed(issues) then test.assert(#issues > 0)
+    else raise "expected encode_public rejection on malformed docs" end
+  end
+  reject_encode({types.NamedDoc("", doc_val)})
+  reject_encode({types.NamedDoc("dup", doc_val), types.NamedDoc("dup", doc_val)})
+  case metadata.encode_source(metadata.SourceRecord("bad", strings.rep("r", 32), {}, {}, {}, {}, {}, nil, {}, nil), spec, sha256.digest(ttmd_a), strings.rep("o", 32))
+  when failed(issues) then test.assert(#issues > 0)
+  else raise "expected encode_source rejection on empty private_docs" end
+  const bad = strings.sub(ttmd_a, 1, #ttmd_a - 5) .. "XXXXX"
+  case metadata.read_public(bad, "dmod", spec, metadata.reader(), running)
+  when failed(issues) then test.assert(#issues > 0)
+  else raise "accepted tampered documented TTMD" end
+  const plain_c = check_one("plain", "function f(): integer return 1 end\n", spec)
+  test.assert(find_doc(plain_c:declared_interface().docs, types.DocKey.named("f")) == nil)
+
+  -- util_spec L39: bytewise string ordering independent of locale collation
+  const vals = {"\195\169", "z", "aa", "a", "A"}
+  for i = 2, #vals do
+    const cur = vals[i]
+    local j = i - 1
+    while j >= 1 and cur < vals[j] do
+      vals[j + 1] = vals[j]
+      j = j - 1
+    end
+    vals[j + 1] = cur
+  end
+  test.assert(vals[1] == "A" and vals[2] == "a" and vals[3] == "aa" and vals[4] == "z" and vals[5] == "\195\169")
+  test.assert("a" < "aa" and not ("aa" < "a") and not ("same" < "same"))
+end

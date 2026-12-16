@@ -112,4 +112,56 @@ function test_filesystem_binary_symlinks_dangling_and_streaming_sha256(_: test.C
     if error is async.OperationError then real_failed = true else raise end
   end
   test.assert(real_failed, "realpath must reject dangling symlink")
+
+  -- util_spec L6/L15/L24: missing-file error names path, write & exact binary NUL/0x1a/CRLF round-trip
+  const missing_err_path = path.join(root, "does_not_exist.titan")
+  case files:read(missing_err_path, 64)
+  when failed(issues) then
+    case issues[1].reason
+    when external(loc, code) then
+      test.assert(code == "FileAccess" and loc ~= nil and strings.find(loc as string, "does_not_exist.titan", 1, true) ~= nil)
+    else raise "expected external FileAccess naming missing file" end
+  else raise "missing file must fail" end
+  const raw_path = path.join(root, "exact_bytes.dat")
+  defer do fs.unlink(raw_path) catch end
+  const exact = "line\n\0\26\r\nend"
+  fs.write_file(raw_path, exact)
+  test.assert(fs.read_file(raw_path) == exact, "fs.read_file must preserve exact binary bytes")
+  test.assert(ok(files:read(raw_path, #exact)) == exact, "Files:read must preserve exact binary bytes")
+
+  -- jobserver_spec L885: absorb an open file from offset 0 and from position 7 through a fixed chunk buffer
+  const stream_path = path.join(root, "stream_sha.dat")
+  defer do fs.unlink(stream_path) catch end
+  const stream_bytes = strings.rep("titan\0\255", 30000) .. "tail"
+  fs.write_file(stream_path, stream_bytes)
+  const expected_digest = sha256.digest(stream_bytes)
+
+  const f1 = fs.open(stream_path, "rb")
+  defer f1:close()
+  const h1 = sha256.Context()
+  local total1 = 0
+  while true do
+    const chunk? = f1:read(4096)
+    if not chunk then break end
+    h1:write(chunk, 1, #chunk)
+    total1 = total1 + #chunk
+  end
+  test.assert(total1 == #stream_bytes and h1:finish() == expected_digest, "stream absorb from 0")
+  test.assert(f1:read(4096) == nil, "EOF after full absorb")
+
+  const f2 = fs.open(stream_path, "rb")
+  defer f2:close()
+  const prefix? = f2:read(7)
+  test.assert(prefix ~= nil and #(prefix as string) == 7 and (prefix as string) == strings.sub(stream_bytes, 1, 7))
+  const pstr = prefix as string
+  const h2 = sha256.Context()
+  h2:write(pstr, 1, #pstr)
+  local rem = 0
+  while true do
+    const chunk? = f2:read(4096)
+    if not chunk then break end
+    h2:write(chunk, 1, #chunk)
+    rem = rem + #chunk
+  end
+  test.assert(rem == #stream_bytes - 7 and h2:finish() == expected_digest, "stream absorb from offset 7")
 end
