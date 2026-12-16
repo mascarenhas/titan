@@ -127,7 +127,7 @@ local function Job:compile(item: resolver.SourceModule, recipe: Recipe): backend
   const emitted = take(self.services.emitter:emit(verified, self.cancel))
   checkpoint(self.cancel)
   const source_record = recipe:certificate(item.checked, emitted.companions)
-  const sealed = take(objects.seal(emitted, source_record, self.services.pack.spec))
+  const sealed = take(objects.seal(emitted, source_record, self.services.pack.spec, verified.ir.declared))
   self.compiled[#self.compiled + 1] = item.checked.name
   return sealed
 end
