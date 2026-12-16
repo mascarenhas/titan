@@ -518,6 +518,27 @@ local function hidden() end]])
   test.assert(#transitive:source_shapes() == 0 and #client:declared_interface().exports == 0)
 end
 
+function test_local_method_origins(_: test.Context)
+  const api = file("api", "interface Read\n function get(): integer\nend", 8)
+  const impl = file("impl", "record Row end\nfunction Row:get():integer return 3 end", 13)
+  const module = checked(inspect(ok(checker.assemble("utils", {parse(api), parse(impl)})), {}))
+  const concrete = module.functions[2].symbol
+  const occurrence = module:method_origin(concrete)
+  test.assert(occurrence.file == impl and occurrence:text() == "get" and occurrence.first == 29)
+  test.assert(not module:method_origin(module.functions[1].symbol))
+  case module:declared_interface().exports[1]
+  when interface_type(_, _, methods) then
+    const named = methods[1]
+    const at = module:method_origin(named)
+    test.assert(at.file == api and at:text() == "get" and at.first == 26)
+    const other = types.Callable(named.module, named.owner, named.name, named.names, named.receiver,
+                                 named.declared, named.erased, named.scheme)
+    test.assert(not module:method_origin(other))
+    const importer = checked(consumer("local u = import 'utils'", module:source_view()))
+    test.assert(not importer:method_origin(named) and not importer:method_origin(concrete))
+  else raise "missing local interface method" end
+end
+
 function test_interface_fields_and_dispatch(_: test.Context)
   const module = program([[interface View
   n: float

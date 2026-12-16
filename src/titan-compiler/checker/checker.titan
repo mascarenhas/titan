@@ -207,6 +207,13 @@ record CheckedModule
   local const private_entries: const {types.Export}
   local const dependencies: const {types.Layout}
   local const imported_shapes: const {types.Export}
+  local const method_spans: {types.Callable: source.Span}
+end
+
+--- Only lexical declarations in this module have an origin. A recovered
+-- signature or another module's method is not evidence of a local site.
+function CheckedModule:method_origin(method: types.Callable): source.Span?
+  return self.method_spans[method]
 end
 
 function CheckedModule:declared_interface(): types.InterfaceSnapshot

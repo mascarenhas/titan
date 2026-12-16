@@ -307,6 +307,7 @@ local function State:program(): CheckedModule?
     declared = snapshot, private_entries = private as const {types.Export},
     dependencies = self.layouts as const {types.Layout},
     imported_shapes = self.imported_shapes as const {types.Export},
+    method_spans = self.defs.method_spans,
   }
 end
 

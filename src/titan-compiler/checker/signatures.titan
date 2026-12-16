@@ -63,6 +63,7 @@ local function State:callable(span: source.Span, id: syntax.Identifier, owner: t
   if method then receiver = self:owner_type(owner) end
   const erased = types.erase_signature(sig, outer and outer.scheme, scheme)
   const fn = types.Callable(self.module.name, owner, id.text, names as const {string}, receiver, sig, erased, scheme)
+  if method then self.defs.method_spans[fn] = id.span end
   if exported then self:public_type(span, types.Type.callable(sig)) end
   return fn, context
 end

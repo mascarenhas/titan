@@ -30,6 +30,7 @@ local record Definitions
   const scopes: {syntax.Decl: TypeScope}
   const symbols: {syntax.Decl: types.Callable}
   const origins: {types.Callable: syntax.Decl}
+  const method_spans: {types.Callable: source.Span}
   const overrides: {string: syntax.Decl}
   const members: {string: types.Callable}
   const private_members: {string: types.Callable}
@@ -42,7 +43,7 @@ end
 local function definitions(): Definitions
   return {
     type_decls = {}, aliases = {}, parameters = {}, scopes = {}, symbols = {}, origins = {},
-    overrides = {}, members = {}, private_members = {}, current = nil,
+    overrides = {}, members = {}, private_members = {}, method_spans = {}, current = nil,
     pending = {}, ready = false, forwarding = false,
   }
 end
