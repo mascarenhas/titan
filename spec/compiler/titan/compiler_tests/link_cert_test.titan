@@ -364,6 +364,11 @@ function SpyTools:close() end
 local record KeyEmitter
   const obj_tag: string?
   const part_tags: (const {string})?
+  last_entry: string?
+end
+
+function KeyEmitter.new(obj_tag: string?, part_tags: (const {string})?): KeyEmitter
+  return {obj_tag = obj_tag, part_tags = part_tags, last_entry = nil}
 end
 
 function KeyEmitter:emit(module: verifier.VerifiedModule, _: diagnostic.Cancel): diagnostic.Result<|backend.ObjectSet|>
@@ -387,6 +392,7 @@ end
 
 function KeyEmitter:launcher(entry: string, _: const {backend.Module}, _: diagnostic.Cancel,
                              _: string?): diagnostic.Result<|backend.ObjectFile|>
+  self.last_entry = entry
   return diagnostic.Result.ok(backend.ObjectFile(entry .. ".launcher.o", wasm_companion()))
 end
 
@@ -451,9 +457,10 @@ function test_link_key_captures_all_input_domains_and_ordering(_: test.Context)
 
   const base_pack = make_pack("k", target.Profile.validation(), strings.rep("r", 32))
   const prog = build.Product.program("out/app.mjs")
-  const k_base, _ = run_key(store, {"app", "extra"}, prog, base_pack, KeyEmitter("o1", {"partA", "partB"}),
+  const base_em = KeyEmitter("o1", {"partA", "partB"})
+  const k_base, _ = run_key(store, {"app", "extra"}, prog, base_pack, base_em,
                             {"bin"}, false, {"extra/a.o", "extra/b.o", "extra/lib.a"}, {"c/part.c"}, sha256.digest("c1"))
-  test.assert(#k_base == 32)
+  test.assert(#k_base == 32 and base_em.last_entry == "app")
 
   -- 1. objects: changing stripped primary object bytes changes image_key.
   const k_obj, _ = run_key(store, {"app", "extra"}, prog, base_pack, KeyEmitter("o2", {"partA", "partB"}),
@@ -525,13 +532,17 @@ function test_link_key_captures_all_input_domains_and_ordering(_: test.Context)
                             nil, true)
   test.assert(k_nouv ~= k_base)
 
-  -- 12. entry (derived in 0.7 from unique root declaring main, with fixed root list {"app", "extra"}):
-  -- moving main from app to extra changes the selected entry and image_key.
-  store:put("src/app.titan", 'local d = import "dep"\nfunction helper(): integer return d.answer() end\n')
+  -- 12. entry (derived in 0.7 from unique root declaring main, keeping the exact dependency graph
+  -- and root list {"app", "extra"} fixed): moving main from app to extra switches launcher entry
+  -- from "app" to "extra" and changes image_key.
+  store:put("src/app.titan", 'local d = import "dep"\nlocal t = import "test"\n' ..
+    "function test_one(_: t.Context) end\n" ..
+    "function helper(): integer return d.answer() end\n")
   store:put("src/extra.titan", "function main(_: {string}): integer return 2 end\n")
-  const k_ent, _ = run_key(store, {"app", "extra"}, prog, base_pack, KeyEmitter("o1", {"partA", "partB"}),
+  const ent_em = KeyEmitter("o1", {"partA", "partB"})
+  const k_ent, _ = run_key(store, {"app", "extra"}, prog, base_pack, ent_em,
                            {"bin"}, false, {"extra/a.o", "extra/b.o", "extra/lib.a"}, {"c/part.c"}, sha256.digest("c1"))
-  test.assert(k_ent ~= k_base)
+  test.assert(ent_em.last_entry == "extra" and k_ent ~= k_base)
   store:put("src/app.titan", 'local d = import "dep"\nlocal t = import "test"\n' ..
     "function test_one(_: t.Context) end\n" ..
     "function main(_: {string}): integer return d.answer() end\n")
@@ -654,7 +665,8 @@ function test_link_failure_mid_link_mutation_and_cancel_prevent_publish(_: test.
     test.assert(store:get("out/image.out") == "previous-good-image")
   else raise "expected cancelled from link_reuse" end
 
-  -- 7. L583 miss diagnostic: link_reuse miss falls through cleanly to Stage:link and publishes.
+  -- 7. L583 miss & typed diagnostic propagation: ok(nil) falls through cleanly to Stage:link and
+  -- publishes, while a typed failure from Stage:link_reuse propagates without linking or publishing.
   const miss_tools = SpyTools(store, "", function(): diagnostic.Result<|(const {string})?|>
     return diagnostic.Result.ok(nil)
   end, nil)
@@ -662,6 +674,16 @@ function test_link_failure_mid_link_mutation_and_cancel_prevent_publish(_: test.
                       build.Request({"app"}, "out", prog, true), Active(false)))
   const miss_st = miss_tools.stage as SpyStage
   test.assert(miss_st.link_calls == 1 and miss_st.published)
+
+  const err_tools = SpyTools(store, "", function(): diagnostic.Result<|(const {string})?|>
+    return diagnostic.Result.failed({diagnostic.Issue(diagnostic.Stage.link(), diagnostic.Severity.error(),
+      diagnostic.Reason.external(nil, "LinkCertIO", "simulated cert read failure"))})
+  end, nil)
+  expect_failed(build.run(store, {"src"}, {"bin"}, nil, build.Services(pack, KeyEmitter(nil, nil), err_tools),
+                          build.Request({"app"}, "out", prog, true), Active(false)), "LinkCertIO")
+  const err_st = err_tools.stage as SpyStage
+  test.assert(err_st.link_calls == 0 and not err_st.published)
+  test.assert(store:get("out/image.out") == "previous-good-image")
 end
 
 -- L294, L311, L1117: repeated -L/-l/-Wl,-Bstatic/-Wl,-Bdynamic native link arguments

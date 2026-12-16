@@ -174,17 +174,21 @@ await runCases(logPath, [
     assert.equal(certFiles(outDir).length, 1, 'must write one .titan-links/*.cert');
     runExe(exe, 42);
 
+    const [exeCert] = certFiles(outDir);
     const past = new Date(Date.now() - 60_000);
     utimesSync(exe, past, past);
+    utimesSync(exeCert, past, past);
     const savedMtime = statSync(exe).mtimeMs;
+    const savedCertMtime = statSync(exeCert).mtimeMs;
 
-    // Warm repeat: ZERO link jobs, ZERO LLVM jobs, executable mtime untouched!
+    // Warm repeat: ZERO link jobs, ZERO LLVM jobs, executable AND cert mtime untouched (L163)!
     const c1 = countLines(ccCount);
     const l1 = countLines(llvmCount);
     runCli(['-t', srcNoop, '--incremental', '-o', outDir, '--exe', exe, 'app'], 0, linuxPack, env);
     assert.equal(countLines(ccCount), c1, 'warm hit must run ZERO link jobs');
     assert.equal(countLines(llvmCount), l1, 'warm hit must run ZERO LLVM jobs');
     assert.equal(statSync(exe).mtimeMs, savedMtime, 'warm hit must not rewrite executable');
+    assert.equal(statSync(exeCert).mtimeMs, savedCertMtime, 'warm hit must not rewrite final link cert');
 
     // Physical-parent symlink alias AND relative cwd spelling reuse exact same final link cert (L173)!
     const aliasDir = join(root, 'out-noop-alias');
@@ -193,11 +197,13 @@ await runCases(logPath, [
     assert.equal(countLines(ccCount), c1, 'parent-symlink alias must hit final link cert');
     assert.equal(countLines(llvmCount), l1, 'parent-symlink alias must run ZERO LLVM jobs');
     assert.equal(statSync(exe).mtimeMs, savedMtime);
+    assert.equal(statSync(exeCert).mtimeMs, savedCertMtime);
 
     runCli(['-t', srcNoop, '--incremental', '-o', '.', '--exe', './app', 'app'], 0, linuxPack, env, outDir);
     assert.equal(countLines(ccCount), c1, 'relative working-directory spelling must hit final link cert');
     assert.equal(countLines(llvmCount), l1, 'relative working-directory spelling must run ZERO LLVM jobs');
     assert.equal(statSync(exe).mtimeMs, savedMtime);
+    assert.equal(statSync(exeCert).mtimeMs, savedCertMtime);
 
     // 2. Linux library (.a + .so) zero-link & zero-archiver no-op reuse.
     write('src-noop/libmod.titan', 'function val(): integer return 9 end\n');
@@ -325,9 +331,28 @@ exec "${realAr}" "$@"
     assert(existsSync(traceGz), 'missing browser trace companion must trigger relink');
     assert.equal(countLines(ccCount), wc1 + 1);
 
-    // L353: multi-output browser cert bytes stay bytewise identical across LC_ALL=C vs LC_ALL=C.UTF-8!
+    // L353: multi-output browser cert paths are strictly bytewise sorted AND cert bytes stay identical
+    // across explicit LC_ALL=C vs LC_ALL=C.UTF-8!
     const [webCert] = certFiles(webOut);
+    rmSync(webCert);
+    runCli(['-T', 'browser', '-t', 'src-noop', '--incremental', '-o', webOut, '--exe', webMjs, 'app'],
+      0, browserPack, { ...webEnv, LC_ALL: 'C' });
     const certBytesC = readFileSync(webCert);
+    assert.equal(certBytesC.subarray(0, 4).toString('latin1'), 'TLC\x01');
+    const rowCount = certBytesC.readUInt32LE(36);
+    assert(rowCount >= 4, `expected >= 4 browser output rows, got ${rowCount}`);
+    const decodedPaths = [];
+    let pos = 40;
+    for (let i = 0; i < rowCount; i++) {
+      const plen = certBytesC.readUInt32LE(pos);
+      pos += 4;
+      decodedPaths.push(certBytesC.subarray(pos, pos + plen).toString('utf8'));
+      pos += plen + 1 + 32;
+    }
+    for (let i = 1; i < decodedPaths.length; i++) {
+      assert(Buffer.compare(Buffer.from(decodedPaths[i - 1]), Buffer.from(decodedPaths[i])) < 0,
+        `cert rows not strictly bytewise ascending: ${decodedPaths.join(', ')}`);
+    }
     rmSync(webCert);
     runCli(['-T', 'browser', '-t', 'src-noop', '--incremental', '-o', webOut, '--exe', webMjs, 'app'],
       0, browserPack, { ...webEnv, LC_ALL: 'C.UTF-8' });
@@ -357,11 +382,21 @@ exec "${realAr}" "$@"
     const [certPath] = certFiles(outDir);
     assert(certPath, 'expected cert file');
 
-    // (a) Tampered output bytes -> miss + restore (L317/L1441).
-    writeFileSync(exe, 'tampered');
+    // (a) Same-length, preserved-mtime single-byte tampered output -> miss + exact SHA restore (L317/L1441).
+    const shaHex = (file) => createHash('sha256').update(readFileSync(file)).digest('hex');
+    const origExeSha = shaHex(exe);
+    const origExeBytes = readFileSync(exe);
+    const fixedTime = new Date(1200000000 * 1000);
+    const tamperedBytes = Buffer.from(origExeBytes);
+    tamperedBytes[0] = tamperedBytes[0] ^ 0x55;
+    writeFileSync(exe, tamperedBytes);
+    chmodSync(exe, 0o755);
+    utimesSync(exe, fixedTime, fixedTime);
+    assert.equal(statSync(exe).size, origExeBytes.length, 'tampered exe must preserve exact byte size');
     const c1 = countLines(ccCount);
     runCli(['-t', 'src-inv', '--incremental', '-o', outDir, '--exe', exe, 'app'], 0, linuxPack, env);
-    assert.equal(countLines(ccCount), c1 + 1);
+    assert.equal(countLines(ccCount), c1 + 1, 'same-size preserved-mtime single-byte tamper must miss cert');
+    assert.equal(shaHex(exe), origExeSha, 'relink must restore exact original executable bytes');
     runExe(exe, 19);
 
     // (b) Stripped execute bit (chmod 0644) -> miss + restore 0755 (L333).
@@ -448,7 +483,25 @@ exec "${realClang}" "$@"
     });
     assert.equal(countLines(ccCount), c4b, 'unchanged local linker must hit final link cert');
 
-    // Same-path replacement with preserved mtime (L1922 native).
+    // Same-path replacement of BOTH clang AND the separately recorded TITAN_LLD linker at fixed mtime (L1922 native).
+    const lldCount = join(root, 'mut-lld.count');
+    const mutLld = writeExec('bin/mut-lld', `#!/usr/bin/env bash
+set -eu
+case "\${1:-}" in --version) ;; *) echo lld >> "${lldCount}" ;; esac
+exec "${realLld}" "$@"
+`);
+    utimesSync(mutLld, fixedTime, fixedTime);
+    const lldEnv = { TITAN_CLANG: mutCC, TITAN_LLD: mutLld, TITAN_LLVM_WORKER: countLlvm };
+    runCli(['-t', 'src-inv', '--incremental', '-o', outDir, '--exe', exe, 'app'], 0, linuxPack, lldEnv);
+    assert.equal(countLines(lldCount), 1);
+    runCli(['-t', 'src-inv', '--incremental', '-o', outDir, '--exe', exe, 'app'], 0, linuxPack, lldEnv);
+    assert.equal(countLines(lldCount), 1, 'unchanged TITAN_LLD must hit final link cert');
+    writeFileSync(mutLld, `${readFileSync(mutLld, 'utf8')}\n# replaced-lld-in-place\n`);
+    chmodSync(mutLld, 0o755);
+    utimesSync(mutLld, fixedTime, fixedTime);
+    runCli(['-t', 'src-inv', '--incremental', '-o', outDir, '--exe', exe, 'app'], 0, linuxPack, lldEnv);
+    assert.equal(countLines(lldCount), 2, 'same-path preserved-mtime TITAN_LLD replacement must invalidate final link cert');
+
     const ccMtime = statSync(mutCC).mtime;
     writeFileSync(mutCC, `#!/usr/bin/env bash
 set -eu
@@ -466,14 +519,44 @@ exec "${realClang}" -Wl,--build-id=none "$@"
       TITAN_CLANG: mutCC,
       TITAN_LLVM_WORKER: countLlvm,
     });
-    assert.equal(countLines(ccCount), c4c + 1, 'same-path local linker replacement must invalidate final link cert');
+    assert.equal(countLines(ccCount), c4c + 1, 'same-path local clang replacement must invalidate final link cert');
 
-    // (h) Opaque native link flag (--ldflag) bypasses final link cert and removes stale cert (#1928, L468, L560).
+    // (h) Opaque native link flag (--ldflag) bypasses final link cert and removes stale cert (#1928, L468).
     const c5 = countLines(ccCount);
     runCli(['-t', 'src-inv', '--incremental', '--ldflag=-Wl,--as-needed', '-o', outDir, '--exe', exe, 'app'],
       0, linuxPack, { TITAN_CLANG: mutCC, TITAN_LLVM_WORKER: countLlvm });
     assert.equal(countLines(ccCount), c5 + 1);
     assert.equal(certFiles(outDir).length, 0, 'opaque native flag must remove stale final link cert');
+
+    // (h2) L560: uncertified opaque C tool (--version fails on --c-source) disables final link cert,
+    // removes any prior cert, and recompiles + relinks every repeat while still succeeding (exit 23).
+    write('src-inv/opaque_help.c', 'int help_opaque(void) { return 3; }\n');
+    const opaqueOut = join(root, 'out-opaque-c');
+    const opaqueExe = join(opaqueOut, 'app');
+    const opaqueLog = join(root, 'opaque-c.invocations');
+    const opaqueCC = writeExec('bin/opaque-cc', `#!/usr/bin/env bash
+set -eu
+case "\${1:-}" in --version) exit 1 ;; esac
+echo "$*" >> "${opaqueLog}"
+exec "${realClang}" "$@"
+`);
+    runCli(['-t', 'src-inv', '--incremental', '--c-source', 'src-inv/opaque_help.c',
+      '-o', opaqueOut, '--exe', opaqueExe, 'app'], 0, linuxPack, { TITAN_LLVM_WORKER: countLlvm });
+    assert.equal(certFiles(opaqueOut).length, 1, 'ordinary --c-source must write 1 final link cert');
+    for (let rep = 0; rep < 2; rep++) {
+      runCli(['-t', 'src-inv', '--incremental', '--c-source', 'src-inv/opaque_help.c',
+        '-o', opaqueOut, '--exe', opaqueExe, 'app'], 0, linuxPack, {
+        TITAN_CLANG: opaqueCC,
+        TITAN_LLVM_WORKER: countLlvm,
+      });
+      runExe(opaqueExe, 23);
+      assert.equal(certFiles(opaqueOut).length, 0, 'uncertified opaque C tool must remove stale final link cert');
+    }
+    const opaqueLines = readFileSync(opaqueLog, 'utf8').trim().split('\n').filter(Boolean);
+    const opaqueCompiles = opaqueLines.filter(l => l.includes(' -c ') && l.includes('opaque_help.c')).length;
+    const opaqueLinks = opaqueLines.filter(l => l.includes('--ld-path=')).length;
+    assert.equal(opaqueCompiles, 2, `expected 2 uncertified C compiles, got ${opaqueCompiles}`);
+    assert.equal(opaqueLinks, 2, `expected 2 uncertified links, got ${opaqueLinks}`);
 
     // (i) Non-incremental build removes stale cert on commit (L487).
     runCli(['-t', 'src-inv', '--incremental', '-o', outDir, '--exe', exe, 'app'], 0, linuxPack, {

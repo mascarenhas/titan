@@ -311,11 +311,14 @@ exec "${clang}" "$@"
     write('src/retry_app.titan', 'function main(_: {string}): integer return 11 end\n');
     const flagPartial = join(root, 'out-retry-flag');
     const partialOutLog = join(root, 'partial-out.path');
+    const retryLinkCount = join(root, 'retry-links.count');
+    const countRetryLinks = () => existsSync(retryLinkCount) ? readFileSync(retryLinkCount, 'utf8').trim().split('\n').filter(Boolean).length : 0;
     const partialCC = writeExec('bin/partial-cc', `#!/usr/bin/env bash
 set -eu
 for a in "$@"; do
   case "$a" in -E|-c|--version|-print-resource-dir) exec "${clang}" "$@" ;; esac
 done
+echo link >> "${retryLinkCount}"
 if [ -f "${flagPartial}" ]; then
   for ((i=1; i<$#; i++)); do
     if [[ \${!i} == -o ]]; then
@@ -333,6 +336,7 @@ exec "${clang}" "$@"
     const exe = join(root, 'out-retry/app');
     run(['-v', '-t', 'src', '--incremental', '-o', 'out-retry', '--exe', exe, 'retry_app'], 0, env);
     runExe(exe, 11);
+    assert.equal(countRetryLinks(), 1);
 
     const objPath = join(root, 'out-retry/retry_app.o');
     const prevHash = sha(exe);
@@ -340,8 +344,11 @@ exec "${clang}" "$@"
     const past = new Date(Date.now() - 60_000);
     utimesSync(exe, past, past);
     const prevMtime = statSync(exe).mtimeMs;
-    const certsBefore = readdirSync(join(root, 'out-retry/.titan-links')).filter(f => f.endsWith('.cert'));
+    const linksDir = join(root, 'out-retry/.titan-links');
+    const certsBefore = readdirSync(linksDir).filter(f => f.endsWith('.cert'));
     assert.equal(certsBefore.length, 1);
+    const certPath = join(linksDir, certsBefore[0]);
+    const prevCertHash = sha(certPath);
 
     // 1. L921: edit app to return 22, force linker to write partial bytes into -o <staged> and exit 86.
     write('src/retry_app.titan', 'function main(_: {string}): integer return 22 end\n');
@@ -354,23 +361,33 @@ exec "${clang}" "$@"
     assert(!existsSync(stagedOut), `partial staged output must be removed: ${stagedOut}`);
     assert.equal(sha(exe), prevHash, 'partial failed link must preserve prior executable bytes');
     assert.equal(statSync(exe).mtimeMs, prevMtime, 'partial failed link must preserve prior executable mtime');
+    assert.equal(sha(certPath), prevCertHash, 'partial failed link must preserve prior cert hash');
     assert.equal(sha(objPath), prevObjHash, 'failed link must not commit partial retry_app.o');
     runExe(exe, 11);
     const leftovers1 = readdirSync(join(root, 'out-retry')).filter(n => n.includes('stage') || n.includes('.tmp'));
     assert.deepEqual(leftovers1, [], `unexpected staging leftovers: ${leftovers1.join(', ')}`);
 
-    // Restore source to 11 so L986 exercises pure link retry with reused retry_app.o.
+    // 2. L986: restore source to 11 AND force a cert miss by removing the saved cert before the missing-lib
+    // failure so the valid retry MUST actually execute one link on reused retry_app.o (not hit a surviving cert),
+    // and then the subsequent identical repeat hits the newly written cert with 0 links!
     write('src/retry_app.titan', 'function main(_: {string}): integer return 11 end\n');
+    rmSync(certPath);
     run(['-v', '-t', 'src', '--incremental', '-o', 'out-retry',
       '--ldflag=-lmissing_titan_link_fixture_303', '--exe', exe, 'retry_app'], 1, env);
     assert.equal(sha(exe), prevHash);
     assert.equal(statSync(exe).mtimeMs, prevMtime);
 
-    // Retry valid link: MUST reuse retry_app.o and keep working executable (11).
+    const beforeRetryLinks = countRetryLinks();
     const retry = run(['-v', '-t', 'src', '--incremental', '-o', 'out-retry', '--exe', exe, 'retry_app'], 0, env);
     assert.match(retry.stderr, /reused retry_app/);
+    assert.equal(countRetryLinks(), beforeRetryLinks + 1, 'retry after forced miss must link once');
     assert.equal(sha(objPath), prevObjHash);
     runExe(exe, 11);
+
+    const afterRetryLinks = countRetryLinks();
+    const repeat = run(['-v', '-t', 'src', '--incremental', '-o', 'out-retry', '--exe', exe, 'retry_app'], 0, env);
+    assert.match(repeat.stderr, /reused retry_app/);
+    assert.equal(countRetryLinks(), afterRetryLinks, 'next identical repeat must hit new cert with 0 links');
   }],
 
   ['cli.link_cert.test_separate_test_targets_reuse_compiled_objects', () => {
