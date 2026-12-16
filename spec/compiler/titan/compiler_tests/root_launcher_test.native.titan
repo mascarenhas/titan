@@ -1,0 +1,197 @@
+-- ABI 3 native titanc launcher root discovery tests covering every retained
+-- contract of spec/titanc_root_spec.lua.
+local fs = import "fs"
+local iter = import "iteration"
+local os = import "os"
+local path = import "path"
+local strings = import "string"
+local test = import "test"
+
+local record RunResult
+  const code: integer
+  const signal_number: integer
+  const stdout: string
+  const stderr: string
+end
+
+local function spawn_capture(program: string, args: {string}, env: {string: string}?): RunResult
+  local cmd, argv = program, args
+  if env then
+    cmd = "/usr/bin/env"
+    const wrapped: {string} = {"-i"}
+    for k, v in iter.pairs(env) do wrapped[#wrapped + 1] = k .. "=" .. v end
+    wrapped[#wrapped + 1] = program
+    for i = 1, #args do wrapped[#wrapped + 1] = args[i] end
+    argv = wrapped
+  end
+  const child = os.spawn(cmd, argv)
+  child.stdin:close()
+  const out = strings.writer()
+  defer out:close()
+  const err = strings.writer()
+  defer err:close()
+  for chunk in child.stdout:read do out:write(chunk) end
+  for chunk in child.stderr:read do err:write(chunk) end
+  child.stdout:close()
+  child.stderr:close()
+  const status = child:wait()
+  return RunResult(status.code, status.signal_number, out:drain(), err:drain())
+end
+
+local function remove_tree(target: string)
+  const st? = fs.lstat(target)
+  if not st then return end
+  if st.kind == "directory" then
+    const entries = fs.list(target)
+    for i = 1, #entries do
+      remove_tree(path.join(target, entries[i]))
+    end
+    fs.rmdir(target)
+  else
+    fs.unlink(target)
+  end
+end
+
+local function temp_dir(): string
+  const dir = fs.tmpname()
+  fs.unlink(dir)
+  fs.mkdir(dir)
+  return fs.realpath(dir)
+end
+
+local function copy_executable(src: string, dst: string)
+  fs.write_file(dst, fs.read_file(src))
+  const res = spawn_capture("/bin/chmod", {"0755", dst})
+  test.assert(res.code == 0, "chmod failed: " .. res.stderr)
+end
+
+local function abi3_prefix(): string
+  const explicit? = os.getenv("TITAN_ABI3_PREFIX")
+  if explicit and #explicit > 0 then return fs.realpath(explicit) end
+  const root? = os.getenv("TITAN_ROOT")
+  if root and #root > 0 then return fs.realpath(root) end
+  raise "set TITAN_ABI3_PREFIX to an installed ABI 3 Titan prefix"
+end
+
+local function clean_env(extra: {string: string}?): {string: string}
+  const env: {string: string} = {
+    ["PATH"] = "/usr/bin:/bin",
+    ["HOME"] = os.getenv("HOME") or "/tmp",
+  }
+  if extra then
+    for k, v in iter.pairs(extra) do env[k] = v end
+  end
+  return env
+end
+
+function test_exact_print_root_from_launcher_without_driver(_: test.Context)
+  const prefix = abi3_prefix()
+  const dir = temp_dir()
+  defer remove_tree(dir)
+  const isolated = path.join(dir, "SDK with spaces")
+  fs.mkdir(isolated)
+  fs.mkdir(path.join(isolated, "bin"))
+  const launcher = path.join(isolated, "bin", "titanc")
+  copy_executable(path.join(prefix, "bin", "titanc"), launcher)
+  -- No titanc-driver, no providers, no Lua libraries in `isolated`.
+  const res = spawn_capture(launcher, {"--print-root"}, clean_env())
+  test.assert(res.code == 0, "stderr: " .. res.stderr)
+  test.assert(res.stdout == isolated .. "\n", "got: " .. res.stdout)
+  test.assert(res.stderr == "")
+end
+
+function test_unavailable_root_reports_error_without_stdout_or_driver(_: test.Context)
+  const prefix = abi3_prefix()
+  const dir = temp_dir()
+  defer remove_tree(dir)
+  const isolated = path.join(dir, "isolated")
+  const gone = path.join(dir, "gone")
+  fs.mkdir(isolated)
+  fs.mkdir(path.join(isolated, "bin"))
+  fs.mkdir(gone)
+  const launcher = path.join(isolated, "bin", "titanc")
+  copy_executable(path.join(prefix, "bin", "titanc"), launcher)
+  -- Remove cwd before execing launcher with a relative TITAN_ROOT so getcwd() fails cleanly.
+  const res = spawn_capture("/bin/sh", {
+    "-c", "cd \"$1\" && rmdir \"$1\" && TITAN_ROOT=spec exec \"$2\" --print-root",
+    "sh", gone, launcher,
+  }, clean_env())
+  test.assert(res.code == 1)
+  test.assert(res.stdout == "")
+  test.assert(strings.find(res.stderr, "cannot locate the Titan installation root:") ~= nil, res.stderr)
+end
+
+function test_non_standalone_print_root_forwarded_to_driver(_: test.Context)
+  const prefix = abi3_prefix()
+  const titanc = path.join(prefix, "bin", "titanc")
+  const cases: const {{string}} = {
+    {"--print-root", "-v"},
+    {"--print-root", "example"},
+    {"--print-root", "--lint"},
+  }
+  for i = 1, #cases do
+    const res = spawn_capture(titanc, cases[i] as {string}, clean_env())
+    test.assert(res.code ~= 0, "expected nonzero exit for case " .. i)
+    test.assert(res.stdout == "", "expected empty stdout for case " .. i)
+    test.assert(strings.find(res.stderr, "--print-root") ~= nil, res.stderr)
+  end
+end
+
+function test_derives_root_from_executable_when_titan_root_unset_or_empty(_: test.Context)
+  const prefix = abi3_prefix()
+  const titanc = path.join(prefix, "bin", "titanc")
+  const unset_res = spawn_capture(titanc, {"--print-root"}, clean_env())
+  test.assert(unset_res.code == 0, unset_res.stderr)
+  test.assert(unset_res.stdout == prefix .. "\n", unset_res.stdout)
+
+  const empty_res = spawn_capture(titanc, {"--print-root"}, clean_env({["TITAN_ROOT"] = ""}))
+  test.assert(empty_res.code == 0, empty_res.stderr)
+  test.assert(empty_res.stdout == prefix .. "\n", empty_res.stdout)
+end
+
+function test_normalizes_non_empty_titan_root(_: test.Context)
+  const prefix = abi3_prefix()
+  const titanc = path.join(prefix, "bin", "titanc")
+  const dir = temp_dir()
+  defer remove_tree(dir)
+  const selected = path.join(dir, " selected SDK")
+  const trailing = spawn_capture(titanc, {"--print-root"}, clean_env({["TITAN_ROOT"] = selected .. "//"}))
+  test.assert(trailing.code == 0, trailing.stderr)
+  test.assert(trailing.stdout == selected .. "\n", trailing.stdout)
+
+  const cwd = os.cwd()
+  const rel = spawn_capture(titanc, {"--print-root"}, clean_env({["TITAN_ROOT"] = "spec"}))
+  test.assert(rel.code == 0, rel.stderr)
+  test.assert(rel.stdout == path.join(cwd, "spec") .. "\n", rel.stdout)
+
+  const parent_dot = spawn_capture(titanc, {"--print-root"}, clean_env({["TITAN_ROOT"] = path.join(dir, "sub", "..")}))
+  test.assert(parent_dot.code == 0, parent_dot.stderr)
+  test.assert(parent_dot.stdout == dir .. "\n", parent_dot.stdout)
+end
+
+function test_resolves_symlinked_launcher_to_physical_prefix(_: test.Context)
+  const prefix = abi3_prefix()
+  const dir = temp_dir()
+  defer remove_tree(dir)
+  const alias = path.join(dir, "titanc-link")
+  const ln = spawn_capture("/bin/ln", {"-s", path.join(prefix, "bin", "titanc"), alias})
+  test.assert(ln.code == 0, ln.stderr)
+  const res = spawn_capture(alias, {"--print-root"}, clean_env())
+  test.assert(res.code == 0, res.stderr)
+  test.assert(res.stdout == prefix .. "\n", res.stdout)
+end
+
+function test_native_launcher_ignores_ambient_titanc_and_lua_paths(_: test.Context)
+  const prefix = abi3_prefix()
+  const titanc = path.join(prefix, "bin", "titanc")
+  const res = spawn_capture(titanc, {"--print-root"}, clean_env({
+    ["TITANC"] = "/nonexistent/titanc",
+    ["LUA_PATH"] = "/nonexistent/?.lua",
+    ["LUA_PATH_5_5"] = "/nonexistent/?.lua",
+    ["LUA_CPATH"] = "/nonexistent/?.so",
+    ["LUA_CPATH_5_5"] = "/nonexistent/?.so",
+  }))
+  test.assert(res.code == 0, res.stderr)
+  test.assert(res.stdout == prefix .. "\n", res.stdout)
+  test.assert(res.stderr == "")
+end

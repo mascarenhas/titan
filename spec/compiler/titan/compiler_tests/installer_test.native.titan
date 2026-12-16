@@ -1,0 +1,817 @@
+-- ABI 3 SDK and module rock publication tests covering every retained contract
+-- of spec/titan_install_spec.lua against scripts/titan_install.lua with zero
+-- legacy Lua compiler dependencies.
+local fs = import "fs"
+local iter = import "iteration"
+local os = import "os"
+local path = import "path"
+local strings = import "string"
+local test = import "test"
+
+local record RunResult
+  const code: integer
+  const stdout: string
+  const stderr: string
+end
+
+local function spawn_capture(program: string, args: {string}, env: {string: string}?): RunResult
+  local cmd, argv = program, args
+  if env then
+    cmd = "/usr/bin/env"
+    const wrapped: {string} = {"-i"}
+    for k, v in iter.pairs(env) do wrapped[#wrapped + 1] = k .. "=" .. v end
+    wrapped[#wrapped + 1] = program
+    for i = 1, #args do wrapped[#wrapped + 1] = args[i] end
+    argv = wrapped
+  end
+  const child = os.spawn(cmd, argv)
+  child.stdin:close()
+  const out = strings.writer()
+  defer out:close()
+  const err = strings.writer()
+  defer err:close()
+  for chunk in child.stdout:read do out:write(chunk) end
+  for chunk in child.stderr:read do err:write(chunk) end
+  child.stdout:close()
+  child.stderr:close()
+  const status = child:wait()
+  return RunResult(status.code, out:drain(), err:drain())
+end
+
+local function remove_tree(target: string)
+  const st? = fs.lstat(target)
+  if not st then return end
+  if st.kind == "directory" then
+    const entries = fs.list(target)
+    for i = 1, #entries do remove_tree(path.join(target, entries[i])) end
+    fs.rmdir(target)
+  else
+    fs.unlink(target)
+  end
+end
+
+local function temp_dir(): string
+  const dir = fs.tmpname()
+  fs.unlink(dir)
+  fs.mkdir(dir)
+  return fs.realpath(dir)
+end
+
+local function abi3_prefix(): string
+  const explicit? = os.getenv("TITAN_ABI3_PREFIX")
+  if explicit and #explicit > 0 then return fs.realpath(explicit) end
+  const root? = os.getenv("TITAN_ROOT")
+  if root and #root > 0 then return fs.realpath(root) end
+  raise "set TITAN_ABI3_PREFIX to an installed ABI 3 Titan prefix"
+end
+
+local function lua_prefix(): string
+  const explicit? = os.getenv("TITAN_LUA_PREFIX")
+  if explicit and #explicit > 0 then return fs.realpath(explicit) end
+  return abi3_prefix()
+end
+
+-- Run a Lua chunk exercising scripts/titan_install.lua with a sandboxed require
+-- that refuses any legacy titan / titan-compiler module load.
+local function run_installer_lua(body: string, extra_env: {string: string}?)
+  const lp = lua_prefix()
+  const lua_bin = path.join(lp, "bin", "lua")
+  const dir = temp_dir()
+  defer remove_tree(dir)
+  const script_path = path.join(dir, "case.lua")
+  const repo = os.cwd()
+  const prelude = [[
+local lfs = require "lfs"
+local uv = require "luv"
+local REPO = assert(os.getenv("TEST_REPO"))
+local WORK = assert(os.getenv("TEST_WORK"))
+local ABI3 = assert(os.getenv("TEST_ABI3"))
+
+local function mkdir(p)
+  if lfs.attributes(p, "mode") == "directory" then return end
+  mkdir(assert(p:match("^(.*)/[^/]+$")))
+  assert(lfs.mkdir(p))
+end
+
+local function write(p, data)
+  mkdir(assert(p:match("^(.*)/[^/]+$")))
+  local f <close> = assert(io.open(p, "wb"))
+  assert(f:write(data or "payload"))
+end
+
+local function read(p)
+  local f <close> = assert(io.open(p, "rb"))
+  return f:read("a")
+end
+
+local function copy_file(src, dst, mode)
+  write(dst, read(src))
+  if mode then assert(uv.fs_chmod(dst, mode)) end
+end
+
+local function remove_tree(p)
+  local st = uv.fs_lstat(p)
+  if not st then return end
+  if st.type == "directory" then
+    local it = assert(uv.fs_scandir(p))
+    for name in uv.fs_scandir_next, it do remove_tree(p .. "/" .. name) end
+    assert(uv.fs_rmdir(p))
+  else
+    assert(uv.fs_unlink(p))
+  end
+end
+
+local function listing(p)
+  local names = {}
+  for name in lfs.dir(p) do
+    if name ~= "." and name ~= ".." then names[#names + 1] = name end
+  end
+  table.sort(names)
+  return names
+end
+
+local function same_list(a, b)
+  assert(#a == #b, "length mismatch: " .. table.concat(a, ",") .. " vs " .. table.concat(b, ","))
+  for i = 1, #a do assert(a[i] == b[i], "diff at " .. i .. ": " .. a[i] .. " vs " .. b[i]) end
+end
+
+local function load_installer(fake_windows)
+  local orig_cfg = package.config
+  if fake_windows then package.config = "\\" .. orig_cfg:sub(2) end
+  local env = setmetatable({
+    require = function(name)
+      if name:match("^titan") or name:match("^c%-parser") then
+        error("forbidden legacy module loaded: " .. name)
+      end
+      return require(name)
+    end,
+  }, { __index = _G })
+  local ok, mod = pcall(function() return assert(loadfile(REPO .. "/scripts/titan_install.lua", "t", env))() end)
+  package.config = orig_cfg
+  assert(ok, mod)
+  return mod
+end
+]]
+  fs.write_file(script_path, prelude .. "\n" .. body .. "\n")
+  const env: {string: string} = {
+    ["PATH"] = "/usr/bin:/bin",
+    ["HOME"] = os.getenv("HOME") or "/tmp",
+    ["LUA_PATH_5_5"] = path.join(lp, "share", "lua", "5.5", "?.lua") .. ";" ..
+                       path.join(lp, "share", "lua", "5.5", "?", "init.lua"),
+    ["LUA_CPATH_5_5"] = path.join(lp, "lib", "lua", "5.5", "?.so"),
+    ["TEST_REPO"] = repo,
+    ["TEST_WORK"] = dir,
+    ["TEST_ABI3"] = abi3_prefix(),
+  }
+  if extra_env then
+    for k, v in iter.pairs(extra_env) do env[k] = v end
+  end
+  const res = spawn_capture(lua_bin, {"-E", script_path}, env)
+  if res.code ~= 0 then
+    raise "installer lua failed (" .. res.code .. "):\n" .. res.stdout .. res.stderr
+  end
+end
+
+local function mkdir_p(dir: string)
+  if fs.lstat(dir) then return end
+  const parent = path.dirname(dir)
+  if parent ~= dir and #parent > 0 then mkdir_p(parent) end
+  fs.mkdir(dir)
+end
+
+local function compile_abi3_provider(target_flag: string?, mod_name: string, src_rel: string,
+                                     code: string, work_dir: string, out_dir: string): string
+  const prefix = abi3_prefix()
+  const src_root = path.join(work_dir, "src")
+  const full_src = path.join(src_root, src_rel)
+  mkdir_p(path.dirname(full_src))
+  fs.write_file(full_src, code)
+  const args: {string} = {"-q", "--no-source-records", "-t", src_root, "-o", out_dir}
+  if target_flag then
+    args[#args + 1] = "-T"
+    args[#args + 1] = target_flag
+  end
+  args[#args + 1] = mod_name
+  local search_path = path.dirname(os.getenv("TITAN_CLANG") or "/usr/bin/clang") .. ":/usr/bin:/bin"
+  const lld_env? = os.getenv("TITAN_LD_LLD")
+  if lld_env and #lld_env > 0 then search_path = path.dirname(lld_env) .. ":" .. search_path end
+  const env: {string: string} = {
+    ["PATH"] = search_path,
+    ["HOME"] = os.getenv("HOME") or "/tmp",
+    ["TITAN_ROOT"] = prefix,
+  }
+  const clang_env? = os.getenv("TITAN_CLANG")
+  if clang_env and #clang_env > 0 then env["TITAN_CLANG"] = clang_env end
+  if lld_env and #lld_env > 0 then env["TITAN_LLD"] = lld_env end
+  const ar_env? = os.getenv("TITAN_LLVM_AR")
+  if ar_env and #ar_env > 0 then env["TITAN_LLVM_AR"] = ar_env end
+  const res = spawn_capture(path.join(prefix, "bin", "titanc"), args, env)
+  if res.code ~= 0 then
+    raise "ABI 3 provider compile failed (" .. mod_name .. "): " .. res.stdout .. res.stderr
+  end
+  local rel = mod_name
+  local idx? = strings.find(rel, ".")
+  while idx do
+    rel = strings.sub(rel, 1, idx - 1) .. "/" .. strings.sub(rel, idx + 1)
+    idx = strings.find(rel, ".")
+  end
+  return path.join(out_dir, rel .. ".a")
+end
+
+-- =========================================================================
+-- Retained ABI 3 SDK installation & uninstallation contracts
+-- =========================================================================
+
+function test_sdk_publish_timestamps_permissions_and_lua_preservation(_: test.Context)
+  run_installer_lua([[
+local installer = load_installer(false)
+local prefix = WORK .. "/SDK 'quoted'"
+local private = prefix .. "/lib/luarocks/rocks-5.5/titan/0.7.0-1"
+local payload = private .. "/titan-sdk"
+write(payload .. "/lib/titan/0.7/titan.so", "built provider")
+write(payload .. "/lib/titan/0.7/titan.so.dSYM/Contents/Resources/DWARF/titan.so", "debug symbols")
+write(payload .. "/lib/titan/0.7/include/runtime/titan.h", "Titan header")
+write(payload .. "/lib/titan/0.7/target.tpk", "pack")
+write(payload .. "/src/lua-5.5.1/lua.h", "packaged Lua")
+write(payload .. "/lib/liblua.a", "packaged Lua archive")
+write(payload .. "/include/lua.h", "packaged public Lua header")
+write(payload .. "/bin/lua55.dll", "packaged Lua DLL")
+for _, name in ipairs({ "src/lua-5.5.1/lua.h", "lib/liblua.a", "include/lua.h", "bin/lua55.dll" }) do
+  write(prefix .. "/" .. name, "existing Lua owner")
+end
+local built_time = 1000000000
+assert(lfs.touch(payload .. "/lib/titan/0.7/titan.so", built_time, built_time))
+assert(installer.publish(private, prefix, prefix, prefix .. "/bin/luarocks"))
+assert(read(prefix .. "/lib/titan/0.7/titan.so") == "built provider")
+assert(lfs.attributes(prefix .. "/lib/titan/0.7/titan.so", "modification") == built_time)
+assert(read(prefix .. "/lib/titan/0.7/include/runtime/titan.h") == "Titan header")
+for _, name in ipairs({ "src/lua-5.5.1/lua.h", "lib/liblua.a", "include/lua.h", "bin/lua55.dll" }) do
+  assert(read(prefix .. "/" .. name) == "existing Lua owner")
+end
+assert(lfs.attributes(prefix .. "/lib/titan/0.7/titan.so", "permissions") == "rwxr-xr-x")
+assert(lfs.attributes(prefix .. "/lib/titan/0.7/include/runtime/titan.h", "permissions") == "rw-r--r--")
+assert(lfs.attributes(prefix .. "/lib/titan/0.7/titan.so.dSYM/Contents/Resources/DWARF/titan.so", "permissions") == "rw-r--r--")
+local loc = assert(loadfile(private .. "/installer/location.lua", "t", {}))()
+assert(loc.luarocks == prefix .. "/bin/luarocks")
+assert(lfs.symlinkattributes(prefix .. "/lib/titan/0.7/sdk-digests") == nil)
+]])
+end
+
+function test_sdk_windows_path_and_helper_guards(_: test.Context)
+  run_installer_lua([[
+local win = load_installer(true)
+-- 1. Rejects Windows backslash traversal before copying SDK files.
+local prefix = WORK .. "/SDK"
+local private = prefix .. "/lib/luarocks/rocks-5.5/titan/0.7.0-1"
+write(private .. "/titan-sdk/lib/titan/0.7/include/..\\..\\escape.h", "escape")
+mkdir(prefix)
+local ok, msg = pcall(win.publish, private, prefix, prefix, prefix .. "/bin/luarocks.exe")
+assert(not ok and msg:find("invalid SDK path", 1, true), tostring(msg))
+assert(lfs.symlinkattributes(prefix .. "/lib/titan/0.7") == nil)
+
+-- 2. Rejects a separate Windows tree before copying SDK files.
+local lua_dir = WORK .. "/Lua"
+local separate = WORK .. "/separate tree"
+local priv2 = lua_dir .. "/lib/luarocks/rocks-5.5/titan/0.7.0-1"
+write(priv2 .. "/titan-sdk/lib/titan/0.7/target.tpk", "pack")
+mkdir(lua_dir)
+ok, msg = pcall(win.publish, priv2, separate, lua_dir, lua_dir .. "/bin/luarocks.exe")
+assert(not ok and msg:find("requires the Lua SDK prefix", 1, true), tostring(msg))
+assert(lfs.symlinkattributes(separate .. "/lib/titan/0.7") == nil)
+
+-- 3. Retires only LuaRocks' generated 2-line package-path helper beside titanc.exe,
+--    and rewrites bin/titan-uninstall.bat idempotently to retire CMD batch context.
+local p3 = WORK .. "/SDKWin"
+local priv3 = p3 .. "/lib/luarocks/rocks-5.5/titan/0.7.0-1"
+write(priv3 .. "/titan-sdk/lib/titan/0.7/target.tpk", "pack")
+write(p3 .. "/bin/titanc.exe", "native titanc")
+local helper = p3 .. "/bin/titanc.lua"
+write(helper, 'package.path="C:\\\\SDK\\\\share\\\\lua\\\\5.5\\\\?.lua;"..package.path\r\n' ..
+              'package.cpath="C:\\\\SDK\\\\share\\\\lua\\\\5.5\\\\?.lua;"..package.cpath\r\n')
+local bat = p3 .. "/bin/titan-uninstall.bat"
+write(bat, table.concat({
+  "@echo off",
+  "setlocal",
+  '"C:\\SDK\\bin\\lua.exe" "C:\\SDK\\cleanup.lua" %*',
+  "exit /b %ERRORLEVEL%",
+  "",
+}, "\r\n"))
+assert(win.publish(priv3, p3, p3, p3 .. "/bin/luarocks.exe"))
+assert(lfs.symlinkattributes(helper) == nil)
+assert(read(p3 .. "/bin/titanc.exe") == "native titanc")
+local rewritten = read(bat)
+local expected_bat = table.concat({
+  "@echo off",
+  "setlocal",
+  '(goto) 2>nul & "C:\\SDK\\bin\\lua.exe" "C:\\SDK\\cleanup.lua" %*',
+  "",
+}, "\r\n")
+assert(rewritten == expected_bat, string.format("unexpected bat bytes: %q", rewritten))
+-- User script of the same name stays intact; batch rewrite is idempotent.
+write(helper, "return 'user script'\n")
+assert(win.publish(priv3, p3, p3, p3 .. "/bin/luarocks.exe"))
+assert(read(helper) == "return 'user script'\n")
+assert(read(bat) == rewritten)
+]])
+end
+
+function test_sdk_uninstall_preservation_symlinks_open_image_and_multiversion(_: test.Context)
+  run_installer_lua([[
+local installer = load_installer(false)
+local orig_exec = os.execute
+
+-- 1. Preserves external files when LuaRocks refuses dependency-breaking removal.
+local p1 = WORK .. "/SDK1"
+local priv1 = p1 .. "/lib/luarocks/rocks-5.5/titan/0.7.0-1"
+write(priv1 .. "/titan-sdk/lib/titan/0.7/titan.so", "provider")
+assert(installer.publish(priv1, p1, p1, p1 .. "/bin/luarocks"))
+local prog = WORK .. "/external tools/luarocks"
+os.execute = function(cmd)
+  assert(cmd:find("remove", 1, true) and not cmd:find("--force", 1, true))
+  assert(cmd:find(prog, 1, true) and cmd:find("--lua-version", 1, true) and cmd:find("--lua-dir", 1, true))
+  return nil, "exit", 1
+end
+local removed, msg = installer.uninstall(priv1, prog)
+os.execute = orig_exec
+assert(removed == nil and msg:find("SDK files were preserved", 1, true), tostring(msg))
+assert(read(p1 .. "/lib/titan/0.7/titan.so") == "provider")
+
+-- 2. Replaces installed files without mutating an already-open image inode.
+local priv1b = p1 .. "/lib/luarocks/rocks-5.5/titan/0.7.1-1"
+write(priv1b .. "/titan-sdk/lib/titan/0.7/titan.so", "replacement")
+write(priv1b .. "/titan-sdk/lib/titan/0.7/target.tpk", "pack")
+local open_img <close> = assert(io.open(p1 .. "/lib/titan/0.7/titan.so", "rb"))
+assert(installer.publish(priv1b, p1, p1, p1 .. "/bin/luarocks"))
+assert(read(p1 .. "/lib/titan/0.7/titan.so") == "replacement")
+assert(open_img:read("a") == "provider")
+
+-- 3. Rejects linked destination parents before publishing or removing.
+local p2 = WORK .. "/SDK2"
+local outside = WORK .. "/outside"
+local priv2 = p2 .. "/lib/luarocks/rocks-5.5/titan/0.7.0-1"
+write(priv2 .. "/titan-sdk/lib/titan/0.7/titan.a", "packaged")
+write(outside .. "/titan.a", "external owner")
+mkdir(p2 .. "/lib/titan")
+assert(uv.fs_symlink(outside, p2 .. "/lib/titan/0.7", { dir = true }))
+local ok, err = pcall(installer.publish, priv2, p2, p2, p2 .. "/bin/luarocks")
+assert(not ok and err:find("not an ordinary", 1, true), tostring(err))
+assert(read(outside .. "/titan.a") == "external owner")
+write(priv2 .. "/installer/location.lua", string.format(
+  "return { tree = %q, lua_dir = %q, luarocks = %q }\n", p2, p2, p2 .. "/bin/luarocks"))
+os.execute = function() error("LuaRocks must not run when parent is symlinked") end
+ok, err = pcall(installer.uninstall, priv2)
+os.execute = orig_exec
+assert(not ok and err:find("not an ordinary", 1, true), tostring(err))
+assert(read(outside .. "/titan.a") == "external owner")
+
+-- 4. Removes stale paths on ABI 3 upgrade without touching unrelated files.
+local p3 = WORK .. "/SDK3"
+local priv3a = p3 .. "/lib/luarocks/rocks-5.5/titan/0.7.0-1"
+local priv3b = p3 .. "/lib/luarocks/rocks-5.5/titan/0.7.1-1"
+write(priv3a .. "/titan-sdk/lib/titan/0.7/include/stale.h", "old")
+write(priv3a .. "/titan-sdk/lib/titan/0.7/target.tpk", "old pack")
+write(p3 .. "/include/unrelated.h", "other SDK")
+assert(installer.publish(priv3a, p3, p3, p3 .. "/bin/luarocks"))
+write(priv3b .. "/titan-sdk/lib/titan/0.7/target.tpk", "new pack")
+assert(installer.publish(priv3b, p3, p3, p3 .. "/bin/luarocks"))
+assert(lfs.symlinkattributes(p3 .. "/lib/titan/0.7/include/stale.h") == nil)
+assert(read(p3 .. "/lib/titan/0.7/target.tpk") == "new pack")
+assert(read(p3 .. "/include/unrelated.h") == "other SDK")
+
+-- 5. Recognizes a physical Lua prefix alias and copies Lua only into a separate Unix tree.
+local lua_p = WORK .. "/LuaOrig"
+local alias = WORK .. "/Lua alias"
+local sep = WORK .. "/separate tree"
+local priv4 = WORK .. "/rocks4/titan/0.7.0-1"
+write(priv4 .. "/titan-sdk/lib/liblua.a", "packaged SDK")
+write(priv4 .. "/titan-sdk/src/lua-5.5.1/lua.h", "packaged internal")
+write(priv4 .. "/titan-sdk/lib/titan/0.7/target.tpk", "pack")
+write(lua_p .. "/lib/liblua.a", "Lua owner")
+write(lua_p .. "/src/lua-5.5.1/lua.h", "Lua owner header")
+assert(uv.fs_symlink(lua_p, alias, { dir = true }))
+assert(installer.publish(priv4, alias, lua_p, lua_p .. "/bin/luarocks"))
+assert(read(lua_p .. "/lib/liblua.a") == "Lua owner")
+assert(read(lua_p .. "/src/lua-5.5.1/lua.h") == "Lua owner header")
+assert(installer.publish(priv4, sep, lua_p, lua_p .. "/bin/luarocks"))
+assert(read(sep .. "/lib/liblua.a") == "packaged SDK")
+assert(read(sep .. "/src/lua-5.5.1/lua.h") == "packaged internal")
+assert(read(lua_p .. "/lib/liblua.a") == "Lua owner")
+
+-- 6. Captures every installed version before removal and cleans only Titan-owned files;
+--    also verifies failure when a native image cannot be removed during cleanup.
+local p5 = WORK .. "/SDK5"
+local versions = p5 .. "/lib/luarocks/rocks-5.5/titan"
+local curr = versions .. "/0.7.0-1"
+local brows = p5 .. "/lib/luarocks/rocks-5.5/titan-browser/0.7.0-1"
+write(curr .. "/titan-sdk/lib/titan/0.7/titan.so", "native so")
+write(curr .. "/titan-sdk/lib/titan/0.7/titan.a", "native a")
+write(curr .. "/titan-sdk/lib/titan/0.7/target.tpk", "native tpk")
+write(curr .. "/titan-sdk/bin/titanc", "launcher")
+write(brows .. "/titan-sdk/lib/titan-browser/0.7/titan.a", "browser a")
+write(brows .. "/titan-sdk/lib/titan-browser/0.7/target.tpk", "browser tpk")
+assert(installer.publish(curr, p5, p5, p5 .. "/bin/luarocks"))
+assert(installer.publish(brows, p5, p5, p5 .. "/bin/luarocks"))
+write(p5 .. "/lib/liblua.a", "lua archive")
+write(p5 .. "/lib/titan/0.7/application.a", "user native app")
+write(p5 .. "/lib/titan-browser/0.7/application.a", "user browser app")
+write(p5 .. "/include/openssl/ssl.h", "third-party SSL")
+os.execute = function(cmd)
+  assert(cmd:find("--tree", 1, true) and cmd:find("remove", 1, true) and not cmd:find("0.7.0-1", 1, true))
+  remove_tree(versions)
+  return true, "exit", 0
+end
+assert(installer.uninstall(curr))
+os.execute = orig_exec
+assert(lfs.symlinkattributes(p5 .. "/lib/titan/0.7/titan.so") == nil)
+assert(lfs.symlinkattributes(p5 .. "/lib/titan/0.7/target.tpk") == nil)
+assert(lfs.symlinkattributes(p5 .. "/bin/titanc") == nil)
+assert(lfs.symlinkattributes(p5 .. "/lib/titan-browser/0.7/titan.a") == nil)
+assert(read(p5 .. "/lib/liblua.a") == "lua archive")
+assert(read(p5 .. "/lib/titan/0.7/application.a") == "user native app")
+assert(read(p5 .. "/lib/titan-browser/0.7/application.a") == "user browser app")
+assert(read(p5 .. "/include/openssl/ssl.h") == "third-party SSL")
+
+-- 7. Failure to remove a locked image during uninstall rolls back cleanly and errors.
+local p6 = WORK .. "/SDK6"
+local priv6 = p6 .. "/lib/luarocks/rocks-5.5/titan/0.7.0-1"
+write(priv6 .. "/titan-sdk/lib/titan/0.7/titan.so", "locked image")
+assert(installer.publish(priv6, p6, p6, p6 .. "/bin/luarocks"))
+os.execute = function() remove_tree(priv6); return true, "exit", 0 end
+local orig_rename = uv.fs_rename
+uv.fs_rename = function(from, to)
+  if from == p6 .. "/lib/titan/0.7/titan.so" then return nil, "permission denied" end
+  return orig_rename(from, to)
+end
+ok, err = pcall(installer.uninstall, priv6)
+uv.fs_rename = orig_rename
+os.execute = orig_exec
+assert(not ok and err:find("permission denied", 1, true), tostring(err))
+assert(read(p6 .. "/lib/titan/0.7/titan.so") == "locked image")
+]])
+end
+
+-- =========================================================================
+-- Titan module publication preflight (all 34 retained rows)
+-- =========================================================================
+
+function test_module_preflight_reserved_paths_conflicts_symlinks_and_recovery(_: test.Context)
+  run_installer_lua([[
+local installer = load_installer(false)
+local function fresh()
+  local root = WORK .. "/m-" .. tostring(math.random(100000, 999999))
+  local prefix = root .. "/SDK"
+  local rocks = prefix .. "/lib/luarocks/rocks-5.5"
+  local sdk = rocks .. "/titan/0.7.0-1"
+  write(sdk .. "/installer/location.lua", string.format(
+    "return { tree = %q, lua_dir = %q, luarocks = %q }\n", prefix, prefix, "unused"))
+  local function stage(rock, rel, value, ver)
+    local priv = rocks .. "/" .. rock .. "/" .. (ver or "1.0-1")
+    write(priv .. "/rock_manifest", "rock_manifest = {}\n")
+    write(priv .. "/dist/" .. rel, value or "payload")
+    return priv
+  end
+  local function reject(priv, diag)
+    local ok, res = pcall(installer.publish_module, sdk, priv)
+    assert(not ok, "expected rejection: " .. diag)
+    assert(res:find(diag, 1, true), "expected '" .. diag .. "' got: " .. tostring(res))
+    assert(lfs.symlinkattributes(prefix .. "/include/valid.h") == nil)
+  end
+  return prefix, rocks, sdk, stage, reject
+end
+
+-- All 21 reserved SDK paths plus ABI 3 0.7 reserved paths.
+local reserved = {
+  "include/Titan.h", "include/titan/ffi.h/config", "include/OpenSSL/local.h",
+  "include/titan/not-currently-shipped.h",
+  "include/uv.h", "include/sqlite3.h", "include/lua.h", "include/titan",
+  "modules/TITAN.so", "modules/titan.so.dSYM/file", "modules/libtitan.a",
+  "modules/sdk-digests", "modules/_titan_browser/windows_job.dll",
+  "lib/liblua55.a", "lib/libbacktrace.a", "lib/libuv.dll.a",
+  "lib/Lua/module.so", "lib/luarocks/rocks-5.5/payload",
+  "lib/titan/0.6/bypass.titan", "lib/titan-browser/0.6/foo.a",
+  "lib/browser/include/lua.h",
+  "lib/titan/0.7/bypass.titan", "lib/titan-browser/0.7/foo.a",
+  "modules/target.tpk", "modules/titan-compiler",
+}
+for _, p in ipairs(reserved) do
+  local prefix, _, _, stage, reject = fresh()
+  local priv = stage("first", p)
+  stage("first", "include/valid.h")
+  reject(priv, "reserved SDK path")
+  assert(lfs.symlinkattributes(prefix .. "/lib/titan/.module-rocks") == nil)
+end
+
+-- Non-namespace stage roots.
+do
+  local _, _, _, stage, reject = fresh()
+  local priv = stage("first", "bin/command")
+  stage("first", "include/valid.h")
+  reject(priv, "unexpected module staging directory")
+end
+
+-- Case aliases, identical foreign files, and directory/file conflicts.
+do
+  local prefix, _, _, stage, reject = fresh()
+  local priv = stage("first", "include/shared/header.h")
+  stage("first", "include/valid.h")
+  write(prefix .. "/include/Shared/header.h", "payload")
+  reject(priv, "path alias")
+  remove_tree(prefix .. "/include/Shared")
+  write(prefix .. "/include/shared/header.h", "payload")
+  reject(priv, "module destination already exists")
+  remove_tree(prefix .. "/include/shared")
+  mkdir(prefix .. "/include/shared/header.h")
+  reject(priv, "not an ordinary file")
+  remove_tree(prefix .. "/include/shared")
+  write(prefix .. "/include/shared", "blocking file")
+  reject(priv, "not an ordinary directory")
+end
+
+-- Reserves missing owned files and their ancestors across installs.
+do
+  local prefix, _, sdk, stage, reject = fresh()
+  local owner = stage("first", "include/Shared/missing.h")
+  assert(installer.publish_module(sdk, owner))
+  remove_tree(prefix .. "/include/Shared")
+  local intruder = stage("second", "include/Shared/missing.h")
+  stage("second", "include/valid.h")
+  reject(intruder, "owned by first")
+  remove_tree(intruder .. "/dist/include/Shared")
+  stage("second", "include/shared/new.h")
+  reject(intruder, "module path conflicts")
+  remove_tree(intruder .. "/dist/include/shared")
+  stage("second", "include/Shared/missing.h/new.h")
+  reject(intruder, "owned by first")
+end
+
+-- Rejects alternate platform spellings (Windows device names, trailing space/dot, colon, ~1).
+do
+  local _, _, _, stage, reject = fresh()
+  for _, bad in ipairs({ "include/CON.h", "include/aux", "include/bad ", "include/dot.",
+                         "include/a:b.h", "include/short~1.h" }) do
+    local priv = stage("first", bad)
+    stage("first", "include/valid.h")
+    reject(priv, "invalid module payload path")
+    remove_tree(priv)
+  end
+end
+
+-- Does not traverse symlinked payloads or destination parents.
+do
+  local prefix, _, _, stage, reject = fresh()
+  local target = WORK .. "/sym-target.h"
+  write(target, "outside")
+  local priv = stage("first", "include/valid.h")
+  assert(uv.fs_symlink(target, priv .. "/dist/include/link.h"))
+  reject(priv, "not an ordinary file")
+  remove_tree(priv)
+  local outside = WORK .. "/sym-dir"
+  mkdir(outside)
+  assert(uv.fs_symlink(outside, prefix .. "/include", { dir = true }))
+  local priv2 = stage("second", "include/ok.h")
+  reject(priv2, "not an ordinary directory")
+end
+
+-- Retries interrupted ownership record & removes pending-only files after rollback.
+local function interrupt(prefix, sdk, stage)
+  local priv = stage("first", "include/a.h")
+  stage("first", "include/z.h")
+  local orig_open = io.open
+  io.open = function(p, m)
+    if p == priv .. "/dist/include/z.h" then error("injected read failure") end
+    return orig_open(p, m)
+  end
+  local ok, msg = pcall(installer.publish_module, sdk, priv)
+  io.open = orig_open
+  assert(not ok and msg:find("injected read failure", 1, true), tostring(msg))
+  assert(read(prefix .. "/include/a.h") == "payload")
+  assert(uv.fs_stat(prefix .. "/include/z.h") == nil)
+  return priv
+end
+do
+  local prefix, _, sdk, stage = fresh()
+  local priv = interrupt(prefix, sdk, stage)
+  assert(installer.publish_module(sdk, priv))
+  assert(read(prefix .. "/include/a.h") == "payload")
+  assert(read(prefix .. "/include/z.h") == "payload")
+end
+do
+  local prefix, _, sdk, stage = fresh()
+  remove_tree(interrupt(prefix, sdk, stage))
+  local removed, msg = installer.uninstall_module(sdk, "first")
+  assert(removed == true and msg == "Cleaned published files for first 1.0-1.", tostring(msg))
+  assert(lfs.symlinkattributes(prefix .. "/include/a.h") == nil)
+  assert(lfs.symlinkattributes(prefix .. "/lib/titan/.module-rocks") == nil)
+end
+]])
+end
+
+function test_module_preflight_browser_providers_assets_and_real_checker(_: test.Context)
+  const work = temp_dir()
+  defer remove_tree(work)
+  const native_a = compile_abi3_provider(nil, "cui", "cui.titan", "function answer(): integer return 1 end\n",
+                                         path.join(work, "n1"), path.join(work, "n1-out"))
+  const wasm_a = compile_abi3_provider("browser", "cui", "cui.titan", "function answer(): integer return 1 end\n",
+                                       path.join(work, "w1"), path.join(work, "w1-out"))
+  const wasm_a2 = compile_abi3_provider("browser", "cui", "cui.titan", "function answer(): integer return 2 end\n",
+                                        path.join(work, "w2"), path.join(work, "w2-out"))
+  const wasm_pkg = compile_abi3_provider("browser", "pkg.sub", path.join("pkg", "sub.titan"),
+                                         "function answer(): integer return 3 end\n",
+                                         path.join(work, "w3"), path.join(work, "w3-out"))
+  const wasm_other = compile_abi3_provider("browser", "other.sub", path.join("other", "sub.titan"),
+                                           "function answer(): integer return 4 end\n",
+                                           path.join(work, "w4"), path.join(work, "w4-out"))
+  const wasm_pkg_upper = compile_abi3_provider("browser", "PKG.other", path.join("PKG", "other.titan"),
+                                               "function answer(): integer return 5 end\n",
+                                               path.join(work, "w5"), path.join(work, "w5-out"))
+  const wasm_sub_upper = compile_abi3_provider("browser", "other.SUB", path.join("other", "SUB.titan"),
+                                               "function answer(): integer return 6 end\n",
+                                               path.join(work, "w6"), path.join(work, "w6-out"))
+
+  run_installer_lua([[
+local installer = load_installer(false)
+local NATIVE_A = read(assert(os.getenv("P_NATIVE_A")))
+local WASM_A = read(assert(os.getenv("P_WASM_A")))
+local WASM_A2 = read(assert(os.getenv("P_WASM_A2")))
+local WASM_PKG = read(assert(os.getenv("P_WASM_PKG")))
+local WASM_OTHER = read(assert(os.getenv("P_WASM_OTHER")))
+local WASM_PKG_UPPER = read(assert(os.getenv("P_WASM_PKG_UPPER")))
+local WASM_SUB_UPPER = read(assert(os.getenv("P_WASM_SUB_UPPER")))
+local BROWSER = "lib/titan-browser/0.7"
+
+local function fresh(with_browser_sdk)
+  local root = WORK .. "/b-" .. tostring(math.random(100000, 999999))
+  local prefix = root .. "/SDK"
+  local rocks = prefix .. "/lib/luarocks/rocks-5.5"
+  local sdk = rocks .. "/titan/0.7.0-1"
+  write(sdk .. "/installer/location.lua", string.format(
+    "return { tree = %q, lua_dir = %q, luarocks = %q }\n", prefix, prefix, "unused"))
+  copy_file(ABI3 .. "/bin/titanc", prefix .. "/bin/titanc", 493)
+  copy_file(ABI3 .. "/bin/titanc-driver", prefix .. "/bin/titanc-driver", 493)
+  copy_file(ABI3 .. "/lib/titan/0.7/target.tpk", prefix .. "/lib/titan/0.7/target.tpk", 420)
+  if with_browser_sdk then
+    copy_file(ABI3 .. "/" .. BROWSER .. "/target.tpk", prefix .. "/" .. BROWSER .. "/target.tpk", 420)
+    copy_file(ABI3 .. "/" .. BROWSER .. "/titan.a", prefix .. "/" .. BROWSER .. "/titan.a", 420)
+    write(prefix .. "/" .. BROWSER .. "/sdk-files", BROWSER .. "/target.tpk\n" .. BROWSER .. "/titan.a\n")
+  end
+  local function stage(rock, rel, value, ver)
+    local priv = rocks .. "/" .. rock .. "/" .. (ver or "1.0-1")
+    write(priv .. "/rock_manifest", "rock_manifest = {}\n")
+    write(priv .. "/dist/" .. rel, value or "payload")
+    return priv
+  end
+  local function reject(priv, diag)
+    local ok, res = pcall(installer.publish_module, sdk, priv)
+    assert(not ok, "expected rejection: " .. diag)
+    assert(res:find(diag, 1, true), "expected '" .. diag .. "' got: " .. tostring(res))
+    assert(lfs.symlinkattributes(prefix .. "/include/valid.h") == nil)
+  end
+  return prefix, rocks, sdk, stage, reject
+end
+
+-- 1. Publishes, upgrades and removes browser providers and package assets alongside native provider.
+do
+  local prefix, rocks, sdk, stage = fresh(true)
+  local priv = stage("first", "browser/cui.a", WASM_A)
+  stage("first", "browser/pkg/sub.a", WASM_PKG)
+  stage("first", "browser/cui/host.mjs", "export {}\n")
+  stage("first", "browser/cui/types/host.d.ts", "export {};\n")
+  stage("first", "browser/cui/LICENSE", "MIT\n")
+  stage("first", "browser/cui/NOTICE.txt", "Notice\n")
+  stage("first", "modules/cui.a", NATIVE_A)
+  assert(installer.publish_module(sdk, priv))
+  assert(read(prefix .. "/" .. BROWSER .. "/cui.a") == WASM_A)
+  assert(read(prefix .. "/" .. BROWSER .. "/pkg/sub.a") == WASM_PKG)
+  assert(read(prefix .. "/" .. BROWSER .. "/cui/host.mjs") == "export {}\n")
+  assert(read(prefix .. "/lib/titan/0.7/cui.a") == NATIVE_A)
+  assert(read(prefix .. "/lib/titan/.module-rocks/first.paths") == table.concat({
+    "1.0-1", "",
+    BROWSER .. "/cui.a", BROWSER .. "/cui/LICENSE", BROWSER .. "/cui/NOTICE.txt",
+    BROWSER .. "/cui/host.mjs", BROWSER .. "/cui/types/host.d.ts",
+    BROWSER .. "/pkg/sub.a", "lib/titan/0.7/cui.a", "",
+  }, "\n"))
+
+  local upg = stage("first", "browser/cui.a", WASM_A2, "1.1-1")
+  stage("first", "browser/cui/host.mjs", "export const next = true\n", "1.1-1")
+  assert(installer.publish_module(sdk, upg))
+  assert(read(prefix .. "/" .. BROWSER .. "/cui.a") == WASM_A2)
+  assert(read(prefix .. "/" .. BROWSER .. "/cui/host.mjs") == "export const next = true\n")
+  assert(lfs.symlinkattributes(prefix .. "/" .. BROWSER .. "/pkg/sub.a") == nil)
+  assert(lfs.symlinkattributes(prefix .. "/lib/titan/0.7/cui.a") == nil)
+
+  remove_tree(rocks .. "/first")
+  local removed, msg = installer.uninstall_module(sdk, "first")
+  assert(removed == true, tostring(msg))
+  assert(lfs.symlinkattributes(prefix .. "/" .. BROWSER .. "/cui.a") == nil)
+  assert(lfs.symlinkattributes(prefix .. "/lib/titan/.module-rocks") == nil)
+end
+
+-- 2. Keeps nested browser providers of unrelated rocks apart.
+do
+  local prefix, rocks, sdk, stage, reject = fresh(true)
+  assert(installer.publish_module(sdk, stage("first", "browser/pkg/sub.a", WASM_PKG)))
+  assert(installer.publish_module(sdk, stage("second", "browser/other/sub.a", WASM_OTHER)))
+  local intr = stage("third", "browser/pkg/sub.a", WASM_PKG)
+  stage("third", "include/valid.h")
+  reject(intr, "module destination already exists")
+  remove_tree(intr .. "/dist/browser")
+  stage("third", "browser/PKG/other.a", WASM_PKG_UPPER)
+  reject(intr, "path alias")
+  remove_tree(intr .. "/dist/browser")
+  stage("third", "browser/other/SUB.a", WASM_SUB_UPPER)
+  reject(intr, "path alias")
+  remove_tree(rocks .. "/first")
+  assert(installer.uninstall_module(sdk, "first") == true)
+  assert(read(prefix .. "/" .. BROWSER .. "/other/sub.a") == WASM_OTHER)
+end
+
+-- 3. Rejects browser SDK names and reserved prefixes for browser payloads.
+do
+  local prefix, _, _, stage, reject = fresh(true)
+  local names = { "Titan.a", "titanium.a", "titan-extra/host.mjs", "libtitan-extra.a",
+                  "_titan_private/host.mjs", "TITAN-BROWSER.mjs/host.mjs", "target.tpk" }
+  for _, name in ipairs(installer.browser_sdk_owned) do
+    names[#names + 1] = name
+    names[#names + 1] = name .. "/host.mjs"
+  end
+  for _, name in ipairs(names) do
+    local priv = stage("first", "browser/" .. name, WASM_A)
+    stage("first", "include/valid.h")
+    reject(priv, "reserved SDK path")
+    assert(lfs.symlinkattributes(prefix .. "/lib/titan/.module-rocks") == nil)
+    remove_tree(priv)
+  end
+end
+
+-- 4. Rejects browser/native payloads that are not valid providers or package assets (real ABI 3 checker!).
+do
+  local prefix, _, _, stage, reject = fresh(true)
+  local cases = {
+    { "browser/x.so", "payload", "browser package asset must be inside a package directory" },
+    { "browser/host.js", "payload", "browser package asset must be inside a package directory" },
+    { "browser/host.mjs", "payload", "reserved SDK path" },
+    { "browser/pkg/x.dll", "payload", "unsupported browser package asset type" },
+    { "browser/pkg/source.titan", "payload", "unsupported browser package asset type" },
+    { "browser/pkg/LICENSE.exe", "payload", "unsupported browser package asset type" },
+    { "browser/pkg/mjs", "payload", "unsupported browser package asset type" },
+    { "browser/pkg.sub.a", WASM_A, "does not name a Titan module" },
+    { "browser/pkg/titan.a", WASM_A, "installed compiler rejected browser provider" },
+    { "browser/9pkg/sub.a", WASM_A, "installed compiler rejected browser provider" },
+    { "browser/cui.a", NATIVE_A, "installed compiler rejected browser provider" },
+    { "browser/cui.a", "!<thin>\n", "installed compiler rejected browser provider" },
+    { "browser/cui.a", "!<arch>\n", "installed compiler rejected browser provider" },
+    { "browser/cui.a", WASM_A:sub(1, -5), "installed compiler rejected browser provider" },
+    { "browser/cui.a", "payload", "installed compiler rejected browser provider" },
+    { "modules/cui.a", WASM_A, "installed compiler rejected native provider" },
+    { "modules/cui.a", "not an archive", "installed compiler rejected native provider" },
+  }
+  for _, c in ipairs(cases) do
+    local priv = stage("first", c[1], c[2])
+    stage("first", "include/valid.h")
+    reject(priv, c[3])
+    assert(lfs.symlinkattributes(prefix .. "/lib/titan/.module-rocks") == nil)
+    remove_tree(priv)
+  end
+end
+
+-- 5. Requires installed browser SDK only when publishing browser payloads; SDK-first removal still cleans module.
+do
+  local prefix, rocks, sdk, stage, reject = fresh(false)
+  local priv = stage("first", "browser/cui.a", WASM_A)
+  stage("first", "include/valid.h")
+  reject(priv, "missing installed browser target pack")
+  assert(lfs.symlinkattributes(prefix .. "/lib/titan-browser") == nil)
+  copy_file(ABI3 .. "/" .. BROWSER .. "/target.tpk", prefix .. "/" .. BROWSER .. "/target.tpk", 420)
+  copy_file(ABI3 .. "/" .. BROWSER .. "/titan.a", prefix .. "/" .. BROWSER .. "/titan.a", 420)
+  write(prefix .. "/" .. BROWSER .. "/sdk-files", BROWSER .. "/target.tpk\n" .. BROWSER .. "/titan.a\n")
+  assert(installer.publish_module(sdk, priv))
+  assert(installer.uninstall_browser_sdk(prefix, "0.7") == true)
+  same_list({ "cui.a" }, listing(prefix .. "/" .. BROWSER))
+  write(prefix .. "/" .. BROWSER .. "/cui.a", "no longer an archive")
+  remove_tree(rocks .. "/first")
+  local removed, msg = installer.uninstall_module(sdk, "first")
+  assert(removed == true, tostring(msg))
+  assert(lfs.symlinkattributes(prefix .. "/lib/titan-browser") == nil)
+  assert(lfs.symlinkattributes(prefix .. "/include/valid.h") == nil)
+end
+
+-- 6. Rejects a stored inventory that names another browser release.
+do
+  local prefix, _, sdk, stage, reject = fresh(true)
+  write(prefix .. "/lib/titan/.module-rocks/old.paths", "1.0-1\n\nlib/titan-browser/0.5/cui.a\n")
+  local priv = stage("first", "browser/cui.a", WASM_A)
+  stage("first", "include/valid.h")
+  reject(priv, "browser module path names Titan release 0.5, not the installed 0.7")
+  local ok, msg = pcall(installer.uninstall_module, sdk, "old")
+  assert(not ok and msg:find("names Titan release 0.5", 1, true), tostring(msg))
+end
+]], {
+    ["P_NATIVE_A"] = native_a,
+    ["P_WASM_A"] = wasm_a,
+    ["P_WASM_A2"] = wasm_a2,
+    ["P_WASM_PKG"] = wasm_pkg,
+    ["P_WASM_OTHER"] = wasm_other,
+    ["P_WASM_PKG_UPPER"] = wasm_pkg_upper,
+    ["P_WASM_SUB_UPPER"] = wasm_sub_upper,
+  })
+end

@@ -13,7 +13,7 @@ local lfs = require "lfs"
 local installer = {}
 
 local function slash(path)
-    return windows and path:gsub("\\", "/") or path
+    return windows and (path:gsub("\\", "/")) or path
 end
 
 local function parent(path)
@@ -220,8 +220,8 @@ local function prepare_windows_cleanup_launcher(destination)
     -- batch file. Return naturally with Lua's status so a parent batch CALL
     -- continues after this launcher. Retain LuaRocks' Lua paths and context.
     local output <close> = assert(io.open(path, "wb"))
-    assert(output:write((header .. "(goto) 2>nul & " .. invocation ..
-        "\n"):gsub("\n", "\r\n")))
+    assert(output:write(((header .. "(goto) 2>nul & " .. invocation ..
+        "\n"):gsub("\n", "\r\n"))))
 end
 
 -- LuaRocks' Windows deployment of a bin `.exe` also writes an unrecorded
