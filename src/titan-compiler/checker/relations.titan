@@ -86,7 +86,7 @@ local function conversion(from: types.Type, to: types.Type): types.Conversion?
   when integer() then if from:same(float_type) then return types.Conversion.strict(to) end
   end
   case from
-  when value() then return types.Conversion.strict(to)
+  when value() then if guardable(to) then return types.Conversion.strict(to) end
   when option(inner) then if inner:same(to) then return types.Conversion.present() end
   end
   return nil

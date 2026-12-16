@@ -673,3 +673,34 @@ end
 ]], nil)
 end
 
+
+-- An unreachable `until` and the rest of its body are still checked, with
+-- reads of unassigned locals excused as on any dead path.
+function test_checks_an_unreachable_repeat_condition(_: test.Context)
+  const arithmetic = "test.titan:%d:%d: type error: left hand side of arithmetic expression is a string instead of a number\n"
+  diagnoses([[function a(): integer
+  repeat return 1 until 'a' + 1
+end
+function b(): integer
+  repeat return 1 until nope
+end
+function c(): integer
+  repeat break until 'a' + 1
+  return 1
+end
+function d(): integer
+  repeat break; local n: integer = 'bad' until n > 0
+  return 1
+end
+function e(c: boolean): integer
+  repeat if c then return 1 else return 2 end until 'a' + 1
+end
+function g(): integer
+  repeat break; local n: integer until n > 0
+  return 1
+end
+]], strings.format(arithmetic, 2, 25) .. "test.titan:5:25: type error: variable 'nope' not declared\n" ..
+    strings.format(arithmetic, 8, 22) ..
+    "test.titan:12:36: type error: types in declaration of local variable n do not match, expected integer but found string\n" ..
+    strings.format(arithmetic, 16, 53), nil)
+end

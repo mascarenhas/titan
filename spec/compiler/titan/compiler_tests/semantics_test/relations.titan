@@ -231,3 +231,36 @@ end
 ]], [[]], nil)
 end
 
+
+-- A value reaches a type with no sound runtime guard only through an
+-- explicit cast to a raw C pointer, never by assignment or nested in a type.
+function test_rejects_unguardable_value_targets(_: test.Context)
+  const v = "test.titan:%d:%d: type error: types in declaration of local variable %s do not match, expected %s but found value\n"
+  const c = "test.titan:%d:14: type error: cannot cast 'value' to '%s'\n"
+  diagnoses([[function f(v: value): integer
+  local fn: function(foreign *int): integer = v
+  local ofn: (function(foreign *int): integer)? = v
+  local ps: {foreign *int} = v
+  local mp: {string: foreign *int} = v
+  local op: (foreign *int)? = v
+  local c1 = v as function(foreign *int): integer
+  local c2 = v as {foreign *int}
+  local c3 = v as {string: foreign *int}
+  local c4 = v as (foreign *int)?
+  local t1 = v is function(foreign *int): integer
+  local t2 = v is {foreign *int}
+  local t3 = v is (foreign *int)?
+  local p = v as foreign *int
+  local q = v is foreign *int
+  return 1
+end
+]], strings.format(v, 2, 47, "fn", "function (foreign *int): integer") ..
+    strings.format(v, 3, 51, "ofn", "(function (foreign *int): integer)?") ..
+    strings.format(v, 4, 30, "ps", "{ foreign *int }") ..
+    strings.format(v, 5, 38, "mp", "{ string : foreign *int }") ..
+    strings.format(v, 6, 31, "op", "(foreign *int)?") ..
+    strings.format(c, 7, "function (foreign *int): integer") .. strings.format(c, 8, "{ foreign *int }") ..
+    strings.format(c, 9, "{ string : foreign *int }") .. strings.format(c, 10, "(foreign *int)?") ..
+    strings.format(c, 11, "function (foreign *int): integer") .. strings.format(c, 12, "{ foreign *int }") ..
+    strings.format(c, 13, "(foreign *int)?"), nil)
+end

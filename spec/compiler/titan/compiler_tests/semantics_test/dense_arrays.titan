@@ -487,3 +487,34 @@ end
 ]], [[]], nil)
 end
 
+
+-- Between two Options a `const?` Array view may change its element type, and
+-- the same `const?` type may gain or lose an Option, but no cast both widens
+-- an Array and wraps or forces it.
+function test_casts_const_views_through_options(_: test.Context)
+  const cast = "test.titan:%d:13: type error: cannot cast '%s' to '%s'\n"
+  diagnoses([[function f(a: const? {integer}?, b: const? {integer}, c: const? {value}?, d: {integer}?, e: {integer},
+           g: const {integer}?): boolean
+  local _ = a as const? {integer}
+  local _ = a is const? {integer}
+  local _ = b as (const? {integer})?
+  local _ = b is (const? {integer})?
+  local _ = a as (const? {value})?
+  local _ = c as (const? {integer})?
+  local _ = d as const? {integer}
+  local _ = e as (const? {integer})?
+  local _ = d as (const? {integer})?
+  local _ = g as (const? {integer})?
+  local _ = a as const? {value}
+  local _ = b as (const? {value})?
+  local _ = d is (const? {integer})?
+  return true
+end
+]], strings.format(cast, 9, "{ integer }?", "const? { integer }") ..
+    strings.format(cast, 10, "{ integer }", "const? { integer }?") ..
+    strings.format(cast, 11, "{ integer }?", "const? { integer }?") ..
+    strings.format(cast, 12, "const { integer }?", "const? { integer }?") ..
+    strings.format(cast, 13, "const? { integer }?", "const? { value }") ..
+    strings.format(cast, 14, "const? { integer }", "const? { value }?") ..
+    strings.format(cast, 15, "{ integer }?", "const? { integer }?"), nil)
+end

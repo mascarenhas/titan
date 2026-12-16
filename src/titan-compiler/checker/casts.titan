@@ -42,9 +42,13 @@ local function State:written(from: types.Type, to: types.Type, span: source.Span
   end
   -- Only the direct pair may wrap a concrete value as an Interface or widen
   -- an Array to `const?`; a written cast never lifts either through an Option.
+  -- Between two Options, a `const?` view may still change its element type.
   if from ~= from:required() or to ~= to:required() then
     const a, b = from:required(), to:required()
-    if self:widening(a, b) then return nil end
+    if not a:same(b) and self:widening(a, b) then
+      if (from ~= a) ~= (to ~= b) then return nil end
+      case a when array(qualifier) then case qualifier when view() then else return nil end end
+    end
     const source?, goal? = nominal_owner(a), nominal_owner(b)
     if source and goal and not is_interface(source) and is_interface(goal) then return nil end
   end
