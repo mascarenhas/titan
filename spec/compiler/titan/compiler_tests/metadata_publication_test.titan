@@ -1,0 +1,160 @@
+local test = import "test"
+local strings = import "string"
+local protobuf = import "protobuf"
+local diagnostics = import "titan-compiler.diagnostic"
+local metadata = import "titan-compiler.metadata"
+local digest = import "titan-compiler.sha256"
+local targets = import "titan-compiler.target"
+local types = import "titan-compiler.types"
+
+local record Running end
+function Running:cancelled(): boolean return false end
+
+local function destination(format: targets.ObjectFormat): targets.TargetSpec
+  local label, triple = targets.SourceLabel.linux(), "x86_64-unknown-linux-gnu"
+  local bits = 64
+  case format
+  when macho() then label, triple = targets.SourceLabel.darwin(), "arm64-apple-macosx14.0.0"
+  when wasm() then label, triple, bits = targets.SourceLabel.browser(), "wasm32-unknown-wasip1", 32
+  when coff() then label, triple = targets.SourceLabel.windows(), "x86_64-w64-windows-gnu"
+  end
+  const runtime = targets.RuntimeLayout("5.5.1", "", "", "c", "", "", {}, {})
+  return targets.TargetSpec(label, triple, "generic", {}, "", format, bits, bits, true, 3,
+                            targets.Profile.validation(), runtime, strings.rep("a", 32))
+end
+
+local function ok<|T|>(result: diagnostics.Result<|T|>): T
+  case result
+  when ok(item) then return item
+  when failed(issues) then
+    case issues[1].reason when external(_, _, message) then raise message else raise "located diagnostic" end
+  when cancelled() then raise "unexpected cancellation" end
+end
+
+local function rejected<|T|>(result: diagnostics.Result<|T|>, reason: string)
+  case result
+  when failed(issues) then
+    case issues[1].reason
+    when external(_, _, message) then test.assert(strings.find(message, reason) ~= nil, message)
+    else raise "unexpected source issue" end
+  else raise "accepted invalid evidence: " .. reason end
+end
+
+local function linked(pack: targets.TargetSpec, provider: string, inputs: const {types.LinkInput}): types.InterfaceSnapshot
+  return types.InterfaceSnapshot("pkg.one", pack.abi_key, {}, {}, {}, {}, {}, types.LinkGroup(provider, inputs))
+end
+
+function test_link_order_repetitions_and_physical_prefix(_: test.Context)
+  const pack = destination(targets.ObjectFormat.macho())
+  const lib = types.LinkInput.library("c++")
+  test.assert(ok(metadata.check_link_group(types.LinkGroup("p", {lib}), pack)))
+  const view = linked(pack, "p.titan", {lib, types.LinkInput.framework("Core-Foundation"), lib})
+  const bytes = ok(metadata.encode_public(view, pack))
+  const restored = ok(metadata.read_public(bytes, view.name, pack, metadata.reader(), Running()))
+  const group = restored.link
+  test.assert(group.provider == "p.titan" and #group.inputs == 3)
+  case group.inputs[1] when library(name) then test.assert(name == "c++") else raise "lost first library" end
+  case group.inputs[2] when framework(name) then test.assert(name == "Core-Foundation") else raise "lost framework" end
+  case group.inputs[3] when library(name) then test.assert(name == "c++") else raise "lost repeated library" end
+  test.assert(#metadata.inventory(restored) == 0 and ok(metadata.encode_public(restored, pack)) == bytes)
+  const other = linked(pack, "p.titan", {lib, lib, types.LinkInput.framework("Core-Foundation")})
+  test.assert(ok(metadata.encode_public(other, pack)) ~= bytes)
+  const many: {types.LinkInput} = {}
+  for i = 1, 64 do many[i] = types.LinkInput.library(strings.rep("v", 64)) end
+  const max = linked(pack, "titan", many as const {types.LinkInput})
+  const read = ok(metadata.read_public(ok(metadata.encode_public(max, pack)), max.name, pack, metadata.reader(), Running()))
+  test.assert(#read.link.inputs == 64 and read.link.provider == "titan")
+  many[65] = lib
+  rejected(metadata.encode_public(linked(pack, "p", many as const {types.LinkInput}), pack), "count")
+end
+
+function test_link_input_refusals(_: test.Context)
+  const pack = destination(targets.ObjectFormat.elf())
+  const names: const {string} = {"", "-lfoo", ".", "+bad", "../a", "a b", "a\0b", "x,y", strings.rep("v", 65)}
+  for i = 1, #names do
+    rejected(metadata.encode_public(linked(pack, "pkg", {types.LinkInput.library(names[i])}), pack), "link input")
+  end
+  const lib = types.LinkInput.library("m")
+  rejected(metadata.check_link_group(types.LinkGroup("p", {types.LinkInput.library("-invalid")}), pack), "name")
+  rejected(metadata.encode_public(linked(pack, "", {lib}), pack), "name")
+  rejected(metadata.encode_public(linked(pack, "pkg/one", {lib}), pack), "name")
+  rejected(metadata.encode_public(linked(pack, "pkg", {}), pack), "count")
+  rejected(metadata.encode_public(linked(pack, "pkg", {types.LinkInput.framework("Core")}), pack), "Darwin")
+  const mac = destination(targets.ObjectFormat.macho())
+  rejected(metadata.encode_public(linked(mac, "pkg", {types.LinkInput.framework("C++")}), mac), "link input")
+  const wasm, windows = destination(targets.ObjectFormat.wasm()), destination(targets.ObjectFormat.coff())
+  rejected(metadata.encode_public(linked(wasm, "pkg", {lib}), wasm), "Unix native")
+  rejected(metadata.encode_public(linked(windows, "pkg", {lib}), windows), "Unix native")
+end
+
+local function wrong_links(inputs: const {metadata.DependencyRow}, expected: string)
+  const pack = destination(targets.ObjectFormat.elf())
+  const strings_page = protobuf.serialize(metadata.StringPage({"-bad", "pkg"}))
+  const links = protobuf.serialize(metadata.DependencyPage(inputs))
+  const directory = protobuf.serialize(metadata.Directory("pkg", "0.7", pack.triple, pack.abi_key, nil, nil,
+      {metadata.PageRef(2, 1, 2, #strings_page), metadata.PageRef(7, 1, #inputs, #links)}))
+  const body = directory .. strings_page .. links
+  const prefix = "TTMD" .. strings.pack("<BBI2I4I4", 1, 2, 3, 48 + #body, #directory)
+  const data = prefix .. digest.digest(prefix .. body) .. body
+  rejected(metadata.read_public(data, "pkg", pack, metadata.reader(), Running()), expected)
+end
+
+function test_recomputed_link_stream_refusals(_: test.Context)
+  const group = metadata.DependencyRow.link(2, {metadata.LinkRow.library(1)})
+  wrong_links({group}, "link input name")
+  wrong_links({group, group}, "after exported link group")
+  wrong_links({group, metadata.DependencyRow.obligation(2)}, "after exported link group")
+  wrong_links({metadata.DependencyRow.link(2, {metadata.LinkRow.library(3)})}, "string reference")
+end
+
+local function sample(pack: targets.TargetSpec): types.InterfaceSnapshot
+  const context = types.Type.nominal(types.Owner("titan.test", "Context", types.OwnerKind.record_type()), {})
+  const entry = function(name: string, input: types.Type, tail: types.Type?, scheme: types.Scheme?): types.Export
+    const sig = types.Signature({input}, tail, {types.Type.integer()}, types.Type.string())
+    return types.Export.func(types.Callable("m", nil, name, {"ctx"}, nil, sig, sig, scheme))
+  end
+  const binder = types.Binder("m", nil, types.BinderKind.func(), "test_generic", 1)
+  const scheme = types.Scheme(binder, {types.Parameter("T", nil)})
+  return types.InterfaceSnapshot("m", pack.abi_key, {
+    entry("test_z", context), entry("test_a", context), entry("run_test", context),
+    entry("test_invalid", types.Type.integer()), entry("test_generic", context, nil, scheme),
+    entry("test_many", context, types.Type.string()),
+  }, {types.Import("titan.test", false)}, {}, {}, {})
+end
+
+local function receipt(tests: (const {string})?, docs: (const {types.NamedDoc})?): metadata.SourceRecord
+  return metadata.SourceRecord("m", strings.rep("r", 32), {}, {}, {}, {}, {}, tests, docs)
+end
+
+function test_certified_test_names_and_private_documents(_: test.Context)
+  const pack = destination(targets.ObjectFormat.elf())
+  const view = sample(pack)
+  const pub = ok(metadata.encode_public(view, pack))
+  const hash, obj = strings.sub(pub, 17, 48), strings.rep("o", 32)
+  const names = metadata.test_functions(view)
+  test.assert(#names == 2 and names[1] == "test_a" and names[2] == "test_z")
+  const keys: const {string} = {"\0module", "Item", "Item\0type", "Entry.get", "Entry.some\0constructor"}
+  const docs: {types.NamedDoc} = {}
+  for i = 1, #keys do docs[i] = types.NamedDoc(keys[i], types.Document("internal", "private evidence", {})) end
+  const source = receipt(names, docs as const {types.NamedDoc})
+  const bytes = ok(metadata.encode_source(source, pack, hash, obj, view))
+  test.assert(strings.find(pub, "private evidence") == nil and strings.find(bytes, "private evidence") ~= nil)
+  const restored = ok(metadata.read_source(bytes, "m", pack, hash, obj, metadata.reader(), Running(), view))
+  test.assert(restored.test_functions[1] == "test_a" and #restored.private_docs == #keys)
+  for i = 1, #keys do test.assert(restored.private_docs[i].key == keys[i]) end
+  rejected(metadata.encode_source(receipt(nil), pack, hash, obj, view), "test declarations")
+  rejected(metadata.encode_source(receipt({"test_a", "test_many"}), pack, hash, obj, view), "test declaration")
+  rejected(metadata.encode_source(receipt({"test_z", "test_a"}), pack, hash, obj, view), "test declaration")
+  rejected(metadata.encode_source(receipt({"test_a", "test_a"}), pack, hash, obj, view), "test declaration")
+  rejected(metadata.encode_source(receipt(names, {docs[1], docs[1]}), pack, hash, obj, view), "documentation key")
+  rejected(metadata.read_source(bytes, "m", pack, hash, obj, metadata.reader(), Running()), "paired public")
+  -- A self-consistent private frame with no declarations must not turn a
+  -- module that actually exports tests into an empty suite on a warm hit.
+  const recipe = protobuf.serialize(metadata.RecipePage({source.recipe}))
+  const directory = protobuf.serialize(metadata.Directory("m", "0.7", pack.triple, pack.abi_key, hash, obj,
+      {metadata.PageRef(6, 1, 1, #recipe)}))
+  const payload = directory .. recipe
+  const prefix = "TTMD" .. strings.pack("<BBI2I4I4", 2, 4, 3, 48 + #payload, #directory)
+  const forged = prefix .. digest.digest(prefix .. payload) .. payload
+  rejected(metadata.read_source(forged, "m", pack, hash, obj, metadata.reader(), Running(), view), "test declarations")
+end

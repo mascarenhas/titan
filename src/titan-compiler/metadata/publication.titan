@@ -1,0 +1,105 @@
+-- Provider identity is a complete dotted prefix, not a filename. Unlike an
+-- import it can end in a component named titan (including titan itself).
+local function check_link_name(name: string, framework: boolean)
+  if #name == 0 or #name > 64 then invalid("invalid exported link input length") end
+  const bytes = name as foreign const *unsigned char
+  for i = 0, #name - 1 do
+    const b = bytes[i] as integer
+    if not letter(b) and not (b >= 48 and b <= 57) and
+       not (i > 0 and (b == 46 or b == 45 or (b == 43 and not framework))) then
+      invalid("invalid exported link input name")
+    end
+  end
+end
+
+local function check_link(group: types.LinkGroup, target: targets.TargetSpec)
+  identifier(group.provider, true, true)
+  if #group.inputs == 0 or #group.inputs > 64 then invalid("invalid exported link input count") end
+  local darwin = false
+  case target.object_format
+  when elf() then
+  when macho() then darwin = true
+  else invalid("exported link inputs require a Unix native target") end
+  for i = 1, #group.inputs do
+    case group.inputs[i]
+    when library(name) then check_link_name(name, false)
+    when framework(name) then
+      if not darwin then invalid("exported frameworks require Darwin") end
+      check_link_name(name, true)
+    end
+  end
+end
+
+--- The driver calls this before dispatching any member of a provider.
+function check_link_group(group: types.LinkGroup, target: targets.TargetSpec): diagnostic.Result<|boolean|>
+  return guarded(group.provider, function (): boolean
+    check_link(group, target)
+    return true
+  end)
+end
+
+local function test_function(symbol: types.Callable): boolean
+  const sig = symbol.declared
+  if symbol.owner ~= nil or symbol.scheme ~= nil or symbol.receiver ~= nil or
+     strings.sub(symbol.name, 1, 5) ~= "test_" or #sig.inputs ~= 1 or sig.vararg ~= nil then return false end
+  case sig.inputs[1]
+  when nominal(owner, arguments) then
+    case owner.kind
+    when record_type() then
+      return owner.module == "titan.test" and owner.name == "Context" and #arguments == 0
+    end
+  end
+  return false
+end
+
+-- The wrapper calls the function as a statement, so results are unrestricted.
+-- A restored declaration only has authority with its paired public surface.
+local function discover(view: types.InterfaceSnapshot, cancel: diagnostic.Cancel?, graph: Graph?): (const {string})?
+  const names: {string} = {}
+  if graph then graph.job:charge(#view.exports, 128) end
+  for i = 1, #view.exports do
+    if i % 128 == 1 then checkpoint(cancel) end
+    case view.exports[i]
+    when func(symbol) then
+      if test_function(symbol) then
+        if graph then graph.job:charge(1 + #symbol.name, 64) end
+        names[#names + 1] = symbol.name
+      end
+    end
+  end
+  if #names == 0 then return nil end
+  sort(names, byte_less, cancel)
+  return names as const {string}
+end
+
+--- Names for the source certificate of a checked source-backed module.
+-- Installed binary providers are never discovery roots.
+function test_functions(view: types.InterfaceSnapshot): (const {string})?
+  return discover(view, nil, nil)
+end
+
+local function verify_tests(names: (const {string})?, paired: types.InterfaceSnapshot?,
+                            graph: Graph?, cancel: diagnostic.Cancel?)
+  if not paired then
+    if names then invalid("test declarations require a paired public interface") end
+    return
+  end
+  const actual? = discover(paired, cancel, graph)
+  if (actual ~= nil) ~= (names ~= nil) then invalid("inconsistent source test declarations") end
+  if actual and names then
+    if #actual ~= #names then invalid("inconsistent source test declarations") end
+    for i = 1, #actual do
+      if actual[i] ~= names[i] then invalid("incorrect or unordered source test declaration") end
+    end
+  end
+end
+
+local function check_docs(rows: const {types.NamedDoc}, cancel: diagnostic.Cancel?)
+  const seen: {string: boolean} = {}
+  for i = 1, #rows do
+    if i % 128 == 1 then checkpoint(cancel) end
+    const key = rows[i].key
+    if #key == 0 or seen[key] then invalid("invalid documentation key") end
+    seen[key] = true
+  end
+end

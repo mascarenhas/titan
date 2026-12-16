@@ -74,10 +74,13 @@ slots are zero-based, unlike wire IDs. Private field gaps are significant.
 |---:|---|---|
 | 5 | Ordered declarations | Source-visible private declarations |
 | 6 | Traced and native layouts | One recipe digest |
-| 7 | Written imports, then link obligations | Ordered source inputs |
+| 7 | Written imports, link obligations, then the optional exported link group | Ordered source inputs |
 | 8 | Runtime compatibility inventory | Dependency certificates |
 | 9 | Detached docs and tags | Header observations, including misses |
 | 10 | — | Ordered companion inputs |
+| 11 | — | Certified source test names |
+| 12 | — | Source-private documents and tags |
+| 13 | — | Ordered inherited C header and typed alias directives |
 
 Docs carry their own strings. A prose change cannot renumber semantic rows.
 The runtime inventory uses the same `abi.export_key` and `abi.callable_key`
@@ -163,6 +166,51 @@ the same name has no such authority. The opaque token is copyable;
 the publication place is not a valid raw by-value argument or result.
 Its type still describes embedded storage, an owning pointer or a field
 initialized in place through a generated record constructor.
+
+### Exported links and restored source evidence
+
+One optional `LinkGroup` at the end of section 7 carries the producing
+library's dotted prefix and its ordered `library` and `framework` inputs.
+A prefix may end in `titan`; it identifies a physical producer, not an
+import. Repeated inputs survive the round trip. Neither the group nor its
+order changes the runtime compatibility inventory. `check_link_group`
+applies the same checks before a build dispatches its first module and when
+the compiler writes or reads a public record. A group has 1–64 inputs;
+each name has 1–64 ASCII bytes. Names begin with a letter, digit or `_`.
+Later bytes can also be `.` or `-`, and a library name can contain `+`.
+Only Linux and macOS native targets accept groups. Only macOS accepts
+frameworks. Entries never contain raw linker switches.
+
+Private section 11 records the source module's surviving public `test_`
+functions in bytewise name order. `metadata.test_functions` selects
+top-level, nongeneric functions with one fixed `titan.test.Context` input
+and no vararg. Results are unrestricted. A source receipt containing test
+names needs its paired public view. The reader recomputes membership from
+that view and rejects additions, omissions, duplicates, and wrong order.
+The build discovers cases from certified **source** owners, never from
+the presence of a similar declaration in an installed binary. Private
+documents use the public document row shape, with their own unique,
+nonempty counted keys. Embedded zeros distinguish module and type
+attachments. Neither field is written when empty.
+
+Section 13 replays source-owned C directives in order, including repeated
+includes. Each row retains the physical origin of the directive, the
+header or alias spelling, and whether an include was quoted. A typedef
+also carries the owning module and the ID of its base in the private C
+type graph. Its spelling is an identifier, not executable header text.
+These are **inputs**, not the producer's C query results. An importing
+source module queries Clang in its own translation unit. Section 9 still
+records both earlier misses and resolved paths with their file digests.
+
+`metadata.check_c_inputs` separately checks the detached results of a
+live query under the job's work and allocation allowances. Promoted
+fields retain every physical declaration ordinal, bit offset and parent
+union flag. The first owner must match the record, a union contributes
+zero offset, only the terminal hop has a name, and the sum of offsets
+must match the leaf. Shared path prefixes must agree. A value's category,
+constant bytes and type must agree. An object-like macro also carries its
+own declaration origin and a 32-byte token digest. These facts do not
+become a second serialized Clang cache.
 
 ### Bounded graph and wire admission
 

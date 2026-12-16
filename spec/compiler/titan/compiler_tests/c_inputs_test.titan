@@ -1,0 +1,133 @@
+-- Detached TCQ responses are metadata, not a second copy of the producer's
+-- translation unit. No worker, environment or caller state is required here.
+local test = import "test"
+local strings = import "string"
+local c = import "titan-compiler.cmodel"
+local diagnostic = import "titan-compiler.diagnostic"
+local metadata = import "titan-compiler.metadata"
+local targets = import "titan-compiler.target"
+
+local record Cancel
+  const stopped: boolean
+end
+function Cancel:cancelled(): boolean return self.stopped end
+
+local function destination(): targets.TargetSpec
+  const runtime = targets.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf",
+      {targets.Scalar("char", 8, 1, 1, true)}, {})
+  return targets.TargetSpec(targets.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "generic", {},
+      "e-p:64:64", targets.ObjectFormat.elf(), 64, 64, true, 3, targets.Profile.validation(), runtime,
+      strings.rep("a", 32))
+end
+
+local function checked(headers: const {c.Header}, items: const {c.Declaration}, reason: string?)
+  case metadata.check_c_inputs(headers, items, destination(), metadata.reader(), Cancel(false))
+  when ok(result) then
+    if reason then raise "accepted invalid C evidence: " .. reason end
+    test.assert(result)
+  when failed(issues) then
+    case issues[1].reason
+    when external(_, _, text) then
+      if not reason then raise text end
+      test.assert(strings.find(text, reason) ~= nil, "expected " .. reason .. ", got " .. text)
+    else raise "unexpected C evidence diagnostic" end
+  when cancelled() then raise "unexpected cancellation" end
+end
+
+local function origin(name: string, space: c.Namespace): c.Origin
+  return c.Origin(strings.rep("e", 32) .. "include:1", "model.h", space, "file", name)
+end
+
+local function shape(fields: const {c.CField}): c.Declaration
+  const owner = origin("Batch", c.Namespace.tag())
+  return c.Declaration(owner, c.CType.tag(owner, c.TagKind.c_struct(), true),
+                       c.CRecordLayout(16, 4, fields), nil)
+end
+
+local function field(name: string, bits: integer, path: const {c.FieldStep}): c.CField
+  return c.CField(name, c.CType.integer(3, 32, true), bits, nil, 1, false, path)
+end
+
+function test_promoted_fields_use_their_physical_parent(_: test.Context)
+  const lead = field("lead", 0, {})
+  const outer = c.FieldStep(1, nil, 32, false)
+  const inner = c.FieldStep(0, nil, 0, true)
+  const value = field("x", 32, {outer, inner, c.FieldStep(0, "x", 0, false)})
+  const tag = field("tag", 64, {outer, inner, c.FieldStep(1, "tag", 32, false)})
+  const bits = field("bits", 32, {outer, c.FieldStep(1, "bits", 0, true)})
+  checked({}, {shape({lead, value, tag, bits})})
+  checked({}, {shape({lead, field("x", 32, {outer})})}, "depth")
+  checked({}, {shape({lead, field("x", 32, {outer, c.FieldStep(-1, "x", 0, true)})})}, "ordinal")
+  checked({}, {shape({lead, field("x", 32, {outer, c.FieldStep(65535, "x", 0, true)})})}, "ordinal")
+  checked({}, {shape({lead, field("x", 32, {outer, c.FieldStep(1, "y", 0, true)})})}, "name")
+  checked({}, {shape({lead, field("x", 32, {c.FieldStep(1, "visible", 32, false), inner})})}, "name")
+  checked({}, {shape({lead, field("x", 32, {c.FieldStep(1, nil, 32, true), inner})})}, "union")
+  checked({}, {shape({lead, field("x", 64, {outer, c.FieldStep(0, "x", 32, true)})})}, "union")
+  checked({}, {shape({lead, field("x", 64, {outer, c.FieldStep(0, "x", 0, true)})})}, "offset")
+  checked({}, {shape({lead, value, field("bad", 32, {outer, c.FieldStep(1, "bad", 0, false)})})}, "union")
+  checked({}, {shape({lead, value, field("same", 32, {outer, inner, c.FieldStep(0, "same", 0, false)})})}, "ordinal")
+  checked({}, {shape({field("end", 104, {})})}, "extent")
+  checked({}, {shape({c.CField("too_wide", c.CType.integer(3, 32, true), 0, 33, 0, false)})}, "extent")
+  checked({}, {shape({c.CField("not_bits", c.CType.floating(c.FloatKind.f32()), 0, 1, 0, false)})}, "bit-field")
+end
+
+function test_value_witness_and_macro_identity(_: test.Context)
+  const int = c.CType.integer(3, 32, true)
+  const mutable = origin("counter", c.Namespace.ordinary())
+  const macro = origin("COUNT", c.Namespace.macro())
+  const bits = strings.pack("<i4", 23)
+  const witness = c.Macro(macro, strings.rep("\0", 32))
+  const constant = c.CValue.constant()
+  const fn = c.CType.function_type(c.Prototype({int}, {"x"}, int, false, c.CallConv.c(), {}))
+  checked({}, {c.Declaration(mutable, int, nil, nil, c.CValue.lvalue(false)),
+               c.Declaration(macro, int, nil, bits, constant, witness),
+               c.Declaration(macro, int, nil, nil, c.CValue.rvalue(), witness),
+               c.Declaration(macro, fn, nil, nil, c.CValue.function_decl(), witness)})
+  checked({}, {c.Declaration(macro, int, nil, bits, constant)}, "macro")
+  checked({}, {c.Declaration(macro, int, nil, bits, constant, c.Macro(macro, "bad"))}, "digest")
+  checked({}, {c.Declaration(macro, int, nil, bits, constant, c.Macro(mutable, witness.digest))}, "macro")
+  checked({}, {c.Declaration(mutable, int, nil, bits, constant, witness)}, "macro")
+  checked({}, {c.Declaration(mutable, int, nil, nil, constant)}, "constant")
+  checked({}, {c.Declaration(mutable, int, nil, "\0", constant)}, "width")
+  checked({}, {c.Declaration(mutable, int, nil, bits, c.CValue.lvalue(false))}, "constant")
+  checked({}, {c.Declaration(mutable, int, nil, nil, c.CValue.function_decl())}, "function")
+  checked({}, {c.Declaration(mutable, fn, nil, nil, c.CValue.lvalue(true))}, "function")
+  checked({}, {c.Declaration(mutable, c.CType.qualified(int, true, false), nil, nil, c.CValue.lvalue(false))}, "writable")
+end
+
+local function source(headers: const {c.Header}): metadata.SourceRecord
+  return metadata.SourceRecord("pkg.source", strings.rep("d", 32), {}, {}, {}, {}, {}, nil, nil, headers)
+end
+
+function test_inherited_headers_restore_the_ordered_translation_unit(_: test.Context)
+  const include = c.Header("/src/owner.titan", "model.h", true)
+  const int = c.CType.integer(3, 32, true)
+  const base = c.CType.pointer(c.CType.array(c.CType.qualified(int, true, false), 3))
+  const def = c.TypeDef("RowPointer", base, "pkg.source")
+  const alias = c.Header("/src/owner.titan", def.name, false, def)
+  const headers: const {c.Header} = {include, alias, include}
+  checked(headers, {})
+  const item = source(headers)
+  const digest = strings.rep("e", 32)
+  case metadata.encode_source(item, destination(), digest, digest)
+  when ok(bytes) then
+    case metadata.read_source(bytes, item.name, destination(), digest, digest, metadata.reader(), Cancel(false))
+    when ok(restored) then
+      const inherited = restored.inherited_headers
+      test.assert(#inherited == 3 and inherited[1].quoted and inherited[3].origin == include.origin)
+      const found = inherited[2].typedef_decl
+      test.assert(found.name == def.name and found.module == def.module and found.base:same(base))
+      test.assert(inherited[1].typedef_decl == nil and not inherited[2].quoted)
+    else raise "could not restore typed headers" end
+  else raise "could not encode typed headers" end
+  checked({c.Header(include.origin, "Aliased", false, def)}, {}, "typedef")
+  checked({c.Header(include.origin, def.name, true, def)}, {}, "typedef")
+  checked({c.Header(include.origin, "X\n#include <a.h>", false)}, {}, "header")
+  checked({c.Header(include.origin, "Self", false, c.TypeDef("Self", c.CType.pointer(int), "../bad"))}, {}, "name")
+  case metadata.check_c_inputs(headers, {}, destination(), metadata.reader(), Cancel(true))
+  when cancelled() then
+  else raise "C evidence ignored cancellation" end
+  case metadata.check_c_inputs(headers, {}, destination(), metadata.Reader(1, 0, 0, 5), Cancel(false))
+  when failed() then
+  else raise "C evidence escaped the shared allowance" end
+end

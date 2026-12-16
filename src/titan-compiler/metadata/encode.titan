@@ -177,7 +177,19 @@ local function Numbering:declaration(item: types.Export): Declaration
   end
 end
 
-local function declarations(out: Envelope, pool: Pool, items: const {types.Export}, public: boolean)
+local function declarations(out: Envelope, pool: Pool, items: const {types.Export}, public: boolean,
+                            headers: (const {cmodel.Header})?): const {HeaderRow}
+  if headers then
+    for i = 1, #headers do
+      const header = headers[i]
+      pool:add(header.origin)
+      pool:add(header.spelling)
+      if header.typedef_decl then
+        pool:add(header.typedef_decl.module)
+        pool:foreign_type(header.typedef_decl.base, 1)
+      end
+    end
+  end
   pool:declarations(items)
   const owners = pool:number()
   section(out, 2, pool.text as const {string}, function (rows: const {string}): string
@@ -189,6 +201,18 @@ local function declarations(out: Envelope, pool: Pool, items: const {types.Expor
   const numbering = Numbering(pool, {}, {}, {}, {}, {})
   const entries: {Declaration} = {}
   for i = 1, #items do entries[i] = numbering:declaration(items[i]) end
+  const directives: {HeaderRow} = {}
+  if headers then
+    for i = 1, #headers do
+      const header = headers[i]
+      local alias: AliasRow?
+      if header.typedef_decl then
+        const def = header.typedef_decl
+        alias = AliasRow(pool.ids[def.module], numbering:c_id(def.base))
+      end
+      directives[i] = HeaderRow(pool.ids[header.origin], pool.ids[header.spelling], header.quoted, alias)
+    end
+  end
   section(out, 4, numbering.rows as const {TypeRow}, function (rows: const {TypeRow}): string
     return protobuf.serialize(TypePage(rows))
   end)
@@ -196,6 +220,18 @@ local function declarations(out: Envelope, pool: Pool, items: const {types.Expor
     if public then return protobuf.serialize(DeclarationPage(rows)) end
     return protobuf.serialize(PrivatePage(rows))
   end)
+  return directives as const {HeaderRow}
+end
+
+local function link_row(pool: Pool, group: types.LinkGroup): DependencyRow
+  const inputs: {LinkRow} = {}
+  for i = 1, #group.inputs do
+    case group.inputs[i]
+    when library(name) then inputs[i] = LinkRow.library(pool.ids[name])
+    when framework(name) then inputs[i] = LinkRow.framework(pool.ids[name])
+    end
+  end
+  return DependencyRow.link(pool.ids[group.provider], inputs as const {LinkRow})
 end
 
 local function write_public(view: types.InterfaceSnapshot, target: targets.TargetSpec): string
@@ -205,6 +241,15 @@ local function write_public(view: types.InterfaceSnapshot, target: targets.Targe
   for i = 1, #view.layouts do pool:add_owner(view.layouts[i].owner) end
   for i = 1, #view.imports do pool:add(view.imports[i].name) end
   pool:add_list(view.obligations)
+  if view.link then
+    pool:add(view.link.provider)
+    for i = 1, #view.link.inputs do
+      case view.link.inputs[i]
+      when library(name) then pool:add(name)
+      when framework(name) then pool:add(name)
+      end
+    end
+  end
   const out = Envelope({}, {}, 0, 0)
   declarations(out, pool, view.exports, true)
   const layouts: {LayoutRow} = {}
@@ -223,6 +268,7 @@ local function write_public(view: types.InterfaceSnapshot, target: targets.Targe
   for i = 1, #view.obligations do
     dependencies[#dependencies + 1] = DependencyRow.obligation(pool.ids[view.obligations[i]])
   end
+  if view.link then dependencies[#dependencies + 1] = link_row(pool, view.link) end
   section(out, 7, dependencies as const {DependencyRow}, function (rows: const {DependencyRow}): string
     return protobuf.serialize(DependencyPage(rows))
   end)
@@ -247,9 +293,10 @@ local function write_source(item: SourceRecord, target: targets.TargetSpec, publ
   if public_view and #item.private_entries > 0 then
     known = validate_public(public_view, target, nil).arities
   end
-  const pool = new_pool(validate_source(item, nil, nil, public_view, known), target)
+  const pool = new_pool(validate_source(item, target, nil, nil, public_view, known), target)
+  if item.test_functions then pool:add_list(item.test_functions) end
   const out = Envelope({}, {}, 0, 0)
-  declarations(out, pool, item.private_entries, false)
+  const headers = declarations(out, pool, item.private_entries, false, item.inherited_headers)
   section(out, 6, {item.recipe} as const {string}, function (rows: const {string}): string
     return protobuf.serialize(RecipePage(rows))
   end)
@@ -264,6 +311,19 @@ local function write_source(item: SourceRecord, target: targets.TargetSpec, publ
   end)
   section(out, 10, item.companions, function (rows: const {Input}): string
     return protobuf.serialize(CompanionPage(rows))
+  end)
+  if item.test_functions then
+    section(out, 11, pool:list(item.test_functions), function (rows: const {integer}): string
+      return protobuf.serialize(TestPage(rows))
+    end)
+  end
+  if item.private_docs then
+    section(out, 12, item.private_docs, function (rows: const {types.NamedDoc}): string
+      return protobuf.serialize(DocumentPage(rows))
+    end)
+  end
+  section(out, 13, headers, function (rows: const {HeaderRow}): string
+    return protobuf.serialize(InheritedPage(rows))
   end)
   return out:finish(item.name, private_kind, target, public_digest, object_digest)
 end

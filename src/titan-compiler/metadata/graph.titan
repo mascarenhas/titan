@@ -141,11 +141,7 @@ end
 local function Graph:origin(row: OriginRow): cmodel.Origin
   const root_name = self:string(row.root)
   const path = self:string(row.relative_path)
-  file_name(path)
-  if #root_name == 0 or strings.sub(path, 1, 1) == "/" or strings.find(path, "\\") or
-     strings.find(path, ":") or strings.find("/" .. path .. "/", "/../") then
-    invalid("non-relative C origin")
-  end
+  check_origin_path(root_name, path)
   return cmodel.Origin(root_name, path, row.namespace, self:string(row.scope), self:string(row.name))
 end
 

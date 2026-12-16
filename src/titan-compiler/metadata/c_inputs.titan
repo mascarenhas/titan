@@ -1,0 +1,290 @@
+-- A consumer replays inherited directives in its own translation unit. The
+-- resulting Clang facts have a different lifetime: check them here but never
+-- give a producer's complete query response authority in another module.
+local record Evidence
+  const target: targets.TargetSpec
+  const reader: Reader?
+  const cancel: diagnostic.Cancel?
+  const heights: {cmodel.CType: integer}
+  count: integer
+end
+
+local function Evidence:step()
+  if self.count == max_edges then invalid("C evidence exceeds edge limit") end
+  if self.count % 256 == 0 then checkpoint(self.cancel) end
+  self.count = self.count + 1
+  if self.reader then self.reader:charge(1, 128) end
+end
+
+local function Evidence:text(text: string)
+  if #text > max_page then invalid("oversized C evidence text") end
+  if self.reader then self.reader:charge(#text, 0) end
+  if strings.find(text, "\0") then invalid("embedded zero in C evidence text") end
+end
+
+local function check_origin_path(root_name: string, path: string)
+  file_name(path)
+  if #root_name == 0 or strings.sub(path, 1, 1) == "/" or strings.find(path, "\\") or
+     strings.find(path, ":") or strings.find("/" .. path .. "/", "/../") then
+    invalid("non-relative C origin")
+  end
+end
+
+local function Evidence:origin(origin: cmodel.Origin)
+  if #origin.root == 0 or #origin.root > max_page then invalid("invalid C origin root") end
+  self:text(origin.relative_path)
+  self:text(origin.scope)
+  self:text(origin.name)
+  if #origin.name == 0 or #origin.scope == 0 then invalid("missing C origin") end
+  check_origin_path(origin.root, origin.relative_path)
+end
+
+local function Evidence:visit(ty: cmodel.CType, depth: integer): integer
+  self:step()
+  if depth > 49 then invalid("C type nesting exceeds 48") end
+  const old? = self.heights[ty]
+  if old then
+    if old == 0 or old > 50 - depth then invalid("recursive or overdeep C evidence") end
+    return old
+  end
+  self.heights[ty] = 0
+  local height = 0
+  case ty
+  when plain_char(signed) then check_char(self.target.runtime_layout:scalar("char"), signed)
+  when integer(rank, bits) then
+    if rank < 1 or rank > 6 or bits < 1 or bits > 128 then invalid("invalid C integer evidence") end
+  when pointer(base) then height = self:visit(base, depth + 1)
+  when qualified(base, immutable, volatile) then
+    if not immutable and not volatile then invalid("missing C qualifier") end
+    height = self:visit(base, depth + 1)
+  when array(element, count) then
+    if count and count < 0 then invalid("negative C array bound") end
+    height = self:visit(element, depth + 1)
+  when typedef(origin, base) then
+    self:origin(origin)
+    case origin.namespace when ordinary() then else invalid("invalid C typedef namespace") end
+    identifier(origin.name, false)
+    height = self:visit(base, depth + 1)
+  when tag(origin, kind, complete, builtin) then
+    self:origin(origin)
+    case origin.namespace when tag() then else invalid("invalid C tag namespace") end
+    check_builtin(self.target.abi_key, origin, kind, complete, builtin)
+  when function_type(proto) then
+    if #proto.inputs > 65535 or (#proto.names ~= 0 and #proto.inputs ~= #proto.names) then
+      invalid("invalid C prototype arity")
+    end
+    height = self:visit(proto.result, depth + 1)
+    for i = 1, #proto.inputs do
+      if #proto.names > 0 then self:text(proto.names[i]) end
+      height = taller(height, self:visit(proto.inputs[i], depth + 1))
+    end
+    for i = 1, #proto.attributes do self:step(); self:text(proto.attributes[i]) end
+  end
+  self.heights[ty] = height + 1
+  return height + 1
+end
+
+local function Evidence:headers(headers: const {cmodel.Header})
+  for i = 1, #headers do
+    self:step()
+    const item = headers[i]
+    const name = item.spelling
+    self:text(name)
+    self:text(item.origin)
+    if #name == 0 or strings.find(name, "\n") or strings.find(name, "\r") or strings.find(name, ">") or
+       strings.find(item.origin, "\n") or strings.find(item.origin, "\r") or
+       (item.quoted and (#item.origin == 0 or strings.find(name, '"') or strings.find(item.origin, '"'))) then
+      invalid("invalid C header spelling")
+    end
+    const alias? = item.typedef_decl
+    if alias then
+      if item.quoted or alias.name ~= name or #item.origin == 0 then invalid("invalid typed C typedef header") end
+      identifier(alias.name, false)
+      self:text(alias.module)
+      identifier(alias.module, true)
+      self:visit(alias.base, 1)
+    end
+  end
+end
+
+-- Promoted fields are a flat declaration-order traversal. Shared anonymous
+-- prefixes must describe the same physical member, offset and kind. A new
+-- sibling advances the parent's ordinal; a path cannot re-enter an old one.
+local function Evidence:promotion(field: cmodel.CField, previous: const {cmodel.FieldStep},
+                                  is_union: boolean)
+  const path = field.path
+  if #path == 0 then
+    if is_union and field.bit_offset ~= 0 then invalid("nonzero C union offset") end
+    return
+  end
+  if #path < 2 or #path > 48 then invalid("invalid promoted C field depth") end
+  local remaining = field.bit_offset
+  local shared = true
+  for i = 1, #path do
+    self:step()
+    const step = path[i]
+    if step.ordinal < 0 or step.ordinal >= 65535 then invalid("invalid C field ordinal") end
+    if (i == 1 and is_union ~= step.owner_union) or (step.owner_union and step.bit_offset ~= 0) then
+      invalid("incorrect promoted C union owner")
+    end
+    if (i == #path and step.name ~= field.name) or (i < #path and step.name ~= nil) then
+      invalid("incorrect promoted C field name")
+    end
+    if step.bit_offset < 0 or step.bit_offset > remaining then invalid("invalid promoted C field offset") end
+    remaining = remaining - step.bit_offset
+    if shared and i <= #previous then
+      const prior = previous[i]
+      if prior.owner_union ~= step.owner_union then invalid("inconsistent promoted C union owner") end
+      if prior.ordinal > step.ordinal then invalid("unordered C field ordinal") end
+      if prior.ordinal < step.ordinal then shared = false
+      elseif i == #path or i == #previous then invalid("duplicate C field ordinal")
+      elseif prior.bit_offset ~= step.bit_offset then invalid("inconsistent promoted C field offset") end
+    end
+  end
+  if remaining ~= 0 then invalid("incorrect promoted C field offset") end
+end
+
+local function scalar_bits(ty: cmodel.CType, target: targets.TargetSpec): integer?
+  case ty
+  when c_bool() then return 8
+  when plain_char() then return 8
+  when integer(_, bits) then return bits
+  when pointer() then return target.pointer_bits
+  when floating(format) then
+    case format
+    when f32() then return 32
+    when f64() then return 64
+    when long_double() then
+      const scalar? = target.runtime_layout:scalar("long double")
+      if scalar then return scalar.bits end
+    end
+  end
+  return nil
+end
+
+local function Evidence:layout(layout: cmodel.CRecordLayout, ty: cmodel.CType)
+  local is_union = false
+  case ty
+  when tag(_, kind, complete) then
+    if not complete then invalid("incomplete C layout owner") end
+    case kind when c_union() then is_union = true when c_enum() then invalid("enum used as C layout") end
+  else invalid("non-record C layout owner") end
+  if layout.size < 0 or layout.size > 0x0fffffffffffffff or not aligned(layout.alignment) or
+     layout.size % layout.alignment ~= 0 or #layout.fields > 65535 then invalid("invalid C record layout extent") end
+  const bits = layout.size * 8
+  const names: {string: boolean} = {}
+  local previous: const {cmodel.FieldStep} = {}
+  for i = 1, #layout.fields do
+    const field = layout.fields[i]
+    self:step()
+    self:text(field.name)
+    if field.name ~= "" then
+      if names[field.name] then invalid("duplicate C field name") end
+      names[field.name] = true
+    end
+    if field.bit_offset < 0 or field.bit_offset > bits then invalid("C field outside record extent") end
+    self:visit(field.ty, 1)
+    const base = cmodel.normalized(field.ty)
+    self:promotion(field, previous, is_union)
+    previous = field.path
+    const width? = field.bit_width
+    if width then
+      local capacity: integer?
+      case base
+      when integer(_, n) then capacity = n
+      when c_bool() then capacity = 1
+      when plain_char() then capacity = 8
+      when tag(_, kind) then case kind when c_enum() then else invalid("invalid C bit-field type") end
+      else invalid("invalid C bit-field type") end
+      if width < 0 or width > bits - field.bit_offset or field.alignment ~= 0 or
+         (capacity and width > capacity) or (width == 0 and #field.name > 0) then invalid("invalid C bit-field extent") end
+    else
+      if not aligned(field.alignment) or field.bit_offset % (field.alignment * 8) ~= 0 then
+        invalid("invalid C field alignment")
+      end
+      const size? = scalar_bits(base, self.target)
+      if size and size > bits - field.bit_offset then invalid("C field outside record extent") end
+    end
+    local flexible = false
+    case base when array(_, count) then flexible = count == nil end
+    if field.is_flexible ~= flexible or (flexible and (i ~= #layout.fields or is_union or width ~= nil)) then
+      invalid("invalid C flexible array field")
+    end
+  end
+end
+
+local function Evidence:declaration(decl: cmodel.Declaration)
+  self:step()
+  self:origin(decl.origin)
+  self:visit(decl.ty, 1)
+  const base, immutable = cmodel.normalized(decl.ty)
+  if decl.layout then self:layout(decl.layout, base) end
+  local is_macro = false
+  case decl.origin.namespace when macro() then is_macro = true end
+  const macro? = decl.macro
+  if is_macro ~= (macro ~= nil) then invalid("invalid C macro witness") end
+  if macro then
+    const a, b = decl.origin, macro.origin
+    case b.namespace when macro() then else invalid("invalid C macro origin") end
+    if a.root ~= b.root or a.relative_path ~= b.relative_path or a.scope ~= b.scope or a.name ~= b.name then
+      invalid("mismatched C macro origin")
+    end
+    valid_digest(macro.digest)
+  end
+  const category? = decl.category
+  local constant, function_name = false, false
+  if category then
+    case decl.origin.namespace when tag() then invalid("C tag with value category") end
+    case category
+    when constant() then constant = true
+    when function_decl() then function_name = true
+    when rvalue() then if not macro then invalid("non-macro C rvalue") end
+    when lvalue(readonly) then
+      if not readonly then
+        if immutable then invalid("const C object marked writable") end
+        case base when array() then invalid("C array marked writable") end
+      end
+    end
+    case base
+    when function_type() then if not function_name then invalid("missing C function category") end
+    else if function_name then invalid("C function category on a non-function") end end
+  else
+    if macro then invalid("missing C macro category") end
+    case decl.ty when tag() then when typedef() then else invalid("missing C value category") end
+  end
+  const bytes? = decl.constant_bits
+  if constant ~= (bytes ~= nil) then invalid("inconsistent C constant evidence") end
+  if bytes then
+    const width? = scalar_bits(base, self.target)
+    -- TCQ returns APFloat value bits, not the target's padded object. In
+    -- particular, x87's 80-bit value lives in a 16-byte long double.
+    local extended = false
+    case base
+    when floating(format) then
+      case format when long_double() then extended = #bytes == 10 and width == 128 end
+    end
+    if #bytes == 0 or #bytes > 16 or (width and #bytes ~= (width + 7) // 8 and not extended) then
+      invalid("invalid C constant width")
+    end
+    case base
+    when c_bool() then when plain_char() then when integer() then when floating() then
+    when tag(_, kind) then case kind when c_enum() then else invalid("non-scalar C constant") end
+    else invalid("non-scalar C constant") end
+  end
+end
+
+--- Validate detached Clang facts within the same admission budget as TTMD.
+-- These declarations are never persisted as a substitute for a new TU.
+function check_c_inputs(headers: const {cmodel.Header}, declarations: const {cmodel.Declaration},
+                        target: targets.TargetSpec, reader: Reader,
+                        cancel: diagnostic.Cancel): diagnostic.Result<|boolean|>
+  return guarded("C inputs", function (): boolean
+    destination(target)
+    checkpoint(cancel)
+    if #declarations > 65535 then invalid("too many C declarations") end
+    const evidence = Evidence(target, reader, cancel, {}, 0)
+    evidence:headers(headers)
+    for i = 1, #declarations do evidence:declaration(declarations[i]) end
+    return true
+  end)
+end

@@ -56,6 +56,9 @@ record SourceRecord
   const private_entries: const {types.Export}
   const headers: const {cmodel.Observation}
   const companions: const {Input}
+  const test_functions: (const {string})?
+  const private_docs: (const {types.NamedDoc})?
+  const inherited_headers: (const {cmodel.Header})?
 end
 
 --- Opaque ABI keys. Physical slots and pointers are not wire identities.
@@ -189,9 +192,15 @@ record LayoutRow
   const fields: const {types.Storage}
 end
 
+union LinkRow
+  library(name: integer)
+  framework(name: integer)
+end
+
 union DependencyRow
   imported(name: integer, source_required: boolean)
   obligation(name: integer)
+  link(provider: integer, inputs: const {LinkRow})
 end
 
 record StringPage
@@ -219,7 +228,7 @@ record DocumentPage
   const rows: const {types.NamedDoc}
 end
 
--- Private sections 5..10. Paths, observations, and file digests never enter
+-- Private sections 5..13. Paths, observations, and file digests never enter
 -- the public pools or affect type numbering in the public projection.
 record PrivatePage
   const rows: const {Declaration}
@@ -238,6 +247,22 @@ record HeaderPage
 end
 record CompanionPage
   const rows: const {Input}
+end
+record TestPage
+  const rows: const {integer}
+end
+record AliasRow
+  const module: integer
+  const base: integer
+end
+record HeaderRow
+  const origin: integer
+  const spelling: integer
+  const quoted: boolean
+  const alias: AliasRow?
+end
+record InheritedPage
+  const rows: const {HeaderRow}
 end
 
 local const public_kind = 1
