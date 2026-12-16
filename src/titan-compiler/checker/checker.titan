@@ -193,6 +193,9 @@ union ExpressionKind
   spread(source: SpreadSource, element: types.Type, first: Expression?, last: Expression?)
   expand(input: Expression, slots: const {types.Projection}, tail: types.OpenRun?)
   nil_after(input: Expression)
+  -- Always evaluate input, even at zero remaining demand. Only the implicit
+  -- conversion of this single tail position is conditional on the budget.
+  tail_value(input: Expression, projection: types.Projection)
   construct(owner: types.Owner, fields: const {Expression})
   construct_variant(owner: types.Owner, variant: types.Variant, parts: const {Expression})
   bound_method(receiver: Expression, method: types.Callable)

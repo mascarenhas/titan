@@ -207,7 +207,7 @@ local function identity_projection(ty: types.Type, nil_fill: boolean?): types.Pr
   return types.Projection(ty, ty, types.Adjustment.scalar(types.Conversion.identity()), nil_fill)
 end
 
-local function Values:finish(state: State, target: types.Type?, forwarding: string?, container: boolean?): boolean
+local function Values:finish(state: State, target: types.Type?, forwarding: string?, project_all: boolean?): boolean
   const expansion? = self.expansion
   if not expansion then return true end
   const i = #self.expressions
@@ -225,7 +225,7 @@ local function Values:finish(state: State, target: types.Type?, forwarding: stri
     if not step then return false end
     run = types.OpenRun(step, expansion.first)
   end
-  if not run and not self.projections and container ~= true then
+  if not run and not self.projections and project_all ~= true then
     case input.kind when call() then return true end
   end
   const slots = self.projections or {}

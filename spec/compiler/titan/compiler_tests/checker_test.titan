@@ -294,6 +294,46 @@ end]])
   else raise "missing projections" end
 end
 
+function test_flexible_return_adjustment_boundary(_: test.Context)
+  const module = program([[function convert(x:value):(integer,...:integer)
+  return x, x, x as integer
+end
+function optional(x:integer?):(...:integer) return x end
+function fixed():(integer,integer) return 4,5 end
+function tail():(integer,...:integer) return fixed() end
+function widen(x:integer):(...:float) return x end]])
+  case module.functions[1].body.statements[1].kind
+  when return_values(values) then
+    case values[1].kind when convert(_, fixed) then
+      case fixed when strict() then else raise "fixed result lost strict guard" end
+    else raise "fixed result conversion became conditional" end
+    case values[2].kind when tail_value(input, slot) then
+      test.assert(read_binding(input) == module.functions[1].parameters[1] and slot.source_type:same(types.Type.value()))
+      case slot.adjustment when scalar(step) then
+        case step when strict() then else raise "implicit guard not budgeted" end
+      else raise "unexpected projection" end
+    else raise "implicit tail conversion evaluated at zero demand" end
+    case values[3].kind when tail_value(input, slot) then
+      case input.kind when convert(_, written) then
+        case written when dynamic() then else raise "lost written cast" end
+      else raise "written guard was hidden by the remaining budget" end
+      case slot.adjustment when scalar(step) then
+        case step when identity() then else raise "redundant tail adjustment" end
+      else raise "unexpected tail projection" end
+    else raise "missing written tail operand" end
+  else raise "missing flexible return" end
+  case returned(module.functions[2].body).kind when tail_value(input, slot) then
+    test.assert(input.ty:same(types.Type.integer():optional()))
+    case slot.adjustment when scalar(step) then case step when present() then else raise "missing force" end
+    else raise "bad optional projection" end
+  else raise "missing tail option guard" end
+  const source_expr, slots, open? = expansion(returned(module.functions[4].body))
+  test.assert(call(source_expr).results.lua_request == 2 and #slots == 2 and not open)
+  case returned(module.functions[5].body).kind when tail_value(input, slot) then
+    test.assert(input.ty:same(types.Type.integer()) and slot.target_type:same(types.Type.float()))
+  else raise "eagerly widened an unused tail" end
+end
+
 function test_flexible_demand_and_dynamic_calls(_: test.Context)
   const module = program([[function many():(integer,string,...:integer) return 1,"two",3,4 end
 function fill():(integer,string,integer?) return many() end

@@ -154,10 +154,19 @@ local function Frame:return_values(span: source.Span, expressions: const {syntax
   else
     for i = 1, wanted do self.state:adjust_slot(values, i, self.results[i], "return") end
     if self.flex then
-      for i = wanted + 1, n do self.state:adjust_slot(values, i, self.flex, "flexible return") end
+      for i = wanted + 1, n do
+        if values.expansion and i >= #values.expressions then
+          self.state:adjust_slot(values, i, self.flex, "flexible return")
+        else
+          const input = values.expressions[i]
+          const plan? = self.state:project(input.ty, self.flex, input.span, "flexible return")
+          if not plan then return nil end
+          values.expressions[i] = Expression(self.flex, input.span, ExpressionKind.tail_value(input, plan))
+        end
+      end
     end
   end
-  if not values:finish(self.state, self.flex, nil) then return nil end
+  if not values:finish(self.state, self.flex, nil, self.flex ~= nil and n > wanted) then return nil end
   return StatementKind.return_values(values.expressions as const {Expression})
 end
 
