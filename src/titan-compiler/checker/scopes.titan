@@ -79,16 +79,17 @@ local function projection(module: string, item: types.Export, literal: boolean):
   case item
   when func(symbol) then return types.Requirement.callable(symbol)
   when variable(name, ty, is_const) then return types.Requirement.variable(module, name, ty, is_const)
-  when record_type(owner, fields) then return types.Requirement.record_shape(owner, fields, literal)
+  when record_type(owner, fields, _, _, scheme) then return types.Requirement.record_shape(owner, fields, literal, scheme)
+  when union_type(owner, variants, _, scheme) then return types.Requirement.union_shape(owner, variants, nil, scheme)
+  when interface_type(owner, fields, methods, scheme) then
+    return types.Requirement.interface_shape(owner, fields, methods, scheme)
   when alias(name, ty) then return types.Requirement.alias(module, name, ty)
   end
 end
 
 local function State:require_entry(module: string, item: types.Export, literal: boolean?)
   if module == self.module.name then return end
-  local name = item:name()
-  case item when func(callable) then name = qualified_name(callable) end
-  const key = module .. "\0" .. name
+  const key = module .. "\0" .. item:name()
   const previous? = self.required[key]
   if previous and not literal then return end
   -- A field read requires the shape, but only raw allocation requires the

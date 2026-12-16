@@ -780,6 +780,41 @@ function test_check_cancellation(_: test.Context)
   test.assert(checked(inspect(module, {})).functions[1].symbol.name == "combine")
 end
 
+function test_rigid_binder_identity(_: test.Context)
+  const record_owner = types.Owner("pkg", "Box", types.OwnerKind.record_type())
+  const other_owner = types.Owner("pkg", "Box", types.OwnerKind.union_type())
+  const binder = types.Binder("pkg", record_owner, types.BinderKind.nominal(), "Box", 2)
+  const detached = types.Binder("pkg", types.Owner("pkg", "Box", types.OwnerKind.record_type()),
+                                types.BinderKind.nominal(), "Box", 2)
+  const first = types.Type.parameter(binder, 0, "T")
+  const renamed = types.Type.parameter(detached, 0, "U")
+  test.assert(first:same(renamed) and first:display() == "T" and renamed:display() == "U")
+  test.assert(not first:same(types.Type.parameter(detached, 1, "T")))
+  test.assert(not first:same(types.Type.value()))
+  const scopes = {
+    types.Binder("pkg", other_owner, types.BinderKind.nominal(), "Box", 2),
+    types.Binder("pkg", record_owner, types.BinderKind.static(), "Box", 2),
+    types.Binder("pkg", record_owner, types.BinderKind.method(), "Box", 2),
+    types.Binder("pkg", nil, types.BinderKind.func(), "Box", 2),
+    types.Binder("pkg", record_owner, types.BinderKind.nominal(), "Box", 1),
+    types.Binder("other", nil, types.BinderKind.func(), "Box", 2),
+  }
+  for i = 1, #scopes do test.assert(not first:same(types.Type.parameter(scopes[i], 0))) end
+  const requirement = types.Type.nominal(types.Owner("pkg", "Show", types.OwnerKind.interface_type()), {first})
+  const scheme = types.Scheme(binder, {types.Parameter("T"), types.Parameter("V", requirement)})
+  test.assert(scheme:same(types.Scheme(detached, {types.Parameter("X"), types.Parameter("Y", requirement)})))
+  test.assert(not scheme:same(types.Scheme(detached, {types.Parameter("X"), types.Parameter("Y")})))
+  const tag = types.Type.nominal(record_owner, {first, types.Type.integer()})
+  test.assert(not tag:same(types.Type.nominal(record_owner, {})))
+  const storage = cmodel.CType.pointer(cmodel.CType.integer(3, 32, true))
+  test.assert(not types.Type.owned(storage):same(types.Type.foreign(storage)))
+  const declared = types.Signature({first}, nil, {tag}, nil)
+  const erased = types.Signature({types.Type.value()}, nil, {types.Type.nominal(record_owner, {})}, nil)
+  const constructor = types.Callable("pkg", record_owner, "new", {"item"}, nil, declared, erased)
+  test.assert(not declared:same(erased) and types.Export.func(constructor):name() == "Box.new")
+  test.assert(types.Export.record_type(record_owner, {}, true, constructor, scheme):scheme() == scheme)
+end
+
 function test_exact_type_identity(_: test.Context)
   const owner = types.Owner("a", "Entry", types.OwnerKind.record_type())
   const second = types.Owner("a", "Entry", types.OwnerKind.record_type())

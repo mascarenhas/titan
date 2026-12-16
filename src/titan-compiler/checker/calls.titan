@@ -55,7 +55,7 @@ local function State:label(name: syntax.Identifier, callable: types.Callable, in
   const ty = callable.declared.inputs[index]
   self.facts[#self.facts + 1] = {
     span = name.span, definition = definition, ty = ty, detail = name.text .. ": " .. ty:display(),
-    documentation = nil, owner = callable.module, member = qualified_name(callable) .. "\0" .. index,
+    documentation = nil, owner = callable.module, member = callable:qualified_name() .. "\0" .. index,
   }
 end
 
@@ -103,7 +103,7 @@ local function Frame:named(callable: types.Callable, args: const {syntax.NamedAr
     const expr? = self:expression(field.expression, 1, index and inputs[index])
     if index == nil then
       available = available or available_parameters(callable.names)
-      self.state:problem(field.name.span, "UnknownArgument", "function '" .. qualified_name(callable) ..
+      self.state:problem(field.name.span, "UnknownArgument", "function '" .. callable:qualified_name() ..
                          "' has no parameter named '" .. name .. "'" .. available)
     elseif used[index] then
       self.state:problem(field.name.span, "DuplicateArgument", "named argument '" .. name .. "' is supplied more than once")
@@ -111,7 +111,7 @@ local function Frame:named(callable: types.Callable, args: const {syntax.NamedAr
       used[index] = true
       self.state:label(field.name, callable, index)
       if expr then
-        const context = "named argument '" .. name .. "' of function '" .. qualified_name(callable) .. "'"
+        const context = "named argument '" .. name .. "' of function '" .. callable:qualified_name() .. "'"
         const actual? = self.state:actual(expr, inputs[index], field.name.span, context)
         if actual then actuals[i], slots[index] = actual, Slot.take(i, 1) end
       end
@@ -205,7 +205,7 @@ local function Frame:call(span: source.Span, callee: syntax.Expr, args: const {s
     end
     self:named(direct, named, start, actuals, slots)
   else
-    self:positional(sig.inputs, args, direct and qualified_name(direct) or callee.span:text(), start, actuals, slots)
+    self:positional(sig.inputs, args, direct and direct:qualified_name() or callee.span:text(), start, actuals, slots)
   end
   if demand > 0 and #sig.results == 0 then
     self.state:problem(start, "NoResults", "a function returning no values cannot be used as a value")

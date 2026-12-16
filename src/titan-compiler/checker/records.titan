@@ -4,10 +4,6 @@ local function owner_key(owner: types.Owner): string
   return owner.module .. "\0" .. owner.name
 end
 
-local function qualified_name(symbol: types.Callable): string
-  return symbol.owner and symbol.owner.name .. "." .. symbol.name or symbol.name
-end
-
 local function State:public_type(span: source.Span, ty: types.Type)
   case ty
   when nominal(owner) then
@@ -159,7 +155,7 @@ local function Frame:constructor_access(symbol: Symbol, span: source.Span, write
       self.state:require_entry(module, types.Export.func(ctor))
       const ty = types.Type.callable(ctor.declared)
       self.state:fact(span, symbol, ty)
-      return Access(PlacePlan.global(module, qualified_name(ctor)), ty, ctor)
+      return Access(PlacePlan.global(module, ctor:qualified_name()), ty, ctor)
     end
   end
   raise "expected a record namespace"

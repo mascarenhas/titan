@@ -214,9 +214,14 @@ local function candidate_kind(kind: checker.SuggestionKind): CandidateKind
   when field() then return CandidateKind.field()
   when declaration(item) then
     case item
-    when func() then return CandidateKind.func()
+    when func(symbol) then
+      if symbol.receiver then return CandidateKind.method() end
+      if symbol.owner then return CandidateKind.static_func() end
+      return CandidateKind.func()
     when variable() then return CandidateKind.module_var()
     when record_type() then return CandidateKind.record_type()
+    when union_type() then return CandidateKind.union_type()
+    when interface_type() then return CandidateKind.interface_type()
     when alias() then return CandidateKind.type_alias()
     end
   end
