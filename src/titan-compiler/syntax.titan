@@ -128,6 +128,10 @@ record Stmt
 end
 
 union StmtKind
+  scope(Block)
+  catch_block(body: Block, keyword: source.Span, handler: Block)
+  deferred(cleanup: Block)
+  raise_error(payload: Expr?, trace: Expr?)
   bind(is_const: boolean, bindings: const {Binding}, initializers: const {Expr})
   assign(targets: const {Expr}, expressions: const {Expr})
   branch(arms: const {Branch}, otherwise: Block?)

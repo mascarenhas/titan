@@ -629,6 +629,107 @@ function run(): integer d.point.end, d.items[key()] = 2, d.point.end return d.it
   expect_error(consumer("local d = import 'data' function f() d.items['k'] = 1 end", checker.Imported.public(snapshot)), "TypeMismatch")
 end
 
+function test_raise_and_rethrow(_: test.Context)
+  const fn = program([[function f(): integer
+  raise nil
+catch
+  if error then raise error, traceback end
+  raise
+end]]).functions[1]
+  case fn.body.statements[1].kind
+  when protected(body, handler, cleanup) then
+    test.assert(cleanup == nil and handler.error_binding.is_const and handler.trace_binding.is_const)
+    test.assert(handler.error_binding.ty:same(types.Type.value()) and handler.trace_binding.ty:same(types.Type.string()))
+    test.assert(handler.trace_binding.span:text() == "catch")
+    case body.statements[1].kind
+    when raise_error(payload, trace) then
+      test.assert(payload ~= nil and payload.ty:same(types.Type.value()) and trace == nil)
+      case payload.kind when convert(source_expr) then test.assert(source_expr.ty:same(types.Type.nil_type()))
+      else raise "raise nil must box a real nil" end
+    else raise "missing raise"
+    end
+    case handler.body.statements[1].kind
+    when branch(_, yes) then
+      case yes.statements[1].kind
+      when raise_error(payload, trace) then
+        test.assert(read_binding(payload) == handler.error_binding and read_binding(trace) == handler.trace_binding)
+      else raise "missing pinned trace"
+      end
+    else raise "missing handler branch"
+    end
+    case handler.body.statements[2].kind
+    when raise_error(payload, trace) then test.assert(payload == nil and trace == nil)
+    else raise "missing bare rethrow"
+    end
+  else raise "missing handler"
+  end
+  reject("function f() raise end", "BareRaise")
+  reject("function f() raise 'bad', 3 end", "TypeMismatch")
+  reject("function f() raise 2 catch error = 3 end", "CatchAssignment")
+  reject("function f() raise 2 catch traceback = '' end", "CatchAssignment")
+  reject("function f() raise 2 catch defer raise end", "BareRaise")
+end
+
+function test_protected_scope_and_flow(_: test.Context)
+  const head = "function f(): integer local x: integer do "
+  const tail = " end return x end"
+  reject(head .. "x=4 catch" .. tail, "UninitializedLocal")
+  reject(head .. "x=1 raise 2 catch return x" .. tail, "UninitializedLocal")
+  reject(head .. "defer x=4" .. tail, "UninitializedLocal")
+  reject(head .. "defer raise x x=1" .. tail, "UninitializedLocal")
+  reject("function f() do local t=1 catch raise t end end", "UndeclaredVariable")
+  reject("function f() defer raise later local later = 1 end", "UndeclaredVariable")
+  reject("function f() defer do return end end", "CleanupReturn")
+  const both = program(head .. "x=4 catch x=1" .. tail)
+  test.assert(read_binding(returned(both.functions[1].body)).name == "x")
+  const one = program(head .. "raise 4 catch x=1" .. tail)
+  test.assert(read_binding(returned(one.functions[1].body)).name == "x")
+  const override = program("function f(): integer defer raise 'replacement' end")
+  case override.functions[1].body.statements[1].kind
+  when protected(body, handler, cleanup) then
+    test.assert(#body.statements == 0 and handler == nil and cleanup.statements[1].span:text() == "raise 'replacement'")
+  else raise "missing overriding cleanup"
+  end
+end
+
+function test_defer_multi_result_order(_: test.Context)
+  const module = program([[function pair(): (integer, string) return 1, "x" end
+function cleanup(i: integer) end
+function run(): (integer, string)
+  defer cleanup(1)
+  local v = 2
+  defer do cleanup(v) end
+  return pair()
+end]])
+  const run = module.functions[3]
+  case run.body.statements[1].kind
+  when protected(first, _, outer) then
+    test.assert(outer.statements[1].span:text() == "cleanup(1)" and #first.statements == 2)
+    case first.statements[2].kind
+    when protected(tail, handler, inner) then
+      test.assert(handler == nil and inner.statements[1].span:text() == "cleanup(v)")
+      const plan = call(returned(tail))
+      test.assert(#plan.results.fixed == 2 and plan.results.fixed[2]:same(types.Type.string()))
+      assert_demand(plan, 2)
+    else raise "expected second cleanup inside first"
+    end
+  else raise "missing cleanup"
+  end
+  const grouped = "function pair(): (integer, string) return 1, 'x' end "
+  reject(grouped .. "function f(): (integer, string) return (pair()) end", "ReturnCount")
+  const chain = program("function f() " .. strings.rep("defer raise 1; ", 220) .. "raise 2 end")
+  local body = chain.functions[1].body
+  for i = 1, 220 do
+    case body.statements[1].kind
+    when protected(next_body, _, cleanup) then
+      test.assert(cleanup.span:text() == "raise 1")
+      body = next_body
+    else raise "lost a cleanup at " .. i
+    end
+  end
+  test.assert(body.statements[1].span:text() == "raise 2")
+end
+
 function test_check_cancellation(_: test.Context)
   const module = assemble(file("app", pair, 1))
   for i = 0, 6 do

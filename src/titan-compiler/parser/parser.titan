@@ -45,6 +45,9 @@ do
     peg.define_value("constructor", constructor), peg.define_value("keyed", syntax.Initializer.keyed),
     peg.define_value("field", syntax.Initializer.named), peg.define_value("positional", syntax.Initializer.positional),
     peg.define_value("block", block), peg.define_value("binding", binding),
+    peg.define_value("scope", scope), peg.define_value("enclosed", enclosed),
+    peg.define_value("catch_block", catch_block), peg.define_value("deferred", deferred),
+    peg.define_value("raise_statement", raise_statement),
     peg.define_value("bind", bind), peg.define_value("candidate", candidate),
     peg.define_value("return_values", return_values), peg.define_value("branch", branch),
     peg.define_value("arm", syntax.Branch.new), peg.define_value("name_expr", name_expr),
@@ -63,7 +66,7 @@ do
   grammar = peg.compile([==[
     program <- (%file S ((fresh (&declstart decl^TopLevelDecl)*) ~> append)
                (initializer / %absent) !.) -> program
-    initializer <- (%file {} %DO S statements^Statement %END^EndBlock {}) -> block S
+    initializer <- (%file {} %DO S block^Statement %END^EndBlock {}) -> enclosed S
     S <- %SKIP
     fresh <- {} -> fresh
     empty <- fresh -> freeze
@@ -101,10 +104,16 @@ do
     results <- '(' S ((fresh (type (',' S type^TypelistType)*)?) ~> append) -> freeze ')'^RParenTypelist S
              / ((fresh type) ~> append) -> freeze
 
-    block <- (%file {} statements %absent) -> block
+    block <- (simple ({} %CATCH {} S simple^CatchBlock / %absent %absent %absent)) -> catch_block
+    simple <- (%file {} statements) -> block
     statements <- (fresh (&stmtstart stmt^Statement)* (&%RETURN ret^ExpReturn)?) ~> append
-    stmtstart <- ';' / %LOCAL / %CONST / %IF / start
-    stmt <- ';' S / &%IF conditional^Statement / &(%LOCAL S %FUNCTION) %{LocalFunctionInBlock}
+    stmtstart <- ';' / %DO / %RAISE / %DEFER / %LOCAL / %CONST / %IF / start
+    stmt <- ';' S / initializer -> scope
+          / (%file {} %RAISE {} S (&start exp^ExpSimpleExp (',' S exp^ExpRaiseTrace / %absent)
+                                 / %absent %absent)) -> raise_statement
+          / (%file {} %DEFER S (!%DEFER / %{DeferDefer}) (!';' / %{DeferStatement})
+             stmt^DeferStatement) -> deferred
+          / &%IF conditional^Statement / &(%LOCAL S %FUNCTION) %{LocalFunctionInBlock}
           / (%file {} (%LOCAL S)? %CONST S %yes bindings^DeclLocal %ASSIGN^AssignLocal S exprs^ExpLocal) -> bind
           / (%file {} %LOCAL S %no bindings^DeclLocal (%ASSIGN S exprs^ExpLocal / empty)) -> bind
           / &start assignment_or_call^ExpStat

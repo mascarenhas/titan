@@ -82,10 +82,38 @@ local function top_function(file: source.SourceFile, first: integer, is_local: b
   return syntax.Decl(source.Span(file, first, limit), is_local, kind)
 end
 
-local function block(file: source.SourceFile, first: integer, statements: {syntax.Stmt},
-                     end_limit: integer?): syntax.Block
-  const limit = end_limit or (#statements == 0 and first or statements[#statements].span.limit)
+local function block(file: source.SourceFile, first: integer, statements: {syntax.Stmt}): syntax.Block
+  const limit = #statements == 0 and first or statements[#statements].span.limit
   return syntax.Block(source.Span(file, first, limit), statements as const {syntax.Stmt})
+end
+
+local function enclosed(file: source.SourceFile, first: integer, body: syntax.Block, limit: integer): syntax.Block
+  return syntax.Block(source.Span(file, first, limit), body.statements)
+end
+
+local function scope(body: syntax.Block): syntax.Stmt
+  return syntax.Stmt(body.span, syntax.StmtKind.scope(body))
+end
+
+local function catch_block(body: syntax.Block, first: integer?, limit: integer?, handler: syntax.Block?): syntax.Block
+  if not handler then return body end
+  const file = body.span.file
+  const keyword_span = source.Span(file, first, limit)
+  const finish = #handler.statements > 0 and handler.span.limit or limit
+  const span = source.Span(file, body.span.first, finish)
+  const kind = syntax.StmtKind.catch_block(body, keyword_span, handler)
+  return syntax.Block(span, {syntax.Stmt(span, kind)})
+end
+
+local function deferred(file: source.SourceFile, first: integer, stmt: syntax.Stmt): syntax.Stmt
+  const cleanup = syntax.Block(stmt.span, {stmt})
+  return syntax.Stmt(source.Span(file, first, stmt.span.limit), syntax.StmtKind.deferred(cleanup))
+end
+
+local function raise_statement(file: source.SourceFile, first: integer, keyword_limit: integer,
+                               payload: syntax.Expr?, trace: syntax.Expr?): syntax.Stmt
+  const limit = trace and trace.span.limit or payload and payload.span.limit or keyword_limit
+  return syntax.Stmt(source.Span(file, first, limit), syntax.StmtKind.raise_error(payload, trace))
 end
 
 local function bind(file: source.SourceFile, first: integer, is_const: boolean,

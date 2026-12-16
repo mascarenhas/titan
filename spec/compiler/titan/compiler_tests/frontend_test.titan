@@ -126,6 +126,35 @@ local function expect_string(text: string, decoded: string)
   end
 end
 
+function test_protected_block_positions(_: test.Context)
+  const tree = parse([[do
+  defer do raise "cleanup" end
+  raise nil
+catch
+  raise
+end]])
+  const init = tree.initializer
+  test.assert(init.span:text() == tree.file.bytes)
+  case init.statements[1].kind
+  when catch_block(body, keyword, handler) then
+    test.assert(keyword:text() == "catch" and #body.statements == 2 and #handler.statements == 1)
+    case body.statements[1].kind when deferred(cleanup) then
+      test.assert(cleanup.span:text() == 'do raise "cleanup" end')
+    else raise "lost defer source" end
+    case body.statements[2].kind when raise_error(payload, trace) then
+      test.assert(payload.span:text() == "nil" and trace == nil)
+    else raise "lost payload" end
+    case handler.statements[1].kind when raise_error(payload, trace) then
+      test.assert(payload == nil and trace == nil and handler.statements[1].span:text() == "raise")
+    else raise "lost rethrow" end
+  else raise "missing protected initializer"
+  end
+  reject("function f() defer defer g() end", "DeferDefer", 1, 20)
+  reject("function f() defer ; end", "DeferStatement", 1, 20)
+  reject("function f() defer return 3 end", "DeferStatement", 1, 20)
+  reject("function f() raise 4, end", "ExpRaiseTrace", 1, 23)
+end
+
 function test_record_and_map_positions(_: test.Context)
   const tree = parse("local record R local const end: integer; data: { string : R? } end")
   const decl = tree.declarations[1]

@@ -104,6 +104,8 @@ local record Frame
   const root: boolean
   const frontier: integer?
   const const_initializer: boolean
+  const catching: boolean
+  const in_cleanup: boolean
 end
 
 local function Frame:visible(symbol: Symbol): boolean
@@ -142,10 +144,19 @@ local function Frame:declare(name: syntax.Identifier, ty: types.Type, is_const: 
   return binding
 end
 
-local function Frame:fork(): Frame
+local function Frame:fork(enter_catch: boolean?, enter_cleanup: boolean?): Frame
   const pending: {Binding: boolean} = {}
   for binding in iteration.pairs(self.pending) do pending[binding] = true end
-  return Frame(self.state, scope(self.current), pending, self.dead, self.results, self.root, self.frontier, self.const_initializer)
+  const catching = enter_catch == true or (self.catching and enter_cleanup ~= true)
+  return Frame(self.state, scope(self.current), pending, self.dead, self.results, self.root, self.frontier,
+               self.const_initializer, catching, self.in_cleanup or enter_cleanup == true)
+end
+
+local function Frame:follow(child: Frame)
+  self.dead = child.dead
+  for binding in iteration.pairs(self.pending) do
+    if not child.pending[binding] then self.pending[binding] = nil end
+  end
 end
 
 -- A path that returns cannot contribute an unassigned local at the join.

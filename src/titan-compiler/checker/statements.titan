@@ -89,6 +89,7 @@ local function Frame:assign(targets: const {syntax.Expr}, expressions: const {sy
 end
 
 local function Frame:return_values(span: source.Span, expressions: const {syntax.Expr}): StatementKind?
+  if self.in_cleanup then self.state:problem(span, "CleanupReturn", "cannot 'return' from inside a finally block") end
   const wanted = #self.results
   const values? = self:values(expressions, wanted, self.results)
   self.dead = true
@@ -131,40 +132,73 @@ local function Frame:branch(arms: const {syntax.Branch}, index: integer, otherwi
   return StatementKind.branch(test, on_true, on_false)
 end
 
-local function Frame:statement(stmt: syntax.Stmt): StatementKind?
-  case stmt.kind
-  when bind(is_const, names, expressions) then return self:bind(is_const, names, expressions)
-  when assign(targets, expressions) then return self:assign(targets, expressions)
-  when branch(arms, otherwise) then return self:branch(arms, 1, otherwise, stmt.span)
-  when return_values(expressions) then return self:return_values(stmt.span, expressions)
-  when call(expr) then
-    case expr.kind
-    when call() then
-    when named_call() then
-    else
-      const probe? = self.state.probe
-      if probe then
-        case expr.kind
-        when name(name) then if probe:matches(name.span) then probe:lexical(self, true); return nil end
-        when member(receiver, name) then
-          if probe:matches(name.span) then self:member(receiver, name, false); return nil end
-        end
+local function Frame:call_statement(expr: syntax.Expr): StatementKind?
+  case expr.kind
+  when call() then
+  when named_call() then
+  else
+    const probe? = self.state.probe
+    if probe then
+      case expr.kind
+      when name(name) then if probe:matches(name.span) then probe:lexical(self, true); return nil end
+      when member(receiver, name) then
+        if probe:matches(name.span) then self:member(receiver, name, false); return nil end
       end
-      self.state:problem(stmt.span, "ExpectedCall", "only a function call may be used as a statement")
-      return nil
     end
-    const call? = self:expression(expr, 0)
-    if call then return StatementKind.evaluate(call) end
+    self.state:problem(expr.span, "ExpectedCall", "only a function call may be used as a statement")
     return nil
   end
+  const call? = self:expression(expr, 0)
+  if call then return StatementKind.evaluate(call) end
+  return nil
 end
 
+local record Deferred
+  const parent: Frame
+  const previous: {Statement}
+  const span: source.Span
+  const cleanup: syntax.Block
+end
+
+-- A defer protects the suffix, including its final return. Descend iteratively
+-- so a long sequence of defers does not consume one stack frame per cleanup.
 local function Frame:statements(block: syntax.Block, items: {Statement})
+  local defers: {Deferred}?
+  local current = self
   for i = 1, #block.statements do
     if self.state:cancelled() then return end
     const stmt = block.statements[i]
-    const kind? = self:statement(stmt)
+    local kind: StatementKind?
+    case stmt.kind
+    when raise_error(payload, trace) then kind = current:raise_error(stmt.span, payload, trace)
+    when catch_block(body, keyword, handler) then kind = current:guard(body, keyword, handler)
+    when bind(is_const, names, expressions) then kind = current:bind(is_const, names, expressions)
+    when assign(targets, expressions) then kind = current:assign(targets, expressions)
+    when branch(arms, otherwise) then kind = current:branch(arms, 1, otherwise, stmt.span)
+    when return_values(expressions) then kind = current:return_values(stmt.span, expressions)
+    when call(expr) then kind = current:call_statement(expr)
+    when deferred(cleanup) then
+      if defers == nil then defers = {} end
+      defers[#defers + 1] = Deferred(current, items, stmt.span, cleanup)
+      current, items = current:fork(), {}
+    when scope(body) then
+      const child = current:fork()
+      child:statements(body, items)
+      current:follow(child)
+    end
     if kind then items[#items + 1] = Statement(stmt.span, kind) end
+  end
+  if not defers then return end
+  for i = #defers, 1, -1 do
+    const saved = defers[i]
+    const final = saved.parent:fork { enter_cleanup = true }
+    const cleanup = final:block(saved.cleanup)
+    saved.parent:follow(current)
+    if final.dead then saved.parent.dead = true end
+    const tail = source.Span(saved.span.file, saved.span.limit, block.span.limit)
+    const body = Block(items as const {Statement}, tail)
+    current, items = saved.parent, saved.previous
+    items[#items + 1] = Statement(saved.span, StatementKind.protected(body, nil, cleanup))
   end
 end
 

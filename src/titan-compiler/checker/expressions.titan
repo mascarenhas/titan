@@ -11,7 +11,10 @@ local function Frame:use(symbol: Symbol, occurrence: source.Span, write: boolean
   case symbol.kind
   when binding(binding) then
     if write and binding.is_const then
-      state:problem(occurrence, "ConstLocal", "cannot assign to const local '" .. binding.name .. "'")
+      case binding.storage
+      when recovery() then state:problem(occurrence, "CatchAssignment", "cannot assign to catch local '" .. binding.name .. "'")
+      else state:problem(occurrence, "ConstLocal", "cannot assign to const local '" .. binding.name .. "'")
+      end
     elseif not write and not self.dead and self.pending[binding] then
       state:problem(occurrence, "UninitializedLocal", "local variable '" .. binding.name .. "' may be uninitialized when used")
       self.pending[binding] = nil

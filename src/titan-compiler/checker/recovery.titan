@@ -1,0 +1,38 @@
+local function Frame:raise_error(span: source.Span, payload: syntax.Expr?, trace: syntax.Expr?): StatementKind?
+  if not payload then
+    if not self.catching then
+      self.state:problem(span, "BareRaise", "bare 'raise' (a re-raise) is only valid inside a catch block")
+    end
+    self.dead = true
+    return StatementKind.raise_error(nil, nil)
+  end
+  local boxed: Expression?, pinned: Expression?
+  const expr? = self:expression(payload, 1, value_type)
+  if expr then boxed = self.state:adjust(expr, value_type, "raise") end
+  if trace then
+    const text? = self:expression(trace, 1, string_type)
+    if text then pinned = self.state:adjust(text, string_type, "raise trace") end
+  end
+  self.dead = true
+  if not boxed or (trace and not pinned) then return nil end
+  return StatementKind.raise_error(boxed, pinned)
+end
+
+local function Frame:recovery_binding(keyword: source.Span, name: string, ty: types.Type): Binding
+  const binding = Binding(name, ty, true, StorageClass.recovery(), keyword)
+  self.current:put(Symbol(name, SymbolKind.binding(binding, false), keyword, nil, #self.current.ordered + 1))
+  return binding
+end
+
+-- A failure may precede the first write in the protected body. Neither the
+-- body's new declarations nor its assignment facts flow into the handler.
+local function Frame:guard(body: syntax.Block, keyword: source.Span, handler: syntax.Block): StatementKind
+  const normal = self:fork()
+  const protected_body = normal:block(body)
+  const rescue = self:fork { enter_catch = true }
+  const payload = rescue:recovery_binding(keyword, "error", value_type)
+  const trace = rescue:recovery_binding(keyword, "traceback", string_type)
+  const recovery = Handler(payload, trace, rescue:block(handler))
+  self:meet(normal, rescue)
+  return StatementKind.protected(protected_body, recovery, nil)
+end
