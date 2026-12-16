@@ -1165,3 +1165,57 @@ function f(ffi: R): integer return ffi.field end]])
   test.assert(#ordinary.c_declarations == 0)
 end
 
+
+-- The names a hole offers against a catalog captured by an ordinary check.
+local function c_hole(catalog: c.Answer, text: string): ({string: boolean}, integer)
+  const tree = parse("chole", text)
+  const file = tree.files[1].file
+  const start = strings.find(file.bytes, "__titan_completion", 1, true)
+  const hole = source.Span(file, start, start + #"__titan_completion")
+  const observed = ok(checker.observe(tree, {}, destination().spec, hole, running, config(), catalog))
+  const names: {string: boolean} = {}
+  for i = 1, #observed.suggestions do names[observed.suggestions[i].name] = true end
+  return names, #observed.suggestions
+end
+
+local function c_offers(names: {string: boolean}, present: const {string}, absent: const {string})
+  for i = 1, #present do test.assert(names[present[i]], "missing C candidate " .. present[i]) end
+  for i = 1, #absent do test.assert(not names[absent[i]], "unexpected C candidate " .. absent[i]) end
+end
+
+function test_c_completion(_: test.Context)
+  const base = checked(inspect(parse("cbase", [[foreign import "completion.h"
+function touch(x: foreign *Outer, y: owned *Outer, z: foreign *Incomplete): integer
+  const literal = foreign Outer { plain = 1 }
+  const anonymous = foreign CompAnon { tag = 1 }
+  const point = foreign CompPt { x = 1 }
+  const inner = foreign Inner { leaf = 1 }
+  if z == nil then return 0 end
+  return (x.plain + y.PROJECTED + literal.plain + anonymous.cpx + point.y + inner.leaf) as integer
+end]]), {}))
+  const catalog = c.Answer(base.c_declarations, base.observations)
+  const outer = "foreign import \"completion.h\" function f(limit: integer) local x = foreign Outer { "
+  c_offers(c_hole(catalog, outer .. "__titan_completion = nil } end"), {"inner", "plain", "bits", "PROJECTED"}, {"items", "leaf"})
+  c_offers(c_hole(catalog, outer .. "plain = 1, __titan_completion = nil } end"), {"inner", "bits"}, {"plain"})
+  c_offers(c_hole(catalog, outer .. "__titan_completion = 1, bits = 2 } end"), {"plain", "inner"}, {"bits"})
+  c_offers(c_hole(catalog, outer .. "inner = foreign Inner { __titan_completion = nil } } end"), {"leaf"}, {"plain", "inner"})
+  c_offers(c_hole(catalog, outer .. "plain = __titan_completion } end"), {"limit"}, {"plain"})
+  const anonymous = "foreign import \"completion.h\" function f() local _ = foreign CompAnon { "
+  c_offers(c_hole(catalog, anonymous .. "first = 1, __titan_completion = nil } end"), {"tag", "p", "cpx"},
+           {"first", "second", "a", "b"})
+  c_offers(c_hole(catalog, anonymous .. "a = 1, __titan_completion = nil } end"), {"b", "tag"}, {"a", "first", "second"})
+  c_offers(c_hole(catalog, anonymous .. "p = foreign CompPt {}, __titan_completion = nil } end"), {"tag", "first"},
+           {"p", "cpx"})
+  c_offers(c_hole(catalog, anonymous .. "cpx = 1, __titan_completion = nil } end"), {"tag", "first"}, {"p", "cpx"})
+  const annotations = {"foreign *Outer", "owned *Outer"}
+  for i = 1, #annotations do
+    const prefix = "foreign import \"completion.h\" function f(x: " .. annotations[i] .. ") "
+    c_offers(c_hole(catalog, prefix .. "local v = x.__titan_completion end"), {"inner", "plain", "bits", "PROJECTED"}, {})
+    c_offers(c_hole(catalog, prefix .. "local v = x.inner.__titan_completion end"), {"leaf"}, {"plain", "inner"})
+  end
+  c_offers(c_hole(catalog, "foreign import \"completion.h\" function f() local x = foreign Outer {} " ..
+                  "local v = x.__titan_completion end"), {"plain"}, {})
+  const _, incomplete = c_hole(catalog, "foreign import \"completion.h\" function f(x: foreign *Incomplete) " ..
+                                "local v = x.__titan_completion end")
+  test.assert(incomplete == 0)
+end

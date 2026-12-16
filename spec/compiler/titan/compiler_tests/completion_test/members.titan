@@ -1,0 +1,72 @@
+function test_projected_receivers(_: test.Context)
+  const prefix = "record Box<|T|> item:T end local function get():Box<|integer|> return Box.new(1) end " ..
+                 "function f(items:{Box<|integer|>}) "
+  const receivers = {"get().", "(get()).", "items[1]."}
+  for i = 1, #receivers do
+    const result = complete(prefix .. receivers[i] .. "@ end")
+    offers(result, {"item"}, {"new"})
+    test.assert(find(result, "item").detail == "item: integer")
+  end
+end
+
+function test_record_namespaces(_: test.Context)
+  const prefix = "record R field:integer callback:function():integer end " ..
+                 "function R:method():integer return self.field end function R.static():integer return 1 end "
+  const fields = complete(prefix .. "function f(r:R) r.@ end")
+  offers(fields, {"field", "callback"}, {"new", "method", "static"})
+  case find(fields, "callback").kind when field() then else raise "a callable field is still a field" end
+  const methods = complete(prefix .. "function f(r:R) r:@ end")
+  offers(methods, {"method"}, {"field", "callback", "new", "static"})
+  test.assert(find(methods, "method").detail == "method: function (): integer")
+  test.assert(context_name(methods.context) == "colon")
+  const statics = complete(prefix .. "function f() R.@ end")
+  offers(statics, {"new", "static"}, {"field", "method"})
+  case find(statics, "static").kind when static_func() then else raise "expected a static function" end
+  offers(complete(prefix .. "function f(r:R) r:@() end"), {"method"}, {})
+end
+
+function test_applied_namespaces(_: test.Context)
+  const prefix = "record Box<|T|> item:T end type IntBox=Box<|integer|> " ..
+                 "function Box:map<|U|>(f:function(T):U):U return f(self.item) end "
+  test.assert(contains(find(complete(prefix .. "function f() Box<|integer|>.@ end"), "new").detail, "integer"))
+  test.assert(contains(find(complete(prefix .. "function f() IntBox.@ end"), "new").detail, "integer"))
+  const map = find(complete(prefix .. "function f(b:Box<|integer|>) b:@ end"), "map").detail
+  test.assert(contains(map, "integer") and contains(map, "<|U|>"), map)
+  offers(complete(prefix .. "function f() local b=@ end"), {"IntBox", "Box"}, {})
+end
+
+function test_union_namespaces(_: test.Context)
+  const prefix = "union U empty() payload(integer) end function U:count():integer return 1 end "
+  offers(complete(prefix .. "function f() U.@ end"), {"empty", "payload"}, {"count"})
+  test.assert(#complete(prefix .. "function f(u:U) u.@ end").candidates == 0)
+  offers(complete(prefix .. "function f(u:U) u:@ end"), {"count"}, {"empty", "payload"})
+end
+
+function test_interface_views(_: test.Context)
+  const prefix = "interface I number:integer function read():integer end "
+  offers(complete(prefix .. "function f(i:I) i.@ end"), {"number"}, {"read"})
+  offers(complete(prefix .. "function f<|T:I|>(i:T) i:@ end"), {"read"}, {"number"})
+end
+
+function test_ffi_and_module_bindings(_: test.Context)
+  offers(complete("record R field:integer end function f(ffi:R) ffi.@ end"), {"field"}, {})
+  const module = complete("record R field:integer end local secret=1 function f() M.@ end")
+  offers(module, {"secret", "R", "f"}, {"ffi", "M", "L"})
+  test.assert(context_name(module.context) == "dot")
+end
+
+-- A foreign function body reaches only C-callable members and lexical names.
+function test_foreign_function_members(_: test.Context)
+  const imports: const {checker.Imported} = {provider("other", "function ordinary():integer return 1 end foreign function direct():int return 1 end")}
+  offers(complete("local p=import \"other.titan\" foreign function f() p.@ end", imports), {"direct"}, {"ordinary"})
+  offers(complete("record R field:integer end type Alias=R foreign function f() local x=@ end"), {"f", "ffi"}, {"R", "Alias"})
+end
+
+function test_member_statements_stay_errors(_: test.Context)
+  const result = check("test", "record R field:integer end function f(r:R) r.field end")
+  test.assert(#result.issues == 1, "issues: " .. #result.issues)
+  case result.issues[1].reason
+  when located(problem) then test.assert(contains(problem.message, "only a function call may be used as a statement"))
+  else raise "expected a located statement error"
+  end
+end

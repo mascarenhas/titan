@@ -48,7 +48,7 @@ local function State:resolve(annotation: syntax.TypeSyntax): types.Type?
     const item? = self:resolve(element)
     if key_type and item and self:map_key(key_type, key.span) then return types.Type.map(key_type, item:required()) end
   when named(name) then
-    if self.probe and self.probe:matches(name.span) then self.probe:annotation()
+    if self.probe and self.probe:matches(name.span) then self.probe:annotation(self)
     else return self:local_type(name, nil) end
   when qualified(module, name) then return self:qualified_type(module, name, nil)
   end

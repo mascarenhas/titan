@@ -185,7 +185,7 @@ end
 local function Frame:field_access(base: Expression, owner: types.Owner, args: const {types.Type}, item: types.Export,
                                   fields: const {types.Field}, name: syntax.Identifier, write: boolean): Access?
   const probe? = self.state.probe
-  if probe and probe:matches(name.span) then probe:fields(self.state, owner, fields); return nil end
+  if probe and probe:matches(name.span) then probe:fields(self.state, owner, fields, item:scheme(), args); return nil end
   for i = 1, #fields do
     const field = fields[i]
     if field.name == name.text then

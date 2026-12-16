@@ -1,0 +1,85 @@
+function test_identifier_replacement(_: test.Context)
+  const prepared, input = prepare("function f(r:value) r.pa@rtial end")
+  test.assert(replaced(prepared, input) == "partial")
+  test.assert(contains(prepared.file.bytes, "r.__titan_completion end"))
+  test.assert(prepared:original_byte(prepared.resume) == prepared.replacement.limit)
+  test.assert(prepared:original_byte(prepared.hole.first + 3) == prepared.replacement.first)
+  const method = prepare("function f(r:value) r:@ end")
+  test.assert(contains(method.file.bytes, "r:__titan_completion end"))
+  test.assert(not contains(method.file.bytes, "__titan_completion()"))
+end
+
+function test_keyword_boundary(_: test.Context)
+  const marked = "record R field:integer end function f(r:R) r.\n@end"
+  const prepared = prepare(marked)
+  test.assert(prepared.replacement.first == prepared.replacement.limit)
+  test.assert(contains(prepared.file.bytes, "__titan_completion end"))
+  test.assert(prepared:original_byte(prepared.resume) == prepared.replacement.limit)
+  const fields = complete(marked)
+  offers(fields, {"field"}, {})
+  test.assert(quality_name(fields) == "complete")
+  offers(complete("function f(param:integer) @end"), {"param"}, {})
+  test.assert(prepare("foreign @function callback() end").hole == nil)
+end
+
+function test_excluded_tokens(_: test.Context)
+  const excluded = {"function f() local s=\"a@b\" end", "-- hello@\n", "--[[ @ ]]", "local s=[=[@]=]"}
+  for i = 1, #excluded do test.assert(prepare(excluded[i]).hole == nil, excluded[i]) end
+  const imported, input = prepare("local m=import \"foo.ba@r\"")
+  test.assert(context_name(imported.context) == "import" and imported.hole == nil and imported.file == input)
+  test.assert(replaced(imported, input) == "foo.bar")
+  const open = prepare("local m=import \"foo.@")
+  test.assert(context_name(open.context) == "import")
+end
+
+function test_primitive_leaf(_: test.Context)
+  const prepared, input = prepare("function f(x:foreign const *unsigned lo@ng long) end")
+  test.assert(context_name(prepared.context) == "foreign")
+  test.assert(replaced(prepared, input) == "unsigned long long")
+  test.assert(contains(prepared.file.bytes, "foreign const *__titan_completion)"))
+end
+
+-- Raw C runs from `foreign function` to its own `end`, except inside the do
+-- and catch bodies of a state-adopting `in`; a reserved word written as a
+-- name neither opens nor closes a block.
+function test_foreign_function_bodies(_: test.Context)
+  const cast, input = prepare("foreign function f(p:*void) local x=p as const *unsigned lo@ng long end")
+  test.assert(context_name(cast.context) == "foreign" and replaced(cast, input) == "unsigned long long")
+  test.assert(contains(cast.file.bytes, "as const *__titan_completion end"))
+  const adopt = "local foreign function cb(t:titan_scope_token) for k in pairs(m) do end in t do "
+  const cases = {
+    "foreign function f(m:*M,c:function(int):int) if m.function==c then end local x:unsigned @ end", "foreign",
+    "foreign function f() repeat until 1 end function g(r:value) local x=r:@ end", "colon",
+    adopt .. "local x:unsigned in@ catch end end", "lexical",
+    adopt .. "f() catch local y:unsigned in@ end end", "lexical",
+    adopt .. "f() catch g() else local x:unsigned in@ end end", "foreign",
+    adopt .. "f() catch g() end local x:unsigned in@ end", "foreign",
+    adopt .. "in inner do if a then b() else c() end local x:unsigned in@ catch end end", "lexical",
+    "foreign function f() ffi.slice { start = 0, end = 5 } local x:unsigned in@ end", "foreign",
+    "foreign function f() ffi.step { repeat = 1; until = 2 } local x:unsigned in@ end", "foreign",
+    "foreign function repeat(x:unsigned in@):void end", "foreign",
+    "foreign function end(x:unsigned in@):void end", "foreign",
+    "foreign function f(p:*end,q:function(until,repeat):end) local y=p as repeat local x:unsigned in@ end", "foreign",
+    "foreign function f() local n=foreign end.sizeof local x:unsigned in@ end", "foreign",
+    "foreign function f() ffi.step { repeat = 1 } end function g(r:value) local x=r:@ end", "colon",
+    "foreign function repeat(p:*repeat):end return p as end end function g(r:value) local x=r:@ end", "colon",
+    "local x=m.foreign function g(r:value) local y=r:@ end", "colon",
+    "x:foreign function y:integer=1 function g(r:value) local z=r:@ end", "colon",
+    "function g(r:value) local x=r as unsigned @ end", "lexical",
+  }
+  for i = 1, #cases, 2 do
+    const prepared, original = prepare(cases[i])
+    test.assert(context_name(prepared.context) == cases[i + 1], cases[i])
+    if cases[i + 1] == "foreign" and contains(cases[i], "unsigned in@") then
+      test.assert(replaced(prepared, original) == "unsigned in", cases[i])
+    end
+  end
+end
+
+-- A field-name hole in a C struct literal gets a value so the literal parses.
+function test_c_literal_field_hole(_: test.Context)
+  const prefix = "foreign import \"shapes.h\" function f() local x=foreign Outer { "
+  test.assert(contains(prepare(prefix .. "plain = 1; @ } end").file.bytes, "__titan_completion = nil }"))
+  test.assert(contains(prepare(prefix .. "pl@ = 1, bits = 2 } end").file.bytes, "__titan_completion = 1,"))
+  test.assert(contains(prepare(prefix .. "plain = li@ } end").file.bytes, "plain = __titan_completion }"))
+end

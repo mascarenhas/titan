@@ -394,12 +394,18 @@ end
 
 local function State:qualified_type(module: syntax.Identifier, name: syntax.Identifier,
                                     args: syntax.TypeArguments?): types.Type?
-  if module.text == "M" then return self:local_type(name, args) end
+  const probe? = self.probe
+  const hole = probe ~= nil and probe:matches(name.span)
+  if module.text == "M" then
+    if hole then probe:module_types(self); return nil end
+    return self:local_type(name, args)
+  end
   const alias? = self.top.names[module.text]
   -- A module variable's annotation sees only the imports written before it.
   if alias and (self.frontier == nil or alias.order < self.frontier) then
     case alias.kind
     when namespace(provider, members) then
+      if hole then probe:namespace_types(self, provider, members); return nil end
       const item? = members:type_item(name.text)
       if not item then
         if members.names[name.text] then

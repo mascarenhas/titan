@@ -58,18 +58,21 @@ end
 
 --- The resolver reassembles this one disposable file with the other selected
 -- contributors and obtains checker.observe against its captured catalog.
+-- The hole is the synthetic name. `resume` is the first transformed byte
+-- after the insertion, which can add a delimiter or a C field value.
 record Prepared
   const file: source.SourceFile
   const hole: source.Span?
   const replacement: Range
   const context: Context
+  const resume: integer
 end
 
 function Prepared:original_byte(offset: integer): integer
   const hole? = self.hole
   if hole == nil or offset <= hole.first then return offset end
-  if offset < hole.limit then return self.replacement.first end
-  return offset - hole.limit + self.replacement.limit
+  if offset < self.resume then return self.replacement.first end
+  return offset - self.resume + self.replacement.limit
 end
 
 local function name_start(char: string): boolean
@@ -123,56 +126,206 @@ local function numeric_limit(bytes: string, start: integer): integer
   return cursor
 end
 
+--- One significant token before the caret. Strings and numbers are whole
+-- tokens; comments and space never are.
+local record Token
+  const text: string
+  const first: integer
+  const limit: integer
+  const word: boolean
+end
+
+local const compound: const {string} = {"...", "..", "==", "~=", "<=", ">=", "::", "<|", "|>", "//", "<<", ">>"}
+
+local function symbol_limit(bytes: string, start: integer, caret: integer): integer
+  for i = 1, #compound do
+    const op = compound[i]
+    if start + #op <= caret and strings.sub(bytes, start, start + #op - 1) == op then return start + #op end
+  end
+  return start + 1
+end
+
+local union Leaf
+  excluded()
+  import_name(first: integer, last: integer)
+  name(word: Token?, boundary: boolean)
+end
+
+local function importing(tokens: {Token}): boolean
+  const previous? = tokens[#tokens]
+  if not previous then return false end
+  if previous.text == "(" then
+    const call? = tokens[#tokens - 1]
+    return call ~= nil and call.text == "import"
+  end
+  return previous.text == "import"
+end
+
 -- Completion also runs on incomplete buffers. Scan only through the caret;
 -- skip strings/comments as whole tokens, including unterminated long forms.
-local function leaf(bytes: string, caret: integer): (integer, integer, Context, boolean)
+-- A reserved word starting at the caret belongs to the surrounding syntax.
+local function scan(bytes: string, caret: integer, before: {Token}): Leaf
   local cursor = 1
-  local context = Context.lexical()
-  local importing = false
   while cursor <= #bytes and cursor <= caret do
     const char = char_at(bytes, cursor)
     if cursor == caret and not name_start(char) then break end
-    if char == "-" and char_at(bytes, cursor + 1) == "-" then
+    if char <= " " then cursor = cursor + 1
+    elseif char == "-" and char_at(bytes, cursor + 1) == "-" then
       local limit? = long_limit(bytes, cursor + 2)
       if not limit then
         const newline? = strings.find(bytes, "\n", cursor + 2)
         limit = newline and newline + 1 or #bytes + 2
       end
-      if caret < limit then return caret, caret, context, false end
+      if caret < limit then return Leaf.excluded() end
       cursor = limit
-    elseif char == "\"" or char == "'" or char == "[" then
+    elseif char == "\"" or char == "'" or (char == "[" and long_limit(bytes, cursor)) then
       local limit?, first?, last? = long_limit(bytes, cursor)
       if char ~= "[" then
         limit = quote_limit(bytes, cursor, char)
         first, last = cursor + 1, limit - 1
       end
-      if limit and caret < limit then
-        if importing and caret >= first and caret <= last then return first, last, Context.import_name(), false end
-        return caret, caret, context, false
+      if caret < limit then
+        if importing(before) and caret >= first and caret <= last then return Leaf.import_name(first, last) end
+        return Leaf.excluded()
       end
-      cursor = limit or cursor + 1
-      context, importing = Context.lexical(), false
+      before[#before + 1] = Token(strings.sub(bytes, cursor, limit - 1), cursor, limit, false)
+      cursor = limit
     elseif name_start(char) then
       const first = cursor
       repeat cursor = cursor + 1 until not name_byte(char_at(bytes, cursor))
-      if caret <= cursor then return first, cursor, context, true end
-      importing = strings.sub(bytes, first, cursor - 1) == "import"
-      context = Context.lexical()
+      const token = Token(strings.sub(bytes, first, cursor - 1), first, cursor, true)
+      if caret <= cursor then return Leaf.name(token, first == caret and syntax.is_reserved(token.text)) end
+      before[#before + 1] = token
     elseif digit(char) or (char == "." and digit(char_at(bytes, cursor + 1))) then
+      const first = cursor
       cursor = numeric_limit(bytes, cursor)
-      if caret <= cursor then return caret, caret, context, false end
-      context, importing = Context.lexical(), false
+      if caret <= cursor then return Leaf.excluded() end
+      before[#before + 1] = Token(strings.sub(bytes, first, cursor - 1), first, cursor, false)
     else
-      if char > " " then
-        if char == "." then context = Context.dot()
-        elseif char == ":" then context = Context.colon()
-        else context = Context.lexical() end
-        importing = importing and char == "("
-      end
-      cursor = cursor + 1
+      const limit = symbol_limit(bytes, cursor, caret)
+      before[#before + 1] = Token(strings.sub(bytes, cursor, limit - 1), cursor, limit, false)
+      cursor = limit
     end
   end
-  return caret, caret, context, true
+  return Leaf.name(nil, false)
+end
+
+-- Primitive words form one C type leaf, unlike pointer and qualifier syntax.
+local const primitive_words: const {string} = {
+  "signed", "unsigned", "char", "short", "int", "long", "float", "double", "bool", "void", "lua_State",
+}
+
+local function primitive(text: string): boolean
+  for i = 1, #primitive_words do if primitive_words[i] == text then return true end end
+  return false
+end
+
+local function primitive_limit(bytes: string, limit: integer): integer
+  local cursor = limit
+  while true do
+    while cursor <= #bytes and char_at(bytes, cursor) <= " " do cursor = cursor + 1 end
+    if not name_start(char_at(bytes, cursor)) then return limit end
+    const first = cursor
+    repeat cursor = cursor + 1 until not name_byte(char_at(bytes, cursor))
+    if not primitive(strings.sub(bytes, first, cursor - 1)) then return limit end
+    limit = cursor
+  end
+end
+
+-- Tokens after which a reserved word is a member, an argument, a declared
+-- name or a C type rather than a keyword; so is one that names an argument.
+local const before_name: const {string} = {".", ":", ",", "(", "{", "*", "as", "const", "foreign", "function"}
+
+local function written_as_name(tokens: {Token}, index: integer): boolean
+  const following? = tokens[index + 1]
+  if following and following.text == "=" then return true end
+  const previous? = tokens[index - 1]
+  if not previous then return false end
+  for i = 1, #before_name do if before_name[i] == previous.text then return true end end
+  return false
+end
+
+local record Adopting
+  const depth: integer
+  raw: boolean
+end
+
+-- Whether the tokens before the caret end inside a `foreign function`, whose
+-- signature and body write C types without `foreign`. The `do` and `catch`
+-- bodies of a state-adopting `in <token> do ... end` are ordinary Titan code;
+-- its `else` block is raw C again.
+local function inside_foreign_function(tokens: {Token}): boolean
+  local depth = 0
+  local adopts: {Adopting} = {}
+  local pending_for, pending_in = false, false
+  for index = 1, #tokens do
+    const text = tokens[index].text
+    if tokens[index].word and not written_as_name(tokens, index) then
+      if depth == 0 then
+        const keyword?, name? = tokens[index + 1], tokens[index + 2]
+        if text == "foreign" and keyword and keyword.text == "function" and name and name.word then depth = 1 end
+      elseif text == "for" then pending_for = true
+      elseif text == "in" then pending_in = not pending_for
+      elseif text == "if" or text == "do" or text == "repeat" then
+        depth = depth + 1
+        if text == "do" then
+          if pending_in then adopts[#adopts + 1] = Adopting(depth, false) end
+          pending_for, pending_in = false, false
+        end
+      elseif text == "else" and #adopts > 0 and adopts[#adopts].depth == depth then adopts[#adopts].raw = true
+      elseif text == "end" or text == "until" then
+        if #adopts > 0 and adopts[#adopts].depth == depth then adopts[#adopts] = nil end
+        depth = depth - 1
+        if depth == 0 then adopts = {} end
+      end
+    end
+  end
+  return depth > 0 and (#adopts == 0 or adopts[#adopts].raw)
+end
+
+-- A C type leaf follows `foreign`, `owned` or `foreign type Name =`, and in a
+-- foreign function also the `:` of an annotation and the `as` of a cast.
+local function foreign_leaf(tokens: {Token}): (boolean, integer)
+  local index = #tokens
+  while index > 0 and primitive(tokens[index].text) do index = index - 1 end
+  const leaf = index + 1
+  while index > 0 and (tokens[index].text == "*" or tokens[index].text == "const" or tokens[index].text == "(") do
+    index = index - 1
+  end
+  const marker? = tokens[index]
+  if not marker then return false, leaf end
+  const text = marker.text
+  if text == "foreign" or text == "owned" then return true, leaf end
+  if text == "=" and index > 3 and tokens[index - 2].text == "type" and tokens[index - 3].text == "foreign" then
+    return true, leaf
+  end
+  return (text == ":" or text == "as") and inside_foreign_function(tokens), leaf
+end
+
+-- Whether a name hole starts a field of a C struct literal `foreign Name {`:
+-- the previous token is its `{` or a separator at the literal's own level.
+local function c_literal_field(tokens: {Token}): boolean
+  const previous? = tokens[#tokens]
+  if not previous or (previous.text ~= "{" and previous.text ~= "," and previous.text ~= ";") then return false end
+  local depth = 0
+  for index = #tokens, 1, -1 do
+    const text = tokens[index].text
+    if text == "}" or text == ")" or text == "]" then depth = depth + 1
+    elseif text == "{" or text == "(" or text == "[" then
+      if depth == 0 then
+        const name?, keyword? = tokens[index - 1], tokens[index - 2]
+        return text == "{" and name ~= nil and name.word and keyword ~= nil and keyword.text == "foreign"
+      end
+      depth = depth - 1
+    end
+  end
+  return false
+end
+
+local function followed_by_assignment(bytes: string, limit: integer): boolean
+  local cursor = limit
+  while cursor <= #bytes and char_at(bytes, cursor) <= " " do cursor = cursor + 1 end
+  return char_at(bytes, cursor) == "=" and char_at(bytes, cursor + 1) ~= "="
 end
 
 function prepare(request: CompletionRequest): diagnostic.Result<|Prepared|>
@@ -195,13 +348,44 @@ function prepare(request: CompletionRequest): diagnostic.Result<|Prepared|>
   if not file or not valid_point(file, point) then
     return diagnostic.Result.failed({request_issue(path, "InvalidCaret", "caret is not a byte boundary in the selected revision")})
   end
-  const first, limit, context, replace = leaf(file.bytes, point.offset)
-  const replacement = Range(path, point.revision, first, limit)
-  if not replace then return diagnostic.Result.ok(Prepared(file, nil, replacement, context)) end
-  const marker = "__titan_completion"
-  const bytes = strings.sub(file.bytes, 1, first - 1) .. marker .. strings.sub(file.bytes, limit)
-  const copy = source.SourceFile(file.display_path, path, bytes, file.revision)
-  return diagnostic.Result.ok(Prepared(copy, source.Span(copy, first, first + #marker), replacement, context))
+  const bytes, caret = file.bytes, point.offset
+  const skipped = Prepared(file, nil, Range(path, point.revision, caret, caret), Context.lexical(), caret)
+  const before: {Token} = {}
+  local first, limit, boundary = caret, caret, false
+  local word: Token?
+  case scan(bytes, caret, before)
+  when excluded() then return diagnostic.Result.ok(skipped)
+  when import_name(from, last) then
+    return diagnostic.Result.ok(Prepared(file, nil, Range(path, point.revision, from, last), Context.import_name(), from))
+  when name(found, at_keyword) then
+    word, boundary = found, at_keyword
+    if found and not at_keyword then first, limit = found.first, found.limit end
+  end
+  const previous? = before[#before]
+  if previous and previous.text == "foreign" and word and
+     (word.text == "import" or word.text == "type" or word.text == "function") then
+    return diagnostic.Result.ok(skipped)
+  end
+  local context = Context.lexical()
+  if previous and previous.text == "." then context = Context.dot()
+  elseif previous and previous.text == ":" then context = Context.colon() end
+  const c_leaf, leaf = foreign_leaf(before)
+  if c_leaf then
+    context = Context.foreign()
+    if leaf <= #before then first = before[leaf].first end
+    if word and not boundary and primitive(word.text) then limit = primitive_limit(bytes, limit) end
+  end
+  local marker = "__titan_completion"
+  while strings.find(bytes, marker, 1, true) do marker = marker .. "_" end
+  local inserted = marker
+  if boundary then inserted = inserted .. " " end
+  if not c_leaf and c_literal_field(before) and not followed_by_assignment(bytes, limit) then
+    inserted = inserted .. " = nil"
+  end
+  const copy = source.SourceFile(file.display_path, path,
+                                 strings.sub(bytes, 1, first - 1) .. inserted .. strings.sub(bytes, limit), file.revision)
+  return diagnostic.Result.ok(Prepared(copy, source.Span(copy, first, first + #marker),
+                                       Range(path, point.revision, first, limit), context, first + #inserted))
 end
 
 local function candidate_kind(kind: checker.SuggestionKind): CandidateKind
@@ -234,6 +418,7 @@ local function context_for(lookup: checker.Lookup): Context
   when dot() then return Context.dot()
   when type_name() then return Context.type_name()
   when colon() then return Context.colon()
+  when foreign() then return Context.foreign()
   end
 end
 

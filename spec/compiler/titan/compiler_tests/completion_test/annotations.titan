@@ -1,0 +1,49 @@
+function test_current_module_types(_: test.Context)
+  const result = complete("record R field:integer end interface I n:integer end type Alias=integer function f() local x:M.@ end")
+  offers(result, {"R", "I", "Alias"}, {"integer", "float", "string", "boolean", "value", "f"})
+  test.assert(context_name(result.context) == "type")
+  test.assert(find(result, "Alias").detail == "Alias: integer", find(result, "Alias").detail)
+end
+
+-- `M.` names this module at a module variable's frontier unless a type
+-- alias called M shadows it.
+function test_module_qualifier_frontiers(_: test.Context)
+  const early = complete("const end=1 const early=2 const x=M.@ const later=3")
+  offers(early, {"end", "early"}, {"x", "later", "ffi", "M", "L"})
+  test.assert(context_name(early.context) == "dot")
+  const annotated = complete("record Box n:integer end const x:M.@=Box(1)")
+  offers(annotated, {"Box"}, {})
+  test.assert(context_name(annotated.context) == "type")
+  const aliased = complete("record Box n:integer end type M=Box const b=M.@")
+  offers(aliased, {"new"}, {"b", "Box"})
+  test.assert(context_name(aliased.context) == "dot")
+end
+
+function test_qualified_visibility(_: test.Context)
+  const imports: const {checker.Imported} = {provider("other",
+      "local secret=1 local record Private hidden:integer end record Public visible:integer end type Alias=integer")}
+  offers(complete("local m=import \"other\" function f() m.@ end", imports), {"Public"}, {"secret", "Private", "Alias"})
+  offers(complete("local m=import \"other.titan\" function f() m.@ end", imports), {"secret", "Private", "Public"}, {})
+  const typed = complete("local m=import \"other\" function f(x:m.@) end", imports)
+  offers(typed, {"Public", "Alias"}, {"secret", "Private"})
+  test.assert(context_name(typed.context) == "type")
+end
+
+-- C type spellings form their own environment, never Titan names or ffi.
+function test_foreign_type_leaves(_: test.Context)
+  const leaves = {
+    "function f(x:foreign @) end", "function f():foreign @ return 1 end", "local type T={foreign @}",
+    "function f(x:value) local y=x as foreign @ end", "function f(x:value) local y=x is foreign @ end",
+    "function f(x:foreign siz@) end", "function f(x:foreign *@) end", "function f(x:owned *@) end",
+    "foreign function f(x:@) end", "foreign function f():@ return 1 end", "foreign function f() local x:@=0 end",
+    "foreign function f(p:*void) local x=p as @ end", "foreign function f() for i:@=0,1 do end end",
+    "foreign function f() local x:unsigned @=0 end",
+    "foreign function f(p:*void) if p ~= nil then local x=p as const *unsigned lo@ng end end",
+  }
+  for i = 1, #leaves do
+    const result = complete(leaves[i])
+    offers(result, {"int", "unsigned long long", "lua_State"}, {"integer", "ffi", "f"})
+    test.assert(context_name(result.context) == "foreign", leaves[i])
+  end
+  offers(complete("foreign type Handle = *void function f(x:foreign @) end"), {"Handle", "void"}, {})
+end

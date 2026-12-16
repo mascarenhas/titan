@@ -29,7 +29,7 @@ const cases = mode
     'original_interior_owners_survive_reassignment', 'plain_character', 'projected_call_owners', 'promoted_storage',
     'raw_automatic_extent_and_character_array', 'raw_numeric_loop', 'rvalue_field_const_address', 'scope_adoption',
     'stable_subobject_address', 'variadic_witness']
-  : ['aggregate_plans', 'callback_and_aliases', 'character_identity', 'closed_completion', 'counter_calls',
+  : ['aggregate_plans', 'c_completion', 'callback_and_aliases', 'character_identity', 'closed_completion', 'counter_calls',
     'foreign_diagnostics', 'generic_transient_argument', 'interface_c_signatures', 'named_available',
     'named_bad_labels', 'named_indirect', 'named_positional_arity', 'named_record_omissions', 'named_unavailable',
     'named_variadic', 'qualified_storage', 'query_recovery', 'transitive_copies', 'variadic_and_layout_closure'];

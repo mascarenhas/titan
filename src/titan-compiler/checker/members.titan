@@ -92,10 +92,24 @@ local function Frame:hidden_static(namespace: syntax.Expr, owner: types.Owner, n
   return true
 end
 
+-- The owner arguments a static namespace supplies, written or through an alias.
+local function Frame:namespace_arguments(namespace: syntax.Expr): (const {types.Type})?
+  const direct, written? = strip_application(namespace)
+  if written then return self.state:resolve_list(written.items) end
+  const closed? = self:applied_alias(direct)
+  if closed then case closed when nominal(_, args) then return args end end
+  return nil
+end
+
 local function Frame:static_member(symbol: Symbol, name: syntax.Identifier, write: boolean,
                                    namespace: syntax.Expr): Access?
   case symbol.kind
   when declaration(module, item) then
+    const probe? = self.state.probe
+    if probe and probe:matches(name.span) then
+      probe:statics(self.state, item, self:namespace_arguments(namespace))
+      return nil
+    end
     local owner: types.Owner, fn: types.Callable?
     local generated = false
     case item
@@ -149,7 +163,10 @@ local function Frame:method(receiver: syntax.Expr, name: syntax.Identifier, refe
     const view? = self.state:shape(owner)
     if view then
       const probe? = self.state.probe
-      if probe and probe:matches(name.span) then probe:methods(self.state, owner, view); return nil, nil end
+      if probe and probe:matches(name.span) then
+        case ty when nominal(_, args) then probe:methods(self.state, owner, view, args) end
+        return nil, nil
+      end
       local fn: types.Callable?
       case view
       when interface_type(_, _, methods) then fn = interface_method(methods, name.text)

@@ -90,12 +90,6 @@ local function terminals(): ({peg.Definition}, peg.Pattern)
   const number = peg.compile([=[
     &('.'? [0-9]) ({({([EePp] [+-]? / [a-zA-Z0-9.])+} => valid)} / %{MalformedNumber}) -> numeral
   ]=], { peg.define_value("valid", valid_number), peg.define_value("numeral", numeral) })
-  const words = {
-    "and", "as", "break", "case", "catch", "const", "defer", "do", "else", "elseif", "end",
-    "false", "finally", "for", "foreign", "function", "goto", "if", "import", "in", "interface",
-    "is", "local", "nil", "not", "or", "owned", "raise", "record", "repeat", "return", "then",
-    "true", "type", "union", "until", "when", "while",
-  }
   const reserved: {peg.Pattern} = {}
   const defs: {peg.Definition} = {
     peg.define("file", peg.argument(1)), peg.define("absent", peg.constant(nil)),
@@ -106,6 +100,7 @@ local function terminals(): ({peg.Definition}, peg.Pattern)
     peg.define("DOT", peg.compile("'.' ![.0-9]")),
     peg.define("LBRACKET", peg.compile("'[' !('='* '[')")),
   }
+  const words = syntax.reserved_words
   for i = 1, #words do
     const word = words[i]
     const pattern = keyword(word)

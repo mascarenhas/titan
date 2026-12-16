@@ -1,6 +1,19 @@
 local strings = import "string"
 local source = import "titan-compiler.source"
 
+--- Words the grammar reserves. One can still name a member or an argument.
+const reserved_words: const {string} = {
+  "and", "as", "break", "case", "catch", "const", "defer", "do", "else", "elseif", "end",
+  "false", "finally", "for", "foreign", "function", "goto", "if", "import", "in", "interface",
+  "is", "local", "nil", "not", "or", "owned", "raise", "record", "repeat", "return", "then",
+  "true", "type", "union", "until", "when", "while",
+}
+
+function is_reserved(word: string): boolean
+  for i = 1, #reserved_words do if reserved_words[i] == word then return true end end
+  return false
+end
+
 record Identifier
   const span: source.Span
   const text: string

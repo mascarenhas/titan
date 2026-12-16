@@ -2888,7 +2888,10 @@ function test_completion_authority(_: test.Context)
   const result = complete(prepare(pub, "zz", 1), {checker.Imported.public(snapshot)})
   const item = candidate(result, "counter")
   test.assert(item.documentation.summary == "Counter." and item.documentation.tags[1].value == "1")
-  const alias = candidate(result, "Count")
+  -- An alias to a non-nominal type is a type, not a value member.
+  test.assert(candidate(result, "Count") == nil)
+  const typed = file("app", [[local u = import "utils" function f(x: u.zz) end]], 3)
+  const alias = candidate(complete(prepare(typed, "zz", 1), {checker.Imported.public(snapshot)}), "Count")
   case alias.kind when type_alias() then test.assert(alias.detail == "Count: integer")
   else raise "imported alias lost its type" end
 end
@@ -2914,8 +2917,10 @@ z = 0x2A
   const dotted = prepare(file("app", "function f() a . [1] end", 1), "[1]", 0)
   case dotted.context when dot() then test.assert(dotted.hole ~= nil)
   else raise "bracket after the caret hid the dot context" end
+  -- A reserved word at the caret stays; the name is inserted before it.
   const leaf = prepare(input, "import", 0)
-  test.assert(leaf.hole ~= nil and leaf.replacement.limit - leaf.replacement.first == 6)
+  test.assert(leaf.hole ~= nil and leaf.replacement.limit == leaf.replacement.first)
+  test.assert(strings.find(leaf.file.bytes, "__titan_completion import", 1, true) ~= nil)
   const input_import = prepare(input, "utils", 2)
   case input_import.context
   when import_name() then test.assert(input_import.hole == nil and input_import.replacement.limit - input_import.replacement.first == 5)

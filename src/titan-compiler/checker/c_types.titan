@@ -24,6 +24,7 @@ local function State:c_builtin(name: string, at: source.Span): cmodel.CType?
 end
 
 local function State:c_name(name: syntax.Identifier): cmodel.CType?
+  if self.probe and self.probe:matches(name.span) then self.probe:foreign(self); return nil end
   const word = name.text
   const alias? = self.c and self.c.aliases[word]
   if alias then return self:foreign_alias(alias) end
