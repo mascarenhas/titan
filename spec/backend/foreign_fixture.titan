@@ -143,6 +143,83 @@ function projected(): Projection
   return result
 end
 
+record Wide
+  item: (foreign unsigned long long)?
+  precise: (foreign long double)?
+end
+
+interface WideView
+  item: (foreign unsigned long long)?
+end
+
+record WideSource
+  const item: (foreign unsigned long long)?
+end
+
+function wide_view(large: boolean): WideView
+  if large then return WideSource(ffi.large_unsigned()) end
+  return WideSource(45)
+end
+
+function read_wide(view: WideView): integer
+  return (view.item as foreign unsigned long long) as integer
+end
+
+local union MaybeWide
+  some((foreign unsigned long long)?)
+end
+
+function wide_identity(x: (foreign unsigned long long)?): (foreign unsigned long long)? return x end
+local function real_identity(x: (foreign long double)?): (foreign long double)? return x end
+function wide_make(): Wide
+  return Wide(wide_identity(ffi.large_unsigned()), real_identity(ffi.precise()))
+end
+
+function wide_exact(w: Wide): boolean
+  const x? = wide_identity(w.item)
+  local y: (foreign unsigned long long)? = nil
+  y = x
+  if x ~= y or not y or y is integer? then return false end
+  if (w.precise as foreign long double) ~= ffi.precise() then return false end
+  case MaybeWide.some(y)
+  when some(v) then return (v as foreign unsigned long long) == ffi.large_unsigned()
+  end
+end
+
+function wide_pick(x: (foreign unsigned long long)?, y: (foreign unsigned long long)?): (foreign unsigned long long)?
+  return x or y
+end
+
+function wide_force(x: (foreign unsigned long long)?): foreign unsigned long long return x end
+function wide_same(a: (foreign unsigned long long)?, b: (foreign unsigned long long)?): boolean return a == b end
+function wide_real(a: (foreign long double)?, b: (foreign long double)?): boolean return a == b end
+function optional_bool(x: (foreign bool)?): boolean return not not x end
+function wide_from(x: integer?): (foreign unsigned long long)? return x end
+function wide_fits(x: (foreign unsigned long long)?): boolean return x is integer? end
+function boxed_byte(x: value): boolean return x is foreign unsigned char end
+function boxed_single(x: value): boolean return x is foreign float end
+function boxed_pointer(x: value): boolean return x is foreign *int end
+
+function wide_echo(...: (foreign unsigned long long)?): (...: (foreign unsigned long long)?) return ... end
+function wide_tail(): boolean
+  local a: (foreign unsigned long long)?, b: (foreign unsigned long long)? = wide_echo(ffi.large_unsigned())
+  local c: (foreign unsigned long long)?, d: (foreign unsigned long long)? =
+    (function(): (...: (foreign unsigned long long)?) return ffi.large_unsigned() end)()
+  return (a as foreign unsigned long long) == ffi.large_unsigned() and
+         (c as foreign unsigned long long) == ffi.large_unsigned() and not b and not d
+end
+
+function wide_protect(): boolean
+  local saved: (foreign unsigned long long)? = nil
+  do
+    saved = ffi.large_unsigned()
+    raise "recover"
+  catch
+    return not wide_fits(saved) and wide_force(saved) == ffi.large_unsigned()
+  end
+  return false
+end
+
 function missing_pointer(raw: foreign const *unsigned char): boolean return raw == nil end
 
 function alias_bytes(): owned Byte[]

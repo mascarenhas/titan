@@ -248,7 +248,7 @@ local function Image:stack_call(wrapper: Wrapper, carrier: integer, native: Func
   end
   if shape.vararg then
     const item = shape.vararg
-    const desc = self:storage(self:tail_size(item,200),8)
+    const desc = self:tail_slot(item)
     self:init_tail(desc,item,self:int(-1))
     const base = self:helper(abi.Helper.values_open(),{state,self:cast(trunc,n,i32)})
     const tag = self:snapshot()
@@ -258,7 +258,7 @@ local function Image:stack_call(wrapper: Wrapper, carrier: integer, native: Func
       self:external("titan_stack_argument",void,{ptr,i32,i32,i32,ptr},
                     {state,index,self:int(lua_result_kind(item)),self:int(hidden),tag})
       const value = self:checked(wrapper.fn,state,module,item,tag,wrapper.span,wrapper.scope)
-      self:box(state,self:dynamic_root(state,base,i),item,value)
+      if abi.traced(item) then self:box(state,self:dynamic_root(state,base,i),item,value) end
       self:tail_store(state,desc,item,i,value)
     end)
     self:set_count(desc,n)
@@ -274,7 +274,7 @@ local function Image:stack_call(wrapper: Wrapper, carrier: integer, native: Func
   const last = #args
   local tail = 0
   if shape.flex then
-    tail = self:storage(self:tail_size(shape.flex,200),8)
+    tail = self:tail_slot(shape.flex)
     self:init_tail(tail,shape.flex,want)
     args[#args + 1], args[#args + 2] = tail, want
   end

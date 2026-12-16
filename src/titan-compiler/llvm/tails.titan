@@ -14,6 +14,8 @@ local function family(ty: types.Type): string
 end
 
 local function Image:stride(ty: types.Type): integer
+  const aggregate? = self:aggregate_result(ty)
+  if aggregate then return aggregate.size end
   case abi.parameter(ty)
   when boxed() then return self.spec.runtime_layout:structure("TValue").size
   when i32() then return 4
@@ -53,9 +55,18 @@ local function Image:set_count(desc: integer, count: integer)
   self:store(desc,self:cast(trunc,count,i8),1)
 end
 
+local function Image:tail_alignment(ty: types.Type): integer
+  const aggregate? = self:aggregate_result(ty)
+  return aggregate and aggregate.align > 8 and aggregate.align or 8
+end
+
+local function Image:tail_slot(ty: types.Type): integer
+  return self:storage(self:tail_size(ty,200),self:tail_alignment(ty))
+end
+
 local function Image:tail_size(ty: types.Type, capacity: integer): integer
-  const descriptor = self.spec.runtime_layout:structure(family(ty))
-  return ((descriptor.size + 4 + 7) & -8) + capacity * self:stride(ty)
+  const descriptor, align = self.spec.runtime_layout:structure(family(ty)), self:tail_alignment(ty)
+  return ((descriptor.size + 4 + align - 1) & -align) + capacity * self:stride(ty)
 end
 
 local function Image:want_field(desc: integer, ty: types.Type): integer
@@ -130,7 +141,7 @@ local function Flow:run_range(origin: tir.RunSource, first: tir.Def?, last: tir.
                               outputs: const {tir.Def}, span: source.Span): integer
   const image = self.image
   const start = first and self.values[first] or image:integer(1)
-  local finish: integer
+  local finish = 0
   if last then finish = self.values[last]
   else
     case origin
@@ -149,7 +160,7 @@ end
 local function Flow:read_selected(run: tir.Run, index: integer, ty: types.Type, span: source.Span): integer
   const image = self.image
   const key = image:binary(add,self.values[run.first],index)
-  local value: integer
+  local value = 0
   case run.source
   when map(base) then
     image:box(self.state,self:slot(0),types.Type.integer(),key)
@@ -166,7 +177,7 @@ local function Flow:read_selected(run: tir.Run, index: integer, ty: types.Type, 
   when buffer(home) then value = image:tail_load(self:local_address(home),run.element,image:binary(sub,key,image:integer(1)))
   end
   if ty:same(run.element) then return value end
-  return image:boxed(self.state,run.element,value)
+  return image:wrap(self.state,run.element,ty,value)
 end
 
 local function Flow:run_read(run: tir.Run, position: tir.Def, fill: boolean, ty: types.Type, span: source.Span): integer
@@ -178,7 +189,7 @@ local function Flow:run_read(run: tir.Run, position: tir.Def, fill: boolean, ty:
   image:position(missing)
   image:location(self.body_scope,span)
   if fill then
-    image:external("titan_value_nil",void,{ptr},{output})
+    image:absent_slot(output,ty)
     image:jump(done)
   else
     const line, column = span:line_column()

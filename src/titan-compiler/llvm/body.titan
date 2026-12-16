@@ -365,7 +365,7 @@ local function Flow:operation(inst: tir.Inst): integer
     const destination = self:local_address(home)
     case home.ty
     when foreign(ct) then image:store_c(destination, image:c_object(ct), values[input], nil)
-    else image:store(destination, values[input], image:result_alignment(home.ty)) end
+    else image:store_result(self.state,destination,home.ty,values[input]) end
     return 0
   when save_exit(region, action) then
     image:store(self:selector(self.frame.regions[region]), image:int(self.frame.actions[action]), 4)

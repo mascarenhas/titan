@@ -20,6 +20,18 @@ local function Image:box(state: integer, destination: integer, ty: types.Type, v
   when string() then self:external("titan_value_string", void, {ptr, ptr, ptr}, {state, destination, value})
   when nominal() then self:external("titan_value_userdata", void, {ptr, ptr, ptr}, {state, destination, value})
   when owned() then self:external("titan_value_userdata", void, {ptr, ptr, ptr}, {state, destination, value})
+  when option(base) then
+    if self:native_option(ty) then
+      const present, absent, done = self:block(self.active), self:block(self.active), self:block(self.active)
+      self:branch(self:present(ty,value),present,absent)
+      self:position(absent)
+      self:external("titan_value_nil",void,{ptr},{destination})
+      self:jump(done)
+      self:position(present)
+      self:box_capture(state,destination,base,self:present_item(ty,value))
+      self:jump(done)
+      self:position(done)
+    else self:external("titan_value_copy",void,{ptr,ptr,ptr},{state,destination,value}) end
   when map() then self:external("titan_value_map", void, {ptr, ptr, ptr}, {state, destination, value})
   when array() then self:external("titan_value_array", void, {ptr, ptr, ptr}, {state, destination, value})
   when foreign() then
@@ -150,6 +162,20 @@ local function Image:checked(fn: Function, state: integer, module: integer, ty: 
     self:require(fn, self:binary(ne, object, self:none()), state, value, ty:display(), span, scope)
     return object
   when option(base) then
+    if self:native_option(ty) then
+      const out = self:result_slot(ty)
+      const kind = self:external("titan_value_kind",i32,{ptr},{value})
+      const present, done = self:block(fn),self:block(fn)
+      self:absent_slot(out,ty)
+      self:branch(self:binary(ne,kind,self:int(1)),present,done)
+      self:position(present)
+      if span and scope then self:location(scope,span) end
+      self:present_slot(state,out,ty,self:checked(fn,state,module,base,value,span,scope))
+      self:jump(done)
+      self:position(done)
+      if span and scope then self:location(scope,span) end
+      return out
+    end
     -- A present Interface can allocate a distinct wrapper; do not mutate
     -- the borrowed input (which may be an aliased local or an argument).
     local result = value
@@ -243,7 +269,7 @@ local function Flow:managed(inst: tir.Inst): integer
     return image:checked(self.fn, state, module, inst.outputs[1].ty, snapshot, inst.span, self.body_scope)
   when convert(input, plan) then
     case plan
-    when wrap() then return image:boxed(state, input.ty, values[input])
+    when wrap(to) then return image:wrap(state,input.ty,to,values[input])
     when to_tvalue() then return image:boxed(state, input.ty, values[input])
     when from_tvalue(ty) then return image:checked(self.fn,state,module,ty,values[input],inst.span,self.body_scope)
     when to_udata() then
@@ -252,10 +278,8 @@ local function Flow:managed(inst: tir.Inst): integer
       else return values[input] end
     when from_udata(ty) then
       return image:checked(self.fn,state,module,ty,image:boxed(state,input.ty,values[input]),inst.span,self.body_scope)
-    when test() then
-      const boxed = image:boxed(state, input.ty, values[input])
-      return image:external("titan_value_truth", i32, {ptr}, {boxed})
-    when present() then return image:checked(self.fn, state, module, inst.outputs[1].ty, values[input], inst.span, self.body_scope)
+    when test() then return image:truth(state,input.ty,values[input])
+    when present() then return image:require_item(self.fn,state,module,input.ty,values[input],inst.span,self.body_scope)
     when strict(ty) then return image:strict(self.fn, state, module, input.ty, ty, values[input], inst.span, self.body_scope)
     when dynamic(ty) then return image:dynamic(self.fn, state, module, ty, values[input], inst.span, self.body_scope)
     end

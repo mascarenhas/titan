@@ -28,7 +28,9 @@ local function Image:adapted_tail_value(tail: AdapterTail, index: integer, actua
                                        from: types.Type, applied: types.Type, plan: types.Adjustment?)
   const value = self:boundary(tail.fn,tail.state,tail.module,actual,from,applied,
                               tail.applied,tail.element,plan,tail.span)
-  self:box(tail.state,self:dynamic_root(tail.state,tail.roots,index),tail.element,value)
+  if abi.traced(tail.element) then
+    self:box(tail.state,self:dynamic_root(tail.state,tail.roots,index),tail.element,value)
+  end
   self:tail_store(tail.state,tail.destination,tail.element,index,value)
 end
 
@@ -86,7 +88,7 @@ local function Image:fixed_from_tail(fn: Function, state: integer, module: integ
     when require_present() then
       self:helper(abi.Helper.value_error(), {state,self:c_string("missing flexible result")})
       self:command(25, "")
-    when keep_nil() then self:external("titan_value_nil",void,{ptr},{slot});self:jump(join)
+    when keep_nil() then self:absent_slot(slot,target); self:jump(join)
     when map_absent(step) then
       const value = self:component(fn,state,module,types.Type.nil_type(),target,self:int(0),types.Adjustment.scalar(step),span)
       self:store_result(state,slot,target,value)

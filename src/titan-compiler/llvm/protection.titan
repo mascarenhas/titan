@@ -62,10 +62,13 @@ local function Image:result_alignment(ty: types.Type): integer
   else return self.pointer_bytes end
 end
 
--- Only a by-value C aggregate uses a caller-owned byte destination. A
--- pointer result is a scalar even when it is the second or later result.
+-- An opaque pointer carrier may denote a by-value C snapshot or a native
+-- numeric Option, whose complete bytes belong in the caller's destination.
 local function Image:aggregate_result(ty: types.Type): CObject?
   case ty
+  when option() then
+    const layout? = self:native_option(ty)
+    if layout then return layout.extent end
   when foreign(ct) then
     case abi.parameter(ty)
     when pointer() then
@@ -167,13 +170,18 @@ local function activation(image: Image, ir: tir.Func, fn: Function): Activation
     when tail_roots(capacity) then slots[home], depth = depth, depth + capacity
     when tail_backing() then
       if not extents then extents = capacities(ir) end
-      bytes = (bytes + 7) & -8
+      const alignment = image:tail_alignment(home.ty)
+      if alignment > align then align = alignment end
+      bytes = (bytes + alignment - 1) & -alignment
       locals[home] = bytes
       bytes = bytes + image:tail_size(home.ty, extents[home] or 200)
       if bytes > wire_limit then raise located(home.span, "tail storage exceeds frame limit") end
     when stable_local() then
       local size, alignment = 8, 8
       case home.ty
+      when option() then
+        const layout = image:native_option(home.ty)
+        size, alignment = layout.extent.size, layout.extent.align
       when foreign(ct) then
         const object = image:c_object(ct)
         size, alignment = object.size, object.align
@@ -349,7 +357,10 @@ local function Flow:read_home(home: tir.Home): integer
     else return self.image:unbox(home.ty, source_value) end
   end
   const address = self:local_address(home)
-  case home.ty when foreign(ct) then return self.image:load_c(address, self.image:c_object(ct), nil) end
+  case home.ty
+  when foreign(ct) then return self.image:load_c(address, self.image:c_object(ct), nil)
+  when option() then return self.image:load_c(address, self.image:native_option(home.ty).extent, nil)
+  end
   return self.image:load_result(address, home.ty)
 end
 

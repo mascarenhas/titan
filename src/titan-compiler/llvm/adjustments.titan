@@ -15,30 +15,29 @@ local function Image:component(fn: Function, state: integer, module: integer, fr
       return self:adjust_callable(state, module, input, adapter, span)
     when optional(absent, wrap, inner) then
       if from ~= from:required() then
-        const kind = self:external("titan_value_kind", i32, {ptr}, {input})
         const missing, present, done = self:block(fn), self:block(fn), self:block(fn)
         const result = self:result_slot(to)
-        self:branch(self:binary(eq, kind, self:int(1)), missing, present)
+        self:branch(self:present(from,input),present,missing)
         self:position(missing)
         case absent
         when require_present() then
           self:helper(abi.Helper.value_error(), {state, self:c_string("expected a present value")})
           self:command(25, "")
-        when keep_nil() then self:external("titan_value_nil", void, {ptr}, {result}); self:jump(done)
+        when keep_nil() then self:absent_slot(result,to); self:jump(done)
         when map_absent(step) then
           const value = self:component(fn, state, module, types.Type.nil_type(), to, self:int(0), types.Adjustment.scalar(step), span)
           self:store_result(state, result, to, value)
           self:jump(done)
         end
         self:position(present)
-        const value = self:component(fn, state, module, from:required(), to:required(), self:unbox(from:required(), input), inner, span)
-        if wrap then self:box(state, result, to:required(), value) else self:store_result(state, result, to, value) end
+        const value = self:component(fn, state, module, from:required(), to:required(), self:present_item(from,input), inner, span)
+        if wrap then self:present_slot(state,result,to,value) else self:store_result(state, result, to, value) end
         self:jump(done)
         self:position(done)
         return self:load_result(result, to)
       end
       const value = self:component(fn, state, module, from, to:required(), input, inner, span)
-      return wrap and self:boxed(state, to:required(), value) or value
+      return wrap and self:wrap(state,to:required(),to,value) or value
     when array_freeze() then return self:array_copy(state, input)
     when array_check(q) then
       return self:check_array(fn, state, self:boxed(state, from, input), q, span, nil)
@@ -53,9 +52,9 @@ local function Image:component(fn: Function, state: integer, module: integer, fr
       when from_udata(ty) then return self:checked(fn,state,module,ty,self:boxed(state,from,input),span)
       when to_udata() then
         case from when array() then return self:external("titan_array_proxy",ptr,{ptr},{input}) else return input end
-      when wrap() then return self:boxed(state, from, input)
-      when test() then return self:external("titan_value_truth", i32, {ptr}, {self:boxed(state, from, input)})
-      when present() then return self:checked(fn, state, module, from:required(), input, span)
+      when wrap() then return self:wrap(state,from,to,input)
+      when test() then return self:truth(state,from,input)
+      when present() then return self:require_item(fn,state,module,from,input,span)
       when strict(ty) then return self:strict(fn, state, module, from, ty, input, span)
       when dynamic(ty) then return self:dynamic(fn, state, module, ty, input, span)
       when foreign(ct) then return Numeric(self, fn, state, nil, false):to_c(from, input, ct, span)
@@ -101,7 +100,7 @@ local function Image:adapter_component(fn: Function, state: integer, module: int
       case target
       when nil_type() then return self:int(0)
       when foreign() then return self:none()
-      else return self:boxed(state, types.Type.nil_type(), self:int(0)) end
+      else return self:wrap(state,types.Type.nil_type(),target,self:int(0)) end
     else raise Failure("LLVMAdjustment", "invalid fixed adapter action") end
   end
   return self:boundary(fn, state, module, inputs[at], sources[at], applied[at],
@@ -160,12 +159,12 @@ local function Image:adaptation(fn: Function, source_sig: types.Signature, targe
     const ty = source_sig.inputs[i]
     const value = self:adapter_component(fn, state, module, i, target.inputs, ty, actuals,
                       applied_target.inputs, applied_source.inputs[i], adapter and adapter.inputs, span)
-    self:box(state, self:root_at(state, base, i - 1), ty, value)
+    if abi.traced(ty) then self:box(state, self:root_at(state, base, i - 1), ty, value) end
     args[#args + 1] = value
   end
   if source_sig.vararg then
     const element = source_sig.vararg
-    const desc = self:storage(self:tail_size(element,200),8)
+    const desc = self:tail_slot(element)
     const want = self:int(-1)
     self:init_tail(desc,element,want)
     local source, start = self:none(), self:integer(0)
@@ -196,7 +195,7 @@ local function Image:adaptation(fn: Function, source_sig: types.Signature, targe
     const before = prefix > 0 and prefix or 0
     const budget = self:external("titan_tail_budget",i32,{i32,i64,i32},
                           {requested,self:integer(into),self:int(before)})
-    incoming = self:storage(self:tail_size(source_sig.flex,200),8)
+    incoming = self:tail_slot(source_sig.flex)
     self:init_tail(incoming,source_sig.flex,budget)
     args[#args + 1],args[#args + 2] = incoming,budget
   end
@@ -208,9 +207,11 @@ local function Image:adaptation(fn: Function, source_sig: types.Signature, targe
     produced[i] = self:load_result(args[fixed_last - #source_sig.results + i], source_sig.results[i])
   end
   for i = 1, #source_sig.results do
-    self:box(state, self:root_at(state, base, #source_sig.inputs + i - 1), source_sig.results[i], produced[i])
+    if abi.traced(source_sig.results[i]) then
+      self:box(state, self:root_at(state, base, #source_sig.inputs + i - 1), source_sig.results[i], produced[i])
+    end
   end
-  if source_sig.flex then
+  if source_sig.flex and abi.traced(source_sig.flex) then
     const element = source_sig.flex
     const root = self:binary(add,base,self:size(next_root * self.spec.runtime_layout:structure("StackValue").size))
     next_root = next_root + 200
@@ -230,7 +231,7 @@ local function Image:adaptation(fn: Function, source_sig: types.Signature, targe
                       applied_source.results, applied_target.results[i], adapter and adapter.outputs, span)
     end
     const index = #source_sig.inputs + #source_sig.results + i - 1
-    self:box(state, self:root_at(state, base, index), ty, value)
+    if abi.traced(ty) then self:box(state, self:root_at(state, base, index), ty, value) end
     if i == 1 and fn.result ~= void then direct = value
     else self:store_result(state, self:parameter(fn, outgoing - #target.results + i - 1), ty, value) end
   end
@@ -265,6 +266,39 @@ local function Flow:boxed_predicate(boxed: integer, target: types.Type, dynamic:
     const array = image:external("titan_vector_backing", ptr, {ptr,ptr,i32}, {self.state,boxed,image:int(qualifier(q))})
     return image:cast(zext,image:binary(ne,array,image:none()),i32)
   when callable() then return image:external("titan_value_is_callable", i32, {ptr}, {boxed})
+  when foreign(ct) then
+    case cmodel.normalized(ct)
+    when pointer() then
+      const kind = image:external("titan_value_kind",i32,{ptr},{boxed})
+      const nil_value = image:binary(eq,kind,image:int(1))
+      local tag = 19
+      case abi.parameter(target) when collectable() then tag = 10 end
+      const pointer = image:binary(eq,kind,image:int(tag))
+      return image:cast(zext,image:binary(55,nil_value,pointer),i32)
+    end
+    const kind = lua_result_kind(target)
+    if kind ~= 0 then
+      local valid: integer
+      if dynamic then
+        const converted = image:snapshot()
+        const ok = image:external("titan_dynamic_scalar",i32,{ptr,i32,ptr},{boxed,image:int(kind),converted})
+        valid,boxed = image:binary(ne,ok,image:int(0)),converted
+      else
+        const tag = image:external("titan_value_kind",i32,{ptr},{boxed})
+        valid = image:binary(eq,tag,image:int(kind))
+      end
+      const result = image:storage(4,4)
+      image:store(result,image:int(0),4)
+      const accepted, done = image:block(self.fn),image:block(self.fn)
+      image:branch(valid,accepted,done)
+      image:position(accepted)
+      const source_type = kind == 3 and types.Type.integer() or kind == 4 and types.Type.float() or types.Type.boolean()
+      const fits = self:numeric():to_c(source_type,image:unbox(source_type,boxed),ct,nil,true)
+      image:store(result,fits,4)
+      image:jump(done)
+      image:position(done)
+      return image:load(result,i32,4)
+    end
   when owned(storage) then
     const object = image:owned_match(self.values[self.owner], storage, boxed)
     return image:cast(zext, image:binary(ne, object, image:none()), i32)
@@ -296,15 +330,14 @@ local function Flow:test_plan(from: types.Type, value: integer, target: types.Ty
   when optional(absent, _, inner) then
     const base = from:required()
     if base == from then return self:test_plan(from, value, target:required(), inner, span) end
-    const kind = image:external("titan_value_kind", i32, {ptr}, {value})
     const present, done = image:block(self.fn), image:block(self.fn)
     const result = image:storage(4, 4)
     local allowed = true
     case absent when require_present() then allowed = false end
     image:store(result, image:int(flag(allowed)), 4)
-    image:branch(image:binary(eq, kind, image:int(1)), done, present)
+    image:branch(image:present(from,value),present,done)
     image:position(present)
-    const ok = self:test_plan(base, image:unbox(base, value), target:required(), inner, span)
+    const ok = self:test_plan(base,image:present_item(from,value),target:required(),inner,span)
     image:store(result, ok, 4)
     image:jump(done)
     image:position(done)
@@ -317,9 +350,7 @@ local function Flow:test_plan(from: types.Type, value: integer, target: types.Ty
     when strict() then
       case from when float() then return image:external("titan_float_is_integer", i32, {f64}, {value}) end
       return self:boxed_predicate(value, target, false)
-    when present() then
-      const kind = image:external("titan_value_kind", i32, {ptr}, {value})
-      return image:cast(zext, image:binary(ne, kind, image:int(1)), i32)
+    when present() then return image:cast(zext,image:present(from,value),i32)
     when foreign(ct) then return self:numeric():to_c(from, value, ct, span, true)
     end
   end

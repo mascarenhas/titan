@@ -1,0 +1,96 @@
+-- A foreign numeric Option is an indirect { int present; T value; }
+-- snapshot, not a TValue. Even checking it for nil must not round a long
+-- double or reject an unsigned value which has no Lua integer carrier.
+local record NativeOption
+  const extent: CObject
+  const offset: integer
+  const item: CObject
+end
+
+local function Image:native_option(ty: types.Type): NativeOption?
+  case ty
+  when option(base) then
+    case abi.parameter(ty)
+    when pointer() then
+      const ct = c_type_of(base)
+      const known? = self.options[ct]
+      if known then return known end
+      const item, int = self:c_object(ct), self.spec.runtime_layout:scalar("int")
+      const align = item.align > int.alignment and item.align or int.alignment
+      const offset = (int.bits // 8 + item.align - 1) & -item.align
+      const size = (offset + item.size + align - 1) & -align
+      const layout = NativeOption(CObject(size,align,void,false),offset,item)
+      self.options[ct] = layout
+      return layout
+    end
+  end
+  return nil
+end
+
+local function Image:present(ty: types.Type, value: integer): integer
+  case ty
+  when option() then
+    if self:native_option(ty) then return self:binary(ne,self:load(value,i32,4),self:int(0)) end
+    const kind = self:external("titan_value_kind",i32,{ptr},{value})
+    return self:binary(ne,kind,self:int(1))
+  else return self:constant(i1,"\1") end
+end
+
+local function Image:present_item(ty: types.Type, value: integer): integer
+  case ty
+  when option(base) then
+    const layout? = self:native_option(ty)
+    if layout then return self:load_c(self:offset(value,layout.offset),layout.item,nil) end
+    return self:unbox(base,value)
+  else return value end
+end
+
+local function Image:absent_slot(address: integer, ty: types.Type)
+  const layout? = self:native_option(ty)
+  if layout then self:command(40,strings.pack("<I4I4",address,layout.extent.size))
+  else self:external("titan_value_nil",void,{ptr},{address}) end
+end
+
+local function Image:present_slot(state: integer, address: integer, ty: types.Type, value: integer)
+  const layout? = self:native_option(ty)
+  if layout then
+    self:store(address,self:int(1),4)
+    self:store_c(self:offset(address,layout.offset),layout.item,value,nil)
+  else self:box(state,address,ty:required(),value) end
+end
+
+local function Image:wrap(state: integer, from: types.Type, to: types.Type, input: integer): integer
+  if not self:native_option(to) then return self:boxed(state,from,input) end
+  const out = self:result_slot(to)
+  case from
+  when nil_type() then self:absent_slot(out,to)
+  else self:present_slot(state,out,to,input) end
+  return out
+end
+
+local function Image:require_item(fn: Function, state: integer, module: integer, ty: types.Type,
+                                 value: integer, span: source.Span?, scope: integer?): integer
+  if not self:native_option(ty) then return self:checked(fn,state,module,ty:required(),value,span,scope) end
+  Numeric(self,fn,state,scope,false):c_guard(self:present(ty,value),span,"expected a present value")
+  return self:present_item(ty,value)
+end
+
+local function Image:truth(state: integer, ty: types.Type, value: integer): integer
+  if self:native_option(ty) then
+    const present = self:present(ty,value)
+    case cmodel.normalized(c_type_of(ty:required()))
+    when c_bool() then
+      const result = self:storage(4,4)
+      self:store(result,self:int(0),4)
+      const yes, done = self:block(self.active), self:block(self.active)
+      self:branch(present,yes,done)
+      self:position(yes)
+      self:store(result,self:present_item(ty,value),4)
+      self:jump(done)
+      self:position(done)
+      return self:load(result,i32,4)
+    end
+    return self:cast(zext,present,i32)
+  end
+  return self:external("titan_value_truth",i32,{ptr},{self:boxed(state,ty,value)})
+end

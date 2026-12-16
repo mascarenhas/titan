@@ -498,6 +498,7 @@ int titan_value_kind(const TValue *value) {
     if (ttisstring(value)) return TITAN_TYPE_STRING;
     if (ttistable(value)) return TITAN_TYPE_MAP;
     if (ttisfulluserdata(value)) return TITAN_TYPE_NOMINAL;
+    if (ttislightuserdata(value)) return TITAN_TYPE_C_POINTER;
     return 0;
 }
 int titan_value_truth(const TValue *value) { return !l_isfalse(value); }

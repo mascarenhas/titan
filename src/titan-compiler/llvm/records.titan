@@ -172,11 +172,19 @@ local function Image:read_field(state: integer, object: integer, storage: types.
   case storage
   when traced(slot) then
     const value = self:offset(object, self:uv(slot))
-    case abi.parameter(ty) when boxed() then return self:copy(state, value) end
-    return self:unbox(ty, value)
+    case abi.parameter(ty)
+    when boxed() then return self:copy(state,value)
+    when collectable() then return self:unbox(ty,value)
+    end
+    -- Interface snapshots are traced even for native numeric fields.
+    -- The factory has already checked and boxed the exact declared type.
+    return self:checked(self.active,state,self:none(),ty,value)
   when native(offset, _, alignment) then
     case ty
-    when option(base) then return self:optional_field(state, object, offset, alignment, base)
+    when option(base) then
+      const native? = self:native_option(ty)
+      if native then return self:load_c(self:payload(object,offset),native.extent,alignment) end
+      return self:optional_field(state, object, offset, alignment, base)
     when foreign(ct) then return self:load_c(self:payload(object, offset), self:c_object(ct), alignment)
     end
     return self:load(self:payload(object, offset), self:carrier(abi.parameter(ty)), alignment)
@@ -188,7 +196,10 @@ local function Image:write_field(state: integer, object: integer, storage: types
   when traced(slot) then self:box(state, self:offset(object, self:uv(slot)), ty, item)
   when native(offset, _, alignment) then
     case ty
-    when option(base) then self:optional_field(state, object, offset, alignment, base, item)
+    when option(base) then
+      const native? = self:native_option(ty)
+      if native then self:store_c(self:payload(object,offset),native.extent,item,alignment)
+      else self:optional_field(state, object, offset, alignment, base, item) end
     when foreign(ct) then self:store_c(self:payload(object, offset), self:c_object(ct), item, alignment)
     else self:store(self:payload(object, offset), item, alignment) end
   end

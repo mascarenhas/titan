@@ -15,7 +15,7 @@ local function Flow:append_value(rest: tir.Append, i: integer, span: source.Span
   const value = self:read_selected(rest.run,position,projection.source_type,span)
   -- A strict Array read may have materialized an Interface not held by the
   -- source. A later component adjustment can collect before storing it.
-  image:box(self.state,self:slot(0),projection.source_type,value)
+  if abi.traced(projection.source_type) then image:box(self.state,self:slot(0),projection.source_type,value) end
   return image:component(self.fn,self.state,self.values[self.owner],projection.source_type,
                          projection.target_type,value,projection.adjustment,span)
 end

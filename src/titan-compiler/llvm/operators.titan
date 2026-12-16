@@ -32,6 +32,7 @@ local function Flow:is_nil(input: tir.Def): integer
   const image, value = self.image, self.values[input]
   case input.ty
   when nil_type() then return image:int(1)
+  when option() then return image:cast(zext,image:binary(eq,image:present(input.ty,value),image:constant(i1,"\0")),i32)
   when foreign() then return image:cast(zext, image:binary(eq, value, image:none()), i32)
   end
   const kind = image:external("titan_value_kind", i32, {ptr}, {value})
@@ -106,8 +107,26 @@ end
 local function Flow:foreign_comparison(a: tir.Def, b: tir.Def, relation: integer): integer
   const image = self.image
   local x, y = self.values[a], self.values[b]
-  const aw, ax, af = c_operand(a.ty)
-  const bw, bx, bf = c_operand(b.ty)
+  if a.ty ~= a.ty:required() or b.ty ~= b.ty:required() then
+    const left, right = image:present(a.ty,x),image:present(b.ty,y)
+    const compare, done = image:block(self.fn),image:block(self.fn)
+    const out = image:storage(4,4)
+    image:store(out,image:cast(zext,image:binary(eq,left,right),i32),4)
+    image:branch(image:binary(54,left,right),compare,done)
+    image:position(compare)
+    x, y = image:present_item(a.ty,x),image:present_item(b.ty,y)
+    image:store(out,image:scalar_comparison(a.ty:required(),x,b.ty:required(),y,relation),4)
+    image:jump(done)
+    image:position(done)
+    return image:load(out,i32,4)
+  end
+  return image:scalar_comparison(a.ty,x,b.ty,y,relation)
+end
+
+local function Image:scalar_comparison(a: types.Type, x: integer, b: types.Type, y: integer, relation: integer): integer
+  const image = self
+  const aw, ax, af = c_operand(a)
+  const bw, bx, bf = c_operand(b)
   const precision = af > bf and af or bf
   if precision > 0 then
     x, y = image:common_float(x,aw,ax,af,precision), image:common_float(y,bw,bx,bf,precision)

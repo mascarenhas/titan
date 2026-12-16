@@ -27,6 +27,14 @@ local function lua_result_kind(ty: types.Type): integer
   when boolean() then return ty:accepts_nil() and -2 or 2
   when integer() then return 3
   when float() then return 4
+  when foreign(ct) then
+    case cmodel.normalized(ct)
+    when integer() then return 3
+    when plain_char() then return 3
+    when tag(_, _, _, _, carrier) then return carrier and 3 or 0
+    when floating() then return 4
+    when c_bool() then return ty:accepts_nil() and -2 or 2
+    else return 0 end
   else return 0 end
 end
 
