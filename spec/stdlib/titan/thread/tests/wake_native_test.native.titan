@@ -36,10 +36,9 @@ function test_native_thread_retirement_exit_join_retry_and_allocation_faults(con
     thread_fault_fs.write_file(workspace .. "/thread_retirement_fault_app.titan",
       thread_fault_fs.read_file("spec/fixtures/stdlib/titan/thread_retirement_fault_app.titan"))
     const extra: {string} = {"--no-uv-bootstrap"}
-    thread_fault_command.append_link_flags(extra,
-      (thread_fault_os.getenv("TITAN_EXTRA_LDFLAGS") or "") ..
-      " -Wl,--wrap=uv_thread_create,--wrap=uv_thread_join" ..
-      ",--wrap=luaD_growstack,--wrap=luaS_newudata,--wrap=titan_new_nominal_udata,--wrap=titan_lambda_new,--wrap=titan_map_store,--wrap=malloc")
+    thread_fault_command.append_link_flags(extra, thread_fault_os.getenv("TITAN_EXTRA_LDFLAGS") or "")
+    extra[#extra + 1] = "--ldflag=-Wl,--wrap=uv_thread_create,--wrap=uv_thread_join" ..
+      ",--wrap=luaD_growstack,--wrap=luaS_newudata,--wrap=titan_new_nominal_udata,--wrap=titan_lambda_new,--wrap=titan_map_store,--wrap=malloc"
     extra[#extra + 1] = "-X"
     extra[#extra + 1] = thread_fault_command.fixture_object("thread_retirement_fault")
     local output, compile_why, status = thread_fault_command.compile(workspace,

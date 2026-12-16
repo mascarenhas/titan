@@ -27,43 +27,55 @@ split_words() {
   env -u LUA_PATH -u LUA_CPATH -u LUA_PATH_5_5 -u LUA_CPATH_5_5 \
     "$sdk/bin/lua" -E - "$text" "$tokens_file" <<'LUA'
 local text, destination = ...
-local i, len, words = 1, #text, {}
+assert(not text:find("\0", 1, true), "shell words contain a NUL byte")
+local words, word, started, mode, i, len = {}, {}, false, "plain", 1, #text
 while i <= len do
-  while i <= len and text:sub(i, i):match("%s") do i = i + 1 end
-  if i > len then break end
-  local parts = {}
-  while i <= len do
-    local ch = text:sub(i, i)
-    if ch:match("%s") then break
-    elseif ch == "'" then
-      local close = text:find("'", i + 1, true)
-      assert(close, "unterminated single-quoted word")
-      parts[#parts + 1] = text:sub(i + 1, close - 1)
-      i = close + 1
-    elseif ch == '"' then
-      i = i + 1
-      local closed = false
-      while i <= len do
-        local c = text:sub(i, i)
-        if c == '"' then closed = true; i = i + 1; break
-        elseif c == "\\" and i < len and text:sub(i + 1, i + 1):match('[\\"$`]') then
-          parts[#parts + 1] = text:sub(i + 1, i + 1); i = i + 2
-        else
-          parts[#parts + 1] = c; i = i + 1
-        end
+  local ch = text:sub(i, i)
+  if mode == "plain" then
+    if ch:match("%s") then
+      if started then
+        words[#words + 1] = table.concat(word)
+        word, started = {}, false
       end
-      assert(closed, "unterminated double-quoted word")
+    elseif ch == "'" then
+      mode, started = "single", true
+    elseif ch == '"' then
+      mode, started = "double", true
     elseif ch == "\\" then
-      assert(i < len, "trailing escape in word")
-      parts[#parts + 1] = text:sub(i + 1, i + 1); i = i + 2
+      i = i + 1
+      assert(i <= len, "trailing backslash in shell words")
+      word[#word + 1] = text:sub(i, i)
+      started = true
     else
-      parts[#parts + 1] = ch; i = i + 1
+      word[#word + 1] = ch
+      started = true
+    end
+  elseif mode == "single" then
+    if ch == "'" then mode = "plain" else word[#word + 1] = ch end
+  else
+    if ch == '"' then
+      mode = "plain"
+    elseif ch == "\\" then
+      local nextch = text:sub(i + 1, i + 1)
+      assert(nextch ~= "", "trailing backslash in double-quoted shell word")
+      if nextch == "$" or nextch == "`" or nextch == '"' or
+         nextch == "\\" or nextch == "\n" then
+        i = i + 1
+        if nextch ~= "\n" then word[#word + 1] = nextch end
+      else
+        word[#word + 1] = ch
+      end
+    else
+      word[#word + 1] = ch
     end
   end
-  words[#words + 1] = table.concat(parts)
+  i = i + 1
 end
+assert(mode ~= "single", "unterminated single quote in shell words")
+assert(mode ~= "double", "unterminated double quote in shell words")
+if started then words[#words + 1] = table.concat(word) end
 local handle = assert(io.open(destination, "wb"))
-for _, word in ipairs(words) do assert(handle:write(word, "\0")) end
+for _, item in ipairs(words) do assert(handle:write(item, "\0")) end
 assert(handle:close())
 LUA
   mapfile -d '' -t target < "$tokens_file"
@@ -85,18 +97,22 @@ split_words ldflags_raw "${TITAN_EXTRA_LDFLAGS:-}"
   -o "$output/io_transfer_dup_failure.o"
 
 ldflag_argv=()
-expect_val=0
+expect_val=""
 for word in "${ldflags_raw[@]}"; do
-  if [[ $expect_val == 1 ]]; then
-    ldflag_argv+=("$word"); expect_val=0
+  if [[ -n $expect_val ]]; then
+    ldflag_argv+=("$word"); expect_val=""
   elif [[ $word == -L || $word == -l || $word == --library-dir || $word == --link || $word == --ldflag ]]; then
-    ldflag_argv+=("$word"); expect_val=1
+    ldflag_argv+=("$word"); expect_val=$word
   elif [[ $word == -L* || $word == -l* || $word == --library-dir=* || $word == --link=* || $word == --ldflag=* ]]; then
     ldflag_argv+=("$word")
   else
     ldflag_argv+=("--ldflag=$word")
   fi
 done
+if [[ -n $expect_val ]]; then
+  printf 'missing argument for link flag: %s\n' "$expect_val" >&2
+  exit 1
+fi
 ldflag_argv+=("--ldflag=-Wl,--wrap=dup,--wrap=close")
 
 # Link-time wrapping keeps the fault injection inside this child executable and

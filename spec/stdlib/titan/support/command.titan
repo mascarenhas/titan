@@ -351,31 +351,77 @@ local function remove_tree(path: string)
   remove(path)
 end
 
-local function append_link_flags(arguments: {string}, raw: string)
+local function split_shell_words(raw: string): {string}
+  if strings.find(raw, "\0") ~= nil then
+    raise "shell words contain a NUL byte"
+  end
+  const words: {string} = {}
+  const writer = strings.writer()
+  local started = false
+  local mode = 0 -- 0=plain, 1=single, 2=double
   local index = 1
   const length = #raw
-  local expect_value = false
   while index <= length do
-    while index <= length do
-      const b = strings.byte(raw, index)
-      if b ~= 32 and b ~= 9 and b ~= 10 and b ~= 11 and b ~= 12 and b ~= 13 then break end
-      index = index + 1
+    const b = strings.byte(raw, index)
+    if mode == 0 then
+      if b == 32 or b == 9 or b == 10 or b == 11 or b == 12 or b == 13 then
+        if started then
+          words[#words + 1] = writer:drain()
+          started = false
+        end
+      elseif b == 39 then -- '
+        mode = 1
+        started = true
+      elseif b == 34 then -- "
+        mode = 2
+        started = true
+      elseif b == 92 then -- \
+        index = index + 1
+        if index > length then raise "trailing backslash in shell words" end
+        writer:write(strings.sub(raw, index, index))
+        started = true
+      else
+        writer:write(strings.sub(raw, index, index))
+        started = true
+      end
+    elseif mode == 1 then
+      if b == 39 then mode = 0 else writer:write(strings.sub(raw, index, index)) end
+    else
+      if b == 34 then
+        mode = 0
+      elseif b == 92 then
+        if index == length then raise "trailing backslash in double-quoted shell word" end
+        const next_b = strings.byte(raw, index + 1)
+        if next_b == 36 or next_b == 96 or next_b == 34 or next_b == 92 or next_b == 10 then
+          index = index + 1
+          if next_b ~= 10 then writer:write(strings.sub(raw, index, index)) end
+        else
+          writer:write(strings.sub(raw, index, index))
+        end
+      else
+        writer:write(strings.sub(raw, index, index))
+      end
     end
-    if index > length then break end
-    const start = index
-    while index <= length do
-      const b = strings.byte(raw, index)
-      if b == 32 or b == 9 or b == 10 or b == 11 or b == 12 or b == 13 then break end
-      index = index + 1
-    end
-    const word = strings.sub(raw, start, index - 1)
-    if expect_value then
+    index = index + 1
+  end
+  if mode == 1 then raise "unterminated single quote in shell words" end
+  if mode == 2 then raise "unterminated double quote in shell words" end
+  if started then words[#words + 1] = writer:drain() end
+  return words
+end
+
+local function append_link_flags(arguments: {string}, raw: string)
+  const words = split_shell_words(raw)
+  local pending: string? = nil
+  for i = 1, #words do
+    const word = words[i]
+    if pending ~= nil then
       arguments[#arguments + 1] = word
-      expect_value = false
+      pending = nil
     elseif word == "-L" or word == "-l" or word == "--library-dir" or
            word == "--link" or word == "--ldflag" then
       arguments[#arguments + 1] = word
-      expect_value = true
+      pending = word
     elseif strings.sub(word, 1, 2) == "-L" or strings.sub(word, 1, 2) == "-l" or
            strings.sub(word, 1, 14) == "--library-dir=" or
            strings.sub(word, 1, 7) == "--link=" or
@@ -384,6 +430,9 @@ local function append_link_flags(arguments: {string}, raw: string)
     else
       arguments[#arguments + 1] = "--ldflag=" .. word
     end
+  end
+  if pending ~= nil then
+    raise "missing argument for link flag: " .. (pending as string)
   end
 end
 

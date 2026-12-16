@@ -47,13 +47,12 @@ function test_ssl_allocator_failure_retires_transferred_native_ownership(
     -- selected SDK flags and append its available pkg-config OpenSSL flags;
     -- self-contained bundled archives also work when pkg-config is absent.
     const extra: {string} = {"--no-uv-bootstrap"}
+    command.append_link_flags(extra, system.getenv("TITAN_EXTRA_LDFLAGS") or "")
     local libraries, library_why, library_code =
       command.capture({"pkg-config", "--libs", "openssl"})
-    local flags = system.getenv("TITAN_EXTRA_LDFLAGS") or ""
     if library_why == "exit" and library_code == 0 then
-      flags = flags .. " " .. libraries
+      command.append_link_flags(extra, libraries)
     end
-    command.append_link_flags(extra, flags)
     extra[#extra + 1] = "-X"
     extra[#extra + 1] = object
     local output, why, code = command.compile(workspace, "ssl_allocator_app",

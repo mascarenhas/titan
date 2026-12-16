@@ -17,10 +17,11 @@ function test_ssl_preserves_native_code_without_loaded_error_strings(
       "-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n")
     fs.write_file(workspace .. "/bad-key.pem", "certificate parsing must fail first")
     const extra: {string} = {}
-    local flags = system.getenv("TITAN_EXTRA_LDFLAGS") or ""
+    command.append_link_flags(extra, system.getenv("TITAN_EXTRA_LDFLAGS") or "")
     local libraries, library_why, library_code = command.capture({"pkg-config", "--libs", "openssl"})
-    if library_why == "exit" and library_code == 0 then flags = flags .. " " .. libraries end
-    command.append_link_flags(extra, flags)
+    if library_why == "exit" and library_code == 0 then
+      command.append_link_flags(extra, libraries)
+    end
     extra[#extra + 1] = "-X"
     extra[#extra + 1] = command.fixture_object("ssl_error_strings")
     local output, why, compiled = command.compile(workspace, "ssl_error_strings_app",

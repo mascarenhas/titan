@@ -96,7 +96,7 @@ typedef struct thread_fault_domain {
   int packet_copy_armed;
   int packet_copy_failures;
   int listener_probe;
-  void *listener_return_caller;
+  lua_CFunction listener_return_caller;
   void *listener_registration_caller;
   Table *listener_registration_metatable;
   int listener_return_armed;
@@ -357,12 +357,11 @@ void __wrap_titan_lambda_new(
     lua_State *thread, Udata *module, lua_CFunction lua, const TitanStringConst *key,
     void *native, lua_CFunction strict, int count, const TValue *captures, ptrdiff_t root) {
   thread_fault_domain *state = domain;
-  void *caller = titan_cast_func(void *, lua);
   int selected = state && on_host(state) && G(thread) == state->host_global;
   if (selected && state->listener_probe)
-    state->listener_return_caller = caller;
+    state->listener_return_caller = lua;
   if (!selected || !state->listener_return_armed ||
-      caller != state->listener_return_caller) {
+      lua != state->listener_return_caller) {
     __real_titan_lambda_new(thread, module, lua, key, native, strict, count, captures, root);
     return;
   }
