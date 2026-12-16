@@ -190,6 +190,15 @@ static void reject_method(lua_State *L, Udata *wrapper, int ordinal) {
   CHECK(lua_pcall(L, 2, 0, 0) == LUA_ERRRUN);
   lua_pop(L, 1);
 }
+static int register_wrong(lua_State *L) {
+  Table *source = hvalue(s2v(L->ci->func.p + 1));
+  Table *target = hvalue(s2v(L->ci->func.p + 2));
+  TitanModuleData *data = lua_newuserdatauv(L, sizeof(*data), 0);
+  data->symbols = NULL;
+  titan_interface_witness(L, uvalue(s2v(L->top.p - 1)), source, target, 1, 2, first, make_first);
+  return 0;
+}
+
 static void interfaces(lua_State *L, Udata *module, Udata *object) {
   int base = lua_gettop(L);
   TValue source = lua_totvalue(L, -1);
@@ -199,6 +208,12 @@ static void interfaces(lua_State *L, Udata *module, Udata *object) {
   lua_rawsetp(L, -2, TITAN_BRAND);
   titan_pushmodule(L, module);
   lua_rawsetp(L, -2, TITAN_MT_MOD);
+  lua_pushcfunction(L, register_wrong);
+  sethvalue2s(L, L->top.p, object->metatable); L->top.p++;
+  lua_pushvalue(L, base + 1);
+  CHECK(lua_pcall(L, 2, 0, 0) == LUA_ERRRUN);
+  CHECK(strstr(lua_tostring(L, -1), "invalid Titan Interface emitter"));
+  lua_pop(L, 1);
   CHECK(!titan_interface_coerce(L, &source, target, 1, NULL));
   ptrdiff_t level = savestack(L, L->top.p);
   register_pair(L, object->metatable, target);

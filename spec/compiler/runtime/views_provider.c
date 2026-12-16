@@ -122,8 +122,43 @@ static void restore(lua_State *L, Udata *module, int first) {
 
 static int raw(int n) { return 2 * n; }
 
+/* A private codec callback is a real empty-capture definition, not a
+** callable supplied by whoever happens to be testing this provider. */
+static const char handoff_bytes[] = {
+  'T', 'A', 'K', 1, 'F', 1,0,0,0, 1,0,0,0, 'v', 0,0,0,0, 4,0,0,0,
+  1,0,0,0, 1,0,0,0, 1,0,0,0, 1,0,0,0, 0,0,0,0, 1,0,0,0, 1,0,0,0, 0,0,0,0
+};
+static const TitanStringConst handoff_key = {sizeof(handoff_bytes), handoff_bytes};
+
+static void handoff(lua_State *L, Udata *module, CClosure *fn, const TValue *handle,
+                    const TValue *item, const TValue *context, const TValue *kept,
+                    TValue *result) {
+  if (module != uvalue(&fn->upvalue[0]) || !ttislightuserdata(handle))
+    luaL_error(L, "unexpected handoff caller");
+  luaL_checkstack(L, 4096, "moving stack during codec handoff");
+  if (!ttisnil(kept) || !ttisinteger(item) || !ttisinteger(context))
+    luaL_error(L, "invalid handoff arguments");
+  setivalue(result, ivalue(item) + ivalue(context));
+}
+
+static int internal_only(lua_State *L) {
+  return luaL_error(L, "codec handoff requires its native entry");
+}
+
+static void handoff_project(lua_State *L, CClosure *fn) {
+  titan_transfer_project_empty(L, fn, internal_only);
+}
+
+static void handoff_restore(lua_State *L, Udata *module, int first) {
+  (void)first;
+  titan_transfer_restore_empty(L, module, internal_only, &handoff_key,
+                               titan_cast_func(void *, handoff), internal_only);
+}
+
 static const TitanTransferEntry entries[] = {
   {titan_cast_func(void *, increment), strict, 0, captures, restore, coercive, &function_key},
+  {titan_cast_func(void *, handoff), internal_only, 0, handoff_project, handoff_restore,
+   internal_only, &handoff_key},
 };
 static const TitanTransferModule manifest = {MODULE, COUNT(entries), entries};
 static const TitanRuntimeMember members[] = {

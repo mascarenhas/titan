@@ -2491,7 +2491,7 @@ static const TitanRuntimeModule *titan_runtime_check(lua_State *L,
         strcmp(module->transfer->name, name) != 0)
         luaL_error(L, "Titan module '%s' has an incompatible runtime descriptor", name);
     if (edge->direct != NULL && edge->direct != module)
-        luaL_error(L, "Titan module '%s' has a different physical provider", name);
+        luaL_error(L, "source import '%s' found canonical module state from a different physical provider", name);
     for (size_t i = 1; i < module->member_count; i++) {
         const TitanRuntimeMember *member = &module->members[i];
         if (titan_member_order(member->name, member->kind, member - 1) <= 0)
@@ -3247,6 +3247,7 @@ void titan_interface_witness(lua_State *L, Udata *emitter, Table *concrete_mt,
     ** functions were declared in the casting module. */
     if (!titan_activation(L, emitter)) {
         const TitanModuleData *data = (const TitanModuleData *)getudatamem(emitter);
+        if (!data->symbols) luaL_error(L, "invalid Titan Interface emitter");
         const TitanTransferModule *manifest = data->symbols(TITAN_TRANSFER_MANIFEST_SYMBOL);
         if (!manifest || manifest->entry_count)
             luaL_error(L, "invalid Titan Interface emitter");
@@ -3500,6 +3501,14 @@ void titan_transfer_project_empty(lua_State *L, CClosure *fn,
 void titan_transfer_restore_empty(lua_State *L, Udata *mod,
                                   lua_CFunction coercive, const void *tag,
                                   void *native, lua_CFunction strict) {
+#ifdef TITAN_BUILD_ABI3
+  Udata *guard = titan_callable_owner(L, mod, 1);
+  const TitanTransferEntry *entry = titan_callable_row(L, guard, native);
+  if (entry->capture_count != 0 || entry->coercive != coercive ||
+      entry->strict != strict || entry->callable_key != tag)
+    luaL_error(L, "invalid Titan empty closure");
+  luaL_checkstack(L, 1, "restoring empty closure");
+#endif
   CClosure *closure = luaF_newCclosure(L, 5);
   closure->f = coercive;
   setuvalue(L, &closure->upvalue[0], mod);

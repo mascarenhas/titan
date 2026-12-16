@@ -214,6 +214,13 @@ static int restore(lua_State *L) {
                                slot, slot == -2 ? foreign_symbols : symbols);
   return 0;
 }
+static int restore_wrong(lua_State *L) {
+  Udata *mod = uvalue(s2v(L->ci->func.p + 1));
+  const void *key_or_copy = lua_toboolean(L, 2) ? &key : &caller_key;
+  void *native = lua_toboolean(L, 2) ? NATIVE(bound) : NATIVE(plain);
+  titan_transfer_restore_empty(L, mod, coercive, key_or_copy, native, strict);
+  return 0;
+}
 static int adjust_wrong(lua_State *L) {
   Udata *mod = uvalue(s2v(L->ci->func.p + 1));
   titan_transfer_restore_adapter(L, mod, 2, &wrong, &adapted, NATIVE(adjust), relay);
@@ -235,6 +242,11 @@ static void reject_forgery(lua_State *L, Udata *mod) {
   receiver(L, mod, 10);
   restore_bound(L, mod, -1);
   CClosure *fn = clCvalue(s2v(L->top.p - 1));
+  for (int captured = 0; captured < 2; ++captured) {
+    titan_pushmodule(L, mod);
+    lua_pushboolean(L, captured);
+    expect(L, restore_wrong, 2, "invalid Titan empty closure");
+  }
   CHECK(!titan_callable_matches(L, fn, &wrong));
   CHECK(titan_callable_matches(L, fn, &caller_key));
   lua_pushlightuserdata(L, (void *)(uintptr_t)1);

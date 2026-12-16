@@ -9,6 +9,7 @@
 #define SPAN(s) {sizeof(s) - 1, s}
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 #define MODULE "fixture.views"
+#define WRONG_SOURCE "source import '" MODULE "' found canonical module state from a different physical provider"
 
 extern void *fixture_views_symbols(const char *);
 extern const TitanRuntimeModule *fixture_views_runtime(void);
@@ -135,7 +136,7 @@ static void verify_imports(lua_State *L) {
   titan_module_preload(L, MODULE, sizeof(MODULE) - 1, luaopen_fixture_views, candidate);
   TitanRuntimeImport other = edge;
   other.direct = view;
-  reject(L, &other, "different physical provider");
+  reject(L, &other, WRONG_SOURCE);
   other = edge;
   other.abi_key = (TitanStringConst)SPAN("0123456789abcdef\0fedcba987654320");
   reject(L, &other, "incompatible runtime descriptor");
@@ -165,6 +166,23 @@ static void verify_imports(lua_State *L) {
   reject(L, &edge, "rejected initializer");
   uninitialized(L);
   earlier.init = lose_election;
+  /* A private nominal-only edge has no callable requirements. Its exact
+  ** owner must still match both before and after a nested initializer. */
+  lua_State *alternate = luaL_newstate();
+  CHECK(alternate);
+  install(alternate);
+  titan_module_preload(alternate, MODULE, sizeof(MODULE) - 1, luaopen_fixture_views, candidate);
+  TitanRuntimeImport shape_only = edge;
+  shape_only.requirements = NULL;
+  shape_only.requirement_count = 0;
+  shape_only.direct = &earlier;
+  reject(alternate, &shape_only, WRONG_SOURCE);
+  CHECK(titan_path_push_canonical_module(alternate, MODULE, sizeof(MODULE) - 1));
+  Udata *winner = uvalue(s2v(alternate->top.p - 1));
+  lua_pop(alternate, 1);
+  shape_only.direct = view;
+  CHECK(titan_runtime_import(alternate, &shape_only, NULL) == winner);
+  lua_close(alternate);
   Udata *state = titan_runtime_import(L, &edge, bound);
   CHECK(lua_gettop(L) == 0 && bound[1]->slot == 3 && bound[2]->slot == 4);
   CHECK(ivalue(&state->uv[bound[1]->slot].uv) == 35);
@@ -256,7 +274,7 @@ static void exercise_record(lua_State *L, Udata *state) {
 static void transfer(lua_State *L, Udata *state, lua_State *T) {
   const TitanModuleData *data = (const TitanModuleData *)getudatamem(state);
   const TitanTransferModule *manifest = data->symbols(TITAN_TRANSFER_MANIFEST_SYMBOL);
-  CHECK(manifest && manifest->entry_count == 1);
+  CHECK(manifest && manifest->entry_count == 2);
   const TitanTransferEntry *entry = manifest->entries;
   CClosure *closure = clCvalue(&state->uv[4].uv);
   CHECK(entry->strict == fvalue(&closure->upvalue[4]) && entry->native == pvalue(&closure->upvalue[2]));
@@ -283,29 +301,12 @@ static void transfer(lua_State *L, Udata *state, lua_State *T) {
   lua_pop(T, 1);
 }
 
-static void handoff(lua_State *L, Udata *module, CClosure *fn, const TValue *handle,
-                    const TValue *item, const TValue *context, const TValue *kept,
-                    TValue *result) {
-  CHECK(module == uvalue(&fn->upvalue[0]) && ttislightuserdata(handle));
-  luaL_checkstack(L, 4096, "moving stack during codec handoff");
-  CHECK(ttisnil(kept) && ttisinteger(item) && ttisinteger(context));
-  setivalue(result, ivalue(item) + ivalue(context));
-}
-
-static int internal_only(lua_State *L) {
-  return luaL_error(L, "codec handoff requires its native entry");
-}
-
 static void exercise_handoff(lua_State *L, Udata *module) {
-  static const char bytes[] = {
-    'T', 'A', 'K', 1, 'F', 1,0,0,0, 1,0,0,0, 'v', 0,0,0,0, 4,0,0,0,
-    1,0,0,0, 1,0,0,0, 1,0,0,0, 1,0,0,0, 0,0,0,0, 1,0,0,0, 1,0,0,0, 0,0,0,0
-  };
-  static const TitanStringConst key = {sizeof(bytes), bytes};
+  const TitanTransferEntry *entry = &fixture_views_runtime()->transfer->entries[1];
   TitanCodecHandoff request = {.keep = -1};
   TitanCodecState state = {0};
-  titan_transfer_restore_empty(L, module, internal_only, &key,
-                               titan_cast_func(void *, handoff), internal_only);
+  entry->restore(L, module, 0);
+  CHECK(titan_transfer_entry(L, clCvalue(s2v(L->top.p - 1))) == entry);
   state.handoff = lua_totvalue(L, -1);
   CHECK(titan_codec_handoff_valid(state.handoff));
   CHECK(!titan_codec_handoff_valid(module->uv[4].uv));
@@ -383,6 +384,10 @@ static void file_provider(const char *directory) {
   lua_setfield(L, LUA_REGISTRYINDEX, TITAN_PATH_KEY);
   TitanRuntimeImport file = edge;
   file.file = "fixture.so";
+  file.direct = fixture_views_runtime();
+  reject(L, &file, WRONG_SOURCE);
+  uninitialized(L);
+  file.direct = NULL;
   void *original = raw_cell;
   reject(L, &file, "different native binding");
   CHECK(raw_cell == original);

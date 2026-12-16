@@ -191,6 +191,16 @@ may cause C declaration or conversion diagnostics during final compilation.
 
 ## Module state and native linkage
 
+In ABI 3, an explicit source edge supplies the immutable runtime view of
+the linked source owner in `TitanRuntimeImport.direct`. The runtime compares
+that identity before initialization and again if another provider wins
+during initialization. This check applies even to a private field or variant
+use with no selected callable. An unrelated provider with the same logical
+name and byte-identical public declaration keys cannot authorize private
+access. An ordinary binary edge does not acquire this authority.
+
+The generated-C protocol below uses a private identity slot instead.
+
 Source-private module state follows the public prefix, the Array-metatable
 caches, and the physical-provider identity slot; the complete slot order is in
 [User-value allocation](codegen-overview.md#user-value-allocation). A foreign
