@@ -539,7 +539,8 @@ local function browser_module_path(relative, browser_release, rest, release)
         "browser module path names Titan release " .. browser_release ..
         ", not the installed " .. tostring(release) .. ": " .. relative)
     local first = rest:match("^[^/]+")
-    local sdk_owned = first:match("^titan") or first:match("^libtitan") or first:match("^_titan")
+    local sdk_owned = first:match("^titan") or first:match("^libtitan") or first:match("^_titan") or
+        (release ~= "0.6" and first == "target.tpk")
     for _, name in ipairs(installer.browser_sdk_owned) do
         sdk_owned = sdk_owned or first == fold(name)
     end
@@ -549,8 +550,10 @@ local function browser_module_path(relative, browser_release, rest, release)
         -- A provider archive at any depth: the resolver's candidates for
         -- module `pkg.sub` are `pkg.a` and `pkg/sub.a`.
         local stem = relative:sub(#relative - #rest + 1, -3)
-        assert(not stem:find(".", 1, true) and
-            require("titan-compiler.staticmetadata").valid_module_name((stem:gsub("/", "."))),
+        -- ABI 3 validates a *physical prefix* against every declaration at
+        -- publication. Inventory and uninstall need only pure path checks.
+        assert(not stem:find(".", 1, true) and (release ~= "0.6" or
+            require("titan-compiler.staticmetadata").valid_module_name((stem:gsub("/", ".")))),
             "browser provider archive does not name a Titan module: " .. relative)
         return
     end
@@ -584,6 +587,7 @@ local function module_path(relative, release)
     if modules then
         local root = key:sub(1, #key - #modules) .. base
         assert(not titan_owned(root) and not sdk_digests_path(root) and
+            (release == "0.6" or base ~= "target.tpk") and
             base ~= "titan.so.dsym" and base ~= "_titan_browser" and base ~= "titan" and
             base ~= "titan.titan", "reserved SDK path: " .. relative)
     else
@@ -761,11 +765,71 @@ local function staged_files(uv, root, release)
     return paths, sources
 end
 
--- Publication-time content checks on the staged sources only; a stored
--- inventory is never re-validated by content. Archives are classified by the
--- compiler's archive reader. This is not target validation: the compiler
--- still verifies fingerprints when an archive is used.
-local function check_staged_content(ctx, paths, sources)
+-- One invocation per target and policy, so all sibling declarations and
+-- archive/shared pairs are compared together. Never involve a shell, PATH,
+-- a provider loader or a compiler named by the incoming rock.
+local function check_providers(ctx, target, directory, root, inputs)
+    if #inputs == 0 then return end
+    local compiler = windows and "bin/titanc.exe" or "bin/titanc"
+    assert(ctx.inspect(compiler, "file"), "missing installed compiler: " .. ctx.destination .. "/" .. compiler)
+    assert(ctx.inspect(directory .. "/target.tpk", "file"),
+        "missing installed " .. target .. " target pack: " .. ctx.destination .. "/" .. directory)
+    local args = { "--check-provider", "-T", target, "--target-pack", ctx.destination .. "/" .. directory }
+    if root then
+        args[#args + 1] = "--provider-root"
+        args[#args + 1] = root
+    else
+        args[#args + 1] = "--support-only"
+    end
+    args[#args + 1] = "--"
+    for _, file in ipairs(inputs) do args[#args + 1] = file end
+    local process, err, status, signal, closed
+    process, err = ctx.uv.spawn(ctx.destination .. "/" .. compiler, {
+        args = args, stdio = { nil, nil, 2 },
+    }, function(code, sig)
+        status, signal = code, sig
+        process:close(function() closed = true end)
+    end)
+    assert(process, err)
+    while not closed do ctx.uv.run("once") end
+    assert(status == 0 and signal == 0, "installed compiler rejected " .. target .. " " ..
+        (root and "provider" or "support") .. " inputs (exit " .. status .. ", signal " .. signal .. ")")
+end
+
+local function check_compiled(ctx, paths, sources, dist)
+    local release = ctx.release
+    local native, browser = "lib/titan/" .. release, "lib/titan-browser/" .. release
+    local modules, portable, support = {}, {}, {}
+    local assets = false
+    for _, path in ipairs(paths) do
+        local suffix = fold(path):match("%.([^./]+)$")
+        if path:sub(1, #browser + 1) == browser .. "/" then
+            if suffix == "a" then portable[#portable + 1] = sources[path] else assets = true end
+        elseif path:sub(1, #native + 1) == native .. "/" then
+            assert(suffix ~= "o" and suffix ~= "obj", "staged intermediate object: " .. path)
+            if suffix == "a" or suffix == "so" or suffix == "dll" or suffix == "dylib" then
+                modules[#modules + 1] = sources[path]
+            end
+        elseif path:sub(1, 4) == "lib/" and suffix == "a" then
+            support[#support + 1] = sources[path]
+        end
+    end
+    check_providers(ctx, "native", native, dist .. "/modules", modules)
+    check_providers(ctx, "native", native, nil, support)
+    if assets and #portable == 0 then
+        -- Even a companion-only package requires a working browser SDK.
+        assert(ctx.inspect(browser .. "/titan.a", "file"), "missing installed browser SDK provider")
+        local sdk = ctx.destination .. "/" .. browser
+        check_providers(ctx, "browser", browser, sdk, { sdk .. "/titan.a" })
+    else
+        check_providers(ctx, "browser", browser, dist .. "/browser", portable)
+    end
+end
+
+-- Only 0.6 installations have the legacy Lua archive reader. Neither
+-- classification path is used when removing a stored inventory.
+local function check_staged_content(ctx, paths, sources, dist)
+    if ctx.release ~= "0.6" then return check_compiled(ctx, paths, sources, dist) end
     local browser = "lib/titan-browser/" .. ctx.release .. "/"
     local modules = "lib/titan/" .. ctx.release .. "/"
     local staticmetadata
@@ -844,7 +908,7 @@ function installer.publish_module(package_dir, private_rock)
     local private = ctx.destination .. "/" .. relative
     local paths, sources = staged_files(ctx.uv, private .. "/dist", ctx.release)
     for _, path in ipairs(paths) do module_path(path, ctx.release) end
-    check_staged_content(ctx, paths, sources)
+    check_staged_content(ctx, paths, sources, private .. "/dist")
     local records, index = inventory(ctx)
     local previous = records[rock]
     preflight(ctx, rock, index, paths)

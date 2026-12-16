@@ -493,14 +493,22 @@ The author-facing packaging guide and complete rockspec example live in
   `<tree>/lib/titan-browser/<Titan major.minor>/`, optional `dist/include/`
   maps to `<tree>/include/`, and optional `dist/lib/` maps to `<tree>/lib/`.
   There is no `dist/bin/`. Staging any file under `dist/browser/` requires the
-  matching series' installed browser SDK (`lib/titan-browser/<release>/analysis-target`).
-  `check_staged_content` uses `staticmetadata.archive_member_kinds` to
-  structurally validate archives without checking target fingerprints: every
-  `.a` under `dist/browser/` must contain at least one object member and every
-  member must classify as `"wasm"` (relocatable WebAssembly), while non-archive
-  files under `dist/browser/` publish as regular companion files; under native
-  `dist/modules/`, malformed archives and WebAssembly archive members are
-  rejected to keep native and browser namespaces strictly separated.
+  matching series' installed browser SDK. Before the first ownership or file
+  change, the 0.7 installer runs that tree's `bin/titanc` (`titanc.exe` on
+  Windows) with `--check-provider`, an explicit `-T native` or `-T browser`,
+  and `--target-pack` naming `lib/titan/0.7` or `lib/titan-browser/0.7`
+  beneath the recorded tree. These directories supply `target.tpk`.
+  `luv.spawn` receives literal arguments, not a shell command. The installer
+  uses the exit status and signal, never the compiler's output as data.
+  A single `--provider-root` invocation per target checks the [complete
+  provider set](static-compiled-modules.md#checking-complete-providers) in the
+  staged `modules` or `browser` directory, including archive/shared pairs.
+  An asset-only browser package checks the installed browser `titan.a`
+  instead. Native `dist/lib` archives go through a separate `--support-only`
+  invocation; non-Titan Windows `.lib` import libraries stay opaque.
+  The retained 0.6 installer instead looks for `analysis-target` and uses
+  `staticmetadata.archive_member_kinds` to check native versus Wasm archive
+  structure. Neither path rechecks carrier content at uninstall.
   Normal native module packages and canonical multi-root bundles build their own
   provider pair in ordinary library mode with explicit logical roots (`.so`/`.a`
   on Unix, `.dll` only on Windows) and declare package dependencies rather than
@@ -591,8 +599,15 @@ asset inventory. Their builds compile the packaged sources against explicit
 local base packs, compare the installed archives with the native compiler's
 outputs and exercise the installed providers. A damaged, same-size loader
 must be rejected before import. A separate source-only module exercises
-`titan-install --path` and exact-version removal. These checks do not
-qualify the legacy Lua compiler's archive reader for ABI 3 module rocks.
+`titan-install --path` and exact-version removal. Another source rock builds
+a native pair, a Wasm provider and an independent native C support archive.
+The miniature SDK installs the supplied driver for preflight; set
+`TITAN_PROVIDER_CHECKER` to use a separate build of the inspector.
+The gate checks native static and shared consumers and a browser consumer,
+then attempts malformed, mixed-target and wrong-prefix installations. A
+rejected publication must leave both the old files and their ownership
+records intact. Removing an exact version does not require its target pack
+or a working compiler.
 
 ## Checks
 

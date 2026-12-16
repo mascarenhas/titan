@@ -46,6 +46,11 @@ if (action === 'build') {
   const stage = join('build', 'lib', browser ? 'titan-browser' : 'titan', '0.7');
   mkdirSync(stage, {recursive: true});
   for (const name of products) writeFileSync(join(stage, name), files.get(`/out/${name}`));
+  copyFileSync(join(process.env.M19_PACK, 'target.tpk'), join(stage, 'target.tpk'));
+  if (!browser) {
+    mkdirSync('build/bin', {recursive: true});
+    copyFileSync(process.env.M19_CHECKER, 'build/bin/titanc');
+  }
 } else {
   assert.equal(action, 'install');
   const [prefix, bin] = args;
