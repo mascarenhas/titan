@@ -330,9 +330,9 @@ function test_browser_long_double_programs_preloads_and_thread_election_dual_eng
   fs.write_file(path.join(prog_src, "image_main.titan"),
                 fs.read_file("spec/fixtures/browser_images/program-main.titan"))
   const bad_ld = proc.spawn_capture(titanc, {
-    "-q", "--target", "browser", "--ldflag=-Wl,--wrap=luaL_openselectedlibs", "-t", prog_src, "-o", prog_out, "image_main",
+    "-q", "--target", "browser", "--ldflag=-flto", "-t", prog_src, "-o", prog_out, "image_main",
   }, browser_env())
-  test.assert(bad_ld.code ~= 0 and strings.find(bad_ld.stdout .. bad_ld.stderr, "--ldflag requires a native target") ~= nil,
+  test.assert(bad_ld.code ~= 0 and strings.find(bad_ld.stdout .. bad_ld.stderr, 'browser target does not support --ldflag flag "-flto"') ~= nil,
               bad_ld.stdout .. bad_ld.stderr)
   run_checked(titanc, {
     "-q", "--target", "browser", "--incremental", "-t", prog_src, "-o", prog_out, "image_main",

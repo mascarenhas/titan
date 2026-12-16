@@ -18,6 +18,35 @@ local function static_link(product: Product): boolean
   when library() then return false end
 end
 
+local const browser_unsupported_flags: {string: boolean} = {
+  ["-fPIC"] = true, ["-fpic"] = true, ["-fPIE"] = true, ["-fpie"] = true,
+  ["-pie"] = true, ["-shared"] = true, ["-dynamiclib"] = true, ["-rdynamic"] = true,
+  ["-pthread"] = true, ["-flto"] = true, ["-ffat-lto-objects"] = true,
+  ["-m32"] = true, ["-m64"] = true,
+  ["-fwasm-exceptions"] = true, ["-fno-wasm-exceptions"] = true,
+  ["-mexception-handling"] = true, ["-mno-exception-handling"] = true,
+  ["-mlegacy-exception-handling"] = true, ["-mno-legacy-exception-handling"] = true,
+  ["-mllvm"] = true, ["-target"] = true, ["--target"] = true,
+}
+
+local const browser_unsupported_prefixes: const {string} = {
+  "-flto=", "-march=", "-mcpu=", "-mtune=", "-mllvm=", "-Xclang",
+  "--target=", "--sysroot", "-mexec-model", "--config", "@",
+  "-O", "-g", "-finline", "-fno-inline",
+  "-foptimize-sibling-calls", "-fno-optimize-sibling-calls",
+  "-fomit-frame-pointer", "-fno-omit-frame-pointer",
+}
+
+local function browser_disallowed_ldflag(value: string): boolean
+  if browser_unsupported_flags[value] then return true end
+  for i = 1, #browser_unsupported_prefixes do
+    const prefix = browser_unsupported_prefixes[i]
+    if strings.sub(value, 1, #prefix) == prefix then return true end
+  end
+  return false
+end
+
+
 local const main_signature = types.Signature({types.Type.array(types.Qualifier.mutable(), types.Type.string())},
                                              nil, {types.Type.integer()}, nil)
 
@@ -149,23 +178,30 @@ local function Job:plan()
     case self.request.product
     when objects() then fail("LinkInputs", names .. " cannot be combined with --compile-only")
     end
+    local browser_target = false
     case spec.object_format
-    when wasm() then
-      const verb = names == "--ldflag" and " requires " or " require "
-      fail("LinkInputs", names .. verb .. "a native target")
+    when wasm() then browser_target = true
     end
     for i = 1, #extra do
       local text = ""
+      local is_lib = false
       case extra[i]
-      when library_dir(dir) then text = dir
-      when library(name) then text = name
+      when library_dir(dir) then text = dir; is_lib = true
+      when library(name) then text = name; is_lib = true
       when flag(value) then text = value
       end
       if #text == 0 or strings.find(text, "\0") ~= nil then
         fail("LinkInputs", "native link argument must be a non-empty NUL-free string")
       end
+      if browser_target then
+        if is_lib then fail("LinkInputs", "-l and -L require a native target") end
+        if browser_disallowed_ldflag(text) then
+          fail("LinkInputs", "browser target does not support --ldflag flag \"" .. text .. "\"")
+        end
+      end
     end
   end
+
   const extra_objs? = self.request.extra_objects
   if extra_objs and #extra_objs > 0 then
     case self.request.product

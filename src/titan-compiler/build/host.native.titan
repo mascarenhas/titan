@@ -141,11 +141,65 @@ local function is_binaryen_133(raw: string): boolean
   end
 end
 
-local function spawn_tool(program: string, args: {string}, inherit: boolean): os.Process
-  if inherit then
-    return os.spawn(program, args, os.with_parent_stdout, os.with_parent_stderr)
+local const browser_ambient_env: const {string} = {
+  "CCC_OVERRIDE_OPTIONS",
+  "CPATH",
+  "C_INCLUDE_PATH",
+  "CPLUS_INCLUDE_PATH",
+  "OBJC_INCLUDE_PATH",
+  "OBJCPLUS_INCLUDE_PATH",
+  "LIBRARY_PATH",
+  "COMPILER_PATH",
+}
+
+local function is_wasm_format(format: target.ObjectFormat): boolean
+  case format when wasm() then return true else return false end
+end
+
+local function clean_env_command(program: string, args: {string}, cancel: diagnostic.Cancel,
+                                 scrub: boolean?): (string, {string}, {os.SpawnOption})
+  if not scrub then return program, args, {} end
+  const present: {string} = {}
+  for i = 1, #browser_ambient_env do
+    const name = browser_ambient_env[i]
+    if os.getenv(name) ~= nil then present[#present + 1] = name end
   end
-  return os.spawn(program, args)
+  if #present == 0 then return program, args, {} end
+  if path.separator == "/" then
+    local env_ok = false
+    do
+      const st? = fs.stat("/usr/bin/env")
+      env_ok = st ~= nil and st.kind == "file"
+    catch
+    end
+    if env_ok then
+      const selected? = resolve_posix_tool(program, cancel)
+      if selected then
+        const wrapped: {string} = {}
+        for i = 1, #present do
+          wrapped[#wrapped + 1] = "-u"
+          wrapped[#wrapped + 1] = present[i]
+        end
+        wrapped[#wrapped + 1] = selected
+        for i = 1, #args do wrapped[#wrapped + 1] = args[i] end
+        return "/usr/bin/env", wrapped, {}
+      end
+      return program, args, {}
+    end
+  end
+  const opts: {os.SpawnOption} = {}
+  for i = 1, #present do opts[#opts + 1] = os.with_env(present[i], "") end
+  return program, args, opts
+end
+
+local function spawn_tool(program: string, args: {string}, inherit: boolean,
+                          cancel: diagnostic.Cancel, scrub: boolean?): os.Process
+  const run_prog, run_args, opts = clean_env_command(program, args, cancel, scrub)
+  if inherit then
+    opts[#opts + 1] = os.with_parent_stdout
+    opts[#opts + 1] = os.with_parent_stderr
+  end
+  return os.spawn(run_prog, run_args, ...opts)
 catch
   if not (error is async.OperationError) then raise end
   const err: async.OperationError = error
@@ -155,7 +209,7 @@ end
 
 local function check_binaryen_version(program: string, cancel: diagnostic.Cancel)
   checkpoint(cancel)
-  const child = spawn_tool(program, {"--version"}, false)
+  const child = spawn_tool(program, {"--version"}, false, cancel, false)
   defer do if child:is_running() then child:kill("kill"); child:wait() end end
   child.stdin:close()
   const stdout, stderr = child.stdout, child.stderr
@@ -197,9 +251,9 @@ local function check_binaryen_version(program: string, cancel: diagnostic.Cancel
     "browser target requires Binaryen 133 ('wasm-opt version 133'), found '" .. found .. "'")})
 end
 
-local function execute(program: string, args: {string}, cancel: diagnostic.Cancel)
+local function execute(program: string, args: {string}, cancel: diagnostic.Cancel, scrub: boolean?)
   checkpoint(cancel)
-  const child = spawn_tool(program, args, true)
+  const child = spawn_tool(program, args, true, cancel, scrub)
   child.stdin:close()
   defer do if child:is_running() then child:kill("kill"); child:wait() end end
   const watcher = async.run<|nil, nil|>(function(): nil
@@ -320,7 +374,8 @@ local function Transaction:execute(command: Command, inputs: const {string}, out
     link_flags(args, exported)
     native_link_flags(args, extra)
     append_args(args, pack.link_inputs)
-    execute(host.tools.clang, args, cancel)
+    execute(host.tools.clang, args, cancel, is_wasm_format(pack.spec.object_format))
+
   when shared(exported, extra, audit, archive) then
     const args = {"-target", pack.spec.triple, "-shared", "-o", output}
     if #host.tools.linker > 0 then args[#args + 1] = "--ld-path=" .. host.tools.linker end

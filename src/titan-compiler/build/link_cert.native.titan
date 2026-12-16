@@ -209,7 +209,9 @@ end
 
 local function Transaction:record_link_tool(files: resolver.Files, hash: sha256.Context, role: string,
                                             program: string, cancel: diagnostic.Cancel): ResolvedTool?
-  const tool? = resolve_tool(files, program, cancel)
+  const scrub = role == "cc" and is_wasm_format(self.host.pack.spec.object_format)
+  const tool? = resolve_tool(files, program, cancel, scrub)
+
   if not tool then return nil end
   token(hash, role)
   token(hash, tool.identity)

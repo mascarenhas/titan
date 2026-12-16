@@ -82,7 +82,10 @@ function Worker:emit(job: Job, cancel: diagnostic.Cancel): diagnostic.Result<|ba
   const problem = function(protocol: boolean, message: string): diagnostic.Issue
     return issue(protocol and "LLVMProtocol" or "LLVMWorker", message)
   end
-  case bridge.exchange(self.executable, "compiler.llvm", frame, wire_limit, cancel, problem)
+  local clean_env = false
+  case spec.object_format when wasm() then clean_env = true end
+  case bridge.exchange(self.executable, "compiler.llvm", frame, wire_limit, cancel, problem, clean_env)
+
   when ok(reply) then return diagnostic.Result.ok(decode(reply, id, job))
   when failed(issues) then return diagnostic.Result.failed(issues)
   when cancelled() then return diagnostic.Result.cancelled()

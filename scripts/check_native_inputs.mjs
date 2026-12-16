@@ -290,7 +290,7 @@ assert.equal(createHash('sha256').update(readFileSync(join(root, 'orig-out/pure_
 const warmCObj = run(['-c', '--incremental', '-o', 'orig-out', '--c-source', 'csrc/part_a.c', '--print-c-objects']).stdout.trim();
 const warmCHash = createHash('sha256').update(readFileSync(warmCObj)).digest('hex');
 const warmCOverwrite = run(['-t', 'src', '--incremental', '-o', 'orig-out', '--c-source', 'csrc/part_a.c', '--exe', warmCObj, 'pure_main'], 1);
-assert.match(warmCOverwrite.stderr, /conflicting output path/);
+assert.match(warmCOverwrite.stderr, /executable path overlaps compiler metadata/);
 assert.equal(createHash('sha256').update(readFileSync(warmCObj)).digest('hex'), warmCHash);
 
 // B2: Corrupt .d is repaired, oversized .cert is treated as cache miss, tool
@@ -402,7 +402,8 @@ for (const [args, status, pattern, pack = linuxPack] of [
   [['-t', 'src', '-c', '--ldflag=-s', '-o', 'neg-2', 'pure'], 2, /--ldflag cannot be combined with --compile-only/],
   [['-t', 'src', '--print-c-objects', '--c-source', 'csrc/helper.c', '-o', 'neg-3'], 2, /--print-c-objects requires --compile-only/],
   [['-t', 'src', '-c', '--print-c-objects', '-o', 'neg-4', 'pure'], 2, /--print-c-objects requires --c-source/],
-  [['-t', 'src', '--ldflag=-s', '-o', 'neg-5', '--exe', 'neg-5/pure.mjs', 'pure'], 1, /--ldflag requires a native target/, browserPack],
+  [['-t', 'src', '--ldflag=-flto', '-o', 'neg-5', '--exe', 'neg-5/pure.mjs', 'pure'], 1, /browser target does not support --ldflag flag "-flto"/, browserPack],
+
   [['--check-provider', 'out-victim/victim.a', '-X', 'ext/extra_obj.o'], 2, /--check-provider does not accept/],
   [['--check-provider', '--c-source', 'csrc/helper.c', 'out-victim/victim.a'], 2, /--check-provider does not accept/],
   [['--check-provider', '--print-c-objects', 'out-victim/victim.a'], 2, /--check-provider does not accept/],

@@ -258,12 +258,106 @@ await runCases(logFile, [
     assert.equal(incRes.code, 42, 'relative + absolute + symlink-parent -I must resolve physically (10+5+27=42, not lexical 114)');
     assert.equal(incRes.trace.state, 'ready');
 
-    // L1598 + L1613: every browser --ldflag spelling (LTO, SJLJ/EH, target/sysroot) is refused!
-    for (const flag of ['-flto', '-Wl,--gc-sections', '-mexception-handling', '--target=wasm32-unknown-wasip1', '--sysroot=/tmp']) {
+    // L1598 + L1613: every target/profile-owned browser --ldflag spelling (LTO, SJLJ/EH, target/sysroot,
+    // response/config files, -O*/-g*) is refused with S0 diagnostic, while safe --ldflag (such as
+    // -Wl,--wrap=...) links and executes cleanly on Node 26 JSPI!
+    for (const flag of [
+      '-flto', '-flto=full', '-flto=thin', '-ffat-lto-objects',
+      '-mllvm', '-mllvm=-wasm-enable-sjlj', '-mexception-handling', '-mno-exception-handling',
+      '-mlegacy-exception-handling', '-fwasm-exceptions', '--target=wasm32-unknown-wasip1',
+      '-target', '--sysroot=/tmp', '-mexec-model=command', '-Xclang',
+      '--config=browser.cfg', '@browser.rsp', '-O2', '-g', '-fno-inline',
+    ]) {
       const rFlag = runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'pk-src',
         `--ldflag=${flag}`, '-o', join(root, 'out-bad-ldflag'), 'prog'], 1, webEnv());
-      assert.match(rFlag.stderr, /--ldflag requires a native target/, `flag ${flag} stderr:\n${rFlag.stderr}`);
+      assert.match(rFlag.stderr, /browser target does not support --ldflag flag/, `flag ${flag} stderr:\n${rFlag.stderr}`);
     }
+    const wrapC = write('wrap-src/wrap.c', [
+      'int wrapped_target(void) { return 11; }',
+      'int __real_wrapped_target(void);',
+      'int __wrap_wrapped_target(void) { return __real_wrapped_target() + 31; }',
+      'int call_wrapped(void) { return wrapped_target(); }',
+      '',
+    ].join('\n'));
+    write('wrap-src/wrap.h', 'int call_wrapped(void);\n');
+    write('wrap-src/wrap_app.titan', [
+      'foreign import "wrap.h"',
+      'function main(_: {string}): integer return ffi.call_wrapped() as integer end',
+      '',
+    ].join('\n'));
+    const wrapOut = join(root, 'out-wrap-ldflag');
+    runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'wrap-src',
+      '-I', join(root, 'wrap-src'), '--c-source', wrapC, '--ldflag=-Wl,--wrap=wrapped_target',
+      '-o', wrapOut, 'wrap_app'], 0, webEnv());
+    const wrapRes = await runBrowserImage(join(wrapOut, 'wrap_app.mjs'));
+    assert.equal(wrapRes.code, 42, 'safe browser --ldflag=-Wl,--wrap=... must wrap C symbol (11+31=42)');
+    assert.equal(wrapRes.trace.state, 'ready');
+
+    // Item 40 #3 (browser_toolchain_spec L110): ambient Clang env vars are unset across
+    // browser query, --c-source (with exnref SJLJ setjmp/longjmp), and link spawns!
+    const poisonedInc = join(root, 'poisoned-include');
+    mkdirSync(poisonedInc, { recursive: true });
+    writeFileSync(join(poisonedInc, 'setjmp.h'), '#error ambient C_INCLUDE_PATH reached the browser compiler\n');
+    write('amb-src/ambient.h', [
+      '#ifdef TITAN_AMBIENT_OVERRIDE',
+      '#error ambient CCC_OVERRIDE_OPTIONS reached the browser compiler',
+      '#endif',
+      '#include <setjmp.h>',
+      'int ambient_helper(void);',
+      '',
+    ].join('\n'));
+    const ambC = write('amb-src/ambient.c', [
+      '#include <setjmp.h>',
+      '#include "ambient.h"',
+      'int ambient_helper(void) {',
+      '  jmp_buf saved;',
+      '  if (setjmp(saved) == 0) longjmp(saved, 7);',
+      '  return 7;',
+      '}',
+      '',
+    ].join('\n'));
+    write('amb-src/ambient.titan', [
+      'foreign import "ambient.h"',
+      'function main(_: {string}): integer',
+      '  local r: integer = ffi.ambient_helper() as integer',
+      '  if r ~= 7 then return 1 end',
+      '  raise "ambient caught"',
+      'catch',
+      '  return 0',
+      'end',
+      '',
+    ].join('\n'));
+    const ambOut = join(root, 'out-ambient-scrub');
+    const ambEnv = webEnv({
+      CCC_OVERRIDE_OPTIONS: '# +-DTITAN_AMBIENT_OVERRIDE=1',
+      C_INCLUDE_PATH: poisonedInc,
+      CPATH: poisonedInc,
+      CPLUS_INCLUDE_PATH: poisonedInc,
+      OBJC_INCLUDE_PATH: poisonedInc,
+      OBJCPLUS_INCLUDE_PATH: poisonedInc,
+      LIBRARY_PATH: poisonedInc,
+      COMPILER_PATH: poisonedInc,
+      TITAN_CLANG_RESOURCES: '',
+    });
+    const ambBuild = runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser',
+      '--incremental', '-j', '2', '-t', 'amb-src', '-I', join(root, 'amb-src'),
+      '--c-source', ambC, '-o', ambOut, 'ambient'], 0, ambEnv);
+    assert(!ambBuild.stderr.includes('### CCC_OVERRIDE_OPTIONS'), `CCC banner leaked: ${ambBuild.stderr}`);
+    const objdump = join(wasiSdk, 'bin/llvm-objdump');
+    const disasm = execFileSync(objdump, ['-d', join(ambOut, 'ambient.wasm')], {
+      encoding: 'utf8',
+      maxBuffer: 64 * 1024 * 1024,
+    });
+    assert(disasm.includes('try_table'), 'browser --c-source SJLJ must emit exnref try_table');
+    assert(!/\t(try|delegate|rethrow)\b/.test(disasm), 'legacy Wasm EH opcode must not appear');
+    const ambMod = new WebAssembly.Module(readFileSync(join(ambOut, 'ambient.wasm')));
+    for (const imp of WebAssembly.Module.imports(ambMod)) {
+      assert(!imp.name.startsWith('invoke_'), `unexpected JS SJLJ import ${imp.name}`);
+    }
+    const ambRes = await runBrowserImage(join(ambOut, 'ambient.mjs'));
+    assert.equal(ambRes.code, 0, 'ambient-scrubbed browser image with setjmp/longjmp + catch must return 0');
+    assert.equal(ambRes.trace.state, 'ready');
+
 
     // L1750: browser build searches TITAN_BROWSER_SDK (lib/titan-browser/0.7) and does NOT read lib/titan/0.7!
     write('sdk-src/web_mod.titan', 'function val(): integer return 37 end\n');

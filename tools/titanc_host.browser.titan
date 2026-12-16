@@ -22,6 +22,6 @@ function default_system_includes(_: resolver.Files): (const {string})?
   return nil
 end
 
-function clang_resources(_: string): string
+function clang_resources(_: string, _: boolean?): string
   return ""
 end

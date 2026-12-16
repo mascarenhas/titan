@@ -3,7 +3,9 @@ local browser = import "browser"
 local diagnostic = import "titan-compiler.diagnostic"
 
 function exchange(_: string, binding: string, frame: string, limit: integer,
-                  cancel: diagnostic.Cancel, issue: function(boolean, string): diagnostic.Issue): diagnostic.Result<|string|>
+                  cancel: diagnostic.Cancel, issue: function(boolean, string): diagnostic.Issue,
+                  _: boolean?): diagnostic.Result<|string|>
+
   if cancel:cancelled() then return diagnostic.Result.cancelled() end
   const worker = browser.binding(binding)
   defer worker:close()

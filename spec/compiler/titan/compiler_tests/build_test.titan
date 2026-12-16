@@ -201,9 +201,26 @@ function test_build_request_rejects_invalid_jobs_and_native_link_args(_: test.Co
   failed(build.run(files, {"src"}, {}, nil, services,
          build.Request({"app"}, "out", build.Product.objects(), false, false, nil, nil, false, ldflag, 1), active),
          "LinkInputs")
+  -- Safe --ldflag (such as -Wl,--wrap=...) is allowed on browser targets, while
+  -- target/profile-owned flags (-flto, -mllvm, -mexception-handling, --target,
+  -- --sysroot, -Xclang, --config, @rsp, -O*, -g*) are rejected.
+  const wrap_flag: const {build.LinkArg} = {build.LinkArg.flag("-Wl,--wrap=luaL_openselectedlibs")}
   failed(build.run(files, {"src"}, {}, nil, browser,
-         build.Request({"app"}, "out", build.Product.program("out/app.mjs", false), false, false, nil, nil, false, ldflag, 1),
-         active), "LinkInputs")
+         build.Request({"app"}, "out", build.Product.program("out/app.mjs", false), false, false, nil, nil, false, wrap_flag, 1),
+         active), "LateFailure")
+  const forbidden: const {string} = {
+    "-flto", "-flto=thin", "-ffat-lto-objects", "-mllvm", "-mllvm=-wasm-enable-sjlj",
+    "-mexception-handling", "-mno-exception-handling", "-mlegacy-exception-handling",
+    "-fwasm-exceptions", "--target=wasm32-wasip1", "-target", "--sysroot=/tmp",
+    "-mexec-model=command", "-Xclang", "--config=browser.cfg", "@browser.rsp",
+    "-O2", "-g", "-fno-inline",
+  }
+  for i = 1, #forbidden do
+    failed(build.run(files, {"src"}, {}, nil, browser,
+           build.Request({"app"}, "out", build.Product.program("out/app.mjs", false), false, false, nil, nil, false,
+                         {build.LinkArg.flag(forbidden[i])}, 1), active), "LinkInputs")
+  end
+
   failed(build.run(files, {"src"}, {}, nil, services,
          build.Request({"app"}, "out", build.Product.program("out/app", false), false, false, nil, nil, false,
                        {build.LinkArg.flag("")}, 1), active), "LinkInputs")

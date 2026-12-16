@@ -86,8 +86,50 @@ local function drain_task(task: async.Task<|nil, nil|>)
   end)
 end
 
-local function probe_resource_dir(program: string): string
-  const child = os.spawn(program, {"-print-resource-dir"})
+local const browser_ambient_env: const {string} = {
+  "CCC_OVERRIDE_OPTIONS",
+  "CPATH",
+  "C_INCLUDE_PATH",
+  "CPLUS_INCLUDE_PATH",
+  "OBJC_INCLUDE_PATH",
+  "OBJCPLUS_INCLUDE_PATH",
+  "LIBRARY_PATH",
+  "COMPILER_PATH",
+}
+
+local function spawn_resource_probe(program: string, browser: boolean?): os.Process
+  if not browser then return os.spawn(program, {"-print-resource-dir"}) end
+  const present: {string} = {}
+  for i = 1, #browser_ambient_env do
+    const name = browser_ambient_env[i]
+    if os.getenv(name) ~= nil then present[#present + 1] = name end
+  end
+  if #present == 0 then return os.spawn(program, {"-print-resource-dir"}) end
+  if path.separator == "/" then
+    local env_ok = false
+    do
+      const st? = fs.stat("/usr/bin/env")
+      env_ok = st ~= nil and st.kind == "file"
+    catch
+    end
+    if env_ok then
+      const args: {string} = {}
+      for i = 1, #present do
+        args[#args + 1] = "-u"
+        args[#args + 1] = present[i]
+      end
+      args[#args + 1] = program
+      args[#args + 1] = "-print-resource-dir"
+      return os.spawn("/usr/bin/env", args)
+    end
+  end
+  const opts: {os.SpawnOption} = {}
+  for i = 1, #present do opts[#opts + 1] = os.with_env(present[i], "") end
+  return os.spawn(program, {"-print-resource-dir"}, ...opts)
+end
+
+local function probe_resource_dir(program: string, browser: boolean?): string
+  const child = spawn_resource_probe(program, browser)
   defer do if child:is_running() then child:kill("kill"); child:wait() end end
   child.stdin:close()
   const stdout, stderr = child.stdout, child.stderr
@@ -127,9 +169,9 @@ catch
   return ""
 end
 
-function clang_resources(cc: string): string
-  const first = probe_resource_dir(cc)
+function clang_resources(cc: string, browser: boolean?): string
+  const first = probe_resource_dir(cc, browser)
   if #first > 0 then return first end
-  if cc == "clang" then return probe_resource_dir("cc") end
+  if cc == "clang" then return probe_resource_dir("cc", browser) end
   return ""
 end

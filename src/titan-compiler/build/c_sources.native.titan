@@ -265,9 +265,10 @@ local function resolve_posix_tool(program: string, cancel: diagnostic.Cancel): (
   return nil, nil, nil
 end
 
-local function probe_tool_version(program: string, cancel: diagnostic.Cancel): string?
+local function probe_tool_version(program: string, cancel: diagnostic.Cancel, scrub: boolean?): string?
   checkpoint(cancel)
-  const child = os.spawn(program, {"--version"})
+  const run_prog, run_args, opts = clean_env_command(program, {"--version"}, cancel, scrub)
+  const child = os.spawn(run_prog, run_args, ...opts)
   defer do if child:is_running() then child:kill("kill"); child:wait() end end
   child.stdin:close()
   const stdout, stderr = child.stdout, child.stderr
@@ -336,11 +337,12 @@ local function check_c_tool(files: resolver.Files, tool: ResolvedTool, cancel: d
   end
 end
 
-local function resolve_tool(files: resolver.Files, program: string, cancel: diagnostic.Cancel): ResolvedTool?
+local function resolve_tool(files: resolver.Files, program: string, cancel: diagnostic.Cancel,
+                            scrub: boolean?): ResolvedTool?
   const selected?, canonical?, info? = resolve_posix_tool(program, cancel)
   if not selected or not canonical or not info then return nil end
   const physical_digest = tool_physical_digest(files, selected, canonical, info)
-  const version? = probe_tool_version(selected, cancel)
+  const version? = probe_tool_version(selected, cancel, scrub)
   if not version then return nil end
   const hash = sha256.Context()
   token(hash, "titan.native.c.tool.2")
@@ -378,7 +380,12 @@ local function c_compile_args(pack: target.TargetPack, chain: target.Toolchain,
   case spec.object_format
   when elf() then args[#args + 1] = "-fPIC"
   when macho() then args[#args + 1] = "-fPIC"
-  when wasm() then args[#args + 1] = "-mexception-handling"
+  when wasm() then
+    args[#args + 1] = "-mexception-handling"
+    args[#args + 1] = "-mllvm"
+    args[#args + 1] = "-wasm-enable-sjlj"
+    args[#args + 1] = "-mllvm"
+    args[#args + 1] = "-wasm-use-legacy-eh=false"
   end
   for i = 1, #pack.defines do args[#args + 1] = "-D" .. pack.defines[i] end
   if config then
@@ -446,7 +453,8 @@ local function Transaction:compile_c_one(files: resolver.Files, native_dir: stri
   pre_args[#pre_args + 1] = source_arg
   pre_args[#pre_args + 1] = "-o"
   pre_args[#pre_args + 1] = pre_i
-  execute(clang, pre_args, cancel)
+  const scrub = is_wasm_format(pack.spec.object_format)
+  execute(clang, pre_args, cancel, scrub)
 
   const dep_bytes = take(files:read(pre_d, file_limit))
   const pre_bytes = take(files:read(pre_i, file_limit))
@@ -530,7 +538,7 @@ local function Transaction:compile_c_one(files: resolver.Files, native_dir: stri
   cc_args[#cc_args + 1] = source_arg
   cc_args[#cc_args + 1] = "-o"
   cc_args[#cc_args + 1] = staged
-  execute(clang, cc_args, cancel)
+  execute(clang, cc_args, cancel, scrub)
 
   -- Re-check the selected C tool, source, and every preprocessed header (both
   -- symlink resolution and file bytes) immediately as well as before final publish.
@@ -567,7 +575,9 @@ function Transaction:compile_c(sources: const {string}, config: checker.ForeignC
     const native_dir = path.join(self.root, ".native")
     directory(native_dir)
     const prefix = c_compile_args(self.host.pack, self.host.tools, config)
-    const tool? = resolve_tool(files, self.host.tools.clang, cancel)
+    const tool? = resolve_tool(files, self.host.tools.clang, cancel,
+                               is_wasm_format(self.host.pack.spec.object_format))
+
     if tool then
       self.c_tool_checks[#self.c_tool_checks + 1] = function(fs_files: resolver.Files, tok: diagnostic.Cancel)
         check_c_tool(fs_files, tool, tok)

@@ -67,7 +67,10 @@ function Client:resolve(target: targets.TargetSpec, environment: cmodel.Environm
     const reason = diagnostic.Reason.external(self.tools.bridge, label, message)
     return diagnostic.Issue(diagnostic.Stage.foreign(), diagnostic.Severity.error(), reason)
   end
-  case bridge.exchange(self.tools.bridge, "compiler.clang", job.frame, limit, cancel, issue)
+  local clean_env = false
+  case self.pack.spec.object_format when wasm() then clean_env = true end
+  case bridge.exchange(self.tools.bridge, "compiler.clang", job.frame, limit, cancel, issue, clean_env)
+
   when ok(reply) then return decode(job, reply, questions)
   when failed(issues) then return diagnostic.Result.failed(issues)
   when cancelled() then return diagnostic.Result.cancelled()
