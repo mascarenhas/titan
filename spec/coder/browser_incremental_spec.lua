@@ -171,7 +171,7 @@ function test_case(_: test.Context) test.assert(true) end
             assert.is_true(built.ok, built.output)
             local mjs = fixture.output .. "/limit_main.mjs"
             local outputs = { mjs, (mjs:gsub("%.mjs$", ".wasm")), (mjs:gsub("%.mjs$", ".wasm.map")),
-                (mjs:gsub("%.mjs$", ".wasm.trace")) }
+                (mjs:gsub("%.mjs$", ".wasm.trace.gz")) }
             local predecessor = {}
             for _, path in ipairs(outputs) do predecessor[path] = fixtures.read(path) end
             local record = record_path(fixture.output)
@@ -365,7 +365,7 @@ end
             local previous_mjs, previous_wasm = fixture.root .. "/before.mjs", fixture.root .. "/before.wasm"
             fixtures.copy(mjs, previous_mjs); fixtures.copy(wasm, previous_wasm)
             local map, previous_map = wasm .. ".map", previous_wasm .. ".map"
-            local table_, previous_table = wasm .. ".trace", previous_wasm .. ".trace"
+            local table_, previous_table = wasm .. ".trace.gz", previous_wasm .. ".trace.gz"
             fixtures.copy(map, previous_map); fixtures.copy(table_, previous_table)
             local record = record_path(fixture.output)
             fixtures.write(source, "function main(args: {string}): integer return 7 end\n")
@@ -524,7 +524,7 @@ end
         end
         assert.matches("Titan link miss", build(), 1, true)
         local mjs, wasm = fixture.output .. "/pair_main.mjs", fixture.output .. "/pair_main.wasm"
-        local map, table_ = wasm .. ".map", wasm .. ".trace"
+        local map, table_ = wasm .. ".map", wasm .. ".trace.gz"
         local record = record_path(fixture.output)
         local original = { mjs = fixtures.read(mjs), wasm = fixtures.read(wasm), record = fixtures.read(record) }
         original.map, original.table = fixtures.read(map), fixtures.read(table_)
@@ -635,7 +635,7 @@ end
             local built = fixture:compile({ "--target", "browser", "--incremental", "publish_main" })
             assert.is_true(built.ok, built.output)
             local artifacts = {}
-            for _, suffix in ipairs({ ".mjs", ".wasm", ".wasm.map", ".wasm.trace" }) do
+            for _, suffix in ipairs({ ".mjs", ".wasm", ".wasm.map", ".wasm.trace.gz" }) do
                 artifacts[suffix] = fixtures.read(fixture.output .. "/publish_main" .. suffix)
             end
             artifacts.identity = assert(artifacts[".wasm.map"]:match('"x_titan_image":"(%x+)"'))
@@ -652,7 +652,7 @@ end
             fixtures.write(directory .. "/publish_main.mjs", module[".mjs"])
             fixtures.write(directory .. "/publish_main.wasm", wasm[".wasm"])
             fixtures.write(directory .. "/publish_main.wasm.map", map[".wasm.map"])
-            fixtures.write(directory .. "/publish_main.wasm.trace", table_[".wasm.trace"])
+            fixtures.write(directory .. "/publish_main.wasm.trace.gz", table_[".wasm.trace.gz"])
             return fixture:run(toolchain.runner(info, "--grace", "0",
                 directory .. "/publish_main.mjs"))
         end

@@ -7,7 +7,7 @@
 // the complete application's build. It records, unless --measure selects
 // fewer:
 //
-// - sizes: app.wasm, app.mjs, app.wasm.trace and app.wasm.map, raw, gzip -9
+// - sizes: app.wasm, app.mjs, app.wasm.trace.gz and app.wasm.map, raw, gzip -9
 //   and brotli -q 11;
 // - startup under Node, in 5 fresh instances: create() until initialize()
 //   resolves for the application and records.mjs, and until records.mjs's
@@ -59,7 +59,7 @@ function summary(samples) {
 
 async function sizes() {
   const result = {};
-  for (const name of ['app.wasm', 'app.mjs', 'app.wasm.trace', 'app.wasm.map']) {
+  for (const name of ['app.wasm', 'app.mjs', 'app.wasm.trace.gz', 'app.wasm.map']) {
     const bytes = await readFile(join(app, name));
     result[name] = {
       raw: bytes.length,

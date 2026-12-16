@@ -315,7 +315,7 @@ disk-space step:
    measured.
 11. **Runner images.** The installed `titanc` builds `runner_image` (a
     `--test` image) and `runner_status` (a program) from `spec/browser` into
-    `out/browser/runner` and asserts `.mjs`, `.wasm`, `.wasm.map`, and `.wasm.trace` for each.
+    `out/browser/runner` and asserts `.mjs`, `.wasm`, `.wasm.map`, and `.wasm.trace.gz` for each.
     `scripts/check_browser_stdlib.lua imports entry` then checks both images
     against the [import manifest](browser-target.md#import-manifest).
 12. **Loader images.** The job builds `loader_app` and `fidelity`
@@ -324,7 +324,7 @@ disk-space step:
     purpose, because a contrary purpose is refused
     ([internal selection](browser-target.md#the-link-profile)), into
     `out/browser/loader/program`, asserting `.mjs`, `.wasm`, `.wasm.map`, and
-    `.wasm.trace` for each. It also links both `loader_app` and `fidelity` a
+    `.wasm.trace.gz` for each. It also links both `loader_app` and `fidelity` a
     second time into `out/browser/loader/optimized` with
     `browser_link_options={purpose='baseline',optimization='O2'}` using the
     checkout `titanc` with `TITAN_ROOT="$PREFIX"`, because a driver option sets

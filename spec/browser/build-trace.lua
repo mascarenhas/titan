@@ -160,8 +160,9 @@ end
 row(manifest.cases, "async_uncaught", "images/async.mjs", nil, 0, "failed", 1, async_report, true)
 row(manifest.cases, "task_entries", "images/runtime.mjs", "test_task_entry_targets", 1)
 local map = read(path.join(root, "runtime.wasm.map"))
-local trace = read(path.join(root, "runtime.wasm.trace"))
-assert(trace:sub(1, 4) == "TTRC", "runtime image lacks its trace table")
+local trace = assert(require("titan-compiler.browsertrace").trace_table(map))
+assert(read(path.join(root, "runtime.wasm.trace.gz")):sub(1, 2) == "\31\139",
+    "runtime image lacks its gzip trace table")
 -- Variant directories hold no map: the runtime reads only the table.
 for _, variant in ipairs({"missing", "malformed", "truncated", "wrong_image", "foreign_image",
     "missing_symbols"}) do
@@ -177,14 +178,15 @@ for _, variant in ipairs({"missing", "malformed", "truncated", "wrong_image", "f
     changed = trace:sub(1, 8) .. (trace:sub(9, 9) == "0" and "1" or "0") .. trace:sub(10)
   elseif variant == "foreign_image" then
     -- A complete, valid table from another link.
-    changed = read(path.join(root, "async.wasm.trace"))
+    changed = read(path.join(root, "async.wasm.trace.gz"))
   elseif variant == "missing_symbols" then
     local unnamed = map:gsub('("x_titan_function_names"%s*:%s*%[)(.-)(%])', function(before, names, after)
       return before .. names:gsub('"[^"]*"', "null") .. after
     end, 1)
     changed = assert(require("titan-compiler.browsertrace").trace_table(unnamed))
   end
-  local destination = path.join(directory, "runtime.wasm.trace")
+  -- Some variants supply already-decoded bytes, as HTTP content decoding does.
+  local destination = path.join(directory, "runtime.wasm.trace.gz")
   if changed then write(destination, changed)
   elseif lfs.attributes(destination) then assert(os.remove(destination)) end
   if variant == "missing_symbols" then

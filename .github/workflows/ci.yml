@@ -589,7 +589,7 @@ jobs:
             test -f "$output/$image.mjs"
             test -f "$output/$image.wasm"
             test -f "$output/$image.wasm.map"
-            test -f "$output/$image.wasm.trace"
+            test -f "$output/$image.wasm.trace.gz"
           done
           "$PREFIX/bin/lua" -E scripts/check_browser_stdlib.lua imports entry \
             "$output/runner_image.wasm" "$output/runner_status.wasm"
@@ -627,7 +627,7 @@ jobs:
             test -f "$root/$image.mjs"
             test -f "$root/$image.wasm"
             test -f "$root/$image.wasm.map"
-            test -f "$root/$image.wasm.trace"
+            test -f "$root/$image.wasm.trace.gz"
           done
           "$PREFIX/bin/lua" -E scripts/check_browser_stdlib.lua imports entry \
             "$output/loader_names.wasm"
@@ -1107,7 +1107,7 @@ jobs:
             out/browser-stdlib/images/*.mjs
             out/browser-stdlib/images/*.wasm
             out/browser-stdlib/images/*.wasm.map
-            out/browser-stdlib/images/*.wasm.trace
+            out/browser-stdlib/images/*.wasm.trace.gz
             out/browser-stdlib/*roots.txt
             out/browser-stdlib/members.md
             out/browser-net/**

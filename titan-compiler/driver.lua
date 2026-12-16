@@ -16513,7 +16513,7 @@ function driver.preflight_build_outputs(context, plan, options)
             output(image, "browser executable")
             output(wasm, "browser Wasm")
             output(wasm .. ".map", "browser source map")
-            output(wasm .. ".trace", "browser trace table")
+            output(wasm .. ".trace.gz", "browser trace table")
             local worker, sqlite = driver.browserlink.companion_names(wasm)
             output(worker, "browser storage worker")
             output(sqlite, "browser SQLite service")
@@ -17360,7 +17360,7 @@ function driver.compile_browser_image(contents, entrypoint, executable,
     -- but their names are always the image's.
     local worker, sqlite = driver.browserlink.companion_names(wasm)
     valid, err = driver.validate_program_output_paths({}, executable, entrypoint,
-        inputs, { wasm, wasm .. ".map", wasm .. ".trace", worker, sqlite }, {}, context)
+        inputs, { wasm, wasm .. ".map", wasm .. ".trace.gz", worker, sqlite }, {}, context)
     if not valid then return nil, err end
     valid, err = ensure_output_parent(executable)
     if not valid then return nil, err end
@@ -17404,7 +17404,7 @@ function driver.compile_browser_image(contents, entrypoint, executable,
     local staged_wasm = staged:gsub("[.]mjs$", ".wasm")
     local linked_wasm = staged_wasm .. ".linked"
     local staged_map, map = staged_wasm .. ".map", wasm .. ".map"
-    local staged_trace, trace = staged_wasm .. ".trace", wasm .. ".trace"
+    local staged_trace, trace = staged_wasm .. ".trace.gz", wasm .. ".trace.gz"
     local command = { table.unpack(link) }
     append_argv(command, { "-o", linked_wasm, object })
     append_argv(command, link_inputs)
@@ -17465,6 +17465,11 @@ function driver.compile_browser_image(contents, entrypoint, executable,
     if not valid then return nil, err end
     valid, err = context.io:write_file(staged_trace, table_bytes)
     if not valid then return nil, err end
+    local compressed = context.io:run(driver.browserlink.trace_gzip_argv(staged_trace))
+    if not compressed.ok then
+        return nil, "cannot gzip browser trace table: " ..
+            (compressed.diagnostic or compressed.output or tostring(compressed.status))
+    end
     local factory_bytes, loader_bytes, module_bytes
     factory_bytes, err = context.io:read_file(assets.factory)
     if not factory_bytes then return nil, err end

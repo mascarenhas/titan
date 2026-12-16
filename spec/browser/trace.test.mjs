@@ -425,15 +425,18 @@ async function executeRow(context, row, degraded, recordCost, profile) {
     try {
       await instance.initialize();
       context.assert(controls, "trace fixture did not publish its test-owned observations");
+      await controls.traceReady();
       const metadata = controls.metadata();
-      context.assert(metadata && metadata.state === (degraded ? "degraded" : "ready"), "missing/wrong eager trace readiness");
+      context.assert(metadata && metadata.state === (degraded ? "degraded" : "ready"), "wrong trace readiness");
       context.assert(degraded ? typeof metadata.reason === "string" : metadata.reason === null, "invalid readiness reason");
       context.assert(warnings + occurrences(stderr, "Titan browser trace: ") === (degraded ? 1 : 0), "map load did not warn exactly once per degraded instance");
       if (recordCost && !degraded) {
         const wasm = await context.bytes(row.image.replace(/\.mjs$/, ".wasm"));
-        const table = await context.bytes(row.image.replace(/\.mjs$/, ".wasm.trace"));
+        const table = await context.bytes(row.image.replace(/\.mjs$/, ".wasm.trace.gz"));
+        const rawLength = table[0] === 0x1f && table[1] === 0x8b
+          ? new DataView(table.buffer, table.byteOffset + table.length - 4, 4).getUint32(0, true) : table.length;
         context.assert(Number.isFinite(metadata.loadMilliseconds) && metadata.loadMilliseconds >= 0 &&
-          Number.isSafeInteger(metadata.traceBytes) && metadata.traceBytes === table.length &&
+          Number.isSafeInteger(metadata.traceBytes) && metadata.traceBytes === rawLength &&
           Number.isSafeInteger(metadata.indexBytes) && metadata.indexBytes > 0, "invalid trace cost metadata");
         emit({traceCost: {wasmBytes: wasm.length, traceBytes: table.length, traceToWasmRatio: table.length / wasm.length,
           loadMilliseconds: metadata.loadMilliseconds, retainedIndexBytes: metadata.indexBytes}});

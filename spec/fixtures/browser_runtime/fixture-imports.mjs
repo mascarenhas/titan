@@ -376,6 +376,7 @@ export default function fixtureImports(context) {
       const publish = context.bridge.options.bindings?.__traceTest;
       if (!publish) return;
       publish(Object.freeze({
+        traceReady: () => context.traceReady,
         metadata: () => {
           const value = context.trace;
           return Object.freeze({state: value.state, reason: value.reason, traceBytes: value.traceBytes,

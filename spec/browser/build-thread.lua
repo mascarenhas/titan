@@ -3,7 +3,7 @@
 --   lua -E spec/browser/build-thread.lua OUTPUT
 --
 -- Produces OUTPUT/images/{thread_tests,scenarios,control,custom_app}.mjs
--- alongside their .wasm, .wasm.trace, and any companion storage files.
+-- alongside their .wasm, .wasm.trace.gz, and any companion storage files.
 
 local io = require "io"
 local os = require "os"

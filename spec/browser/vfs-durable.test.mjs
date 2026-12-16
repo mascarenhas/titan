@@ -133,7 +133,7 @@ function wasmImports(file) {
 test('the stock-novfs control image links no filesystem runtime; the durable image links all of it', images, () => {
   const classes = importClasses();
   const allowed = (...names) => new Set(names.flatMap(name => [...classes.get(name)]));
-  for (const suffix of ['.mjs', '.wasm', '.wasm.map', '.wasm.trace']) {
+  for (const suffix of ['.mjs', '.wasm', '.wasm.map', '.wasm.trace.gz']) {
     assert.ok(existsSync(image('stock-novfs', suffix)), `missing stock-novfs${suffix}`);
   }
   for (const suffix of ['.worker.mjs', '.sqlite3.wasm']) {

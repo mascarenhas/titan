@@ -1271,6 +1271,16 @@ class BrowserThreads {
     }
   }
 
+  // Workers admitted before the index is ready start immediately. Deliver
+  // the owner's decoded bytes on their existing private ports, never a URL.
+  publishTrace(traceBytes) {
+    for (const rec of this.workers.values()) {
+      if (rec.started && !rec.terminating && !rec.retired) {
+        rec.port.postMessage({type: 'trace', traceBytes});
+      }
+    }
+  }
+
   startWorker(ctrl, envBytes) {
     const wt = nodeWorkerThreads();
     const workerId = this.allocateWorkerId();
@@ -1346,7 +1356,9 @@ class BrowserThreads {
         sab: this.sab,
         nonce: this.nonce,
         wasmModule: this.context.wasmModule,
-        traceBytes: this.context.traceBytes,
+        traceBytes: this.context.traceBytes ?? null,
+        tracePending: this.context.trace.state === 'loading',
+        requireTrace: this.owner.options.requireTrace,
         envBytes: envBytes ?? null,
         stdoutKind: this.owner.options.stdoutKind,
         stderrKind: this.owner.options.stderrKind,
@@ -2377,6 +2389,8 @@ function bootWorker(create) {
       __testChildFault: childFault, port} = msg;
 
     let childThreads = null;
+    let receiveTrace;
+    const preloadedTrace = msg.tracePending ? new Promise(resolve => { receiveTrace = resolve; }) : traceBytes;
     let retiredDone = false;
     const shutdownSelf = () => {
       if (retiredDone) return;
@@ -2392,6 +2406,7 @@ function bootWorker(create) {
       port.onmessage = event => {
         const m = event.data;
         if (m?.type === 'poison') childThreads?.abandonDomain(m.reasonCode || POISON_SPIN_TIMEOUT);
+        else if (m?.type === 'trace') receiveTrace?.(m.traceBytes);
         else if (m?.type === 'bye') shutdownSelf();
       };
     }
@@ -2414,6 +2429,7 @@ function bootWorker(create) {
     }
 
     const childOptions = {
+      requireTrace: msg.requireTrace,
       stdout: chunk => {
         const copy = chunk.slice();
         port.postMessage({type: 'out', stream: 1, bytes: copy}, [copy.buffer]);
@@ -2434,7 +2450,7 @@ function bootWorker(create) {
 
     let instance;
     pendingWorkerBoot = {
-      workerId, ctrl, sab, nonce, wasmModule, traceBytes, envBytes, port,
+      workerId, ctrl, sab, nonce, wasmModule, traceBytes: preloadedTrace, envBytes, port,
       childFault,
       capture: rt => { childThreads = rt; },
     };

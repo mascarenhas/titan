@@ -1773,7 +1773,7 @@ async function runWebShapedNodeVmFallback(context, imagePath) {
   const vm = await import('node:vm');
   const mjsBytes = await context.bytes(imagePath);
   const wasmPath = imagePath.replace(/\.mjs$/, '.wasm');
-  const tracePath = imagePath.replace(/\.mjs$/, '.wasm.trace');
+  const tracePath = imagePath.replace(/\.mjs$/, '.wasm.trace.gz');
   const wasmBytes = await context.bytes(wasmPath);
   const traceBytes = await context.bytes(tracePath);
 
@@ -1794,6 +1794,8 @@ async function runWebShapedNodeVmFallback(context, imagePath) {
 
   const sandbox = {
     Blob: ObservingNodeBlob,
+    ReadableStream,
+    DecompressionStream,
     WebAssembly,
     TextDecoder,
     TextEncoder,
@@ -1811,7 +1813,7 @@ async function runWebShapedNodeVmFallback(context, imagePath) {
     structuredClone,
     console,
     fetch: async url => {
-      if (String(url).endsWith('.wasm.trace')) return new Response(traceBytes);
+      if (String(url).endsWith('.wasm.trace.gz')) return new Response(traceBytes);
       return new Response(wasmBytes);
     },
     __vmWasmBytes: wasmBytes,

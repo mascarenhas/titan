@@ -71,8 +71,8 @@ describe("browser real runtime entry gate", function()
         build(info, "entry_gate", "gate", true)
         build(info, "final_fiber", "final-fiber", false)
         receipt(info.sdk_root .. "/sdk-digests", "sdk-digests")
-        for _, name in ipairs({ "gate.mjs", "gate.wasm", "gate.wasm.map", "gate.wasm.trace",
-                "final-fiber.mjs", "final-fiber.wasm", "final-fiber.wasm.map", "final-fiber.wasm.trace" }) do
+        for _, name in ipairs({ "gate.mjs", "gate.wasm", "gate.wasm.map", "gate.wasm.trace.gz",
+                "final-fiber.mjs", "final-fiber.wasm", "final-fiber.wasm.map", "final-fiber.wasm.trace.gz" }) do
             receipt(workspace .. "/images/" .. name, name)
         end
         for _, name in ipairs({ "entry_gate.titan", "final_fiber.titan", "gate.c", "gate.h", "entry-gate.mjs",

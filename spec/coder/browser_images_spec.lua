@@ -104,7 +104,7 @@ if (expectedSource) {
         'final source map omitted ' + expectedSource);
 }
 const create = (await import(pathToFileURL(image).href)).default;
-const instance = create({locateFile: name => resolve(dirname(image), name)});
+const instance = create({requireTrace: true, locateFile: name => resolve(dirname(image), name)});
 try {
     assert.deepEqual(Object.keys(instance).sort(),
         ['initialize', 'run', 'call', 'callTask', 'notify', 'drain', 'dispose', 'trace'].sort());
@@ -254,10 +254,10 @@ describe("browser image profile and SDK readiness", function()
         assert.truthy(embedded:find("\nreturn create;\n})();\n", 1, true), embedded)
         assert.truthy(embedded:find("\nexport function compile(options = {}) {\n", 1, true), embedded)
         assert.truthy(embedded:find("\nexport default function create(options = {}) {\n", 1, true), embedded)
-        assert.truthy(embedded:find("options.locateFile ?? (name => name.endsWith('.wasm.trace') ?", 1, true),
+        assert.truthy(embedded:find("options.locateFile ?? (name => name.endsWith('.wasm.trace.gz') ?", 1, true),
             embedded)
         -- Both resources stay visible to bundlers as `new URL` literals.
-        assert.truthy(embedded:find('new URL("app.wasm.trace", import.meta.url).href', 1, true), embedded)
+        assert.truthy(embedded:find('new URL("app.wasm.trace.gz", import.meta.url).href', 1, true), embedded)
         assert.truthy(embedded:find('new URL("app.wasm", import.meta.url).href', 1, true), embedded)
         assert.truthy(embedded:find('return titanCreate(instantiate, {...options, locateFile}, {identity: "' ..
             IDENTITY .. '", wasm: "app.wasm", directory});', 1, true), embedded)
@@ -328,7 +328,7 @@ assert.throws(() => opaqueMod.compile(), TypeError);
         end
         local embedded = assert(browserlink.embed(FACTORY, LOADER, 'a"b\n.wasm', IDENTITY))
         assert.truthy(embedded:find('new URL("a\\u0022b\\u000a.wasm", import.meta.url)', 1, true), embedded)
-        assert.truthy(embedded:find('new URL("a\\u0022b\\u000a.wasm.trace", import.meta.url)', 1, true), embedded)
+        assert.truthy(embedded:find('new URL("a\\u0022b\\u000a.wasm.trace.gz", import.meta.url)', 1, true), embedded)
         assert.truthy(embedded:find('wasm: "a\\u0022b\\u000a.wasm", directory', 1, true), embedded)
     end)
 
@@ -1183,12 +1183,12 @@ end
         local dsym, entrypoint = executable .. ".dSYM", root .. "/entrypoint.c"
         files.write(dsym, "unrelated user file")
         local ok, why = driver.validate_program_output_paths({}, executable, entrypoint,
-            { dsym }, { wasm, wasm .. ".map", wasm .. ".trace" }, {}, context)
+            { dsym }, { wasm, wasm .. ".map", wasm .. ".trace.gz" }, {}, context)
         assert.is_true(ok, why)
         assert.equal("unrelated user file", read(dsym))
-        for _, input in ipairs({ wasm, wasm .. ".map", wasm .. ".trace" }) do
+        for _, input in ipairs({ wasm, wasm .. ".map", wasm .. ".trace.gz" }) do
             ok, why = driver.validate_program_output_paths({}, executable, entrypoint,
-                { input }, { wasm, wasm .. ".map", wasm .. ".trace" }, {}, context)
+                { input }, { wasm, wasm .. ".map", wasm .. ".trace.gz" }, {}, context)
             assert.is_nil(ok)
             assert.truthy(why:find("aliases input", 1, true), why)
         end
@@ -1566,12 +1566,12 @@ describe("real browser test image", function()
         assert.is_false(result.ok, "an undeclared host function was published")
         local log = result.output or result.diagnostic or ""
         assert.truthy(log:find("undefined symbol: page_value", 1, true), log)
-        for _, suffix in ipairs({ ".mjs", ".wasm", ".wasm.trace", ".wasm.map" }) do
+        for _, suffix in ipairs({ ".mjs", ".wasm", ".wasm.trace.gz", ".wasm.map" }) do
             assert.is_nil(lfs.attributes(workspace .. "/out/checked" .. suffix), suffix)
         end
         result = link('__attribute__((import_module("env"), import_name("page_value")))\n')
         assert.is_true(result.ok, result.output or result.diagnostic)
-        for _, suffix in ipairs({ ".mjs", ".wasm", ".wasm.trace", ".wasm.map" }) do
+        for _, suffix in ipairs({ ".mjs", ".wasm", ".wasm.trace.gz", ".wasm.map" }) do
             assert.equal("file", lfs.attributes(workspace .. "/out/checked" .. suffix, "mode"), suffix)
         end
         local inventory = assert(browserlink.image_inventory(read(workspace .. "/out/checked.wasm")))

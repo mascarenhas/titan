@@ -1122,6 +1122,7 @@ test("required trace uses the existing lazy initialization and disposal lifecycl
         assert.equal(first, optional.instance.initialize());
         await first;
         assert.ok(optional.counters.located > 0);
+        await until(() => optional.instance.trace.state === "degraded");
         assert.equal(optional.instance.trace.state, "degraded");
         const result = await optional.instance.run(args);
         assert.equal(result.kind, "returned");
@@ -1208,73 +1209,63 @@ test("required trace uses the existing lazy initialization and disposal lifecycl
     }
 });
 
-test("initialization waits for one delayed trace lookup and degrades a throwing trace locator", async t => {
+test("only requireTrace waits for a delayed trace; gzip is decoded exactly once", {timeout: 15000}, async t => {
     const image = testImage(t);
     if (!image) return;
     const {default: createImage} = await import(pathToFileURL(image).href);
     const directory = dirname(image);
     const wasmName = basename(image).replace(/\.mjs$/, ".wasm");
-    const traceName = `${wasmName}.trace`;
+    const traceName = `${wasmName}.trace.gz`;
     const table = await readFile(join(directory, traceName));
+    assert.equal(table.readUInt16BE(), 0x1f8b);
     const args = ["--filter=^runner_image[.]test_bytes$"];
-    // An HTTP source holds the table until the test releases it, while the
-    // Wasm itself loads from the image directory.
-    let requests = 0, release, requested;
-    const held = new Promise(resolve => { release = resolve; });
-    const firstRequest = new Promise(resolve => { requested = resolve; });
+    // Both requests stay parked while the optional image runs. Fetch itself
+    // inflates one response; the loader has to inflate the other one.
+    const requests = [];
+    const held = Promise.withResolvers(), both = Promise.withResolvers();
     const server = createServer(async (request, response) => {
-        requests++;
-        requested();
-        await held;
-        response.writeHead(200, {"Content-Type": "application/octet-stream"});
+        requests.push(request.url);
+        if (requests.length === 2) both.resolve();
+        await held.promise;
+        response.setHeader("Content-Type", "application/octet-stream");
+        if (request.url === "/encoded") response.setHeader("Content-Encoding", "gzip");
         response.end(table);
     });
     await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-    t.after(() => new Promise(resolve => server.close(resolve)));
-    const tableUrl = `http://127.0.0.1:${server.address().port}/${traceName}`;
+    t.after(() => { held.resolve(); server.closeAllConnections(); server.close(); });
+    const location = `http://127.0.0.1:${server.address().port}`;
     const lookups = [];
-    const delayed = createImage({
+    let context;
+    const imageOptions = (path, requireTrace) => ({
+        requireTrace,
         locateFile(name) {
             lookups.push(name);
-            return name === traceName ? tableUrl : join(directory, name);
+            return name === traceName ? location + path : join(directory, name);
         },
-        stdout() {},
+        stdout() {}, stderr() {},
     });
+    const optional = createImage({...imageOptions("/gzip", false),
+        imports(ctx) { context = ctx; return {}; }});
+    const strict = createImage(imageOptions("/encoded", true));
     try {
-        let settled = false;
-        const initializing = delayed.initialize();
-        initializing.then(() => { settled = true; }, () => { settled = true; });
-        // Wait for the held request, but no longer than initialization lasts
-        // or a bounded time.
-        const early = initializing.then(() => {
-            throw new Error("initialization finished before requesting its trace table");
-        });
-        early.catch(() => {});
-        let timer;
-        await Promise.race([
-            firstRequest,
-            early,
-            new Promise((_, reject) => {
-                timer = setTimeout(() => reject(new Error("the image never requested its trace table")), 30000);
-            }),
-        ]).finally(() => clearTimeout(timer));
-        // The Wasm compiles while the table is held; the loader runs the C
-        // constructors only after the factory has indexed the table.
-        await new Promise(resolve => setTimeout(resolve, 250));
-        assert.equal(settled, false, "initialization finished before its trace table arrived");
-        assert.notEqual(delayed.trace.state, "ready");
-        release();
-        await initializing;
-        assert.equal(delayed.trace.state, "ready");
-        const result = await delayed.run(args);
-        assert.equal(result.kind, "returned");
-        assert.equal(result.status, 0);
-        assert.deepEqual(lookups.slice().sort(), [wasmName, traceName].sort(),
-            "the image looked a resource up more than once");
-        assert.equal(requests, 1, "the trace table was fetched more than once");
+        let strictReady = false;
+        const waiting = strict.initialize().then(() => { strictReady = true; });
+        await Promise.all([both.promise, optional.initialize()]);
+        const pending = optional.trace;
+        assert.deepEqual(pending, {state: "loading", reason: null});
+        assert.equal((await optional.run(args)).status, 0);
+        assert.equal(strictReady, false);
+        held.resolve();
+        await Promise.all([context.traceReady, waiting]);
+        assert.equal(pending.state, "loading", "a previously observed snapshot changed");
+        assert.equal(optional.trace.state, "ready", optional.trace.reason);
+        assert.equal(strict.trace.state, "ready", strict.trace.reason);
+        assert.equal((await strict.run(args)).status, 0);
+        assert.deepEqual(lookups.sort(), [wasmName, wasmName, traceName, traceName].sort());
+        assert.deepEqual(requests.sort(), ["/encoded", "/gzip"]);
     } finally {
-        release();
-        await delayed.dispose();
+        held.resolve();
+        await Promise.all([optional.dispose(), strict.dispose()]);
     }
 
     // A locator that throws for the optional table degrades the trace like a
@@ -1293,7 +1284,7 @@ test("initialization waits for one delayed trace lookup and degrades a throwing 
         try {
             if (!requireTrace) {
                 await instance.initialize();
-                assert.equal(instance.trace.state, "degraded");
+                await until(() => instance.trace.state === "degraded");
                 assert.match(instance.trace.reason, /trace locator refused/);
                 const result = await instance.run(args);
                 assert.equal(result.kind, "returned");
@@ -1309,6 +1300,32 @@ test("initialization waits for one delayed trace lookup and degrades a throwing 
         }
     }
 });
+
+test("disposing an image cancels a pending optional trace without changing its last snapshot",
+    {timeout: 10000}, async t => {
+        const image = testImage(t);
+        if (!image) return;
+        const {default: createImage} = await import(pathToFileURL(image).href);
+        const requested = Promise.withResolvers(), closed = Promise.withResolvers();
+        const server = createServer((_request, response) => {
+            response.once("close", closed.resolve);
+            requested.resolve();
+        });
+        await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+        t.after(() => { server.closeAllConnections(); server.close(); });
+        const instance = createImage({
+            locateFile: name => name.endsWith(".trace.gz")
+                ? `http://127.0.0.1:${server.address().port}/table` : join(dirname(image), name),
+        });
+        try {
+            await Promise.all([requested.promise, instance.initialize()]);
+            const pending = instance.trace;
+            assert.equal(pending.state, "loading");
+            await instance.dispose();
+            await closed.promise;
+            assert.deepEqual(instance.trace, pending);
+        } finally { await instance.dispose(); }
+    });
 
 test("image observer forwards trace policy without owning another lifecycle", () => {
     for (const allow of [false, true]) {

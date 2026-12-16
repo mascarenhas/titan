@@ -5,6 +5,7 @@ import {readFile} from 'node:fs/promises';
 import {dirname, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import vm from 'node:vm';
+import {gzipSync} from 'node:zlib';
 import {createTrace, createWasiImports} from '../../titan-runtime/browser/titan-wasm-factory.mjs';
 
 // Units load the factory into a fresh realm, so a case can replace that
@@ -47,6 +48,7 @@ function adapter({realError = false, bytes = table(map())} = {}) {
     const heap = new Uint8Array(16384);
     const views = {HEAPU8: heap, HEAPU32: new Uint32Array(heap.buffer)};
     const context = vm.createContext({TextDecoder, TextEncoder, performance, WebAssembly, views,
+        ReadableStream, DecompressionStream, Response,
         console: {warn(text) { warnings.push(text); }}});
     vm.runInContext(factory, context);
     if (!realError) vm.runInContext(`
@@ -423,14 +425,18 @@ test('real Node Error capture preserves host descriptors and never runs prepare 
     assert.deepEqual(unit.evaluate('Object.getOwnPropertyDescriptor(Error, "stackTraceLimit")'), before);
 });
 
-test('load gates capture until the table resolves, then reports its cost', async () => {
+test('one raw capture can be formatted before and after the delayed table arrives', async () => {
     const unit = adapter();
     unit.api.index = null;
     let deliver;
     const loading = unit.api.load(new Promise(resolve => { deliver = resolve; }), identity, performance.now());
     await Promise.resolve();
     assert.equal(unit.capture(), 1);
-    deliver(valid.slice());
+    assert.deepEqual(unit.records(), [[0x6e, 1, 3]]);
+    assert.equal(unit.symbolize(), 0);
+    assert.equal(unit.text(8000), '?');
+    assert.equal(unit.views.HEAPU32[2050], 0);
+    deliver(gzipSync(valid));
     const result = await loading;
     assert.equal(result.state, 'ready');
     assert.equal(result.reason, null);
@@ -438,8 +444,30 @@ test('load gates capture until the table resolves, then reports its cost', async
     // The table itself, then four rows of offsets and lines, three bodies of starts and ends.
     assert.equal(result.indexBytes, valid.length + 2 * 4 * 4 + 2 * 3 * 4);
     assert.ok(result.loadMilliseconds >= 0);
-    assert.equal(unit.capture(), 0);
+    assert.equal(unit.symbolize(), 1);
+    assert.equal(unit.text(8000), 'one.brow');
+    assert.equal(unit.views.HEAPU32[2050], 8);
+    assert.equal(unit.context.constructed, 1);
     assert.equal(unit.warnings.length, 0);
+});
+
+test('gzip and already-decoded HTTP bodies load on browser and Node paths', async () => {
+    for (const api of [adapter({realError: true}).api, createTrace({})]) {
+        for (const bytes of [gzipSync(valid), valid]) {
+            const result = await api.load(bytes, identity);
+            assert.equal(result.state, 'ready', result.reason);
+            assert.equal(result.traceBytes, valid.length);
+            assert.equal(api.lookup(110, 1, 3).line, 8);
+        }
+    }
+});
+
+test('damaged gzip degrades without publishing a partial table', async () => {
+    const unit = adapter({realError: true});
+    const result = await unit.api.load(gzipSync(valid).subarray(0, -5), identity);
+    assert.equal(result.state, 'degraded');
+    assert.equal(unit.api.index, null);
+    assert.equal(unit.warnings.length, 1);
 });
 
 // Errors come from the factory's realm, as in an image.

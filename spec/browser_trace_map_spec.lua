@@ -221,7 +221,7 @@ describe("browser trace table (" .. backend.label .. ")", function()
     local previous_native
     before_each(function() previous_native = trace._set_native(backend.enabled) end)
     after_each(function() trace._set_native(previous_native) end)
-    -- Decodes `<stem>.wasm.trace` independently of the runtime reader.
+    -- Decodes the raw table in `<stem>.wasm.trace.gz` independently of the runtime reader.
     local function decode(bytes)
         assert.equal("TTRC", bytes:sub(1, 4))
         assert.equal(1, (string.unpack("<I4", bytes, 5)))

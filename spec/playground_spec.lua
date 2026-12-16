@@ -876,7 +876,7 @@ describe("playground compiler", function()
 
     local function publish(workspace, image)
         for name, contents in pairs({ ["app.mjs"] = image.mjs, ["app.wasm"] = image.wasm,
-                ["app.wasm.trace"] = image.trace, ["app.wasm.map"] = image.map }) do
+                ["app.wasm.trace.gz"] = image.trace, ["app.wasm.map"] = image.map }) do
             files.write(path.join(workspace, name), contents)
         end
         for _, companion in ipairs(image.companions) do

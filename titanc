@@ -887,7 +887,7 @@ if not args.compile_only and not args.print_ast then
             -- storage runtime; the record keeps their absence too.
             local worker, sqlite = driver.browserlink.companion_names(wasm)
             outputs = { { path = program_path }, { path = wasm }, { path = wasm .. ".map" },
-                { path = wasm .. ".trace" }, { path = worker, optional = true },
+                { path = wasm .. ".trace.gz" }, { path = worker, optional = true },
                 { path = sqlite, optional = true } }
         elseif platform.windows then
             local paths, path_error = driver.windows_program_paths(
@@ -1357,7 +1357,7 @@ if main_module then
         local browser_output, wasm = driver.browser_program_path(program_output, program_output)
         if not browser_output then exit(wasm) end
         local worker, sqlite = driver.browserlink.companion_names(wasm)
-        extra_outputs = { wasm, wasm .. ".map", wasm .. ".trace", worker, sqlite }
+        extra_outputs = { wasm, wasm .. ".map", wasm .. ".trace.gz", worker, sqlite }
     elseif platform.windows then
         local paths, path_error = windows_paths, nil
         if not paths then

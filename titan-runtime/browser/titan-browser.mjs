@@ -4957,6 +4957,7 @@ async function retireOwner(owner) {
 
 function releaseOwner(owner) {
   owner.lastTrace = owner.trace();
+  owner.module?.traceAbort?.abort();
   owner.module = owner.backend = owner.factory = owner.options = undefined;
   owner.rejectDisposal = undefined;
   owner.clearBridgeCaches();

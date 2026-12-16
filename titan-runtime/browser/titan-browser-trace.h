@@ -27,7 +27,7 @@ typedef struct {
 
 /* Host imports. This header stands alone, without titan/ffi.h's
  * TITAN_WASM_IMPORT, because adapter units compile it by itself. */
-/* Capture: 0 OK, 1 map unavailable, 2 capture failed. */
+/* Capture: 0 OK, 1 raw records valid but table not loaded, 2 capture failed. */
 __attribute__((import_module("env"), import_name("titan_browser_trace_capture")))
 int titan_browser_trace_capture(TitanBrowserTraceBuffer *out, uint32_t capacity);
 /* Symbolize: 0 unknown/no-line, 1 resolved, 2 symbolization failed. */

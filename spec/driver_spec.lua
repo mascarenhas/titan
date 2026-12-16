@@ -14284,7 +14284,7 @@ describe("target-aware source resolver", function()
         local reserved = {}
         for _, output in ipairs(plan.reservations) do reserved[output.owner] = paths.to_slash(output.path) end
         assert.matches("%.wasm%.map$", reserved["browser source map"])
-        assert.matches("%.wasm%.trace$", reserved["browser trace table"])
+        assert.matches("%.wasm%.trace%.gz$", reserved["browser trace table"])
     end)
 
     it("keeps context validation ahead of the Windows browser host model", function()

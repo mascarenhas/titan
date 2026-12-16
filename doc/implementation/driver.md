@@ -2564,11 +2564,12 @@ path with `.mjs` appended. The details are in the browser-target chapter:
 * **Linking** uses `browserlink.profile`, compiles the entrypoint with the
   descriptor's prefix, links with `clang --target=wasm32-wasip1 -mexec-model=reactor`
   into a staging directory, runs Binaryen `wasm-opt` with `--debuginfo --stack-check`
-  (and profile optimization/skip flags), extracts `.debug_line` in pure Lua to
-  write `<stem>.wasm.trace` and `<stem>.wasm.map` while slicing `.debug_*`
-  sections out of `<stem>.wasm`, checks the final image's imports and byte
-  bounds, embeds the Wasm factory and loader into `<stem>.mjs` with
-  `browserlink.embed`, and publishes `<stem>.wasm.trace`, `<stem>.wasm.map`,
+  (and profile optimization/skip flags), extracts `.debug_line` to build the
+  trace table and source map while slicing `.debug_*` sections out of the
+  Wasm, checks the final image's imports and byte bounds, and compresses the
+  staged trace table with Node's `zlib`. The driver embeds the Wasm factory
+  and loader into `<stem>.mjs` with `browserlink.embed` and publishes
+  `<stem>.wasm.trace.gz`, `<stem>.wasm.map`,
   `<stem>.wasm`, and then `<stem>.mjs` as one set (running `after_publish`
   inside the rollback window and restoring every predecessor on failure)
   ([Program and test images](browser-target.md#program-and-test-images),

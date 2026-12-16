@@ -583,7 +583,7 @@ function writeCString(views, text, pointer, size) {
 /**
  * The trace adapter of browser/titan-browser-trace.h over `views` (HEAPU8,
  * HEAPU32): it parses engine stack text into Wasm PC records and symbolizes
- * them through the image's `.wasm.trace` table, with no capture-time I/O or
+ * them through the image's `.wasm.trace.gz` table, with no capture-time I/O or
  * Wasm allocation.
  */
 export function createTrace(views) {
@@ -606,7 +606,7 @@ export function createTrace(views) {
   const trace = {
     index: null,
 
-    // The compiler validates the map and writes `<stem>.wasm.trace`; this
+    // The compiler validates the map and writes `<stem>.wasm.trace.gz`; this
     // checks only what the bytes could get wrong: the header, the image, the
     // counts and every index. Layout: doc/implementation/browser-target.md#the-trace-table
     readTable(data, identity) {
@@ -655,7 +655,7 @@ export function createTrace(views) {
       const string = index => decoder.decode(bytes.subarray(offsets[index], offsets[index + 1]));
       const names = [];
       for (let b = 0; b < bases; ++b) names.push(string(b));
-      return {pcs, sources, lines, starts, ends, first, imports, count: imports + count, bases: names,
+      return {data, pcs, sources, lines, starts, ends, first, imports, count: imports + count, bases: names,
         // Decoded on demand: only traced frames need their function names.
         name: index => string(bases + index),
         bytes: data.byteLength + pcs.byteLength + lines.byteLength + starts.byteLength + ends.byteLength};
@@ -724,7 +724,6 @@ export function createTrace(views) {
       try {
         const words = views.HEAPU32;
         words[out >>> 2] = 0; words[(out + 4) >>> 2] = 0;
-        if (!trace.index) return 1;
         // C owns the record capacity. Validate its declared storage against the
         // current heap, rather than duplicating the private header's constant.
         if (!u32(capacity) || capacity === 0 ||
@@ -779,7 +778,9 @@ export function createTrace(views) {
         }
         records[(out + 4) >>> 2] = parsed.truncated ? 1 : 0;
         records[out >>> 2] = parsed.records.length;
-        return 0;
+        // The immediate Lua merger needs the unavailable marker, but a
+        // retained record can still be symbolized once the index arrives.
+        return trace.index ? 0 : 1;
       } catch {
         try { const words = views.HEAPU32; words[out >>> 2] = 0; words[(out + 4) >>> 2] = 0; } catch { /* Report only the failure. */ }
         return 2;
@@ -810,18 +811,27 @@ export function createTrace(views) {
 
     // Index the table that `bytes` resolves to, or degrade to unsymbolized
     // traces. Returns the metadata the loader reports as instance.trace.
-    async load(bytes, identity, started = performance.now()) {
+    async load(bytes, identity, started = performance.now(), signal, background = false) {
       let size = 0;
       try {
-        const data = await bytes;
+        const source = await bytes;
+        if (source === null) throw new Error('trace table is unavailable');
+        // Even a cache hit must not put synchronous gunzip/indexing ahead
+        // of the factory's resolution on the optional path.
+        if (background) await new Promise(resolve => setTimeout(resolve, 0));
+        if (signal?.aborted) return;
+        const data = await inflateTrace(source);
+        if (signal?.aborted) return;
         size = data.byteLength;
         trace.index = trace.readTable(data, identity);
         return {state: 'ready', reason: null, traceBytes: size,
           loadMilliseconds: performance.now() - started, indexBytes: trace.index.bytes};
       } catch (cause) {
+        if (signal?.aborted) return;
         trace.index = null;
         const reason = cause instanceof Error ? cause.message : String(cause);
-        console.warn('Titan browser trace: ' + reason);
+        try { console.warn('Titan browser trace: ' + reason); }
+        catch { /* A host logger cannot turn a missing table into a failed image. */ }
         return {state: 'degraded', reason, traceBytes: size,
           loadMilliseconds: performance.now() - started, indexBytes: 0};
       }
@@ -831,11 +841,11 @@ export function createTrace(views) {
 }
 
 // Node reads paths and file: URLs; everything else is fetched like a page.
-async function resource(url, what) {
+async function resource(url, what, signal) {
   if (nodeFs && !/^(https?|data|blob):/i.test(url)) {
-    return nodeFs.promises.readFile(url.startsWith('file:') ? new URL(url) : url);
+    return nodeFs.promises.readFile(url.startsWith('file:') ? new URL(url) : url, {signal});
   }
-  const response = await fetch(url, {credentials: 'same-origin'});
+  const response = await fetch(url, {credentials: 'same-origin', signal});
   if (!response.ok) throw new Error(`${what} request failed (${response.status})`);
   return response;
 }
@@ -862,21 +872,33 @@ async function compileImage(url, imports, precompiled) {
 
 // The trace table is optional: a failure to locate or read it, like a bad
 // table, degrades traces instead of failing the image.
-async function traceBytes(locate) {
-  const source = await resource(locate(), 'trace table');
+async function traceBytes(locate, signal) {
+  const source = await resource(locate(), 'trace table', signal);
   return source instanceof Response ? new Uint8Array(await source.arrayBuffer()) : source;
 }
 
+// Fetch may already have decoded Content-Encoding: gzip. Neither a file
+// suffix nor an HTTP header tells us which bytes actually reached the host.
+async function inflateTrace(bytes) {
+  if (bytes[0] !== 0x1f || bytes[1] !== 0x8b) return bytes;
+  if (nodeFs) return globalThis.process.getBuiltinModule('node:zlib').gunzipSync(bytes);
+  const input = new ReadableStream({
+    start(controller) { controller.enqueue(bytes); controller.close(); },
+  });
+  const decoded = input.pipeThrough(new DecompressionStream('gzip'));
+  return new Uint8Array(await new Response(decoded).arrayBuffer());
+}
+
 function normalizeTraceBytes(bytes) {
-  if (bytes.constructor === Uint8Array && bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength) {
-    return bytes;
+  if (bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength) {
+    return bytes.constructor === Uint8Array ? bytes : new Uint8Array(bytes.buffer);
   }
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength));
   return copy;
 }
 
-// Compile the .wasm image and optionally fetch its .wasm.trace table once,
+// Compile the .wasm image and optionally fetch and inflate its table once,
 // without allocating a loader owner, VFS worker, or WebAssembly instance.
 export function compileBundle(options = {}, image) {
   if (options === null || typeof options !== 'object') {
@@ -892,7 +914,7 @@ export function compileBundle(options = {}, image) {
   const includeTrace = options.trace !== false;
   return (async () => {
     const tracePromise = includeTrace
-      ? traceBytes(() => locateFile(`${wasm}.trace`, directory)).then(normalizeTraceBytes, () => null)
+      ? traceBytes(() => locateFile(`${wasm}.trace.gz`, directory)).then(inflateTrace).then(normalizeTraceBytes, () => null)
       : Promise.resolve(null);
     tracePromise.catch(() => {});
     const wasmModule = await compileModule(locateFile(wasm, directory));
@@ -905,8 +927,8 @@ export function compileBundle(options = {}, image) {
  * Instantiate the image of `bridge` (the loader's owner): its options name
  * `locateFile` and the embedder's `imports`, and its image binding names the
  * `.wasm` and the module directory. Both resources load concurrently. Resolves
- * to the context with the trace table indexed and C constructors not yet run:
- * the loader attaches and verifies the image, then calls exports._initialize.
+ * to the context before C constructors run. Only requireTrace waits for the
+ * index; the loader always verifies the image before calling _initialize.
  */
 async function instantiate(bridge) {
   const {locateFile} = bridge.options, {wasm, directory} = bridge.image;
@@ -914,13 +936,7 @@ async function instantiate(bridge) {
   const backend = bridge.backend = new Continuations(bridge, context);
   const trace = createTrace(context);
   const started = performance.now();
-  const preTrace = bridge.threads && bridge.threads.preloadedTrace !== undefined
-    ? bridge.threads.preloadedTrace
-    : bridge.options.traceBytes;
-  const table = preTrace !== undefined ?
-    (preTrace !== null ? Promise.resolve(preTrace) : Promise.reject(new Error('trace table is unavailable'))) :
-    traceBytes(() => locateFile(`${wasm}.trace`, directory));
-  table.catch(() => { /* trace.load reports it after instantiation. */ });
+  context.trace = {state: 'loading', reason: null};
   const imports = bridge.userImports(context);
   const output = (stream, pointer, length) => {
     try { bridge.output(stream, pointer, length); }
@@ -939,6 +955,12 @@ async function instantiate(bridge) {
       titan_browser_trace_symbolize: (record, base, baseBytes, symbol, symbolBytes, line) =>
         trace.symbolize(record, base, baseBytes, symbol, symbolBytes, line),
     });
+  const controller = context.traceAbort = new AbortController();
+  const preTrace = bridge.threads?.isWorker ? bridge.threads.preloadedTrace : bridge.options.traceBytes;
+  const table = preTrace === undefined
+    ? traceBytes(() => locateFile(`${wasm}.trace.gz`, directory), controller.signal)
+    : Promise.resolve(preTrace);
+  table.catch(() => { /* trace.load reports it after instantiation. */ });
   const preModule = bridge.threads?.precompiledModule ?? bridge.options.wasmModule;
   let compiled;
   try {
@@ -947,6 +969,7 @@ async function instantiate(bridge) {
       : await compileImage(locateFile(wasm, directory), imports, undefined);
   } catch (cause) {
     // A missing, unreadable or unlinkable image aborts the instance.
+    controller.abort();
     bridge.abortEngine(cause);
     throw cause;
   }
@@ -971,11 +994,20 @@ async function instantiate(bridge) {
   }
   backend.wasm = raw;
   backend.bound(raw.__stack_high.value >>> 0, raw.__stack_low.value >>> 0);
-  if (bridge.threads) {
-    context.wasmModule = wasmModule;
-    context.traceBytes = await table.catch(() => null);
-  }
-  context.trace = await trace.load(table, context.readCString(raw.titan_browser_trace_identity()), started);
+  if (bridge.threads) context.wasmModule = wasmModule;
+  const identity = context.readCString(raw.titan_browser_trace_identity());
+  const background = !bridge.options.requireTrace && !bridge.threads?.isWorker;
+  context.traceReady = trace.load(table, identity, started, controller.signal, background)
+    .then(metadata => {
+      if (controller.signal.aborted) return;
+      context.traceAbort = undefined;
+      context.trace = metadata;
+      if (bridge.threads && !bridge.threads.isWorker) {
+        context.traceBytes = trace.index ? normalizeTraceBytes(trace.index.data) : null;
+        bridge.threads.publishTrace(context.traceBytes);
+      }
+    });
+  if (bridge.options.requireTrace) await context.traceReady;
   return context;
 }
 

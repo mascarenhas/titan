@@ -81,7 +81,7 @@ describe("browser stdlib real-toolchain closure", function()
             assert.equal("test.tests\n", assert(strategy:read_file(output .. "/roots.txt")):gsub("\r\n", "\n"))
             assert.is_nil(strategy:lstat(output .. "/stdlib.roots.txt"))
             for _, artifact in ipairs({
-                "images/stdlib.mjs", "images/stdlib.wasm", "images/stdlib.wasm.map", "images/stdlib.wasm.trace",
+                "images/stdlib.mjs", "images/stdlib.wasm", "images/stdlib.wasm.map", "images/stdlib.wasm.trace.gz",
                 "members.md",
                 "stdlib.node.log", "stdlib.node.stderr.log", "stdlib.chromium.log", "stdlib.chromium.stderr.log",
             }) do

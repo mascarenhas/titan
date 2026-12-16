@@ -262,7 +262,7 @@ local function validate_map(map, range)
     return mappings(map, range)
 end
 
--- The runtime trace table, `<stem>.wasm.trace`. A row starts where the
+-- The raw table inside `<stem>.wasm.trace.gz`. A row starts where the
 -- location of a defined body's code changes: to a `.titan` source line, or to
 -- a gap (an unmapped or non-`.titan` segment, such as inlined C). Each body
 -- starts in a gap, the last of several segments at one offset wins, and rows

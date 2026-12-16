@@ -94,6 +94,10 @@ function M.install(options)
                  #argv == 4 and argv[2] == "--engine" and argv[3] == "node" and argv[4]:match("[.]mjs$")) then
                 operation, tool = "execute", "browser-runner"
             end
+            if options.images and argv[#argv]:match("[.]wasm[.]trace[.]gz$") and
+                    same(argv, require("titan-compiler.browserlink").trace_gzip_argv(argv[#argv])) then
+                operation, tool = "compress", "trace-gzip"
+            end
             -- Browser compiles and links run through the target's compiler
             -- envelope (env wrapper, clang, --target, --sysroot), audited
             -- like every argv without its `env` assignments. The image link writes

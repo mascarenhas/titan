@@ -833,6 +833,7 @@ describe("browser providers real toolchain", function()
             ["llvm-ar archive"] = true, ["llvm-ranlib archive"] = true, ["compiler-worker frontend"] = true }
         allowed["clang link"] = true
         allowed["wasm-opt optimize"] = true
+        allowed["trace-gzip compress"] = true
         allowed["wasm-opt query"] = true
         allowed["browser-runner execute"] = true
         for operation in commands:gmatch("[^\n]+") do assert.is_true(allowed[operation], operation) end
@@ -1289,7 +1290,7 @@ assert(driver.close_resolver_context(context))
             assert.is_false(result.ok)
             assert.matches("browser SDK is incomplete: missing", result.output, 1, true)
             assert.is_nil(lfs.attributes(root .. "/out/.titan-links"))
-            for _, suffix in ipairs({ ".mjs", ".wasm", ".wasm.map", ".wasm.trace" }) do
+            for _, suffix in ipairs({ ".mjs", ".wasm", ".wasm.map", ".wasm.trace.gz" }) do
                 assert.is_nil(lfs.attributes(output .. suffix), output .. suffix)
             end
         end)

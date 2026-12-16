@@ -33,6 +33,18 @@ function M.sdk_assets(paths)
     }
 end
 
+-- Compress only the private staged file. Use the same Node host as the
+-- browser runner, with a zero mtime and the platform-neutral gzip OS byte.
+local TRACE_GZIP = [[const fs = require('node:fs'), zlib = require('node:zlib');
+const file = process.argv[1];
+const bytes = zlib.gzipSync(fs.readFileSync(file), {level: 6});
+bytes[9] = 255;
+fs.writeFileSync(file, bytes);]]
+
+function M.trace_gzip_argv(filename)
+    return { platform.getenv("TITAN_NODE") or "node", "-e", TRACE_GZIP, "--", filename }
+end
+
 function M.runner_argv(launcher, ...)
     if platform.windows then return { "sh.exe", path.to_slash(launcher), ... } end
     return { launcher, ... }
@@ -194,6 +206,7 @@ function M.profile(descriptor, options)
     return { link_flags = flags, optimizer_flags = optimizer, compile_flags = compile,
         identity_inputs = { target_identity = descriptor.identity, profile = profile,
             purpose = purpose, optimization = effective_opt, backend = "jspi", budgets = budgets,
+            trace_gzip = TRACE_GZIP,
             link_flags = flags, optimizer_flags = optimizer, compile_flags = compile } }
 end
 
@@ -397,7 +410,7 @@ function M.embed(factory, loader, wasm_name, identity, storage, process_source, 
             loader:match("\n%s*import%s") or loader:match("^%s*import%s") then
         return nil, "browser loader has an unsupported module surface"
     end
-    local wasm, trace = js_string(wasm_name), js_string(wasm_name .. ".trace")
+    local wasm, trace = js_string(wasm_name), js_string(wasm_name .. ".trace.gz")
     local runtime, binding, located = { factory:sub(2) }, "", ""
     if storage then
         local vfs = companion_source(storage.vfs, "titanBrowserStorage")
@@ -453,7 +466,7 @@ function M.embed(factory, loader, wasm_name, identity, storage, process_source, 
         "  if (options.locateFile !== undefined && typeof options.locateFile !== 'function') {\n" ..
         "    throw new TypeError('browser locateFile must be a function');\n" ..
         "  }\n" ..
-        "  const locateFile = options.locateFile ?? (name => name.endsWith('.wasm.trace') ?\n" ..
+        "  const locateFile = options.locateFile ?? (name => name.endsWith('.wasm.trace.gz') ?\n" ..
         "    new URL(" .. trace .. ", import.meta.url).href : " .. located ..
         "new URL(" .. wasm .. ", import.meta.url).href);\n" ..
         "  const directory = (options.locateFile != null || skipDirectory) && !URL.canParse('.', import.meta.url) ? '' :\n" ..

@@ -31,7 +31,7 @@ assert.equal(require('playwright/package.json').version, '1.64.1');
 const browserType = require('playwright')[engine];
 
 // Every request of one load, by path.
-const allowed = ['/', '/app.mjs', '/app.wasm', '/app.wasm.trace', '/titan-protobuf.mjs', '/greeting.txt'];
+const allowed = ['/', '/app.mjs', '/app.wasm', '/app.wasm.trace.gz', '/titan-protobuf.mjs', '/greeting.txt'];
 // Output lines that open and close the Task phase.
 const marks = {tasksStart: 'and the count is 3\n', tasksEnd: 'All five Tasks returned'};
 
@@ -165,7 +165,7 @@ function check(observed) {
   assert.deepEqual(observed.failed.filter(item => !answered.has(item.path)), [], 'failed requests');
   assert.deepEqual(observed.sockets, [], 'WebSockets');
   const {record, resources} = observed;
-  const trace = resources.find(entry => entry.path === '/app.wasm.trace');
+  const trace = resources.find(entry => entry.path === '/app.wasm.trace.gz');
   assert.ok(trace && record.firstOutput !== undefined && trace.end <= record.firstOutput,
     `the trace table (ending at ${trace?.end}) must arrive before the first output (${record.firstOutput})`);
   assert.ok(record.errorShown !== undefined, 'the caught error never appeared');
@@ -188,7 +188,7 @@ function measurements(observed) {
   return {
     firstOutputMs: record.firstOutput,
     instantiateMs: instantiate ? instantiate.end - instantiate.start : null,
-    wasmFetchMs: fetch('/app.wasm'), traceFetchMs: fetch('/app.wasm.trace'),
+    wasmFetchMs: fetch('/app.wasm'), traceFetchMs: fetch('/app.wasm.trace.gz'),
     taskPhaseMs: record.tasksEnd - record.tasksStart, taskPhaseFrames: phase.length,
     taskPhaseMaxFrameGapMs: gaps.length ? Math.max(...gaps) : null, inputDelaysMs: record.clicks,
   };

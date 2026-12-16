@@ -1552,7 +1552,7 @@ end
         -- before touching any predecessor: the whole output set stays.
         local function outputs()
             local bytes = {}
-            for _, name in ipairs({ image, wasm, wasm .. ".map", wasm .. ".trace", worker, sqlite }) do
+            for _, name in ipairs({ image, wasm, wasm .. ".map", wasm .. ".trace.gz", worker, sqlite }) do
                 bytes[name] = strategy:read_file(name) or false
             end
             return bytes

@@ -4,7 +4,7 @@
 relocatable WebAssembly objects with `wasi-sdk` and Binaryen, publishes library-mode
 providers as self-describing Wasm archives, and links programs and tests into
 a self-contained ES module (`.mjs`), its WebAssembly binary (`.wasm`), its
-trace table (`.wasm.trace`), and its extended source map (`.wasm.map`). The
+trace table (`.wasm.trace.gz`), and its extended source map (`.wasm.map`). The
 module embeds Titan's loader and
 exports a default `create(options)` function and a named `compile(options)` helper, which web pages and
 applications import directly. Tests and command-line workflows run the same
@@ -56,7 +56,7 @@ The implementation is spread over:
   into object and link certificates;
 * `titanc`, which validates the target, requires `--output`, locks and marks
   the output root early, selects the archive-only or image output set
-  (`.mjs`, `.wasm`, `.wasm.trace`, `.wasm.map`, with `<stem>.worker.mjs` and
+  (`.mjs`, `.wasm`, `.wasm.trace.gz`, `.wasm.map`, with `<stem>.worker.mjs` and
   `<stem>.sqlite3.wasm` reserved as `optional = true` outputs), and checks the
   SDK before linking;
 * the runtime sources `titan.c`, `titan_path.c`, and `ltitanlib.c`, whose
@@ -98,7 +98,7 @@ The browser target supports four kinds of work, all with an explicit
   [executing protocol check](#the-executing-protocol-runner);
 * [program and test images](#program-and-test-images): a build with `main`,
   or `--test` without `-c`, links `<stem>.mjs`, `<stem>.wasm`,
-  `<stem>.wasm.trace`, and `<stem>.wasm.map` with the [link
+  `<stem>.wasm.trace.gz`, and `<stem>.wasm.map` with the [link
   profile](#the-link-profile), the [browser entrypoint](#the-browser-entrypoint),
   and the post-link [source-map extension
   rewrite](#source-map-extensions-and-image-identity) and [trace
@@ -1173,7 +1173,7 @@ test.tests reflect.tests json.tests protobuf.tests protobuf.portable_tests trans
 ```
 
 All twenty-five portable owners are compiled into `images/stdlib.mjs`, with its
-`.wasm`, `.wasm.trace`, and `.wasm.map` siblings (`thread.tests` stays out of
+`.wasm`, `.wasm.trace.gz`, and `.wasm.map` siblings (`thread.tests` stays out of
 unisolated `images/stdlib.mjs` and is owned by
 `spec/coder/browser_thread_spec.lua`, which runs it under
 `--cross-origin-isolated`). `TITAN_STDLIB_BROWSER_TEST_ROOTS_CHECK` rejects an
@@ -1234,7 +1234,7 @@ expected Lua warnings (`Lua warning: error in coroutine cleanup ...`) are such
 writes, and the validator rejects a split report. Warnings
 stay visible in the `.stderr.log` files and on the console; nothing is
 filtered out. `out/browser-stdlib/` therefore holds `objects/` (titanc's output
-tree), `images/` (`stdlib.mjs`, `stdlib.wasm`, `stdlib.wasm.trace`, and
+tree), `images/` (`stdlib.mjs`, `stdlib.wasm`, `stdlib.wasm.trace.gz`, and
 `stdlib.wasm.map`), `roots.txt`, `members.md`, and the per-engine `stdlib.node.log`,
 `stdlib.node.stderr.log`, `stdlib.chromium.log`, and
 `stdlib.chromium.stderr.log`. The target never writes into `objects/`: titanc
@@ -1330,7 +1330,7 @@ home, because WebKit's default ephemeral context has no HTTP cache.
   resources with an ETag and hit and revalidation counters, implement every
   redirect status with and without `Location`, a redirect chain past the hop
   limit, and a cross-origin hop, and serve the runner page and the image's
-  `.mjs`, `.wasm` and `.wasm.trace` for same-origin requests. Its WebSocket routes echo with subprotocol
+  `.mjs`, `.wasm` and `.wasm.trace.gz` for same-origin requests. Its WebSocket routes echo with subprotocol
   selection and accept the request's own `Origin`, and one route denies every
   origin.
 * `wire_peer.mjs` is a Node `node:net` peer for wire behavior that a
@@ -1649,7 +1649,7 @@ profiles](#build-profiles).
 Object compilation uses `-gdwarf-4 -gline-tables-only` so every `.o` carries
 compact DWARF v4 line tables without full variable debug info; the final link
 retains those `.debug_*` sections through `wasm-opt --debuginfo`, after which
-`browsertrace.lua` extracts `.wasm.map` and `.wasm.trace` (via the native C
+`browsertrace.lua` extracts the map and raw trace table (via the native C
 codec in `titan-runtime/titan_browsertrace.h` when available, with a pure-Lua
 fallback) and strips `.debug_*` from the published `.wasm` while preserving
 the Wasm `name` section. Lua's own `-O2` and debug policy in `liblua.a` stay independent
@@ -2088,7 +2088,7 @@ output root and each held lock domain again and reserves every
   `options` component differs as well. A foreign-format object found at an
   expected path parses and misses.
 * **Links.** The final-link key is a digest of the output paths only, so
-  a program's key covers `<stem>.mjs`, `<stem>.wasm`, `<stem>.wasm.trace`, and
+  a program's key covers `<stem>.mjs`, `<stem>.wasm`, `<stem>.wasm.trace.gz`, and
   `<stem>.wasm.map`.
   `titanc` always supplies its ordinary native profile identity as
   `policy.target`; `linkcertificate.prepare` is the sole writer of the browser
@@ -2515,12 +2515,12 @@ production measurements live under [Records](#records).
 `titanc` plans a browser program or test like a native one; the build
 coordinator's [output preflight](build-coordinator.md#pre-dispatch-output-preflight)
 reserves the executable (`.mjs`), its WebAssembly binary (`.wasm`), its trace
-table (`.wasm.trace`), its source map (`.wasm.map`), and its optional storage
+table (`.wasm.trace.gz`), its source map (`.wasm.map`), and its optional storage
 companions (`.worker.mjs` and `.sqlite3.wasm`, computed by
 `browserlink.companion_names`). `driver.browser_program_path(stem, explicit)`
 maps the output: the explicit `--exe` (which must end in `.mjs`: `browser
 executable output "<path>" must end in .mjs`) or `<stem>.mjs`, where the stem
-is the native program output path, plus its `.wasm`, `.wasm.trace`,
+is the native program output path, plus its `.wasm`, `.wasm.trace.gz`,
 `.wasm.map`, and optional companion siblings. A test image's stem is the first
 root's. Before certification `titanc` requires the
 SDK and the program profile; the [executing
@@ -2569,8 +2569,12 @@ plus optional `profile`, `link_extra_flags`, `before_commit`, `after_publish`,
    produce the extended source-map bytes (with `x_titan_image`,
    `x_titan_function_imports`, `x_titan_function_ranges`, and
    `x_titan_function_names`) and the binary [trace table](#the-trace-table)
-   bytes, then write `<staged>.wasm`, `<staged>.wasm.map`, and
-   `<staged>.wasm.trace`;
+   bytes, then write `<staged>.wasm`, `<staged>.wasm.map`, and the table.
+   `browserlink.trace_gzip_argv` runs Node (`TITAN_NODE` or `node`) on the
+   staged table to produce `<staged>.wasm.trace.gz`. It uses zlib level 6,
+   a zero timestamp, and the platform-independent OS byte `0xff`. The link
+   recipe includes the compression command. A compression failure leaves
+   the previous image untouched;
 8. inspect `inventory.imports` with `browserlink.storage(inventory.imports)` to
    determine whether the linked Wasm imports the storage runtime (`"sql"` when
    it imports `env.titan_browser_sql_retire_sync`, `"vfs"` when it imports
@@ -2605,18 +2609,18 @@ plus optional `profile`, `link_extra_flags`, `before_commit`, `after_publish`,
    opaque URL (`URL.canParse('.', import.meta.url)` is false: `blob:` and
    `data:` modules, which the playground builds from verified bytes) binds `''`
    when the caller supplies `locateFile` or when `create` receives both
-   `wasmModule` and `traceBytes` for the main `.wasm`/`.wasm.trace` assets
+   `wasmModule` and `traceBytes` for the main `.wasm`/`.wasm.trace.gz` assets
    (linked storage/SQLite companions still require `locateFile`); without
    either, an opaque module still fails synchronously, since neither default
    URL can resolve. Factory, loader,
    storage, and process asset digests participate in image and certificate
    identity.
    Then run `before_commit` (which invalidates the link record);
-9. validate that any existing destination in `{ <stem>.wasm.trace,
+9. validate that any existing destination in `{ <stem>.wasm.trace.gz,
    <stem>.wasm.map, <stem>.wasm, <companions...>, <stem>.mjs }` is a regular
    file (`browser output '<path>' is not a regular file`) and reserve a sibling
    `.old` backup path for each before touching any predecessor; then in order
-   `.wasm.trace`, `.wasm.map`, `.wasm`, published or retired companions, and
+   `.wasm.trace.gz`, `.wasm.map`, `.wasm`, published or retired companions, and
    `.mjs`, move any existing predecessor to its backup and rename each staged
    artifact into place (retired owned companions stay backed up without a
    replacement), and run `after_publish` (`titanc` commits the link certificate
@@ -2629,14 +2633,14 @@ plus optional `profile`, `link_extra_flags`, `before_commit`, `after_publish`,
    The backups are removed after the commit.
 
 An image owns no DSO, debug bundle, or dSYM companion
-(`validate_program_output_paths` reserves the `.wasm`, `.wasm.trace`, and
+(`validate_program_output_paths` reserves the `.wasm`, `.wasm.trace.gz`, and
 `.wasm.map` siblings plus the optional `.worker.mjs` and `.sqlite3.wasm`
 companions in `extra_outputs`, and omits `.dSYM` on Darwin hosts for a browser
 context). In `titan-compiler/linkcertificate.lua`, optional outputs
 (`optional = true`) snapshot as `{ kind = "absent" }` when unlinked so a warm
 link hit requires the exact same presence or absence of every companion as well
 as matching digests for all hashed SDK inputs and published outputs. A missing
-or modified `.mjs`, `.wasm`, `.wasm.trace`, `.wasm.map`, or companion forces a
+or modified `.mjs`, `.wasm`, `.wasm.trace.gz`, `.wasm.map`, or companion forces a
 relink while objects still hit. Final images never read `.titan.meta`,
 `.titan.source`, or `.titan.cprobe`, and carry none of them. On Wasm the two metadata payloads are
 unreferenced external definitions rather than `used` statics, so objects and
@@ -3119,7 +3123,7 @@ duplicate `name` sections/subsections, overrunning lengths, invalid UTF-8, or
 mismatched function/code counts), validates `map_json`, splices Titan's four
 `x_titan_*` extension keys into the source map, and returns the extended map
 bytes and binary [trace table](#the-trace-table) bytes for the driver to write
-to `<stem>.wasm.map` and `<stem>.wasm.trace`:
+to `<stem>.wasm.map` and `<stem>.wasm.trace.gz`:
 
 ```json
 {
@@ -3189,7 +3193,7 @@ The warm-link check relinks either set.
 
 ### The trace table
 
-`browsertrace.rewrite` derives `<stem>.wasm.trace` from the same validated walk
+`browsertrace.rewrite` derives the table inside `<stem>.wasm.trace.gz` from the same validated walk
 of the final map's segments that binds the map's extensions, so the runtime
 reads a few compact arrays instead of parsing the map. A row starts where the
 location of the code inside a defined function body changes: to a `.titan`
@@ -3238,7 +3242,7 @@ Measured historically on Emscripten 6.0.13 images with Node 26.13.1 (current
 maps are DWARF-derived). The map loader that the table replaces took 141–157 ms
 on hello and 681 ms on the standard-library aggregate:
 
-| Image | Rows | `.wasm.map` brotli bytes | `.wasm.trace` bytes / brotli | Read |
+| Image | Rows | `.wasm.map` brotli bytes | Raw trace bytes / brotli | Read |
 | --- | ---: | ---: | ---: | ---: |
 | validation trace-gate runtime image | 363,566 | 321,184 | 4,245,930 / 221,340 | 1.6 ms |
 | production hello | 401,750 | 397,757 | 4,504,015 / 219,249 | 1.9 ms |
@@ -3251,11 +3255,26 @@ about 0.14 s and 0.6 s.
 
 ### Eager trace loader and trace metadata
 
+The factory starts loading the table alongside Wasm. The public snapshot
+starts at `created`. Once the factory attaches, it can report `loading`
+with a null reason. `context.traceReady` settles after the table reaches
+`ready` or `degraded`. The optional path schedules inflation and indexing
+on a later turn, so even a cache hit does not hold up instantiation.
+`requireTrace: true` waits for the index. Both paths still check the module
+and Wasm identities before running C constructors.
+
+`inflateTrace` inspects the first two bytes. Only `1f 8b` triggers
+`DecompressionStream('gzip')` in a browser or `node:zlib.gunzipSync` in
+Node. HTTP content decoding can already have produced the raw `TTRC`
+table. `compile()` waits for its reusable bundle and returns raw bytes;
+`create()` also accepts compressed `traceBytes`. The owner sends Workers
+[decoded bytes, not a URL](browser-bridge.md#thread-host-binding).
+
 During instantiation, `titan-wasm-factory.mjs` reuses a supplied
 `wasmModule` (never calling `locateFile` for `<stem>.wasm`) and `traceBytes`
-(distinguishing `undefined`—fetch `<stem>.wasm.trace`—from explicit `null`,
+(distinguishing `undefined`—fetch `<stem>.wasm.trace.gz`—from explicit `null`,
 which marks the trace unavailable without calling `locateFile`), or fetches
-`<stem>.wasm` and `<stem>.wasm.trace` concurrently through
+`<stem>.wasm` and `<stem>.wasm.trace.gz` concurrently through
 `owner.options.locateFile(name, owner.image.directory)` (`fetch(path, {credentials: 'same-origin'})` in
 browsers, failing with `trace table request failed (<status>)`, and
 `fs.promises.readFile` via `process.getBuiltinModule('node:fs')` for local
@@ -3278,7 +3297,7 @@ publishes the result on `context.trace`:
   traceBytes: number, loadMilliseconds: number, indexBytes: number }
 ```
 
-`traceBytes` is the byte length of the fetched table, `loadMilliseconds`
+`traceBytes` is the byte length of the inflated table, `loadMilliseconds`
 measures the elapsed time (`performance.now()`) from request/read start through
 index readiness, and `indexBytes` is the retained table plus the four decoded
 arrays (not total JavaScript heap usage; `0` when degraded). When the table is
@@ -3495,12 +3514,13 @@ form, `owner.userImports(context)` for the function form, refusing non-plain
 objects and any override under `wasi_snapshot_preview1.*`,
 `env.titan_browser_*`, or `env.titan_mco_*`). `instantiate(owner)` merges the
 validated user imports with the runtime imports, fetches `.wasm` and
-`.wasm.trace` concurrently, checks required exports (`memory`, `_initialize`,
+`.wasm.trace.gz` concurrently, checks required exports (`memory`, `_initialize`,
 `__stack_pointer`, `__stack_low`, `__stack_high`, `__set_stack_limits`,
 `malloc`, `free`, `titan_browser_trace_identity`,
 `__indirect_function_table` — refusing a missing required export with
 `TITAN_BROWSER_PROTOCOL`), programs the main stack bounds, and resolves the
-context with the trace indexed and C constructors not yet run. The loader then
+context before C constructors run. Only `requireTrace: true` waits for the
+trace index. The loader then
 attaches the context, verifies the Titan channels (including `_initialize`) and
 the image identity, and only then calls `exports._initialize()` once, so
 constructor output reaches an attached owner and a mismatched image runs no C.
@@ -3693,9 +3713,8 @@ same memoized initialization and automatic `run` path. A refusal writes
 `degraded browser trace: <reason>` and a newline to the stderr queue once and
 saves a failed/status1 record with those message bytes and no trace. The first
 `run` returns that saved result and consumes main's single attempt; the Module
-remains disposable without ever creating Lua. The map run dependency has
-retired before the factory resolves, so this check neither fetches again nor
-adds another asynchronous admission boundary.
+remains disposable without ever creating Lua. The strict path waits for the
+same load as the optional path; it does not fetch again.
 
 ### Logical operations and protected entries
 
@@ -4006,8 +4025,9 @@ Observer throws are contained without replacing the original trap/abort.
 Later application methods reject the saved failure and disposal never enters
 the broken Module. `trace` exposes only a fresh frozen `{state, reason}`, not
 mutable trace internals. Before dropping Module, retirement saves that pure
-data snapshot; post-disposal reads retain the last map state and reason,
-including after poison.
+data snapshot and aborts any pending optional download. Post-disposal
+reads retain the last state and reason, even after poison or disposal
+during `loading`. Late results cannot replace that snapshot.
 
 ### Window shutdown
 
@@ -4412,7 +4432,7 @@ module, it:
    protocol validation (browser runner exit <code>)`, with 75 when the runner
    could not start); and
 5. removes the probe source, object, `.mjs`, `.wasm`, `.wasm.map`,
-   `.wasm.trace`, and any `.imports.mjs` on every path.
+   `.wasm.trace.gz`, and any `.imports.mjs` on every path.
 
 `titanc` calls it before a program or test link, with the program's objects
 and the selected archives, exactly where the native probe runs.
@@ -4495,7 +4515,7 @@ their values. Two harnesses take them:
   job, measures the clean checkout's installation (the default `production`
   profile) under Node and in Playwright Chromium:
   * the sizes of the complete application's `app.wasm`, `app.mjs`,
-    `app.wasm.trace` and `app.wasm.map`: raw, gzip level 9 and brotli quality
+    `app.wasm.trace.gz` and `app.wasm.map`: raw, gzip level 9 and brotli quality
     11, with Node's `zlib`;
   * startup under Node, in five fresh instances: from `create()` until
     `initialize()` resolves, for the application and for `records.mjs`, and
@@ -4633,8 +4653,8 @@ served by the documented `http-dev-server` on the first free port from 28500.
 Every page must show the `expect=page` text; every response must be 200; the
 Wasm must arrive once as `application/wasm`, the module as `text/javascript`
 and the trace table once; nothing from the SDK is served; and Vite must emit
-hashed `.wasm` and `.trace` files and no unhashed one. A copy of `site/`
-without `hello.wasm.trace` must end in `(failed, status 1)`, which shows that
+hashed `.wasm` and `.trace.gz` assets and no unhashed one. A copy of `site/`
+without `hello.wasm.trace.gz` must end in `(failed, status 1)`, which shows that
 the page's `requireTrace: true` would catch a deployment that drops the
 table.
 
@@ -4683,7 +4703,7 @@ lines (the Titan frames without lines on WebKit) and continue only with
 frames from `async.titan`, `coroutine.titan` and `runtime.browser.titan`
 (`expectations.mjs`). The program's own frames are exact in both profiles:
 no function on that call chain is inlined. The page must request exactly `/`,
-`app.mjs`, `app.wasm`, `app.wasm.trace`, `titan-protobuf.mjs` and
+`app.mjs`, `app.wasm`, `app.wasm.trace.gz`, `titan-protobuf.mjs` and
 `greeting.txt`, each once and answered with 200, open no WebSocket, and
 complete each fetched file in its own Resource Timing; Chromium reports a
 fetch whose body is read through a stream reader, as `http.get` reads, as
@@ -4832,7 +4852,7 @@ writing on Windows), Unix `fs_fchmod` permission preservation, and `fs_rename`.
   [`browser-playwright`](continuous-integration.md#browser-playwright-job)
   cell.
 * `spec/coder/browser_incremental_spec.lua` — browser object and four-file
-  link certificates, shared-asset and `.wasm.map`- or `.wasm.trace`-change invalidation,
+  link certificates, shared-asset and `.wasm.map`- or `.wasm.trace.gz`-change invalidation,
   four-predecessor rollback across backup/publication/certificate boundaries,
   certified `-L`/`-l` archive reuse versus uncertified `wasi-sdk`-only system
   libraries, and, for a program and a test image, an oversize body rejected
@@ -4988,8 +5008,9 @@ writing on Windows), Unix `fs_fchmod` permission preservation, and `fs_rename`.
   runner's resolver, probe, CLI (including `--imports`),
   `--allow-degraded-trace` and the default required-trace initialization
   failure for direct and `--js-test` images, a real-image case verifying
-  initialization waits for a delayed `.wasm.trace` (one lookup, one fetch) and
-  that a throwing trace locator degrades the trace (or fails `requireTrace`),
+  that only `requireTrace` waits for a delayed `.wasm.trace.gz` (one lookup
+  and fetch per image), disposal cancels an outstanding optional request,
+  and a throwing trace locator degrades the trace (or fails `requireTrace`),
   exported `within`/`Monitor` helpers and symlink invocation, status
   categories, grace, abort and cleanup boundaries, process-group retirement,
   path containment, over Node and both Chromium transports, and, with fake
@@ -5009,7 +5030,8 @@ writing on Windows), Unix `fs_fchmod` permission preservation, and `fs_rename`.
   synthetic maps, refusal of damaged tables (short, magic, version, image,
   truncated, trailing, counts, bounds, a repeated row offset, a `.titan` row
   without a line, indexes, string offsets) and a table at
-  an unaligned offset, the eager loader's ready and degraded results, and the
+  an unaligned offset, gzip and decoded responses, symbolization of a single
+  raw capture before and after the index arrives, degraded results, and the
   compiled `lifecycle.c` (preRun/export readiness) and `filter.c` (entry
   sentinels and registered names are kept, a symbol with no `.titan` basename
   is dropped) fixtures.

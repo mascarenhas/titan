@@ -260,10 +260,12 @@ int titan_browser_trace_symbolize(const TitanBrowserTraceRecord *record,
 ```
 
 * `titan_browser_trace_capture` (import signature `iii`) initializes `count`
-  and `flags` before any work and returns `0` (`OK`), `1` (`TABLE_UNAVAILABLE`,
-  the eager loader's degraded state), or `2` (`CAPTURE_FAILED`). On any error
-  it clears `count` and returns failure without letting a JavaScript exception
-  escape into Lua's error handler. Header `flags` bit 0 is `TRUNCATED`; all
+  and `flags` before any work and returns `0` (`OK`), `1` (`TABLE_UNAVAILABLE`),
+  or `2` (`CAPTURE_FAILED`). Status 1 preserves the raw records. The synchronous
+  Lua merger emits the unavailable marker, while a retained record can be
+  symbolized after the index arrives. A trace already rendered is immutable.
+  Status 2 clears `count`; no JavaScript exception escapes into the Lua error
+  handler. Header `flags` bit 0 is `TRUNCATED`; all
   other header bits are zero. Each written record represents one WebAssembly
   activation on the current synchronous stack, innermost to outermost, with
   record `flags` bit 0 (`HAS_PC`) and bit 1 (`HAS_FUNCTION_INDEX`) set
@@ -386,7 +388,7 @@ When the C merge falls back to Lua-only `CallInfo` enumeration (`st.status !=
 
 **Eager trace loader and lookup validation.** During module startup,
 `titan-wasm-factory.mjs` (`instantiate`) fetches `<stem>.wasm` and
-`<stem>.wasm.trace` concurrently through `owner.options.locateFile(name,
+`<stem>.wasm.trace.gz` concurrently through `owner.options.locateFile(name,
 owner.image.directory)` (`fetch(path, {credentials: 'same-origin'})` in
 browsers, or `fs.promises.readFile` via `process.getBuiltinModule('node:fs')`
 for local paths and `file:` URLs in Node; if `locateFile` throws while
@@ -394,13 +396,15 @@ resolving the trace file, the error degrades the trace rather than failing
 initialization). The runtime reads the
 [trace table](browser-target.md#the-trace-table) that the compiler derived from
 the post-`wasm-opt` DWARF `.debug_line` section and never reads `.wasm.map`.
-`createTrace(views).load(bytesPromise, identity)` calls `readTable` to check
-the header, compares the table's identity against the instantiated Wasm export
+The [background loader](browser-target.md#eager-trace-loader-and-trace-metadata)
+inflates gzip bytes once, skips inflation for already-decoded bytes, and
+calls `readTable` to check the header. The reader compares the table's
+identity against the instantiated Wasm export
 `readCString(exports.titan_browser_trace_identity())`, bounds every count,
 body, row offset, basename index, and string offset, requires rows to ascend
-and every `.titan` row to name a line, publishes `context.trace`, and resolves
-whether initialization succeeded (`state: 'ready'`) or degraded (`state:
-'degraded'`). On a degraded load it logs one console warning prefixed with
+and every `.titan` row to name a line. The table status on `context.trace`
+changes from `loading` to `ready` or `degraded`. Only `requireTrace: true`
+gates initialization on that result. A degraded load logs one warning prefixed with
 `Titan browser trace: ` and never fetches or rereads on the error path.
 The in-memory index keeps the table's bytes and its arrays in place: the
 rows' `sources` (`Int16Array`, `-1` for a gap) and each defined body's
@@ -714,6 +718,35 @@ fallthrough is unreachable). Statement-list code generation stops at
 `is_terminator` (`Ast.StatBreak`, `_always_returns == true`, or
 `_no_fallthrough == true`); see
 [non-fallthrough analysis](checker.md#non-fallthrough-analysis).
+
+## Outlined protection
+
+The LLVM calling convention keeps `setjmp` inside the non-inlined runtime
+function `titan_protect`. A parent passes a typed environment by address to
+a nonescaping body, not a Lua closure. The helper links a fork-compatible
+`lua_longjmp` while it calls that body. It restores the previous link and
+C-call count on every exit, plus `ci`, hook state, and `errfunc` after a
+jump. The return is `LUA_OK`, a Lua error status, or `TITAN_STATUS_UNWIND`
+for abandonment. Only a boundary with pending cleanup carries the walker's
+`TITAN_STATUS_FINALLY` marker.
+
+The parent owns recovery homes and reserves Lua roots before entry. After a
+jump, it rebases from `savestack` byte offsets and publishes mutable output
+homes, including nil, before any collecting close. On an ordinary error,
+`titan_protect_close` uses Lua's protected close loop, adding a fresh marked
+boundary when cleanup is pending. `titan_protect_snapshot` positions the
+final error, saves the error and trace into the two reserved slots, resets
+the top, and clears the trace and pin without interning strings or allocating.
+
+If a closer suspends and the coroutine is abandoned, the parent republishes
+homes and calls `titan_protect_snapshot` with `TITAN_STATUS_UNWIND` to clear
+only the dropped trace and pin. The open frames must stay rooted until
+`titan_unwind_close` runs. The parent bypasses catches, runs the pending
+cleanup once under an unmarked guard, reports cleanup failures, and resumes
+`titan_unwind`. The coroutine floor and walker are shared with inline
+protection. `scripts/check_runtime_protect.mjs` links an LLVM caller and
+body with the runtime, Lua, and minicoro to exercise this sequence on native
+and JSPI stacks.
 
 ## Code generator overview
 
