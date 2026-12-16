@@ -172,10 +172,12 @@ merge (`titan_push_unified_trace` and `titan_drain_native_run`):
 
 ```c
 typedef ... TitanTraceStorage;
+typedef ... TitanTraceParent;
 static size_t titan_trace_capture(lua_State *L, TitanTraceStorage *storage);
 static int titan_trace_frame_is_entry(const TitanTraceStorage *storage, size_t i);
-static void titan_trace_format_frame(lua_State *L,
-    const TitanTraceStorage *storage, size_t i, char *out, size_t size);
+static int titan_trace_format_frame(lua_State *L,
+    const TitanTraceStorage *storage, size_t i, TitanTraceParent *parent,
+    char *out, size_t size);
 static int titan_trace_cfunction_is_entry(lua_State *L, lua_CFunction fn);
 void titan_invalidate_backtrace_state(lua_State *L);  /* exported */
 ```
@@ -185,7 +187,7 @@ void titan_invalidate_backtrace_state(lua_State *L);  /* exported */
   `backtrace_full` with skip 1 at the historical call depth; frame and
   CallInfo entry tests symbolize for the `titanentry` tag; formatting
   produces the qualified Titan names; invalidation clears the registry-owned
-  state, as described above. The output is unchanged.
+  state, as described above.
 * **Browser.** `TitanTraceStorage` is `{ int status; int truncated; }`, backed
   by the static image-local `titan_browser_trace_buffer` (6152 bytes) and
   `titan_browser_trace_in_use` guard in `titan.c`, so the merge puts no
@@ -643,6 +645,35 @@ Because `registry[TITAN_NAMES_KEY]` is per-`lua_State`, `titan_qualified_name`
 capturing the trace; on both native and browser targets, a physical stack frame
 from a module initialized only in an outer `lua_State` falls back to its raw C
 symbol (or `?` when the symbol itself is unknown).
+
+### Outlined protection frames
+
+In ABI 3, a protected body runs in a distinct LLVM function while its
+ordinary caller remains live. The callback keeps the original DWARF file
+and line, with linkage name `<ordinary_native_symbol>__protected_<ordinal>`.
+Ordinals are positive decimal integers local to the logical owner. Nested
+regions all use the ordinary stem, not a chain of suffixes.
+
+The merger filters runtime and interpreter frames before reducing a run.
+It first tries the exact registration. Only a generated `_titan` stem
+registered in this Lua state can identify an outline. A name that merely
+resembles the suffix is not enough. The active outline contributes its
+actual source position and the ordinary display name. The formatter then
+returns zero for the immediately following administrative frame of that
+owner. A skipped outer outline renews the match; a skipped ordinary parent
+consumes it. A different symbol, a different known file, or a Lua entry
+boundary ends the match. No pending match escapes the current trace.
+
+For example, `foo__protected_2`, `foo__protected_1`, `foo`, `foo` in
+innermost-first order display two activations: the first outline and the
+outer recursive caller. `foo`, `foo__protected_1`, `foo` also display two,
+with the inner direct call first. Function-index-only Wasm stacks follow
+the same rule without inventing a line number. If the table has not
+loaded, the usual unavailable-table fallback applies.
+
+`node scripts/check_outlined_trace.mjs OUTPUT_DIR` exercises real LLVM
+frames, Lua errors and nested jump boundaries on native and JSPI stacks,
+with the source and linkage names set independently.
 
 ## Frontend representation
 

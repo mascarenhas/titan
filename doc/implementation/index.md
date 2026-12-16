@@ -107,7 +107,7 @@ Two invariants shape everything downstream of the checker:
 | [Variadic parameters](variadic-parameters.md) | `...: T` parser encoding, `varargtype` scoping, `TitanVarg*` descriptor ABI, checked C-scalar boxing into `value` varargs, and payload rooting. |
 | [Flexible returns and contextual `value` calls](flexible-returns.md) | Representation of open return tails, finite/open result demand, callable adjustment, generated result runs, Lua-stack entries, and pending-return lifetimes. |
 | [Spread expressions](spread-expressions.md) | `ExpSpread` ownership, checker planning, generated carrier and result runs, element reads with GC roots, and open-sink preflight. |
-| [Error handling](error-handling.md) | Trace pinning, libbacktrace/fallback/browser trace backends, inline and [outlined protection](error-handling.md#outlined-protection), pending control actions, volatile recovery spills, and unwind landings. |
+| [Error handling](error-handling.md) | Trace pinning, libbacktrace/fallback/browser trace backends, inline and [outlined protection](error-handling.md#outlined-protection), [logical outline frames](error-handling.md#outlined-protection-frames), pending control actions, volatile recovery spills, and unwind landings. |
 | [Defer](defer.md) | `defer` grammar, iterative AST lowering into `StatTry` `finally` blocks, defer-tail lexical scoping, unified `predeclare_defer_tail`, and diverging-`defer` break retraction. |
 
 ### FFI, Lua C API & Browser Runtime

@@ -20,7 +20,7 @@ export function reactorToolchain(sdk, wasi) {
   };
 }
 
-export async function runReactor({cc, browser}, objects, wasm) {
+export async function runReactor({cc, browser}, objects, wasm, traceTable) {
   // An optimization level on the Clang link would run a first wasm-opt that
   // strips the names needed by the explicit stack-check pass.
   execFileSync(cc, [...objects, `${browser}/liblua.a`, '-mexec-model=reactor',
@@ -33,13 +33,15 @@ export async function runReactor({cc, browser}, objects, wasm) {
     '--enable-mutable-globals', '--enable-sign-ext', '--enable-nontrapping-float-to-int',
     '--enable-reference-types'], {stdio: 'inherit'});
   const bridge = {
-    image: {wasm}, options: {env: [], locateFile: name => name, traceBytes: null},
+    image: {wasm}, options: {env: [], locateFile: name => name,
+      traceBytes: traceTable ? traceTable(readFileSync(wasm)) : null, requireTrace: Boolean(traceTable)},
     userImports() { return Object.create(null); },
     output(fd, ptr, size) { (fd === 1 ? process.stdout : process.stderr).write(context.readBytes(ptr, size)); },
     scheduleSafePoint() { assert.ok(this.backend.safe()); },
     poison(cause) { throw cause; }, abortEngine(cause) { throw cause; },
   };
   const context = await instantiate(bridge);
+  if (traceTable) assert.equal(context.trace.state, 'ready');
   context.exports._initialize();
   assert.equal(await context.exports.titan_browser_entry(1n), 0);
   assert.equal(bridge.backend.hasParkedContexts(), false);

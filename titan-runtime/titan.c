@@ -1637,41 +1637,88 @@ static size_t titan_trace_capture(lua_State *L, TitanTraceStorage *st) {
 #endif
 
 #if defined(TITAN_HAVE_LIBBACKTRACE) || defined(TITAN_TARGET_BROWSER)
-/* Look up `sym` (a native frame's mangled C symbol) in registry[TITAN_NAMES_KEY]
-** and copy the qualified Titan source name into `out`, returning it; if the
-** sub-table or the key is absent, copy the raw `sym` and return that (fallback).
-** Leaves the Lua stack exactly as found (the merge runs with a luaL_Buffer open
-** at the top, so this MUST be stack-neutral). */
-static const char *titan_qualified_name(lua_State *L, const char *sym,
-                                        char *out, size_t outsz) {
+#ifdef TITAN_BUILD_ABI3
+typedef struct {
+    size_t length;
+    char symbol[256];
+    char file[256];
+} TitanTraceParent;
+
+/* Only the private linkage spelling of a generated outline is eligible.
+** A user-visible name or an unregistered ordinary symbol is not authority. */
+static size_t titan_outline_stem(const char *sym, size_t n) {
+    static const char marker[] = "_titan__protected_";
+    size_t digits = n;
+    while (digits && sym[digits - 1] >= '0' && sym[digits - 1] <= '9')
+        --digits;
+    if (digits == n || sym[digits] == '0' || digits < sizeof(marker) ||
+        memcmp(sym + digits - (sizeof(marker) - 1), marker, sizeof(marker) - 1))
+        return 0;
+    return digits - (sizeof("__protected_") - 1);
+}
+#else
+typedef int TitanTraceParent;
+#endif
+
+/* Return the registered symbol's length (zero on a miss). Exact registration
+** wins; only a verified ordinary stem can name an outline. Remain stack-neutral
+** while the caller has a luaL_Buffer open at the top. */
+static size_t titan_trace_name(lua_State *L, const char *sym, char *out, size_t size) {
     int top = lua_gettop(L);
-    const char *qn = sym;
+    size_t length = strlen(sym), found = 0;
+    const char *display = sym;
     lua_pushliteral(L, TITAN_NAMES_KEY);
-    lua_rawget(L, LUA_REGISTRYINDEX);          /* names sub-table or nil */
+    lua_rawget(L, LUA_REGISTRYINDEX);
     if (lua_istable(L, -1)) {
-        lua_pushstring(L, sym);
-        lua_rawget(L, -2);                      /* names[sym] or nil */
+        lua_pushlstring(L, sym, length);
+        lua_rawget(L, -2);
+#ifdef TITAN_BUILD_ABI3
+        if (lua_type(L, -1) != LUA_TSTRING) {
+            length = titan_outline_stem(sym, length);
+            if (length) {
+                lua_pop(L, 1);
+                lua_pushlstring(L, sym, length);
+                lua_rawget(L, -2);
+            }
+        }
+#endif
         if (lua_type(L, -1) == LUA_TSTRING) {
-            qn = lua_tostring(L, -1);
+            display = lua_tostring(L, -1);
+            found = length;
         }
     }
-    snprintf(out, outsz, "%s", qn ? qn : "?");
-    lua_settop(L, top);                         /* restore: stack-neutral */
-    return out;
+    if (out) snprintf(out, size, "%s", display);
+    lua_settop(L, top);
+    return found;
+}
+
+/* Consume at most one matching administrative partner. A skipped outline
+** starts a fresh match for its own caller; a skipped ordinary frame does not.
+** The pending match is local to a single native run between entry sentinels. */
+static int titan_qualified_name(lua_State *L, TitanTraceParent *parent,
+                                const char *sym, const char *base,
+                                char *out, size_t size) {
+    size_t n = titan_trace_name(L, sym, out, size);
+#ifdef TITAN_BUILD_ABI3
+    int skip = n && n == parent->length && !memcmp(parent->symbol, sym, n) &&
+        (!strcmp(parent->file, base) || !strcmp(parent->file, "?") || !strcmp(base, "?"));
+    parent->length = 0;
+    if (n && sym[n] && n <= sizeof(parent->symbol)) {
+        memcpy(parent->symbol, sym, n);
+        snprintf(parent->file, sizeof(parent->file), "%s", base);
+        parent->length = n;
+    }
+    return !skip;
+#else
+    (void)n;
+    (void)parent;
+    (void)base;
+    return 1;
+#endif
 }
 #endif
 
 #ifdef TITAN_HAVE_LIBBACKTRACE
-
-/* Format one surviving native Titan FUNCTION frame (never an entry-wrapper
-** boundary — those are suppressed by the caller) as a trace line, substituting
-** the qualified Titan name for the mangled C symbol. */
-static void titan_format_native(lua_State *L, char *line, size_t linesz,
-                                const titan_native_frame *f) {
-    char nm[256];
-    titan_qualified_name(L, f->function, nm, sizeof(nm));
-    snprintf(line, linesz, "%s:%d: in %s", f->base, f->lineno, nm);
-}
 
 typedef struct {
     int is_entry;
@@ -1703,9 +1750,15 @@ static int titan_trace_frame_is_entry(const TitanTraceStorage *st, size_t i) {
     return st->frames[i].is_entry;
 }
 
-static void titan_trace_format_frame(lua_State *L, const TitanTraceStorage *st,
-                                      size_t i, char *out, size_t size) {
-    titan_format_native(L, out, size, &st->frames[i]);
+static int titan_trace_format_frame(lua_State *L, const TitanTraceStorage *st,
+                                     size_t i, TitanTraceParent *parent,
+                                     char *out, size_t size) {
+    const titan_native_frame *f = &st->frames[i];
+    char name[256];
+    if (!titan_qualified_name(L, parent, f->function, f->base, name, sizeof(name)))
+        return 0;
+    snprintf(out, size, "%s:%d: in %s", f->base, f->lineno, name);
+    return 1;
 }
 #elif defined(TITAN_TARGET_BROWSER)
 typedef struct {
@@ -1715,19 +1768,6 @@ typedef struct {
 
 static TitanBrowserTraceBuffer titan_browser_trace_buffer;
 static int titan_browser_trace_in_use;
-
-static int titan_browser_known_name(lua_State *L, const char *symbol) {
-    int top = lua_gettop(L), known = 0;
-    lua_pushliteral(L, TITAN_NAMES_KEY);
-    lua_rawget(L, LUA_REGISTRYINDEX);
-    if (lua_istable(L, -1)) {
-        lua_pushstring(L, symbol);
-        lua_rawget(L, -2);
-        known = lua_type(L, -1) == LUA_TSTRING;
-    }
-    lua_settop(L, top);
-    return known;
-}
 
 static size_t titan_trace_capture(lua_State *L, TitanTraceStorage *st) {
     uint32_t i, count = 0;
@@ -1746,7 +1786,7 @@ static size_t titan_trace_capture(lua_State *L, TitanTraceStorage *st) {
         (void)titan_browser_trace_symbolize(record, base, sizeof(base),
             symbol, sizeof(symbol), &line);
         entry = strstr(symbol, TITAN_ENTRY_TAG) != NULL;
-        titan = entry || titan_browser_known_name(L, symbol);
+        titan = entry || titan_trace_name(L, symbol, NULL, 0);
         if (!titan) {
             /* The adapter gives a frame a `.titan` basename or none, so a C
             ** or Lua function is dropped here without a list of its files. */
@@ -1766,19 +1806,22 @@ static int titan_trace_frame_is_entry(const TitanTraceStorage *st, size_t i) {
         TITAN_BROWSER_TRACE_ENTRY) != 0;
 }
 
-static void titan_trace_format_frame(lua_State *L, const TitanTraceStorage *st,
-                                      size_t i, char *out, size_t size) {
+static int titan_trace_format_frame(lua_State *L, const TitanTraceStorage *st,
+                                     size_t i, TitanTraceParent *parent,
+                                     char *out, size_t size) {
     char base[TITAN_BROWSER_TRACE_FILE_BYTES];
     char symbol[TITAN_BROWSER_TRACE_SYMBOL_BYTES], name[256];
     uint32_t line;
     (void)st;
     (void)titan_browser_trace_symbolize(&titan_browser_trace_buffer.records[i],
         base, sizeof(base), symbol, sizeof(symbol), &line);
-    titan_qualified_name(L, symbol, name, sizeof(name));
+    if (!titan_qualified_name(L, parent, symbol, base, name, sizeof(name)))
+        return 0;
     if (line > 0)
         snprintf(out, size, "%s:%u: in %s", base, (unsigned)line, name);
     else
         snprintf(out, size, "%s: in %s", base, name);
+    return 1;
 }
 
 static int titan_trace_cfunction_is_entry(lua_State *L, lua_CFunction fn) {
@@ -1806,12 +1849,13 @@ static int titan_drain_native_run(lua_State *L, luaL_Buffer *buf,
                                   TitanTraceStorage *st, size_t n, size_t *ni,
                                   int *wrote_any) {
     int consumed_entry = 0;
+    TitanTraceParent parent = {0};
     while (*ni < n) {
         int was_entry = titan_trace_frame_is_entry(st, *ni);
         if (!was_entry) {
             char line[768];
-            titan_trace_format_frame(L, st, *ni, line, sizeof(line));
-            titan_bt_addframe(buf, wrote_any, line);
+            if (titan_trace_format_frame(L, st, *ni, &parent, line, sizeof(line)))
+                titan_bt_addframe(buf, wrote_any, line);
         } else {
             consumed_entry = 1;
         }
@@ -1846,7 +1890,7 @@ static int titan_drain_native_run(lua_State *L, luaL_Buffer *buf,
 ** carries the current execution line), so each Lua->Titan / method / closure
 ** call becomes a SINGLE Titan frame. Each emitted native frame's mangled C
 ** symbol is replaced by its qualified Titan source name from
-** registry[TITAN_NAMES_KEY] (titan_format_native), falling back to the raw
+** registry[TITAN_NAMES_KEY] (titan_qualified_name), falling back to the raw
 ** symbol if absent.
 */
 static void titan_push_unified_trace(lua_State *L, luaL_Buffer *buf
@@ -1925,14 +1969,8 @@ static void titan_push_unified_trace(lua_State *L, luaL_Buffer *buf
     /* Defensive: any native Titan frames the CallInfo walk did not consume
     ** (e.g. native depth exceeding the Lua-visible boundaries) still appear.
     ** Entry-wrapper boundary markers remain suppressed. */
-    while (ni < n) {
-        if (!titan_trace_frame_is_entry(&st, ni)) {
-            char line[768];
-            titan_trace_format_frame(L, &st, ni, line, sizeof(line));
-            titan_bt_addframe(buf, &wrote_any, line);
-        }
-        ni++;
-    }
+    while (ni < n)
+        titan_drain_native_run(L, buf, &st, n, &ni, &wrote_any);
 #ifdef TITAN_TARGET_BROWSER
     if (st.status != 0)
         titan_bt_addframe(buf, &wrote_any, st.status == 1
