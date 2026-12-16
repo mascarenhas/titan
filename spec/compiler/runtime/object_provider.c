@@ -18,6 +18,22 @@
 #endif
 
 #ifdef AUXILIARY
+#ifdef UNRELATED
+API int z_types(void) { return 7; }
+API const int mime_types[2] = {1, 2};
+API int luaopen_plain(void *state) { return state != 0; }
+__attribute__((used)) static int helper_abi(void) { return 1; }
+__attribute__((used)) static int helper_types(void) { return 2; }
+__attribute__((used)) static const int helper_abi_value = 3;
+#elif defined(WEAK_ORPHAN)
+__attribute__((weak)) API int z_abi(void) { return 3; }
+__attribute__((weak)) API const char *z_abi_value(void) { return "3"; }
+#elif defined(DATA_ORPHAN)
+API const int missing_abi_value = 3;
+#elif defined(OPENER_ORPHAN)
+API int luaopen_missing(void *state) { return state != 0; }
+API const int missing_types = 7;
+#endif
 #ifdef FORBIDDEN
 extern int dlopen(void);
 API int fixture_helper(void) { return dlopen(); }

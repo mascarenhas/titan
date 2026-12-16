@@ -241,6 +241,7 @@ local record Image
   const file: Slice
   const exports: {string: boolean}
   const markers: {string}
+  const protocol_markers: {string: boolean}
   const hash: sha256.Context?
   relocatable: boolean
   public_bytes: Slice?
@@ -264,12 +265,17 @@ end
 local function Image:symbol(name: string, strong: boolean)
   if #name == 0 then return end
   if strong then self.exports[name] = true end
+  -- A Lua opener is ordinary on its own; an accompanying *_types
+  -- declaration makes it a protocol attempt even when not callable.
+  if strings.sub(name, 1, 8) == "luaopen_" then self.protocol_markers[strings.sub(name, 9)] = true end
   local length = 0
   if strings.sub(name, -6) == "_types" then length = 6
   elseif strings.sub(name, -4) == "_abi" then length = 4
   elseif strings.sub(name, -10) == "_abi_value" then length = 10 end
   if length > 0 and length < #name then
-    self.markers[#self.markers + 1] = strings.sub(name, 1, #name - length)
+    const stem = strings.sub(name, 1, #name - length)
+    self.markers[#self.markers + 1] = stem
+    if length ~= 6 then self.protocol_markers[stem] = true end
   end
 end
 
@@ -285,7 +291,7 @@ local function Image:metadata(bytes: Slice, private_record: boolean)
 end
 
 local function parse(file: Slice, target: targets.TargetSpec, hash: sha256.Context?): Image
-  const image = Image(file, {}, {}, hash, false, nil, nil, nil)
+  const image = Image(file, {}, {}, {}, hash, false, nil, nil, nil)
   if not target.little_endian then reject("unsupported object endianness") end
   case target.object_format
   when elf() then elf(image, target)

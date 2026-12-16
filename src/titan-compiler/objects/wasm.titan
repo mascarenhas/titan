@@ -217,6 +217,7 @@ local function Wasm:read_symbols(image: Image, cur: Cursor)
         const start, size = cur:word(), cur:word()
         if segment then segment.body:range(start, size) end
         attributes = strings.pack("<s4I4I4", segment and segment.name or "", start, size)
+        if (flags & 3) < 2 then image:symbol(name, false) end
       end
     else
       const index = cur:word()
@@ -226,7 +227,7 @@ local function Wasm:read_symbols(image: Image, cur: Cursor)
         if index < #self.functions or index - #self.functions >= self.declared_functions then
           reject("invalid Wasm function symbol")
         end
-        image:symbol(name, (flags & 3) == 0)
+        if (flags & 3) < 2 then image:symbol(name, (flags & 3) == 0) end
       end
       attributes = strings.pack("<I4", index)
     end

@@ -226,6 +226,17 @@ for (const target of targets) {
   assert.deepEqual(await validate([['lib.a', readFileSync(join(dir, 'support.a'))]], [], 'support'), b(''));
   refused(await validate([['lib.a', library]], [], 'support'), /support-only/);
   refused(await validate([['m.o', marker.bytes]], [], 'support'), /orphan/);
+  const ordinary = object('ordinary');
+  const unrelated = object('unrelated', '-DAUXILIARY', '-DUNRELATED');
+  assert.deepEqual(await validate([['unrelated.o', unrelated.bytes]], [], 'support'), b(''));
+  assert.deepEqual(await check('with-extra.a', archive('with-extra', ordinary.output, unrelated.output)), b('m\0'));
+  const orphans = [object('data-orphan', '-DAUXILIARY', '-DDATA_ORPHAN'),
+    object('opener-orphan', '-DAUXILIARY', '-DOPENER_ORPHAN')];
+  if (label !== 'windows') orphans.push(object('weak-orphan', '-DAUXILIARY', '-DWEAK_ORPHAN'));
+  for (const bad of orphans) {
+    refused(await validate([['bad.o', bad.bytes]], [], 'support'), /orphan Titan protocol/);
+    refused(await check('orphan.a', archive('orphan', ordinary.output, bad.output)), /orphan Titan protocol/);
+  }
   refused(await check('weak.o', object('weak', '-DWEAK_ENTRY').bytes), /missing m_init/);
   refused(await check('data.o', object('data', '-DDATA_ENTRY').bytes), /missing m_init/);
   for (const revision of [2, 4]) {
@@ -340,6 +351,10 @@ for (const target of targets) {
       else run(tool('lld-link'), ['/dll', '/noentry', '/nodefaultlib', `/out:${file}`, ...inputs]);
       return readFileSync(file);
     };
+    assert.deepEqual(await check(`mixed${ext}`, images('mixed', ordinary.output, unrelated.output)), b('m\0'));
+    for (const bad of orphans) {
+      refused(await check(`orphan${ext}`, images('orphan', ordinary.output, bad.output)), /orphan Titan protocol/);
+    }
     const siblingGroup = images('paired', a.output, helper.output, link, z.output);
     assert.deepEqual(await validate([['/modules/pkg.a', roots], [`/modules/pkg${ext}`, siblingGroup]], [], 'installed'),
       b('pkg.two\0m\0helper\0pkg.one\0'));

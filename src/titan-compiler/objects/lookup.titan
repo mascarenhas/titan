@@ -96,8 +96,7 @@ local function Search:object(file: Slice, archive_member: boolean, shared: boole
       self.orphans[stem] = true
       -- An unaccompanied *_types can be an unrelated C export. Reject
       -- actual or partial protocol families without a corresponding record.
-      if self.audit and (self.audit.support or not payload or image.exports["luaopen_" .. stem] or
-          image.exports[stem .. "_abi"] or image.exports[stem .. "_abi_value"]) then
+      if self.audit and image.protocol_markers[stem] then
         reject("orphan Titan protocol in provider: " .. stem)
       end
     end

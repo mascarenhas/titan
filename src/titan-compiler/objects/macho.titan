@@ -125,12 +125,14 @@ local function Mach:read_exports(image: Image, trie: Slice)
     if size > 0 then
       const value = Cursor(cur:take(size), 0)
       const flags = value:word()
+      local strong = false
       if flags == 0 then
         const address = value:leb(64, false)
         if not value:done() then reject("invalid Mach-O export address") end
-        if strings.sub(node.prefix, 1, 1) == "_" then
-          image:symbol(strings.sub(node.prefix, 2), self:executable(address))
-        end
+        strong = self:executable(address)
+      end
+      if strings.sub(node.prefix, 1, 1) == "_" then
+        image:symbol(strings.sub(node.prefix, 2), strong)
       end
     end
     const count = cur:byte()
