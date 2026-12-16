@@ -69,7 +69,7 @@ function test_direct_prefix_cannot_skip_or_invent_slots(_: test.Context)
   rejected(bad_prefix({string_type}, 0), "ValueType")
 end
 
-local function packed_native(bad: boolean, element: types.Type?): diagnostic.Result<|verifier.VerifiedModule|>
+local function packed_native(bad: boolean, element: types.Type?, rooted: boolean?): diagnostic.Result<|verifier.VerifiedModule|>
   const span, tail = location(), element or int
   const spec, fn = destination(), counted_symbol(tail, {value_type, int}, tail)
   const entry, prepared, done = tir.Block(span), tir.Block(span), tir.Block(span)
@@ -79,9 +79,11 @@ local function packed_native(bad: boolean, element: types.Type?): diagnostic.Res
   const p = function(): tir.Def return tir.Def(pointer, abi.Rep.pointer(), span) end
   const n = function(): tir.Def return tir.Def(int, abi.Rep.i32(), span) end
   params[4], params[5], params[6], params[7], params[8], params[9] = p(), n(), p(), p(), p(), n()
+  local roots: tir.Home?
+  if rooted then roots = tir.Home(tail, tir.HomeKind.tail_roots(200), span) end
   const input = tir.Home(tail, tir.HomeKind.tail_backing(), span)
   const output = tir.Home(tail, tir.HomeKind.tail_backing(), span)
-  const previous = tir.Home(tail, tir.HomeKind.tail_backing(), span)
+  const previous = tir.Home(tail, tir.HomeKind.tail_backing(roots), span)
   const flex = tir.Flex(output, 0)
   const err = function(): tir.ExitEdge
     return result_edge(failure, {tir.Def(value_type, abi.Rep.boxed(), span), tir.Def(string_type, abi.Rep.collectable(), span)})
@@ -107,7 +109,9 @@ local function packed_native(bad: boolean, element: types.Type?): diagnostic.Res
   const e, trace = tir.Def(value_type, abi.Rep.boxed(), span), tir.Def(string_type, abi.Rep.collectable(), span)
   failure:seal(tir.Body({e,trace}, {}, tir.Term.propagate(e,trace)))
   abandon:seal(tir.Body({}, {}, tir.Term.unwind()))
-  return physical(fn, {entry, prepared, done, failure, abandon}, {input,output,previous})
+  const homes: {tir.Home} = {input, output, previous}
+  if roots then homes[4] = roots end
+  return physical(fn, {entry, prepared, done, failure, abandon}, homes as const {tir.Home})
 end
 
 function test_physical_tail_descriptor_order(_: test.Context)
@@ -136,6 +140,55 @@ function test_native_option_descriptors_require_numeric_payloads(_: test.Context
   const tag = cmodel.Origin(destination().abi_key .. "include:1", "sample.h", cmodel.Namespace.tag(), "file", "Sample")
   const sample = cmodel.CType.tag(tag, cmodel.TagKind.c_struct(), true)
   rejected(packed_native(false, types.Type.foreign(sample):optional()), "TailElement")
+
+  -- Pinned Lua TValue (and its Option) is admitted as TitanVargValue and requires tail_roots when capacity > 0;
+  -- forged user struct TValue and foreign *Udata remain rejected.
+  const lua_tv = cmodel.CType.tag(
+    cmodel.Origin(destination().abi_key .. "pack:lua", "lobject.h", cmodel.Namespace.tag(), "file", "TValue"),
+    cmodel.TagKind.c_struct(), true)
+  const tv = types.Type.foreign(lua_tv)
+  rejected(packed_native(false, tv), "TailRoots")
+  rejected(packed_native(false, tv:optional()), "TailRoots")
+  test.assert(ok(packed_native(false, tv, true)).ir.functions[1].homes[1].ty:same(tv))
+  test.assert(ok(packed_native(false, tv:optional(), true)).ir.functions[1].homes[1].ty:same(tv:optional()))
+
+  const fake_tv = cmodel.CType.tag(
+    cmodel.Origin(destination().abi_key .. "include:1", "sample.h", cmodel.Namespace.tag(), "file", "TValue"),
+    cmodel.TagKind.c_struct(), true)
+  rejected(packed_native(false, types.Type.foreign(fake_tv)), "TailElement")
+  rejected(packed_native(false, types.Type.foreign(fake_tv):optional()), "TailElement")
+
+  const lua_ud = cmodel.CType.pointer(cmodel.CType.tag(
+    cmodel.Origin(destination().abi_key .. "pack:lua", "lobject.h", cmodel.Namespace.tag(), "file", "Udata"),
+    cmodel.TagKind.c_struct(), true))
+  rejected(packed_native(false, types.Type.foreign(lua_ud)), "TailElement")
+  rejected(packed_native(false, types.Type.foreign(lua_ud):optional()), "TailElement")
+
+  -- Non-zero capacity TValue tail requires traced tail_roots backing.
+  const tv_pack = function(element: types.Type, rooted: boolean): diagnostic.Result<|verifier.VerifiedModule|>
+    const span = location()
+    const fn = scalar_symbol({element}, {})
+    const params = hidden(span)
+    const arg = tir.Def(element, abi.Rep.boxed(), span)
+    params[4] = arg
+    local roots: tir.Home?
+    if rooted then roots = tir.Home(element, tir.HomeKind.tail_roots(1), span) end
+    const backing = tir.Home(element, tir.HomeKind.tail_backing(roots), span)
+    const entry, done, fail_b = tir.Block(span), tir.Block(span), tir.Block(span)
+    const err = result_edge(fail_b, {tir.Def(value_type, abi.Rep.boxed(), span), tir.Def(string_type, abi.Rep.collectable(), span)})
+    entry:seal(tir.Body(params as const {tir.Def}, {},
+      tir.Term.invoke(tir.Op.pack(backing, {arg}, nil), result_edge(done, {}), err, nil, span)))
+    done:seal(tir.Body({}, {}, tir.Term.ret({})))
+    const e, trace = tir.Def(value_type, abi.Rep.boxed(), span), tir.Def(string_type, abi.Rep.collectable(), span)
+    fail_b:seal(tir.Body({e, trace}, {}, tir.Term.propagate(e, trace)))
+    const homes: {tir.Home} = {backing}
+    if roots then homes[2] = roots end
+    return physical(fn, {entry, done, fail_b}, homes as const {tir.Home})
+  end
+  rejected(tv_pack(tv, false), "TailRoots")
+  test.assert(#ok(tv_pack(tv, true)).ir.functions[1].homes == 2)
+  rejected(tv_pack(tv:optional(), false), "TailRoots")
+  test.assert(#ok(tv_pack(tv:optional(), true)).ir.functions[1].homes == 2)
 end
 
 local function input_adapter(second: types.AdapterAction): diagnostic.Result<|tir.TirModule|>
