@@ -85,7 +85,7 @@ export async function openCompiler(bundleDir, manifestPath, expectedDigest, work
 
 async function runner({ default: create, compile }, worker, legacy) {
   const bundle = await compile();
-  async function invoke({ pack, inputs, approved = [], args, sdk, query, clang, resources, systemIncludes = [] }, inspect) {
+  async function invoke({ pack, inputs, approved = [], args, sdk, query, clang, resources, systemIncludes = [] }, inspect, onArchive) {
     if (!legacy && approved.length) throw new Error('legacy approvals require the private S1 compiler');
     // Clang jobs share the host's approved header roots. The guest sees
     // authored files and a manifest, not a filesystem bridge to those roots.
@@ -108,7 +108,7 @@ async function runner({ default: create, compile }, worker, legacy) {
     }
     const input = frame(files, approved);
     const binding = executable => bytes => execFileSync(executable, [], { input: bytes, maxBuffer: limit });
-    const bindings = inspect ? {} : { 'compiler.llvm': binding(worker), 'compiler.link': compilerLink(pack) };
+    const bindings = inspect ? {} : { 'compiler.llvm': binding(worker), 'compiler.link': compilerLink(pack, { onArchive }) };
     if (query) bindings['compiler.clang'] = binding(query);
     let sent = false, size = 0;
     const chunks = [];
@@ -134,12 +134,30 @@ async function runner({ default: create, compile }, worker, legacy) {
     } finally { await instance.dispose(); }
   }
   const run = request => invoke(request, false);
-  run.inspect = ({ pack, inputs, approved, root, supportOnly = false }) => {
+  // Keep actual pre-archive bytes as independent evidence, never recover a
+  // publication plan by enumerating the product that it is meant to check.
+  run.provider = async request => {
+    let planned;
+    const files = await invoke(request, false, members => { planned = members; });
+    if (!planned) throw new Error('provider job did not create an archive');
+    return { files, planned };
+  };
+  run.inspect = ({ pack, inputs, approved, root, supportOnly = false, planned }) => {
     const args = [];
     if (root) args.push('--provider-root', root);
     if (supportOnly) args.push('--support-only');
+    const files = planned ? new Map(inputs) : inputs;
+    if (planned) {
+      if (!planned.size) throw new Error('empty archive publication plan');
+      for (const [name, data] of planned) {
+        const path = `/members/${name}`;
+        if (!/^[A-Za-z0-9_][A-Za-z0-9_.-]*\.o$/.test(name) || files.has(path)) throw new Error('invalid planned member');
+        files.set(path, data);
+        args.push('--planned-member', path);
+      }
+    }
     args.push('--', ...inputs.keys());
-    return invoke({ pack, inputs, approved, args }, true);
+    return invoke({ pack, inputs: files, approved, args }, true);
   };
   return run;
 }

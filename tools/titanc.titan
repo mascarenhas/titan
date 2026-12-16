@@ -63,6 +63,8 @@ local record Options
   check_provider: boolean
   support_only: boolean
   provider_root: string?
+  support: string?
+  const planned: {string}
 end
 
 local function add_roots(roots: {string}, names: string)
@@ -85,6 +87,7 @@ local function lint_conflict(config: Options): string?
   if config.source_first then return "--source-first" end
   if config.incremental then return "--incremental" end
   if config.emit_ir then return "--emit-llvm" end
+  if config.support then return "--provider-support" end
   if config.check_provider then return "--check-provider" end
   if #config.exports > 0 then
     case config.exports[1]
@@ -100,7 +103,7 @@ local function options(args: {string}): Options
     sources = {}, binaries = {}, roots = {}, includes = {}, defines = {}, source_first = false,
     output = nil, manifest = nil, destination = variable("TITAN_TARGET"), executable = nil,
     compile_only = false, static_link = false, incremental = false, verbose = false, emit_ir = false,
-    check_provider = false, support_only = false,
+    check_provider = false, support_only = false, planned = {},
     exports = {}, directives = {}, areas = {}, excluded = {}, linting = false, testing = false,
   }
   local i = 0
@@ -131,6 +134,10 @@ local function options(args: {string}): Options
       elseif name == "--lint-deny" then config.directives[#config.directives + 1] = lint.Directive.deny(setting)
       else raise Usage("unknown lint option: " .. name) end
     elseif arg == "--provider-root" then config.provider_root = argument(arg)
+    elseif arg == "--provider-support" then
+      if config.support then raise Usage("only one --provider-support manifest may be supplied") end
+      config.support = argument(arg)
+    elseif arg == "--planned-member" then config.planned[#config.planned + 1] = argument(arg)
     elseif arg == "--support-only" then config.support_only = true
     elseif arg == "--target-pack" then config.manifest = path.join(argument(arg), "target.tpk")
     elseif arg == "--pack" then config.manifest = argument(arg)
@@ -180,13 +187,16 @@ local function options(args: {string}): Options
     if config.provider_root and config.support_only then raise Usage("--provider-root conflicts with --support-only") end
     if config.executable or config.output or config.compile_only or config.static_link or config.incremental or
        config.emit_ir or config.source_first or #config.sources > 0 or #config.binaries > 0 or
-       #config.defines > 0 or #config.includes > 0 or #config.exports > 0 then
+       #config.defines > 0 or #config.includes > 0 or #config.exports > 0 or config.support then
       raise Usage("--check-provider does not accept build or search options")
     end
     return config
   end
-  if config.provider_root or config.support_only then
-    raise Usage("--provider-root and --support-only require --check-provider")
+  if config.provider_root or config.support_only or #config.planned > 0 then
+    raise Usage("--provider-root, --support-only and --planned-member require --check-provider")
+  end
+  if config.support and (config.compile_only or config.executable) then
+    raise Usage("--provider-support requires a library build")
   end
   if config.compile_only and config.executable then raise Usage("--exe cannot be combined with --compile-only") end
   if #config.exports > 0 and (config.compile_only or config.executable) then
@@ -364,24 +374,25 @@ local function check_provider(config: Options, files: resolver.Files, spec: targ
     when directory(root) then policy = objects.ProviderPolicy.modules(root)
     else raise Usage("--provider-root must name an existing directory") end
   end
-  const carriers: {backend.ObjectFile} = {}
   local remaining = resolver.max_job_bytes
-  for i = 1, #config.roots do
-    const named = config.roots[i]
-    case take(files:inspect(named))
-    when file(filename) then
-      local limit = resolver.max_provider_bytes
-      if remaining < limit then limit = remaining end
-      const bytes = take(files:read(filename, limit))
-      remaining = remaining - #bytes
-      carriers[i] = backend.ObjectFile(filename, bytes)
-    else
-      os.stderr:write(named .. ": expected an existing regular provider file\n")
-      raise Stopped.failed()
+  const load = function(paths: {string}): const {backend.ObjectFile}
+    const entries: {backend.ObjectFile} = {}
+    for i = 1, #paths do
+      const named = paths[i]
+      case take(files:inspect(named))
+      when file(filename) then
+        local limit = resolver.max_provider_bytes
+        if remaining < limit then limit = remaining end
+        const bytes = take(files:read(filename, limit))
+        remaining = remaining - #bytes
+        entries[i] = backend.ObjectFile(filename, bytes)
+      else reject(named .. ": expected an existing regular provider file") end
     end
+    return entries as const {backend.ObjectFile}
   end
-  const checked = take(objects.check_provider(carriers as const {backend.ObjectFile}, spec,
-                                               metadata.reader(), Active(), policy))
+  local planned: (const {backend.ObjectFile})?
+  if #config.planned > 0 then planned = load(config.planned) end
+  const checked = take(objects.check_provider(load(config.roots), spec, metadata.reader(), Active(), policy, planned))
   for i = 1, #checked.modules do
     const name = checked.modules[i].name
     if config.verbose then os.stderr:write("checked " .. name .. "\n") end
@@ -414,7 +425,7 @@ function run(args: {string}, inspected: (function(string))?): integer
   local exports: (const {types.LinkInput})?
   if #config.exports > 0 then exports = config.exports as const {types.LinkInput} end
   const request = build.Request(config.roots as const {string}, config.output or ".", product(config),
-                                config.incremental and not config.emit_ir, config.output == nil, exports)
+                                config.incremental and not config.emit_ir, config.output == nil, exports, config.support)
   const result = take(compiler:build(request, Active()))
   if config.verbose then
     report("compiled", result.compiled); report("reused", result.reused)

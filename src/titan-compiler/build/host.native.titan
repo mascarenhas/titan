@@ -139,13 +139,42 @@ local function Transaction:program_inputs(inputs: const {string}, args: {string}
   self:pack_assets(args, pack.runtime)
 end
 
+-- Capture all stripped primaries, companions and support before invoking
+-- the archiver. An index or an owner count cannot prove payload completeness.
+local function planned_members(inputs: const {string}, cancel: diagnostic.Cancel): const {backend.ObjectFile}
+  const files = resolver.filesystem()
+  const members: {backend.ObjectFile} = {}
+  local remaining = file_limit
+  for i = 1, #inputs do
+    checkpoint(cancel)
+    const bytes = take(files:read(inputs[i], remaining))
+    remaining = remaining - #bytes
+    members[i] = backend.ObjectFile(path.basename(inputs[i]), bytes)
+  end
+  return members as const {backend.ObjectFile}
+end
+
+local function Transaction:audit_library(output: string, planned: (const {backend.ObjectFile})?, archive: string?)
+  const files = resolver.filesystem()
+  local suffix = ".so"
+  if planned then suffix = ".a"
+  elseif not archive then suffix = ".dll" end
+  const images = {backend.ObjectFile("provider" .. suffix, take(files:read(output, file_limit)))}
+  if archive then images[2] = backend.ObjectFile("provider.a", take(files:read(archive, file_limit))) end
+  take(objects.check_provider(images as const {backend.ObjectFile}, self.host.pack.spec,
+                              metadata.reader(), self.cancel, nil, planned))
+end
+
 local function Transaction:execute(command: Command, inputs: const {string}, output: string, cancel: diagnostic.Cancel)
   const host, pack = self.host, self.host.pack
   case command
-  when archive() then
+  when archive(audit) then
+    local planned: (const {backend.ObjectFile})?
+    if audit then planned = planned_members(inputs, cancel) end
     const args = {"rcsD", output}
     append_args(args, inputs)
     execute(host.tools.archiver, args, cancel)
+    if audit then self:audit_library(output, planned, nil) end
   when optimize() then
     const args = {inputs[1], "-o", output}
     append_args(args, optimizer_flags(pack.spec.profile))
@@ -164,7 +193,7 @@ local function Transaction:execute(command: Command, inputs: const {string}, out
     append_args(args, pack.link_inputs)
     link_flags(args, exported)
     execute(host.tools.clang, args, cancel)
-  when shared(exported) then
+  when shared(exported, audit, archive) then
     const args = {"-target", pack.spec.triple, "-shared", "-o", output}
     if #host.tools.linker > 0 then args[#args + 1] = "--ld-path=" .. host.tools.linker end
     append_args(args, inputs)
@@ -195,5 +224,6 @@ local function Transaction:execute(command: Command, inputs: const {string}, out
     append_args(args, pack.link_inputs)
     link_flags(args, exported)
     execute(host.tools.clang, args, cancel)
+    if audit then self:audit_library(output, nil, archive) end
   end
 end

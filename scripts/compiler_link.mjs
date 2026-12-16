@@ -75,10 +75,10 @@ const optimize = ['--debuginfo', '--stack-check', '--enable-exception-handling',
   '--enable-reference-types'];
 
 export function compilerLink(dir, { clang = 'clang', ar = 'llvm-ar', wasi = process.env.WASI_SDK_PATH,
-  optimizer = process.env.WASM_OPT || 'wasm-opt' } = {}) {
+  optimizer = process.env.WASM_OPT || 'wasm-opt', onArchive } = {}) {
   const pack = readPack(dir);
   const browser = pack.label === 'browser';
-  let lease;
+  let lease, archive;
   return bytes => {
     expect(bytes instanceof Uint8Array && bytes.length <= limit + (1 << 20), 'invalid request extent');
     const job = cursor(bytes);
@@ -109,11 +109,22 @@ export function compilerLink(dir, { clang = 'clang', ar = 'llvm-ar', wasi = proc
     const stage = mkdtempSync(join(tmpdir(), 'titan-seed-'));
     try {
       const inputs = [];
+      const capture = op === 1 && onArchive ? new Map() : null;
+      const paired = op === 2 && archive ? archive.entries() : null;
+      if (paired) expect(count === archive.size, 'shared provider input count mismatch');
       for (let i = 0; i < count; i++) {
         const name = job.text();
         expect(/^[A-Za-z0-9_][A-Za-z0-9_.-]*\.(?:a|o|in)$/.test(name), 'invalid link input');
         const file = join(stage, name);
-        writeFileSync(file, job.field(), { flag: 'wx' });
+        const data = job.field();
+        if (op === 1) expect(name.endsWith('.o'), 'archive input is not a flat object');
+        if (paired) {
+          const [prior, payload] = paired.next().value;
+          expect(prior === name && data.equals(payload), 'shared provider inputs differ from archive');
+        }
+        writeFileSync(file, data, { flag: 'wx' });
+        // A Wasm binding owns its input only for the duration of this call.
+        if (capture) capture.set(name, Buffer.from(data));
         inputs.push(file);
       }
       const extra = [];
@@ -151,6 +162,11 @@ export function compilerLink(dir, { clang = 'clang', ar = 'llvm-ar', wasi = proc
       }
       const result = readFileSync(output);
       expect(result.length > 0 && result.length <= limit, 'invalid result extent');
+      if (capture) {
+        expect(!archive, 'more than one archive in a provider job');
+        archive = capture;
+        onArchive(archive);
+      }
       return result;
     } finally { rmSync(stage, { recursive: true, force: true }); }
   };
