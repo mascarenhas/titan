@@ -53,7 +53,7 @@ local function Wrapper:tag(index: integer, tag: integer, expected: string)
   self:check(image:binary(eq, actual, image:int(tag)), index, expected)
 end
 
-local function Wrapper:input(ty: types.Type, index: integer): integer
+local function Wrapper:input(ty: types.Type, index: integer, module: integer): integer
   const image, state = self.image, self.state
   const arg = image:int(index)
   case ty
@@ -82,6 +82,16 @@ local function Wrapper:input(ty: types.Type, index: integer): integer
     return image:external("lua_tonumberx", f64, {ptr, i32, ptr}, {state, arg, image:none()})
   when string() then self:tag(index, 4, "string"); return image:pointer(self:argument(index), 0)
   when map() then self:tag(index, 5, "table"); return image:pointer(self:argument(index), 0)
+  when nominal(id) then
+    self:tag(index, 7, ty:display())
+    const object = image:pointer(self:argument(index), 0)
+    const metatable = image:pointer(object, image:field("Udata", "metatable"))
+    self:check(image:binary(eq, metatable, image:metatable(module, id)), index, ty:display())
+    return object
+  when value() then return image:copy(state, self:argument(index))
+  when option() then
+    const value = image:copy(state, self:argument(index))
+    return image:checked(self.fn, state, module, ty, value, self.span, self.scope)
   when array(qualifier) then
     case qualifier when mutable() then else raise located(self.span, "unsupported array qualifier at entry") end
     self:tag(index, 7, "array")
@@ -116,7 +126,9 @@ local function Wrapper:output(ty: types.Type, result: integer)
   when boolean() then image:external("lua_pushboolean", void, {ptr, i32}, {state, result})
   when integer() then image:external("lua_pushinteger", void, {ptr, i64}, {state, result})
   when float() then image:external("lua_pushnumber", void, {ptr, f64}, {state, result})
-  else raise located(self.span, "unsupported result boundary: " .. ty:display())
+  else
+    const value = image:boxed(state, ty, result)
+    image:external("titan_value_push", void, {ptr, ptr}, {state, value})
   end
 end
 
@@ -138,7 +150,7 @@ local function Image:wrapper(entry: Entry, display: string, payload: integer, st
                                  {state, self:int(#shape.inputs), self:int(hidden)})
   const module = self:pointer(carrier, self:field("CClosure", "upvalue") + self:field("TValue", "value_"))
   const args = {state, module, carrier}
-  for i = 1, #shape.inputs do args[3 + i] = wrapper:input(shape.inputs[i], i + hidden) end
+  for i = 1, #shape.inputs do args[3 + i] = wrapper:input(shape.inputs[i], i + hidden, module) end
   const result = self:call(entry.native, args as const {integer})
   if #shape.results > 0 then wrapper:output(shape.results[1], result) end
   const errfunc = self:offset(state, self:field("lua_State", "errfunc"))

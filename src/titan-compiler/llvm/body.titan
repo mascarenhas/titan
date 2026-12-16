@@ -50,6 +50,10 @@ local record Flow
   const order: {tir.Block}
   const owner: tir.Def
   const body_scope: integer
+  const slots: {tir.Home: integer}
+  state: integer
+  base: integer
+  reserve: boolean
 end
 
 -- Breadth-first discovery puts every strict dominator before its uses, with
@@ -80,7 +84,11 @@ local function Flow:declare(entry: tir.Block, cancel: diagnostic.Cancel): boolea
       end
     end
     case body.terminator
-    when invoke(_, normal, failure, abandon, span) then
+    when invoke(op, normal, failure, abandon, span) then
+      case op
+      when map_set() then self.reserve = true
+      when map_init() then self.reserve = true
+      end
       -- An unprotected call leaves by ordinary Lua transfer. Only a plain
       -- propagate/unwind sink may be elided; recovery needs status dispatch.
       if failure then
@@ -140,6 +148,9 @@ local function Flow:operation(inst: tir.Inst): integer
     when boolean(b) then return image:int(flag(b))
     when integer(n) then return image:constant(i64, strings.pack("<i8", n))
     when float(n) then return image:constant(f64, strings.pack("<d", n))
+    when string(text) then
+      const pool = image:object_at(values[self.owner], image.pool_slot)
+      return image:object_at(pool, image.pool[text])
     end
   when null_closure() then return image:none()
   when module_ref(module) then
@@ -172,11 +183,11 @@ local function Flow:operation(inst: tir.Inst): integer
     when int_to_float() then return image:cast(sitofp, values[input], f64)
     end
   end
-  raise located(inst.span, "unsupported physical instruction")
+  return self:managed(inst)
 end
 
 local function Flow:exit(block: tir.Block, term: tir.Term)
-  const image, current = self.image, self.blocks[block]
+  const image, current = self.image, self.image.current
   case term
   when jump(edge) then image:jump(self:edge(current, edge))
   when branch(test, yes, no) then
@@ -194,8 +205,11 @@ local function Flow:exit(block: tir.Block, term: tir.Term)
     image:location(self.body_scope, span)
     const result = self:operation(tir.Inst(normal.produced, op, span))
     if #normal.produced > 0 then self.values[normal.produced[1]] = result end
-    image:jump(self:edge(current, normal.continuation))
+    image:jump(self:edge(image.current, normal.continuation))
   when ret(results) then
+    if self.base ~= 0 then
+      image:external("titan_values_close", void, {ptr, image.size_type}, {self.state, self.base})
+    end
     if #results == 0 then image:ret() else image:ret(self.values[results[1]]) end
   when unreachable() then image:command(25, "")
   else raise located(block.span, "unsupported physical terminator")
@@ -204,8 +218,12 @@ end
 
 local function Image:body(ir: tir.Func, fn: Function, display: string, cancel: diagnostic.Cancel): boolean
   const scope = self:subprogram(fn, ir.entry.span, display)
-  const flow = Flow(self, fn, {}, {}, {}, {}, ir.entry:body().parameters[2], scope)
+  self.active = fn
+  const params = ir.entry:body().parameters
+  const flow = Flow(self, fn, {}, {}, {}, {}, params[2], scope, {}, 0, 0, #ir.homes > 0)
   if not flow:declare(ir.entry, cancel) then return false end
+  flow.state = flow.values[params[1]]
+  for i = 1, #ir.homes do flow.slots[ir.homes[i]] = i end
   for i = 1, #flow.order do
     if cancel:cancelled() then return false end
     const block = flow.order[i]
@@ -213,6 +231,11 @@ local function Image:body(ir: tir.Func, fn: Function, display: string, cancel: d
     const block_scope = self:lexical(scope, block.span)
     self:position(flow.blocks[block])
     self:location(block_scope, block.span)
+    if i == 1 and flow.reserve then
+      -- Slot zero is scratch for allocating operations and the boxed
+      -- Map lookup key/result. Fixed homes are one-based after that.
+      flow.base = self:helper(abi.Helper.values_open(), {flow.state, self:int(#ir.homes + 1)})
+    end
     for j = 1, #body.instructions do
       const inst = body.instructions[j]
       self:location(block_scope, inst.span)

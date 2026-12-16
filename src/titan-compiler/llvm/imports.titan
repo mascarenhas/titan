@@ -43,7 +43,10 @@ local function Image:import_plan(ir: tir.TirModule, first_slot: integer): (const
         for j = 1, #group do
           const item = group[j]
           const _, member, kind, flags = requirement(item)
-          case item when callable(symbol) then self.bindings[body_name(symbol)] = payload end
+          case item
+          when callable(symbol) then self.bindings[body_name(symbol)] = payload
+          when record_shape(id) then self.bindings[record_name(id)] = payload
+          end
           items[j] = self:structure({self:c_string(member), self:counted(abi.requirement_key(item)), self:int(kind),
                                      self:int(flags), self:none()})
           payload = payload + self.pointer_bytes

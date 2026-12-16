@@ -99,7 +99,7 @@ export function createTargetPack(root, label, profile, probe, runtimeDir = resol
   for (const name of readdirSync(source).filter(n => n.endsWith('.h')).sort()) {
     copy(join(source, name), `include/lua/${name}`);
   }
-  for (const name of ['titan.h', 'abi3_entry.h', 'transfer.h', 'titan/ffi.h', 'titan/scope.h', 'titan/browser.h']) {
+  for (const name of ['titan.h', 'abi3_entry.h', 'abi3_values.h', 'transfer.h', 'titan/ffi.h', 'titan/scope.h', 'titan/browser.h']) {
     copy(join(runtimeDir, name), `include/runtime/${name}`);
   }
   const includes = ['include/runtime', 'include/lua'];
@@ -141,7 +141,7 @@ export function createTargetPack(root, label, profile, probe, runtimeDir = resol
   const scratch = mkdtempSync(join(tmpdir(), 'titan-runtime-'));
   try {
     const objects = [];
-    for (const name of ['titan', 'titan_path', 'abi3_entry']) {
+    for (const name of ['titan', 'titan_path', 'abi3_entry', 'abi3_values']) {
       const object = join(scratch, `${name}.o`);
       execFileSync(cc, ['-target', triple, `-I${runtimeDir}`, ...flags,
         ...(wasm ? ['-mllvm', '-wasm-enable-sjlj', '-mllvm', '-wasm-use-legacy-eh=false'] : []),

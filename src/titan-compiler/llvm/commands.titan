@@ -43,7 +43,12 @@ local record Image
   const files: {source.SourceFile: integer}
   const modules: {string: integer}
   const bindings: {string: integer}
+  const records: {string: RecordPlan}
+  const pool: {string: integer}
+  pool_slot: integer
   payload_offset: integer
+  current: integer
+  active: Function?
   functions: integer
   blocks: integer
   values: integer
@@ -57,7 +62,7 @@ local function Image.new(name: string, spec: targets.TargetSpec): Image
   const size_type = spec.pointer_bits == 32 and i32 or i64
   return { name = name, spec = spec, size_type = size_type, pointer_bytes = spec.pointer_bits // 8,
            out = strings.writer(), declarations = {}, addresses = {}, literals = {}, files = {},
-           modules = {}, bindings = {}, payload_offset = 0,
+           modules = {}, bindings = {}, records = {}, pool = {}, pool_slot = -1, payload_offset = 0, current = 0,
            functions = 0, blocks = 0, values = 0, nodes = 0, commands = 0, length = 0, null = 0 }
 end
 
@@ -146,10 +151,12 @@ local function Image:block(fn: Function): integer
 end
 
 local function Image:position(block: integer)
+  self.current = block
   self:command(5, strings.pack("<I4", block))
 end
 
 local function Image:start(fn: Function)
+  self.active = fn
   self:position(self:block(fn))
 end
 
@@ -190,6 +197,24 @@ local function Image:offset(input: integer, offset: integer): integer
   return self:binary(gep, input, self:size(offset))
 end
 
+-- Fixed-size snapshots belong to the function's entry, including uses
+-- inside loops. A storage address never aliases a moving Lua stack slot.
+local function Image:storage(size: integer, alignment: integer): integer
+  const result = self:new_value()
+  self:command(36, strings.pack("<I4I4I4", result, size, alignment))
+  return result
+end
+
+local function Image:store(address: integer, value: integer, align: integer)
+  self:command(20, strings.pack("<I4I4I4", address, value, align))
+end
+
+local function Image:element(array: integer, index: integer): integer
+  const result = self:new_value()
+  self:command(38, strings.pack("<I4I4I4", result, array, index))
+  return result
+end
+
 local function Image:alloca(ty: integer, align: integer): integer
   const result = self:new_value()
   self:command(18, strings.pack("<I4BI4", result, ty, align))
@@ -220,6 +245,16 @@ local function Image:call(fn: Function, args: const {integer}, indirect: integer
   if fn.result ~= void then result = self:new_value() end
   self:command(21, list(strings.pack("<I4I4I4", result, fn.id, indirect or 0), args))
   return result
+end
+
+local function Image:helper(primitive: abi.Helper, args: const {integer}): integer
+  const name = primitive:symbol()
+  local fn? = self.declarations[name]
+  if not fn then
+    const contract = abi.contract(primitive, self.spec)
+    fn = self:native(name, contract.signature, imported)
+  end
+  return self:call(fn, args)
 end
 
 local function Image:external(name: string, result: integer, params: const {integer},

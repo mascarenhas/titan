@@ -1,3 +1,50 @@
+record Cell
+  text: string
+  count: integer
+end
+
+record Maybe
+  n: integer?
+  s: string?
+end
+
+record Secret
+  local token: string
+  text: string
+  count: integer
+end
+
+function hidden(text: string, n: integer): Secret
+  return Secret("private", text, n)
+end
+
+function append(c: Cell, n: integer): integer
+  c.text = c.text .. ":" .. n .. ":" .. 3.0
+  c.count = c.count + n
+  return #c.text
+end
+
+function label(c: Cell): string return c.text end
+
+function lookup(m: {string: integer}, key: string): integer
+  return m[key]
+end
+
+function update(m: {string: integer}, key: string, n: integer): integer
+  m[key] = n
+  return m[key]
+end
+
+function literal(key: string, n: integer): integer
+  local m: {string: integer} = { [key] = n, ["other"] = 77 }
+  return m[key]
+end
+
+function count(s: string): integer
+  local c: Cell = { text = "hello" .. s, count = 1 }
+  return #c.text + c.count
+end
+
 function adjust(x: integer): integer
   local y: integer
   if x < 0 then

@@ -23,6 +23,18 @@ union Helper
   new_nominal()
   map_lookup()
   gc_poll()
+  values_open()
+  map_new()
+  map_store(raw: boolean)
+  integer_text()
+  float_text()
+  string_concat()
+  value_failure()
+  value_error()
+  record_install()
+  record_bind()
+  projection_load()
+  trace_function()
 end
 
 record Contract
@@ -59,6 +71,18 @@ local const poll = Effects {
   reenters = true, raises = true, suspends = false, external = true, fresh_identity = false,
 }
 
+-- The pure tag/slot/copy/barrier operations in abi3_values.c cannot enter
+-- Lua. These calls can allocate, move the stack, or raise. The TIR operation
+-- also covers the final poll performed after initializing each fresh value.
+local const text = Effects {
+  reads = true, writes = true, allocates = true, collects = true, moves_stack = false,
+  reenters = false, raises = true, suspends = false, external = false, fresh_identity = false,
+}
+local const installation = Effects {
+  reads = true, writes = true, allocates = true, collects = true, moves_stack = true,
+  reenters = true, raises = true, suspends = false, external = true, fresh_identity = true,
+}
+
 function Helper:effects(): Effects
   case self
   when protect() then return protected_call
@@ -70,6 +94,18 @@ function Helper:effects(): Effects
   when new_nominal() then return allocation
   when map_lookup() then return lookup
   when gc_poll() then return poll
+  when values_open() then return poll
+  when map_new() then return allocation
+  when map_store(raw) then return raw and poll or lookup
+  when integer_text() then return text
+  when float_text() then return text
+  when string_concat() then return poll
+  when value_failure() then return poll
+  when value_error() then return poll
+  when record_install() then return installation
+  when record_bind() then return poll
+  when projection_load() then return poll
+  when trace_function() then return poll
   end
 end
 
@@ -84,6 +120,18 @@ function Helper:symbol(): string
   when new_nominal() then return "titan_new_nominal_udata"
   when map_lookup() then return "titan_map_lookup"
   when gc_poll() then return "titan_gc_poll"
+  when values_open() then return "titan_values_open"
+  when map_new() then return "titan_map_new"
+  when map_store() then return "titan_map_store"
+  when integer_text() then return "titan_integer_text"
+  when float_text() then return "titan_float_text"
+  when string_concat() then return "titan_string_concat"
+  when value_failure() then return "titan_value_failure"
+  when value_error() then return "titan_value_error"
+  when record_install() then return "titan_value_record"
+  when record_bind() then return "titan_bind_record"
+  when projection_load() then return "titan_projection_load"
+  when trace_function() then return "titan_trace_function"
   end
 end
 
@@ -99,6 +147,20 @@ local const map_lookup = Signature({pointer, collectable, offset}, nil)
 local const nominal32 = Signature({pointer, i32, i32, collectable, offset, i32, i32}, collectable)
 local const nominal64 = Signature({pointer, i64, i32, collectable, offset, i32, i32}, collectable)
 
+local const values_open = Signature({pointer, i32}, offset)
+local const map_new = Signature({pointer, offset}, collectable)
+local const map_store = Signature({pointer, collectable, boxed, boxed, i32}, nil)
+local const integer_text = Signature({pointer, i64}, collectable)
+local const float_text = Signature({pointer, f64}, collectable)
+local const concat32 = Signature({pointer, pointer, i32}, collectable)
+local const concat64 = Signature({pointer, pointer, i64}, collectable)
+local const value_failure = Signature({pointer, boxed, pointer, pointer, i32, i32}, nil)
+local const value_error = Signature({pointer, pointer}, nil)
+local const record_install = Signature({pointer, collectable, pointer, i32, i32, i32, i32}, nil)
+local const record_bind = Signature({pointer, collectable, i32, collectable, pointer}, nil)
+local const projection_load = Signature({pointer, boxed, i32, i32, pointer}, nil)
+local const trace_function = Signature({pointer, pointer, pointer, pointer, pointer}, nil)
+
 local function Helper:signature(target: targets.TargetSpec): Signature
   case self
   when protect() then return protect
@@ -113,6 +175,18 @@ local function Helper:signature(target: targets.TargetSpec): Signature
     raise "unsupported destination size_t"
   when map_lookup() then return map_lookup
   when gc_poll() then return state_only
+  when values_open() then return values_open
+  when map_new() then return map_new
+  when map_store() then return map_store
+  when integer_text() then return integer_text
+  when float_text() then return float_text
+  when string_concat() then return target.pointer_bits == 32 and concat32 or concat64
+  when value_failure() then return value_failure
+  when value_error() then return value_error
+  when record_install() then return record_install
+  when record_bind() then return record_bind
+  when projection_load() then return projection_load
+  when trace_function() then return trace_function
   end
 end
 

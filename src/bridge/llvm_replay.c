@@ -28,6 +28,7 @@ typedef struct {
     LLVMContextRef context;
     LLVMModuleRef module;
     LLVMBuilderRef builder;
+    LLVMBuilderRef storage;
     LLVMDIBuilderRef di;
     LLVMTypeRef types[TLB_TYPE_COUNT];
     int optimized;
@@ -38,7 +39,7 @@ typedef struct {
     Value *values;
     Metadata *metadata;
     uint32_t function_count, block_count, value_count, metadata_count;
-    uint32_t globals_size;
+    uint32_t globals_size, storage_size;
     void *scratch;
     size_t capacity;
 } Job;
@@ -429,6 +430,21 @@ static const char *instruction(Job *j, Reader *r, unsigned op) {
     Value *out = destination(j, word(r));
     REQUIRE(out, "invalid or repeated result ID");
     out->owner = owner;
+    if (op == TLB_STORAGE) {
+        unsigned size = word(r), align = word(r);
+        REQUIRE(end(r) && size && size <= TITAN_LLVM_LIMIT - j->storage_size && alignment(align),
+                "invalid native snapshot size or alignment");
+        j->storage_size += size;
+        LLVMBasicBlockRef entry = LLVMGetEntryBasicBlock(j->functions[owner].ref);
+        LLVMValueRef first = LLVMGetFirstInstruction(entry);
+        while (first && LLVMIsAPHINode(first)) first = LLVMGetNextInstruction(first);
+        if (first) LLVMPositionBuilderBefore(j->storage, first);
+        else LLVMPositionBuilderAtEnd(j->storage, entry);
+        out->ref = LLVMBuildAlloca(j->storage, LLVMArrayType2(j->types[TLB_I8], size), "");
+        LLVMSetAlignment(out->ref, align);
+        out->type = TLB_POINTER;
+        return NULL;
+    }
     if (op == TLB_ALLOCA) {
         unsigned type = byte(r), align = word(r);
         REQUIRE(end(r) && scalar(type) && alignment(align), "invalid stack allocation");
@@ -470,9 +486,11 @@ static const char *instruction(Job *j, Reader *r, unsigned op) {
         } else {
             REQUIRE(a->type == c->type && (integer(a->type) ||
                     (a->type == TLB_POINTER && (op == TLB_EQ || op == TLB_NE))), "binary operand type mismatch");
-            if (op == TLB_ADD || op == TLB_SUB) {
+            if (op == TLB_ADD || op == TLB_SUB || op == TLB_MUL) {
                 out->type = a->type;
-                out->ref = op == TLB_ADD ? LLVMBuildAdd(b, a->ref, c->ref, "") : LLVMBuildSub(b, a->ref, c->ref, "");
+                if (op == TLB_ADD) out->ref = LLVMBuildAdd(b, a->ref, c->ref, "");
+                else if (op == TLB_SUB) out->ref = LLVMBuildSub(b, a->ref, c->ref, "");
+                else out->ref = LLVMBuildMul(b, a->ref, c->ref, "");
             } else {
                 REQUIRE(op == TLB_SLT || op == TLB_EQ || op == TLB_NE, "unknown LLVM opcode");
                 LLVMIntPredicate predicate = op == TLB_SLT ? LLVMIntSLT : op == TLB_EQ ? LLVMIntEQ : LLVMIntNE;
@@ -485,7 +503,20 @@ static const char *instruction(Job *j, Reader *r, unsigned op) {
 }
 
 static const char *command(Job *j, Reader *r, unsigned op) {
-    REQUIRE(op >= TLB_FUNCTION && op <= TLB_GLOBAL, "unknown LLVM opcode");
+    REQUIRE(op >= TLB_FUNCTION && op <= TLB_ELEMENT, "unknown LLVM opcode");
+    if (op == TLB_ELEMENT) {
+        Value *out = destination(j, word(r)), *table = value(j, word(r), 0);
+        uint32_t index = word(r);
+        REQUIRE(end(r) && out && table && LLVMIsAGlobalVariable(table->ref), "invalid global array reference");
+        LLVMTypeRef type = LLVMGlobalGetValueType(table->ref);
+        REQUIRE(LLVMGetTypeKind(type) == LLVMArrayTypeKind && index < LLVMGetArrayLength2(type),
+                "invalid global array index");
+        LLVMValueRef path[2] = {LLVMConstInt(j->types[TLB_I32], 0, 0), LLVMConstInt(j->types[TLB_I32], index, 0)};
+        out->ref = LLVMConstGEP2(type, table->ref, path, 2);
+        out->type = TLB_POINTER;
+        out->extent = 8;
+        return NULL;
+    }
     if (op == TLB_FUNCTION) return declare(j, r);
     if (op == TLB_PARAM) {
         Value *out = destination(j, word(r));
@@ -585,7 +616,8 @@ static const char *replay(Job *j, Reader *r) {
 const char *titan_llvm_replay(LLVMModuleRef module, const void *commands, size_t length, int optimized) {
     LLVMContextRef ctx = LLVMGetModuleContext(module);
     Job j = {.context = ctx, .module = module, .optimized = optimized,
-             .builder = LLVMCreateBuilderInContext(ctx), .di = LLVMCreateDIBuilder(module),
+             .builder = LLVMCreateBuilderInContext(ctx), .storage = LLVMCreateBuilderInContext(ctx),
+             .di = LLVMCreateDIBuilder(module),
              .types = {LLVMVoidTypeInContext(ctx), LLVMPointerTypeInContext(ctx, 0),
                        LLVMInt1TypeInContext(ctx), LLVMInt8TypeInContext(ctx), LLVMInt16TypeInContext(ctx),
                        LLVMInt32TypeInContext(ctx), LLVMInt64TypeInContext(ctx), LLVMDoubleTypeInContext(ctx)}};
@@ -594,6 +626,7 @@ const char *titan_llvm_replay(LLVMModuleRef module, const void *commands, size_t
     LLVMDIBuilderFinalize(j.di);
     LLVMDisposeDIBuilder(j.di);
     LLVMDisposeBuilder(j.builder);
+    LLVMDisposeBuilder(j.storage);
     free(j.scratch);
     free(j.functions);
     free(j.blocks);

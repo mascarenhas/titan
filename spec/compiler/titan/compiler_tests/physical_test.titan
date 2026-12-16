@@ -126,7 +126,8 @@ local function reject(result: diagnostic.Result<|verifier.VerifiedModule|>)
 end
 
 local function module_with(ir: tir.TirModule, fn: tir.Func): tir.TirModule
-  return tir.TirModule(ir.name, ir.target, ir.phase, ir.declared, ir.requirements, {fn}, ir.environment, ir.adapters)
+  return tir.TirModule(ir.name, ir.target, ir.phase, ir.declared, ir.requirements, {fn}, ir.environment, ir.adapters,
+                       ir.local_entries, ir.imported_layouts, ir.local_layouts)
 end
 
 function test_missing_physical_evidence(_: test.Context)

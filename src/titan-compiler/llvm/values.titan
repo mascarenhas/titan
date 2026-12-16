@@ -1,0 +1,197 @@
+-- Snapshot pointers always address native stack memory. Lua stack pointers
+-- are borrowed only for the duration of nonmoving loads, stores and guards.
+local function Image:snapshot(): integer
+  const tag = self.spec.runtime_layout:structure("TValue")
+  return self:storage(tag.size, tag.alignment)
+end
+
+local function Image:copy(state: integer, source_value: integer): integer
+  const storage = self:snapshot()
+  self:external("titan_value_copy", void, {ptr, ptr, ptr}, {state, storage, source_value})
+  return storage
+end
+
+local function Image:box(state: integer, destination: integer, ty: types.Type, value: integer)
+  case ty
+  when nil_type() then self:external("titan_value_nil", void, {ptr}, {destination})
+  when boolean() then self:external("titan_value_boolean", void, {ptr, i32}, {destination, value})
+  when integer() then self:external("titan_value_integer", void, {ptr, i64}, {destination, value})
+  when float() then self:external("titan_value_float", void, {ptr, f64}, {destination, value})
+  when string() then self:external("titan_value_string", void, {ptr, ptr, ptr}, {state, destination, value})
+  when nominal() then self:external("titan_value_userdata", void, {ptr, ptr, ptr}, {state, destination, value})
+  when map() then self:external("titan_value_map", void, {ptr, ptr, ptr}, {state, destination, value})
+  when array() then self:external("titan_value_array", void, {ptr, ptr, ptr}, {state, destination, value})
+  else
+    case abi.parameter(ty)
+    when boxed() then self:external("titan_value_copy", void, {ptr, ptr, ptr}, {state, destination, value})
+    else raise Failure("LLVMBox", "not a Lua value: " .. ty:display()) end
+  end
+end
+
+local function Image:boxed(state: integer, ty: types.Type, value: integer): integer
+  case abi.parameter(ty) when boxed() then return value end
+  const destination = self:snapshot()
+  self:box(state, destination, ty, value)
+  return destination
+end
+
+-- The selector is the public TITAN_TYPE_* classification, never the Lua tag
+-- layout or the identity of an address in the compiling process.
+local function type_id(ty: types.Type): integer
+  case ty
+  when nil_type() then return 1
+  when boolean() then return 2
+  when integer() then return 3
+  when float() then return 4
+  when string() then return 5
+  when value() then return 6
+  when option() then return 7
+  when array() then return 8
+  when map() then return 9
+  when nominal() then return 10
+  else raise Failure("LLVMType", "missing runtime schema for " .. ty:display()) end
+end
+
+local function Image:require(fn: Function, valid: integer, state: integer, value: integer,
+                             expected: string, span: source.Span?, scope: integer?)
+  const success, failure = self:block(fn), self:block(fn)
+  self:branch(valid, success, failure)
+  self:position(failure)
+  if span and scope then self:location(scope, span) end
+  if span then
+    const line, column = span:line_column()
+    self:helper(abi.Helper.value_failure(),
+                  {state, value, self:c_string(expected), self:c_string(span.file.display_path), self:int(line), self:int(column)})
+  else self:helper(abi.Helper.value_error(), {state, self:c_string("expected " .. expected)}) end
+  self:command(25, "")
+  self:position(success)
+  if span and scope then self:location(scope, span) end
+end
+
+local function Image:unbox(ty: types.Type, value: integer): integer
+  case ty
+  when nil_type() then return self:int(0)
+  when boolean() then return self:external("titan_value_truth", i32, {ptr}, {value})
+  end
+  const rep = abi.parameter(ty)
+  case rep when boxed() then return value end
+  const address = self:offset(value, self:field("TValue", "value_"))
+  return self:load(address, self:carrier(rep), self.spec.runtime_layout:structure("TValue").alignment)
+end
+
+local function Image:checked(fn: Function, state: integer, module: integer, ty: types.Type,
+                             value: integer, span: source.Span?, scope: integer?): integer
+  case ty when value() then return value end
+  const actual = self:external("titan_value_kind", i32, {ptr}, {value})
+  local done: integer?
+  local expected = ty
+  case ty
+  when option(base) then
+    done = self:block(fn)
+    const present = self:block(fn)
+    self:branch(self:binary(eq, actual, self:int(1)), done, present)
+    self:position(present)
+    if scope and span then self:location(scope, span) end
+    expected = base
+  end
+  self:require(fn, self:binary(eq, actual, self:int(type_id(expected))), state, value, expected:display(), span, scope)
+  case expected
+  when nominal(id) then
+    const object = self:unbox(expected, value)
+    const have = self:pointer(object, self:field("Udata", "metatable"))
+    const want = self:metatable(module, id)
+    self:require(fn, self:binary(eq, have, want), state, value, expected:display(), span, scope)
+  end
+  if done then
+    self:jump(done)
+    self:position(done)
+    if scope and span then self:location(scope, span) end
+    return value
+  end
+  return self:unbox(expected, value)
+end
+
+local function Image:uv(slot: integer): integer
+  return self:field("Udata", "uv") + self:field("UValue", "uv") + slot * self.spec.runtime_layout:structure("UValue").size
+end
+
+local function Image:object_at(object: integer, slot: integer): integer
+  return self:pointer(object, self:uv(slot) + self:field("TValue", "value_"))
+end
+
+local function Flow:slot(index: integer): integer
+  const image = self.image
+  local offset = self.base
+  if index > 0 then
+    const size = image.spec.runtime_layout:structure("StackValue").size
+    offset = image:binary(add, offset, image:size(index * size))
+  end
+  return image:external("titan_value_slot", ptr, {ptr, image.size_type}, {self.state, offset})
+end
+
+local function Flow:fresh_text(text: integer): integer
+  self.image:box(self.state, self:slot(0), types.Type.string(), text)
+  self.image:helper(abi.Helper.gc_poll(), {self.state})
+  return text
+end
+
+local function Flow:managed(inst: tir.Inst): integer
+  const image, state, values = self.image, self.state, self.values
+  const module = values[self.owner]
+  case inst.op
+  when root_publish(home, input) then image:box(state, self:slot(self.slots[home]), input.ty, values[input]); return 0
+  when root_clear(home) then return image:external("titan_value_nil", void, {ptr}, {self:slot(self.slots[home])})
+  when string_length(input) then return image:external("titan_string_length", i64, {ptr}, {values[input]})
+  when number_text(input) then
+    case input.ty
+    when integer() then return self:fresh_text(image:helper(abi.Helper.integer_text(), {state, values[input]}))
+    when float() then return self:fresh_text(image:helper(abi.Helper.float_text(), {state, values[input]}))
+    end
+  when concat(parts) then
+    const data = image:storage(#parts * image.pointer_bytes, image.pointer_bytes)
+    for i = 1, #parts do
+      image:store(image:offset(data, (i - 1) * image.pointer_bytes), values[parts[i]], image.pointer_bytes)
+    end
+    return self:fresh_text(image:helper(abi.Helper.string_concat(), {state, data, image:size(#parts)}))
+  when alloc_map() then
+    const table = image:helper(abi.Helper.map_new(), {state, self.base})
+    image:helper(abi.Helper.gc_poll(), {state})
+    return table
+  when map_init(owner, key, input) then return self:map_store(owner, key, input, true)
+  when map_set(owner, key, input) then return self:map_store(owner, key, input, false)
+  when map_get(owner, key) then
+    image:box(state, self:slot(0), key.ty, values[key])
+    image:helper(abi.Helper.map_lookup(), {state, values[owner], self.base})
+    const snapshot = image:copy(state, self:slot(0))
+    return image:checked(self.fn, state, module, inst.outputs[1].ty, snapshot, inst.span, self.body_scope)
+  when convert(input, plan) then
+    case plan
+    when wrap() then return image:boxed(state, input.ty, values[input])
+    when test() then
+      const boxed = image:boxed(state, input.ty, values[input])
+      return image:external("titan_value_truth", i32, {ptr}, {boxed})
+    when present() then return image:checked(self.fn, state, module, inst.outputs[1].ty, values[input], inst.span, self.body_scope)
+    when strict() then return image:checked(self.fn, state, module, inst.outputs[1].ty, values[input], inst.span, self.body_scope)
+    end
+  when alloc_record(owner, fields) then return self:allocate(owner, fields)
+  when field_read(owner, field) then
+    const storage = image:field_storage(owner.ty, field)
+    return image:read_field(state, values[owner], storage, field.ty)
+  when field_write(owner, field, input) then
+    const storage = image:field_storage(owner.ty, field)
+    image:write_field(state, values[owner], storage, field.ty, values[input])
+    return 0
+  when barrier(owner, input) then
+    return image:external("titan_value_barrier", void, {ptr, ptr, ptr},
+                          {state, values[owner], image:boxed(state, input.ty, values[input])})
+  end
+  raise located(inst.span, "unsupported physical instruction")
+end
+
+local function Flow:map_store(owner: tir.Def, key: tir.Def, input: tir.Def, raw: boolean): integer
+  const image, state = self.image, self.state
+  const k = image:boxed(state, key.ty, self.values[key])
+  const v = image:boxed(state, input.ty, self.values[input])
+  image:helper(abi.Helper.map_store(raw), {state, self.values[owner], k, v, image:int(flag(raw))})
+  return 0
+end

@@ -24,7 +24,7 @@ local function graph(entry: tir.Block, blocks: const {tir.Block}): tir.TirModule
   const symbol = types.Callable("loop", nil, "run", {"x"}, nil, sig, sig)
   const fn = tir.Func(symbol, tir.Role.body(), nil, entry, blocks, {}, {})
   const view = types.InterfaceSnapshot("loop", spec.abi_key, {types.Export.func(symbol)}, {}, {}, {}, {})
-  return tir.TirModule("loop", spec, tir.Phase.semantic(), view, {}, {fn}, nil, {})
+  return tir.TirModule("loop", spec, tir.Phase.semantic(), view, {}, {fn}, nil, {}, {}, {}, {})
 end
 
 local function number(output: tir.Def, value: integer): tir.Inst

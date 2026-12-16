@@ -1,0 +1,112 @@
+local test = import "test"
+local strings = import "string"
+local checker = import "titan-compiler.checker"
+local diagnostic = import "titan-compiler.diagnostic"
+local lower = import "titan-compiler.lower"
+local parser = import "titan-compiler.parser"
+local physical = import "titan-compiler.physical"
+local source = import "titan-compiler.source"
+local target = import "titan-compiler.target"
+local tir = import "titan-compiler.tir"
+local types = import "titan-compiler.types"
+
+local record Running end
+function Running:cancelled(): boolean return false end
+
+local const active = Running()
+
+local function take<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(value) then return value
+  when failed(issues) then
+    case issues[1].reason
+    when external(_, _, message) then raise message
+    when located(item) then raise item:format()
+    end
+  when cancelled() then raise "unexpected cancellation"
+  end
+end
+
+local function semantic(bytes: string, imports: const {checker.Imported}): tir.TirModule
+  const facts = target.RuntimeLayout("Lua", "glibc", "", "sysv", "dwarf", "elf", {
+    target.Scalar("int", 32, 4, 3, true), target.Scalar("lua_Integer", 64, 8, 5, true),
+    target.Scalar("lua_Number", 64, 8, 2, nil),
+  }, {target.RecordLayout("UValue", 16, 8, {})})
+  const spec = target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), facts, strings.rep("s", 32))
+  const file = source.SourceFile("managed.titan", "/src/managed.titan", bytes, 1)
+  const tree = take(parser.parse_request(file, active))
+  const checked = take(checker.check(take(checker.assemble("app", {tree})), imports, spec, nil, active))
+  if #checked.issues > 0 then
+    case checked.issues[1].reason when located(problem) then raise problem:format() else raise "check failure" end
+  end
+  return take(lower.build(checked.checked, active))
+end
+
+function test_two_regions_and_barrier(_: test.Context)
+  const before = semantic([[record Cell local hidden: string text: string count: integer end
+function bump(c: Cell, s: string): integer
+  c.text = c.text .. s
+  c.count = c.count + 1
+  return #c.text
+end]], {})
+  const ir = take(physical.lower(before, active)).ir
+  test.assert(#before.declared.layouts == 0 and #before.local_layouts == 0)
+  const public, private = ir.declared.layouts[1], ir.local_layouts[1]
+  test.assert(public.uv_count == 1 and private.uv_count == 2 and private.size == 8)
+  case private.fields[1] when traced(slot) then test.assert(slot == 1) else raise "private field leaked" end
+  case private.fields[2] when traced(slot) then test.assert(slot == 0) else raise "public UV misplaced" end
+  local barriers = 0
+  const fn = ir.functions[2]
+  for i = 1, #fn.blocks do
+    const code = fn.blocks[i]:body().instructions
+    for j = 1, #code do
+      case code[j].op
+      when barrier(owner, input) then
+        barriers = barriers + 1
+        case code[j - 1].op when field_write(x, field, v) then
+          test.assert(owner == x and input == v and field.name == "text")
+        else raise "missing adjacent write" end
+      end
+    end
+  end
+  test.assert(barriers == 1)
+end
+
+function test_layout_guarded_import(_: test.Context)
+  const id = types.Owner("dep", "Cell", types.OwnerKind.record_type())
+  const field = types.Field("count", types.Type.integer(), false, 3)
+  const wrong = types.Layout(id, 0, 16, 8, {types.Storage.native(8, 8, 8)})
+  const view = types.InterfaceSnapshot("dep", strings.rep("s", 32), {types.Export.record_type(id, {field}, false, nil)},
+                                       {}, {wrong}, {}, {})
+  const ir = semantic([[local dep = import "dep"
+function read(c: dep.Cell): integer return c.count end]], {checker.Imported.public(view)})
+  case physical.lower(ir, active)
+  when failed(issues) then
+    case issues[1].reason when located(problem) then test.assert(problem.label == "InvalidLayout")
+    else raise "unlocated import error" end
+  else raise "accepted arbitrary public field offset" end
+end
+
+function test_map_guard_is_rooted(_: test.Context)
+  const before = semantic([[function lookup(k: string): integer
+  local m: {string: integer} = { [k] = 24 }
+  m[k] = 17
+  return m[k]
+end]], {})
+  const body = take(physical.lower(before, active)).ir.functions[1]
+  local checked = false
+  for i = 1, #body.blocks do
+    case body.blocks[i]:body().terminator
+    when invoke(op, normal) then
+      case op when map_get() then
+        const next_body = normal.continuation.target:body()
+        case next_body.instructions[1].op
+        when root_publish(_, value) then test.assert(value == next_body.parameters[1])
+        else raise "boxed result not rooted before its presence check" end
+        checked = true
+      end
+    end
+  end
+  test.assert(checked)
+end

@@ -20,6 +20,7 @@ local record Graph
   const module: string
   const state: tir.Def
   const owner: tir.Def
+  const homes: {tir.Home}
 end
 
 local function unsupported(span: source.Span, what: string): diagnostic.Diagnostic
@@ -42,8 +43,10 @@ end
 
 local function output_rep(op: tir.Op, span: source.Span): abi.Rep?
   case op
-  when constant(value) then
-    case value when string() then raise unsupported(span, "a pooled string literal") end
+  when constant() then
+  when field_read() then
+  when field_write() then
+  when string_length() then
   when add_wrap() then
   when sub_wrap() then
   when less_signed() then return condition
@@ -51,6 +54,8 @@ local function output_rep(op: tir.Op, span: source.Span): abi.Rep?
     case plan
     when identity() then
     when int_to_float() then
+    when wrap() then
+    when test() then
     else raise unsupported(span, "a non-scalar conversion")
     end
   else raise unsupported(span, "this operation")
@@ -88,6 +93,14 @@ local function Graph:declare(block: tir.Block, body: tir.Body)
          (#shape.results == 1 and abi.signature(symbol, self.target).result == nil) then
         raise unsupported(span, "variadic or indirect call result transport")
       end
+    when alloc_record() then
+    when alloc_map() then
+    when map_init() then
+    when map_get() then
+    when map_set() then
+    when concat() then
+    when number_text() then
+    when convert() then
     else raise unsupported(span, "this invoking operation") end
     self:produced(normal)
     if failure then self:produced(failure) end
@@ -101,25 +114,30 @@ local function Graph:operation(op: tir.Op): tir.Op
   when add_wrap(left, right) then return tir.Op.add_wrap(self.defs[left], self.defs[right])
   when sub_wrap(left, right) then return tir.Op.sub_wrap(self.defs[left], self.defs[right])
   when less_signed(left, right) then return tir.Op.less_signed(self.defs[left], self.defs[right])
+  when field_read(owner, field) then return tir.Op.field_read(self.defs[owner], field)
+  when string_length(input) then return tir.Op.string_length(self.defs[input])
+  when number_text(input) then return tir.Op.number_text(self.defs[input])
+  when alloc_map() then return op
   when convert(input, plan) then return tir.Op.convert(self.defs[input], plan)
   else raise "undeclared physical operation"
   end
 end
 
--- Block parameters and direct boolean returns are normalized i32. A branch
--- on the comparison itself consumes i1 and needs no extension.
+-- Block parameters and every typed value boundary carry normalized i32
+-- booleans. A branch on the comparison itself consumes i1 directly.
+local function Graph:pass(value: tir.Def, instructions: {tir.Inst}): tir.Def
+  const input = self.defs[value]
+  if not input.rep:same(condition) then return input end
+  const output = tir.Def(input.ty, abi.parameter(input.ty), input.span)
+  const extend = tir.Op.convert(input, types.Conversion.identity())
+  instructions[#instructions + 1] = tir.Inst({output}, extend, input.span)
+  return output
+end
+
 local function Graph:transfer(values: const {tir.Def}, instructions: {tir.Inst}): const {tir.Def}
   if #values == 0 then return values end
   const mapped: {tir.Def} = {}
-  for i = 1, #values do
-    const input = self.defs[values[i]]
-    if input.rep:same(condition) then
-      const output = tir.Def(input.ty, abi.parameter(input.ty), input.span)
-      const extend = tir.Op.convert(input, types.Conversion.identity())
-      instructions[#instructions + 1] = tir.Inst({output}, extend, input.span)
-      mapped[i] = output
-    else mapped[i] = input end
-  end
+  for i = 1, #values do mapped[i] = self:pass(values[i], instructions) end
   return mapped as const {tir.Def}
 end
 
@@ -127,13 +145,10 @@ local function Graph:edge(edge: tir.Edge, instructions: {tir.Inst}): tir.Edge
   return tir.Edge(self.blocks[edge.target], self:transfer(edge.arguments, instructions))
 end
 
-local function Graph:exit(exit: tir.ExitEdge): tir.ExitEdge
+local function Graph:exit(exit: tir.ExitEdge, instructions: {tir.Inst}): tir.ExitEdge
   const produced: {tir.Def} = {}
   for i = 1, #exit.produced do produced[i] = self.defs[exit.produced[i]] end
-  const edge = exit.continuation
-  const arguments: {tir.Def} = {}
-  for i = 1, #edge.arguments do arguments[i] = self.defs[edge.arguments[i]] end
-  return tir.ExitEdge(produced as const {tir.Def}, tir.Edge(self.blocks[edge.target], arguments as const {tir.Def}))
+  return tir.ExitEdge(produced as const {tir.Def}, self:edge(exit.continuation, instructions))
 end
 
 local function Graph:invoke(op: tir.Op, instructions: {tir.Inst}, span: source.Span): tir.Op
@@ -152,7 +167,14 @@ local function Graph:invoke(op: tir.Op, instructions: {tir.Inst}, span: source.S
     const values = self:transfer(arguments, instructions)
     for i = 1, #values do args[#args + 1] = values[i] end
     return tir.Op.native_call(symbol, signature, args as const {tir.Def})
-  else raise unsupported(span, "this invoking operation") end
+  when alloc_record(owner, fields) then return tir.Op.alloc_record(owner, self:transfer(fields, instructions))
+  when concat(parts) then return tir.Op.concat(self:transfer(parts, instructions))
+  when map_init(owner, key, input) then
+    return tir.Op.map_init(self.defs[owner], self:pass(key, instructions), self:pass(input, instructions))
+  when map_get(owner, key) then return tir.Op.map_get(self.defs[owner], self:pass(key, instructions))
+  when map_set(owner, key, input) then
+    return tir.Op.map_set(self.defs[owner], self:pass(key, instructions), self:pass(input, instructions))
+  else return self:operation(op) end
 end
 
 local function Graph:terminator(term: tir.Term, instructions: {tir.Inst}): tir.Term
@@ -165,15 +187,49 @@ local function Graph:terminator(term: tir.Term, instructions: {tir.Inst}): tir.T
   when invoke(op, normal, failure, abandon, span) then
     const lowered = self:invoke(op, instructions, span)
     local errors: tir.ExitEdge?, unwind: tir.Edge?
-    if failure then errors = self:exit(failure) end
+    if failure then errors = self:exit(failure, instructions) end
     if abandon then unwind = self:edge(abandon, instructions) end
-    return tir.Term.invoke(lowered, self:exit(normal), errors, unwind, span)
+    return tir.Term.invoke(lowered, self:exit(normal, instructions), errors, unwind, span)
   when propagate(payload, trace) then return tir.Term.propagate(self.defs[payload], self.defs[trace])
   when unwind() then return term
   when ret(results) then return tir.Term.ret(self:transfer(results, instructions))
   when unreachable() then return term
   else raise "undeclared physical terminator"
   end
+end
+
+local function Graph:publish(input: tir.Def, instructions: {tir.Inst})
+  case input.rep
+  when collectable() then
+  when boxed() then
+  else return end
+  const slot = tir.Home(input.ty, tir.HomeKind.root_slot(), input.span)
+  self.homes[#self.homes + 1] = slot
+  instructions[#instructions + 1] = tir.Inst({}, tir.Op.root_publish(slot, input), input.span)
+end
+
+local function Graph:append(inst: tir.Inst, instructions: {tir.Inst})
+  const outputs: {tir.Def} = {}
+  for i = 1, #inst.outputs do outputs[i] = self.defs[inst.outputs[i]] end
+  local op: tir.Op
+  case inst.op
+  when field_write(owner, field, input) then
+    op = tir.Op.field_write(self.defs[owner], field, self:pass(input, instructions))
+  when convert(input, plan) then
+    case plan
+    when wrap() then op = tir.Op.convert(self:pass(input, instructions), plan)
+    when test() then op = tir.Op.convert(self:pass(input, instructions), plan)
+    else op = self:operation(inst.op) end
+  else op = self:operation(inst.op)
+  end
+  instructions[#instructions + 1] = tir.Inst(outputs as const {tir.Def}, op, inst.span)
+  case op
+  when field_write(owner, field, input) then
+    if abi.traced(field.ty) then
+      instructions[#instructions + 1] = tir.Inst({}, tir.Op.barrier(owner, input, tir.Barrier.backward()), inst.span)
+    end
+  end
+  for i = 1, #outputs do self:publish(outputs[i], instructions) end
 end
 
 local function Graph:seal(block: tir.Block, entry: tir.Block, sig: abi.Signature)
@@ -185,12 +241,12 @@ local function Graph:seal(block: tir.Block, entry: tir.Block, sig: abi.Signature
   end
   for i = 1, #body.parameters do parameters[#parameters + 1] = self.defs[body.parameters[i]] end
   const instructions: {tir.Inst} = {}
-  for i = 1, #body.instructions do
-    const inst = body.instructions[i]
-    const outputs: {tir.Def} = {}
-    for j = 1, #inst.outputs do outputs[j] = self.defs[inst.outputs[j]] end
-    instructions[i] = tir.Inst(outputs as const {tir.Def}, self:operation(inst.op), inst.span)
+  if block ~= entry then
+    case body.terminator
+    when propagate() then
+    else for i = 1, #parameters do self:publish(parameters[i], instructions) end end
   end
+  for i = 1, #body.instructions do self:append(body.instructions[i], instructions) end
   const term = self:terminator(body.terminator, instructions)
   self.blocks[block]:seal(tir.Body(parameters as const {tir.Def}, instructions as const {tir.Inst}, term))
 end
@@ -199,7 +255,7 @@ local function lower_function(fn: tir.Func, destination: target.TargetSpec, canc
   const sig = abi.signature(fn.symbol, destination)
   check_entry(fn, sig)
   const graph = Graph({}, {}, destination, fn.symbol.module, tir.Def(address, sig.parameters[1], fn.entry.span),
-                      tir.Def(object, sig.parameters[2], fn.entry.span))
+                      tir.Def(object, sig.parameters[2], fn.entry.span), {})
   const blocks: {tir.Block} = {}
   for i = 1, #fn.blocks do
     if cancel:cancelled() then return nil end
@@ -211,7 +267,48 @@ local function lower_function(fn: tir.Func, destination: target.TargetSpec, canc
     if cancel:cancelled() then return nil end
     graph:seal(fn.blocks[i], fn.entry, sig)
   end
-  return tir.Func(fn.symbol, fn.role, sig, graph.blocks[fn.entry], blocks as const {tir.Block}, fn.homes, fn.regions)
+  return tir.Func(fn.symbol, fn.role, sig, graph.blocks[fn.entry], blocks as const {tir.Block},
+                  graph.homes as const {tir.Home}, fn.regions)
+end
+
+local function planned(ir: tir.TirModule, functions: const {tir.Func}): tir.TirModule
+  const visible: {types.Layout}, private: {types.Layout}, imported: {types.Layout} = {}, {}, {}
+  const prefixes: {string: const {types.Field}} = {}
+  const present: {string: boolean} = {}
+  const original = ir.declared
+  for i = 1, #original.exports do
+    case original.exports[i]
+    when record_type(owner, fields) then
+      visible[#visible + 1] = abi.layout(owner, fields, ir.target)
+      prefixes[owner.name] = fields
+    end
+  end
+  for i = 1, #ir.local_entries do
+    case ir.local_entries[i]
+    when record_type(owner, fields) then
+      private[#private + 1] = abi.layout(owner, fields, ir.target, prefixes[owner.name])
+    end
+  end
+  for i = 1, #ir.imported_layouts do
+    const layout = ir.imported_layouts[i]
+    imported[i] = layout
+    present[layout.owner.module .. "\0" .. layout.owner.name] = true
+  end
+  for i = 1, #ir.requirements do
+    case ir.requirements[i]
+    when record_shape(owner, fields) then
+      const key = owner.module .. "\0" .. owner.name
+      if not present[key] then
+        imported[#imported + 1] = abi.layout(owner, fields, ir.target)
+        present[key] = true
+      end
+    end
+  end
+  const view = types.InterfaceSnapshot(original.name, original.abi_key, original.exports, original.imports,
+                                       visible as const {types.Layout}, original.obligations, original.docs)
+  return tir.TirModule(ir.name, ir.target, tir.Phase.physical(), view, ir.requirements, functions,
+                       ir.environment, ir.adapters, ir.local_entries, imported as const {types.Layout},
+                       private as const {types.Layout})
 end
 
 function lower(ir: tir.TirModule, cancel: diagnostic.Cancel): diagnostic.Result<|verifier.VerifiedModule|>
@@ -226,10 +323,12 @@ function lower(ir: tir.TirModule, cancel: diagnostic.Cancel): diagnostic.Result<
     if not fn then return diagnostic.Result.cancelled() end
     functions[i] = fn
   end
-  const result = tir.TirModule(ir.name, ir.target, tir.Phase.physical(), ir.declared, ir.requirements,
-                               functions as const {tir.Func}, ir.environment, ir.adapters)
-  return verifier.physical(result, cancel)
+  return verifier.physical(planned(ir, functions as const {tir.Func}), cancel)
 catch
+  if error is abi.LayoutError then
+    const reason = diagnostic.Reason.external(ir.name, "InvalidLayout", (error as abi.LayoutError).message)
+    return diagnostic.Result.failed({diagnostic.Issue(diagnostic.Stage.verify(), diagnostic.Severity.error(), reason)})
+  end
   if not (error is diagnostic.Diagnostic) then raise end
   const problem: diagnostic.Diagnostic = error
   const issue = diagnostic.Issue(diagnostic.Stage.verify(), diagnostic.Severity.error(), diagnostic.Reason.located(problem))

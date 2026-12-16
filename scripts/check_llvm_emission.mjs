@@ -35,7 +35,14 @@ function publicEnvelope(object) {
 const source = readFileSync('spec/backend/fixture.titan');
 const consumer = Buffer.from(`local calc = import "fixture"
 function increment(n: integer): integer return n + 1 end
-function main(args: {string}): integer return increment(calc.adjust(20)) end
+function score(c: calc.Cell): integer return c.count end
+function main(args: {string}): integer
+  local hidden = calc.hidden("abc", 20)
+  local cell = calc.Cell("def", 2)
+  local copy: calc.Cell = { text = cell.text, count = hidden.count }
+  cell.count = score(copy)
+  return increment(calc.adjust(cell.count)) + #calc.label(copy) - #hidden.text
+end
 `);
 const word = n => { const b = Buffer.alloc(4); b.writeUInt32LE(n); return b; };
 const field = b => Buffer.concat([word(b.length), b]);
@@ -173,7 +180,8 @@ export async function checkEmission(native, image, worker, buildPack) {
       assert.deepEqual(await browserProduce(create, bundle, worker, request, 'demo.client'), second);
       const imported = transcript(second);
       assert.match(imported.ir, /@titan_runtime_import[(]/);
-      assert.match(imported.ir, /call i64 %[0-9]+[(]ptr [^,]+, ptr [^,]+, ptr null, i64 20[)]/);
+      assert.match(imported.ir, /call i64 %[0-9]+[(]ptr [^,]+, ptr [^,]+, ptr null, i64 /);
+      assert.match(imported.ir, /@titan_value_payload[(]/);
       const consumerObject = join(dir, 'consumer.o'), consumerLauncher = join(dir, 'consumer-launcher.o');
       writeFileSync(consumerObject, imported.object);
       writeFileSync(consumerLauncher, imported.launcher);

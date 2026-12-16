@@ -73,27 +73,76 @@ local function Image:resolver(fn: Function, symbols: const {Symbol})
   self:ret(self:none())
 end
 
+local function Image:string_pool(ir: tir.TirModule, slot: integer): const {integer}
+  const pool: {integer} = {}
+  for i = 1, #ir.functions do
+    const blocks = ir.functions[i].blocks
+    for j = 1, #blocks do
+      const code = blocks[j]:body().instructions
+      for k = 1, #code do
+        case code[k].op
+        when constant(item) then
+          case item
+          when string(text) then
+            if not self.pool[text] then
+              if #pool == 65535 then raise Failure("LLVMSize", "string literal pool is full") end
+              self.pool[text] = #pool
+              pool[#pool + 1] = self:counted(text)
+            end
+          end
+        end
+      end
+    end
+  end
+  if #pool > 0 then self.pool_slot = slot end
+  return pool as const {integer}
+end
+
 local function Image:initialize(init: Function, resolver: Function, view: integer,
-                                closures: const {Entry}, imports: const {Import}, payload: integer)
+                                closures: const {Entry}, imports: const {Import}, payload: integer,
+                                plans: const {RecordPlan}, required: const {RecordPlan},
+                                pool: const {integer}, slots: integer)
   self:start(init)
   const state = self:parameter(init, 0)
   const fresh = self:alloca(i32, 4)
   const module = self:external("titan_runtime_begin", ptr, {ptr, ptr, ptr, self.size_type, i32, ptr},
-                              {state, view, self:address(resolver), self:size(payload), self:int(#closures + #imports), fresh})
+                              {state, view, self:address(resolver), self:size(payload), self:int(slots), fresh})
   const create, cached = self:block(init), self:block(init)
   self:branch(self:binary(ne, self:load(fresh, i32, 4), self:int(0)), create, cached)
   self:position(cached)
   self:ret(module)
   self:position(create)
   self:bind(state, module, imports)
+  for i = 1, #required do
+    const plan = required[i]
+    if plan.required then
+      const owner = self:pointer(module, self.modules[plan.owner.module])
+      const offset = self.payload_offset + self.bindings[record_name(plan.owner)]
+      self:helper(abi.Helper.record_bind(), {state, module, self:int(plan.metatable), owner, self:pointer(module, offset)})
+    end
+  end
+  if #pool > 0 then
+    self:external("titan_init_string_pool", ptr, {ptr, ptr, i32, ptr, self.size_type},
+                  {state, module, self:int(self.pool_slot), self:array(pool, ".titan.pool"), self:size(#pool)})
+  end
   if #closures > 0 then
     self:external("luaL_checkstack", void, {ptr, i32, ptr}, {state, self:int(1), self:c_string("installing Titan closures")})
     for i = 1, #closures do
       const entry = closures[i]
+      const display = self.name .. "." .. qualified(entry.ir.symbol)
+      self:helper(abi.Helper.trace_function(),
+                    {state, self:c_string(entry.native.name), self:c_string(display),
+                     self:address(entry.lua), self:address(entry.strict)})
       self:external("titan_transfer_restore_empty", void, {ptr, ptr, ptr, ptr, ptr, ptr},
                     {state, module, self:address(entry.lua), entry.key, self:address(entry.native), self:address(entry.strict)})
       self:external("lua_setiuservalue", i32, {ptr, i32, i32}, {state, self:int(-2), self:int(i)})
     end
+  end
+  for i = 1, #plans do
+    const plan = plans[i]
+    self:helper(abi.Helper.record_install(),
+                  {state, module, plan.schema, self:int(plan.metatable), self:int(plan.statics),
+                   self:int(plan.constructor), self:int(flag(plan.is_public))})
   end
   self:ret(self:external("titan_runtime_publish", ptr, {ptr, ptr, ptr}, {state, view, module}))
 end
@@ -114,9 +163,19 @@ local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagn
   const rows = metadata.inventory(ir.declared)
   const members: {integer} = {}
   const closures: {Entry} = {}
+  local slots = 0
+  for i = 1, #rows do if rows[i].kind == 1 then slots = slots + 1 end end
+  const plans, required = self:plans(ir, slots)
+  slots = slots + 2 * #plans + #required
+  const pool = self:string_pool(ir, slots)
+  if #pool > 0 then slots = slots + 1 end
+  const imports, payload = self:import_plan(ir, slots)
+  slots = slots + #imports
+  if slots > 65535 then raise Failure("LLVMModule", "module exceeds Lua uservalue count") end
+  const schemas = self:schemas(plans, prefix)
   for i = 1, #rows do
     const row = rows[i]
-    local slot, native, tag = -1, nothing, nothing
+    local slot, native, tag, schema = -1, nothing, nothing, nothing
     if row.kind == 1 then
       const entry? = entries[row.name]
       if not entry then raise Failure("LLVMModule", "missing body for " .. row.name) end
@@ -124,11 +183,15 @@ local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagn
       closures[slot + 1] = entry
       native, tag = self:address(entry.native), entry.key
       symbols[#symbols + 1] = Symbol(entry.native.name, native)
+      const owner? = entry.ir.symbol.owner
+      if owner and entry.ir.symbol.name == "new" then self.records[record_name(owner)].constructor = slot end
+    elseif row.kind == 3 then
+      const plan = self.records[ir.name .. "." .. row.name]
+      schema, slot = plan.schema, plan.statics
     elseif row.kind ~= 4 then raise Failure("LLVMModule", "unsupported runtime member: " .. row.name) end
     members[i] = self:structure({self:c_string(row.name), self:counted(row.key), self:int(row.kind),
-                                 self:int(row.flags), self:int(slot), native, nothing, tag})
+                                 self:int(row.flags), self:int(slot), native, schema, tag})
   end
-  const imports, payload = self:import_plan(ir, #closures)
   for i = 1, #ir.functions do
     const fn = ir.functions[i]
     const member = qualified(fn.symbol)
@@ -144,7 +207,7 @@ local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagn
   const init = self:declare(prefix .. "init", public, ptr, {ptr}, uwtable)
   const resolver = self:declare(prefix .. "symbols", public, ptr, {ptr})
   const info = self:structure({name, self:counted(self.spec.abi_key), self:address(init), self:size(#members),
-                               table, self:size(0), nothing, manifest})
+                               table, self:size(#plans), schemas, manifest})
   const view = self:global(info, prefix .. "view", self.pointer_bytes)
   const runtime = self:declare(prefix .. "runtime", public, ptr, {})
   self:start(runtime)
@@ -152,7 +215,7 @@ local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagn
   const opener = self:declare("luaopen_" .. stem, public, i32, {ptr}, uwtable)
   self:start(opener)
   self:ret(self:external("titan_runtime_open", i32, {ptr, ptr, ptr}, {self:parameter(opener, 0), view, self:address(opener)}))
-  self:initialize(init, resolver, view, closures as const {Entry}, imports, payload)
+  self:initialize(init, resolver, view, closures as const {Entry}, imports, payload, plans, required, pool, slots)
   self:accessors(prefix, envelope, symbols)
   symbols[#symbols + 1] = Symbol(runtime.name, self:address(runtime))
   symbols[#symbols + 1] = Symbol(init.name, self:address(init))

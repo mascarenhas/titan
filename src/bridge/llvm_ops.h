@@ -54,6 +54,9 @@ enum titan_llvm_op {
     TLB_BYTES,        /* value, byte string (no implied terminator) */
     TLB_STRUCT,       /* value, [constant field] */
     TLB_ARRAY,        /* value, [constant element] */
-    TLB_GLOBAL        /* value, initializer, name, linkage, section, u32 alignment */
+    TLB_GLOBAL,       /* value, initializer, name, linkage, section, u32 alignment */
+    TLB_STORAGE,      /* value, u32 snapshot bytes, u32 alignment; in entry */
+    TLB_MUL,          /* output, lhs, rhs; wrapping multiply */
+    TLB_ELEMENT       /* output, global array, u32 zero-based index */
 };
 #endif
