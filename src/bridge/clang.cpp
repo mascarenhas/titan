@@ -5,6 +5,7 @@
 #include <clang/AST/Decl.h>
 #include <clang/AST/RecordLayout.h>
 #include <clang/Basic/CharInfo.h>
+#include <clang/Basic/Diagnostic.h>
 #include <clang/Basic/FileManager.h>
 #include <clang/Basic/SourceManager.h>
 #include <clang/Basic/TargetInfo.h>
@@ -13,6 +14,7 @@
 #include <clang/Frontend/MultiplexConsumer.h>
 #include <clang/Sema/Sema.h>
 #include <clang/Tooling/Tooling.h>
+#include <llvm/ADT/DenseSet.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Linker/Linker.h>
@@ -30,6 +32,9 @@ struct titan_clang_storage {
     llvm::StringSaver strings{arena};
     titan_bridge::QueryState queries;
     std::string error;
+    llvm::DenseSet<unsigned> duplicate_parameters;
+    std::string duplicate_diagnostic;
+    bool recovered_prototypes = false;
 
     template<class T> T *array(size_t count) {
         if (!count) return nullptr;
@@ -41,13 +46,17 @@ struct titan_clang_storage {
 
 namespace {
 class Diagnostics final : public DiagnosticConsumer {
-    std::string &error;
+    titan_clang_storage &storage;
 public:
-    explicit Diagnostics(std::string &error) : error(error) {}
+    explicit Diagnostics(titan_clang_storage &storage) : storage(storage) {}
 
     void HandleDiagnostic(DiagnosticsEngine::Level level, const Diagnostic &info) override {
         DiagnosticConsumer::HandleDiagnostic(level, info);
-        if (level < DiagnosticsEngine::Error || !error.empty()) return;
+        if (level < DiagnosticsEngine::Error || !storage.error.empty()) return;
+        const bool duplicate = info.getID() == diag::err_param_redefinition;
+        if (duplicate) storage.duplicate_parameters.insert(info.getLocation().getRawEncoding());
+        auto &error = duplicate ? storage.duplicate_diagnostic : storage.error;
+        if (!error.empty()) return;
         if (info.hasSourceManager()) {
             auto loc = info.getSourceManager().getPresumedLoc(info.getLocation());
             if (loc.isValid()) {
@@ -347,7 +356,7 @@ public:
             for (auto *decl : found) {
                 if ((callee = llvm::dyn_cast<FunctionDecl>(decl))) break;
             }
-            if (inverse && found.empty() && !witness.isNull()) {
+            if (inverse && found.empty() && !witness.isNull() && witness->isFunctionProtoType()) {
                 loc = ctx.getSourceManager().getLocForStartOfFile(ctx.getSourceManager().getMainFileID());
                 callee = function(name, witness);
             }
@@ -356,8 +365,9 @@ public:
                 loc = callee->getLocation();
             }
         }
-        auto *proto = signature.isNull() ? nullptr : signature->getAs<FunctionProtoType>();
-        if (!proto) {
+        auto *fn = signature.isNull() ? nullptr : signature->getAs<FunctionType>();
+        auto *proto = llvm::dyn_cast_or_null<FunctionProtoType>(fn);
+        if (!fn || (inverse && !proto)) {
             error = std::string("expected a C function prototype: ") + spec.declaration;
             return nullptr;
         }
@@ -369,7 +379,7 @@ public:
             error = std::string("expected an undefined nonvariadic C entry: ") + spec.declaration;
             return nullptr;
         }
-        if (!extras.empty() && !proto->isVariadic()) {
+        if (!extras.empty() && proto && !proto->isVariadic()) {
             error = std::string("extra arguments on a nonvariadic prototype: ") + spec.declaration;
             return nullptr;
         }
@@ -378,7 +388,7 @@ public:
             error = std::string("invalid or occupied adapter name: ") + spec.bridge;
             return nullptr;
         }
-        auto result = proto->getReturnType().getUnqualifiedType();
+        auto result = fn->getReturnType().getUnqualifiedType();
         if (!result->isVoidType()) {
             if (result->isIncompleteType()) {
                 error = std::string("incomplete C result: ") + spec.declaration;
@@ -395,7 +405,7 @@ public:
             types.push_back(ctx.getPointerType(type.withConst()));
             return true;
         };
-        for (auto type : proto->getParamTypes()) if (!snapshot(type)) return nullptr;
+        if (proto) for (auto type : proto->getParamTypes()) if (!snapshot(type)) return nullptr;
         for (auto type : extras) if (!snapshot(type)) return nullptr;
         auto *bridge = function(id, ctx.getFunctionType(ctx.VoidTy, types, FunctionProtoType::ExtProtoInfo()));
         bool ok = inverse ? reverse(callee, bridge, result) : forward(bridge, callee ? ref(callee) : designator, result);
@@ -415,8 +425,22 @@ public:
         : ci(ci), generator(generator), request(request), out(out) {}
 
     void HandleTranslationUnit(ASTContext &ctx) override {
-        if (ctx.getDiagnostics().hasErrorOccurred()) return;
         auto &storage = *out.storage;
+        if (ctx.getDiagnostics().hasErrorOccurred()) {
+            // Name discovery only: Sema cleared a duplicate prototype label
+            // but retained its type. Never recover a definition, a nested
+            // declarator, a different error, or an adapter compilation.
+            auto &pending = storage.duplicate_parameters;
+            if (!request.batch || request.type_count || request.adapter_count || pending.empty() || !storage.error.empty()) return;
+            for (auto *item : ctx.getTranslationUnitDecl()->decls()) {
+                auto *fn = llvm::dyn_cast<FunctionDecl>(item);
+                if (!fn || fn->isThisDeclarationADefinition()) continue;
+                for (auto *param : fn->parameters())
+                    if (param->isInvalidDecl()) pending.erase(param->getLocation().getRawEncoding());
+            }
+            if (!pending.empty()) return;
+            storage.recovered_prototypes = true;
+        }
         const auto &target = ctx.getTargetInfo();
         const auto &triple = target.getTriple();
         out.triple = storage.strings.save(triple.str()).data();
@@ -560,10 +584,13 @@ bool run(const titan_clang_request &request, titan_clang_result &out) {
                                   "-x", "c", "-std=c99", "-target", request.triple};
     for (size_t i = 0; i < request.arg_count; i++) args.emplace_back(request.args[i]);
     args.emplace_back(request.filename);
-    Diagnostics diagnostics(out.storage->error);
+    Diagnostics diagnostics(*out.storage);
     tooling::ToolInvocation invocation(std::move(args), std::make_unique<Action>(request, out), files.get());
     invocation.setDiagnosticConsumer(&diagnostics);
-    return invocation.run() && out.data_layout && out.storage->error.empty();
+    const bool ok = invocation.run();
+    auto &storage = *out.storage;
+    if (!storage.recovered_prototypes && storage.error.empty()) storage.error = std::move(storage.duplicate_diagnostic);
+    return (ok || storage.recovered_prototypes) && out.data_layout && storage.error.empty();
 }
 } // namespace
 

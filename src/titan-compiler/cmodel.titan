@@ -107,12 +107,12 @@ local function declarator(ty: CType, name: string, qualifiers: string, depth: in
   when function_type(proto) then
     const params = strings.writer()
     defer params:close()
-    if #proto.inputs == 0 then params:write("void") end
+    if #proto.inputs == 0 and not proto.variadic then params:write("void") end
     for i = 1, #proto.inputs do
       if i ~= 1 then params:write(", ") end
       params:write(declarator(proto.inputs[i], "", "", depth + 1))
     end
-    if proto.variadic then params:write(", ...") end
+    if proto.variadic and #proto.inputs > 0 then params:write(", ...") end
     const fn = convention_prefix(proto.convention) .. name .. "(" .. params:drain() .. ")"
     return declarator(proto.result, fn, qualifiers, depth + 1)
   end
@@ -315,6 +315,7 @@ record Prototype
   const inputs: const {CType}
   const names: const {string}
   const result: CType
+  -- In C99 the zero-fixed case denotes f() with default promotions.
   const variadic: boolean
   const convention: CallConv
   const attributes: const {string}

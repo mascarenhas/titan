@@ -18,6 +18,12 @@ static const uint8_t extras[] = {
     8, 4, 0, 0, 0, 'R','e','a','l',
     8, 6, 0, 0, 0, 'P','a','c','k','e','d'
 };
+/* int f() has no fixed parameters. Check that Sema, rather than the
+ * bridge, promotes signed char and float from the caller's snapshots. */
+static const uint8_t unprototyped[] = {
+    1, 0, 1, 2, 3, 32, 0, 0, 0, 1, 0, 0, 0, 0, 2, 0, 0, 0,
+    8, 5, 0, 0, 0, 'S','m','a','l','l', 8, 4, 0, 0, 0, 'R','e','a','l',
+};
 static const uint8_t unary[] = {
     1, 0, 0, 2, 3, 32, 0, 0, 0, 1, 1, 0, 0, 0, 2, 3, 32, 0, 0, 0, 1, 0, 0, 0, 0
 };
@@ -36,6 +42,7 @@ static const titan_clang_adapter adapters[] = {
     {TITAN_CLANG_FORWARD, "change", "call_packed", NULL, 0},
     {TITAN_CLANG_FORWARD, "rotate", "call_large", NULL, 0},
     {TITAN_CLANG_FORWARD, "promoted", "call_variadic", extras, COUNT(extras)},
+    {TITAN_CLANG_FORWARD, "legacy", "call_legacy", unprototyped, COUNT(unprototyped)},
     {TITAN_CLANG_FORWARD, "write_then_jump", "call_jump", NULL, 0},
     {TITAN_CLANG_FORWARD, "next_count", "count_a", NULL, 0},
     {TITAN_CLANG_FORWARD, "next_count", "count_b", NULL, 0},
@@ -110,7 +117,7 @@ int main(int argc, char **argv) {
     LLVMSetTarget(module, triple);
     LLVMSetModuleDataLayout(module, layout);
     raw_invert(module);
-    static const char source[] = "#include <adapter.h>\n";
+    static const char source[] = "#include <adapter.h>\nextern int legacy();\n";
     titan_clang_request request = {
         .driver = argv[1], .triple = triple, .filename = "adapters.c",
         .source = source, .source_length = sizeof(source) - 1,

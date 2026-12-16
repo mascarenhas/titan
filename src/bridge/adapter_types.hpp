@@ -139,6 +139,7 @@ class AdapterTypes {
             inputs.push_back(input);
         }
         if (malformed) return {};
+        if (!count && info.Variadic) return ctx.getFunctionNoProtoType(result, info.ExtInfo);
         return ctx.getFunctionType(result, inputs, info);
     }
 public:

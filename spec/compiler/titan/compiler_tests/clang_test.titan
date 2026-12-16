@@ -393,6 +393,42 @@ function test_declaration_attributes(_: test.Context)
   callback_type(true)
 end
 
+local function prototype_names(browser: boolean)
+  const p = pack(browser)
+  const client = service(p)
+  defer client:close()
+  const root = config("ROOT")
+  const header = c.Header(root .. "/source.titan", "parameters.h", false)
+  const env = c.Environment("names", {header}, {}, {root .. "/first"}, strings.rep("N", 32))
+  const where = query("zero", c.Namespace.ordinary()).span
+  const names = {"zero", "old", "unnamed", "partial", "duplicate", "conflict", "upgrade", "keep", "alias"}
+  const queries: {c.Query} = {}
+  for i = 1, #names do queries[i] = c.Query.value_name(names[i], where) end
+  const rows = get(client:resolve(p.spec, env, queries as const {c.Query}, Cancel())).declarations
+  for i = 1, #names do
+    case rows[i].ty
+    when function_type(proto) then
+      test.assert(proto.variadic == (i == 2), names[i])
+      if i <= 2 then test.assert(#proto.inputs == 0)
+      elseif i <= 6 then
+        test.assert(#proto.inputs == (i == 3 and 1 or 2))
+        for j = 1, #proto.inputs do test.assert(proto.names[j] == "", names[i]) end
+      else test.assert(proto.names[1] == "left" and proto.names[2] == "right", names[i]) end
+    else raise "expected a C function declaration" end
+  end
+  for i = 1, 2 do
+    const invalid = c.Environment("bad", {header}, {"BAD=" .. i}, {root .. "/first"}, strings.rep("N", 32))
+    case client:resolve(p.spec, invalid, {}, Cancel())
+    when failed() then
+    else raise "invalid C definition accepted during prototype recovery" end
+  end
+end
+
+function test_prototype_parameter_names(_: test.Context)
+  prototype_names(false)
+  prototype_names(true)
+end
+
 local function nested(browser: boolean)
   const p = pack(browser)
   const client = service(p)

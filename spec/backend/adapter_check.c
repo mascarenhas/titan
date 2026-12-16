@@ -11,6 +11,8 @@ void call_indirect(Transform, Pair *, const Pair *, const Small *, const _Bool *
 void call_packed(Packed *, const Packed *, int *const *, int *const *);
 void call_large(Large *, const Large *);
 void call_variadic(int *, const int *, const Small *, const Real *, const Packed *);
+void call_legacy(int *, const Small *, const Real *);
+int legacy(int small, double real) { return small == -11 && real == 2.5; }
 void call_jump(int *const *, int *const *);
 void count_a(int *);
 void count_b(int *);
@@ -111,6 +113,8 @@ int check(void) {
     Real real = 2.5f;
     call_variadic(&promoted_ok, &marker, &n, &real, &packed);
     if (promoted_ok != 1) return 8;
+    call_legacy(&promoted_ok, &n, &real);
+    if (promoted_ok != 1) return 49;
     Large before = {{2, 11}, {3, 5, 7, 9}}, after;
     call_large(&after, &before);
     if (before.words[3] != 9 || after.words[3] != 20 || after.p.d != 7) return 9;

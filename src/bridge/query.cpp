@@ -238,7 +238,31 @@ class Facts {
         byte(q->isSignedIntegerType());
     }
 
-    void prototype(const FunctionProtoType *fn, const FunctionDecl *decl, unsigned depth) {
+    // Labels belong to complete written prototypes, never to a synthesized
+    // composite type. A partial declaration cannot erase or fill another
+    // list; two different complete lists permanently revoke name authority.
+    static const FunctionDecl *namedPrototype(const FunctionDecl *decl, unsigned count) {
+        if (!decl || !count) return nullptr;
+        const FunctionDecl *found = nullptr;
+        llvm::DenseSet<const IdentifierInfo *> labels;
+        for (const auto *candidate : decl->redecls()) {
+            if (!candidate->hasWrittenPrototype() || candidate->getNumParams() != count) continue;
+            labels.clear();
+            for (const auto *param : candidate->parameters()) {
+                const auto *id = param->getIdentifier();
+                if (!id || !labels.insert(id).second) break;
+            }
+            if (labels.size() != count) continue;
+            if (found) {
+                for (unsigned i = 0; i < count; ++i)
+                    if (candidate->getParamDecl(i)->getIdentifier() != found->getParamDecl(i)->getIdentifier())
+                        return nullptr;
+            } else found = candidate;
+        }
+        return found;
+    }
+
+    void prototype(const FunctionType *fn, const FunctionDecl *decl, unsigned depth) {
         switch (fn->getCallConv()) {
         case CC_C: byte(0); break;
         case CC_X86StdCall: byte(1); break;
@@ -248,13 +272,18 @@ class Facts {
         case CC_X86_64SysV: byte(5); break;
         default: error = "unsupported C calling convention"; return;
         }
-        byte(fn->isVariadic());
+        // C99 permits no zero-fixed variadic prototype. Zero fixed slots
+        // plus default argument promotions therefore denotes f(), not f(void).
+        const auto *proto = llvm::dyn_cast<FunctionProtoType>(fn);
+        const unsigned count = proto ? proto->getNumParams() : 0;
+        byte(!proto || proto->isVariadic());
         type(fn->getReturnType(), depth + 1);
-        number(fn->getNumParams());
-        for (unsigned i = 0; i < fn->getNumParams(); i++) {
+        number(count);
+        const auto *names = namedPrototype(decl, count);
+        for (unsigned i = 0; i < count; i++) {
             auto *param = decl && i < decl->getNumParams() ? decl->getParamDecl(i) : nullptr;
-            text(param ? param->getName() : "");
-            type(param ? param->getType() : fn->getParamType(i), depth + 1);
+            text(names ? names->getParamDecl(i)->getName() : "");
+            type(param ? param->getType() : proto->getParamType(i), depth + 1);
         }
         // Function declarations can have visibility, linkage or diagnostic
         // attributes which aren't part of the C pointer type. Obtain actual
@@ -264,8 +293,8 @@ class Facts {
         if (info.getHasRegParm()) attributes.push_back("regparm(" + std::to_string(info.getRegParm()) + ")");
         if (info.getNoCallerSavedRegs()) attributes.push_back("no_caller_saved_registers");
         if (info.getCmseNSCall()) attributes.push_back("cmse_nonsecure_call");
-        for (unsigned i = 0; i < fn->getNumParams() && fn->hasExtParameterInfos(); ++i) {
-            const auto parameter = fn->getExtParameterInfo(i);
+        for (unsigned i = 0; i < count && proto->hasExtParameterInfos(); ++i) {
+            const auto parameter = proto->getExtParameterInfo(i);
             if (parameter.getABI() != ParameterABI::Ordinary || parameter.hasPassObjectSize()) {
                 error = "unsupported C parameter ABI";
                 return;
@@ -303,7 +332,7 @@ class Facts {
         } else if (auto *named = llvm::dyn_cast<TagType>(q.getTypePtr())) {
             byte(Tag);
             tag(named->getDecl());
-        } else if (auto *fn = llvm::dyn_cast<FunctionProtoType>(q.getTypePtr())) {
+        } else if (auto *fn = llvm::dyn_cast<FunctionType>(q.getTypePtr())) {
             byte(Function);
             prototype(fn, decl, depth);
         } else {
