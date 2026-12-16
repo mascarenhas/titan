@@ -178,7 +178,7 @@ local function inspect(p: target.TargetPack)
   case decls[3].ty
   when function_type(proto) then
     test.assert(proto.variadic and #proto.inputs == 3 and proto.names[2] == "size")
-    test.assert(#proto.attributes == 1 and strings.find(proto.attributes[1], "warn_unused_result") ~= nil)
+    test.assert(#proto.attributes == 0)
     check_count(proto.inputs[2], p.spec.long_bits)
     case proto.inputs[1]
     when pointer(pointee) then
@@ -304,6 +304,35 @@ end
 function test_ordered_typed_aliases(_: test.Context)
   typed_alias(false)
   typed_alias(true)
+end
+
+local function callback_type(browser: boolean)
+  const p = pack(browser)
+  const client = service(p)
+  defer client:close()
+  const where = query("OpenFunction", c.Namespace.ordinary()).span
+  const facts = get(client:resolve(p.spec, environment(), {
+    c.Query.type_name("OpenFunction", where),
+    c.Query.value_name("open_hidden", where), c.Query.value_name("open_ordinary", where),
+    c.Query.value_name("open_alias", where), c.Query.value_name("OpenFunction", where),
+  }, Cancel())).declarations
+  case c.normalized(facts[1].ty)
+  when pointer(fn) then
+    test.assert(fn:same(facts[2].ty) and fn:same(facts[3].ty))
+    test.assert(fn:same(facts[4].ty) and facts[4].macro.origin.name == "open_alias")
+    case facts[4].ty
+    when function_type(proto) then test.assert(proto.names[1] == "state")
+    else raise "macro lost function declaration" end
+    case facts[4].category when function_decl() then else raise "not a function alias" end
+    test.assert(facts[5].category == nil and facts[5].ty:same(facts[1].ty))
+    case fn when function_type(proto) then test.assert(#proto.attributes == 0)
+    else raise "not a callback" end
+  else raise "lost function pointer typedef" end
+end
+
+function test_declaration_attributes(_: test.Context)
+  callback_type(false)
+  callback_type(true)
 end
 
 local function nested(browser: boolean)

@@ -1,6 +1,5 @@
 #include "query.hpp"
 #include <clang/AST/ASTContext.h>
-#include <clang/AST/Attr.h>
 #include <clang/AST/Decl.h>
 #include <clang/AST/RecordLayout.h>
 #include <clang/Basic/SourceManager.h>
@@ -194,16 +193,23 @@ class Facts {
             text(param ? param->getName() : "");
             type(param ? param->getType() : fn->getParamType(i), depth + 1);
         }
-        unsigned count = 0;
-        if (decl) for (auto *attr : decl->attrs()) if (!attr->isImplicit()) count++;
-        number(count);
-        if (decl) for (auto *attr : decl->attrs()) {
-            if (attr->isImplicit()) continue;
-            std::string spelling;
-            llvm::raw_string_ostream stream(spelling);
-            attr->printPretty(stream, ctx.getPrintingPolicy());
-            text(spelling);
+        // Function declarations can have visibility, linkage or diagnostic
+        // attributes which aren't part of the C pointer type. Obtain actual
+        // argument-passing attributes from the prototype, including typedefs.
+        const auto info = fn->getExtInfo();
+        llvm::SmallVector<std::string, 4> attributes;
+        if (info.getHasRegParm()) attributes.push_back("regparm(" + std::to_string(info.getRegParm()) + ")");
+        if (info.getNoCallerSavedRegs()) attributes.push_back("no_caller_saved_registers");
+        if (info.getCmseNSCall()) attributes.push_back("cmse_nonsecure_call");
+        for (unsigned i = 0; i < fn->getNumParams() && fn->hasExtParameterInfos(); ++i) {
+            const auto parameter = fn->getExtParameterInfo(i);
+            if (parameter.getABI() != ParameterABI::Ordinary || parameter.hasPassObjectSize()) {
+                error = "unsupported C parameter ABI";
+                return;
+            }
         }
+        number(attributes.size());
+        for (const auto &attr : attributes) text(attr);
     }
 
     void type(QualType q, unsigned depth = 0, const FunctionDecl *decl = nullptr) {
@@ -352,7 +358,8 @@ class Facts {
             auto *value = expression->getUnderlyingExpr()->IgnoreParens();
             origin(info->getDefinitionLoc(), TITAN_CLANG_MACRO, question.name);
             QualType q = value->getType();
-            type(q);
+            const auto *ref = llvm::dyn_cast<DeclRefExpr>(value->IgnoreParenImpCasts());
+            type(q, 0, ref ? llvm::dyn_cast<FunctionDecl>(ref->getDecl()) : nullptr);
             layout(q);
             Category kind = RValue;
             if (q->isFunctionType()) kind = FunctionName;
@@ -398,7 +405,6 @@ class Facts {
                 if (!tag) continue;
                 q = ctx.getCanonicalTagType(tag);
             } else if (auto *alias = llvm::dyn_cast<TypedefNameDecl>(decl)) {
-                if (question.space == TITAN_CLANG_VALUE_NAME) continue;
                 q = ctx.getTypedefType(ElaboratedTypeKeyword::None, {}, alias);
             } else if (auto *value = llvm::dyn_cast<ValueDecl>(decl)) q = value->getType();
             else continue;

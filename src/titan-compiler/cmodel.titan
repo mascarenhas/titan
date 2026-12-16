@@ -351,7 +351,8 @@ function Query.type_name(name: string, span: source.Span): Query
 end
 
 --- Look up the preprocessor-visible value: an object macro takes precedence
--- over the ordinary declaration it shadows. This never returns a typedef.
+-- over the ordinary declaration it shadows. A typedef-only spelling has
+-- category=nil and remains distinguishable from a missing declaration.
 function Query.value_name(name: string, span: source.Span): Query
   return { name = name, namespace = Namespace.ordinary(), span = span, type_only = false, value_only = true }
 end

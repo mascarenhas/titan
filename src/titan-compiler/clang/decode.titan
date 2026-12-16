@@ -226,7 +226,12 @@ local function Reader:answer(questions: const {cmodel.Query}): cmodel.Answer
     const category? = self:category()
     local macro: cmodel.Macro?
     case origin.namespace when macro() then macro = cmodel.Macro(origin, self:bytes(32)) end
-    if q.value_only and not category then raise Failure("ClangProtocol", "missing C value witness") end
+    if q.value_only and not category then
+      case ty
+      when typedef() then
+        if namespace_code(origin.namespace) ~= 0 then raise Failure("ClangProtocol", "invalid C typedef origin") end
+      else raise Failure("ClangProtocol", "missing C value witness") end
+    end
     if q.type_only and category then raise Failure("ClangProtocol", "expected a type, not a value") end
     declarations[i] = cmodel.Declaration(origin, ty, layout, bits, category, macro)
   end

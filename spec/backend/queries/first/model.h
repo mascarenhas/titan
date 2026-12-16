@@ -18,6 +18,10 @@ struct Node {
 };
 typedef union { int number; double real; } Choice;
 typedef Count (*Callback)(const Node *, _Bool);
+typedef int (*OpenFunction)(Node *);
+extern int open_hidden(Node *state) __attribute__((visibility("hidden"), nonnull(1)));
+extern int open_ordinary(Node *state);
+#define open_alias (open_hidden)
 extern int dispatch(const Node *node, Count size, _Bool update, ...)
     __attribute__((warn_unused_result));
 
