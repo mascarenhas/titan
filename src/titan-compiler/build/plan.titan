@@ -64,11 +64,16 @@ local function Job:product(): Product
     if not entry then return Product.library() end
     local owner = entry
     if self.request.test_build then owner = self.roots[1] end
-    const stem = self.by_name[owner].unit.output_stem
+    const unit = self.by_name[owner].unit
+    const rel = slash(owner)
+    const folder = unit.output_stem ~= rel
+    const stem = folder and (rel .. "__main") or rel
     local filename = raw_join(self.request.output, stem)
     case self.services.pack.spec.object_format
     when wasm() then filename = filename .. ".mjs"
-    when coff() then filename = raw_join(raw_join(self.request.output, "bin"), owner .. ".exe")
+    when coff() then
+      const exe_name = folder and (owner .. "__main") or owner
+      filename = raw_join(raw_join(self.request.output, "bin"), exe_name .. ".exe")
     end
     return Product.program(filename, linked)
   else return self.request.product end
@@ -215,34 +220,50 @@ local function Job:plan()
   const product = self:product()
   case product
   when program(filename) then
-    const dest = canonical_output(filename)
-    for i = 1, #self.graph.ordered do
-      const item = self.graph.ordered[i]
-      if not (self.request.test_build and item.checked.name == test_runner_module) then
-        if dest == canonical_output(raw_join(self.request.output, item.unit.output_stem .. ".o")) then
-          fail("OutputCollision", "executable path overlaps an object: " .. dest)
-        end
-        for j = 1, #item.tree.files do
-          const file = item.tree.files[j].file
-          if dest == canonical_output(file.display_path) or dest == file.canonical_path then
-            fail("OutputCollision", "executable path overlaps an input: " .. dest)
+    const reserved: {string} = {canonical_output(filename)}
+    case spec.object_format
+    when wasm() then
+      const stem = strings.sub(filename, 1, #filename - 4)
+      reserved[2] = canonical_output(stem .. ".wasm")
+      reserved[3] = canonical_output(stem .. ".wasm.map")
+      reserved[4] = canonical_output(stem .. ".wasm.trace.gz")
+    end
+    for r = 1, #reserved do
+      const dest = reserved[r]
+      for i = 1, #self.graph.ordered do
+        const item = self.graph.ordered[i]
+        if not (self.request.test_build and item.checked.name == test_runner_module) then
+          if dest == canonical_output(raw_join(self.request.output, item.unit.output_stem .. ".o")) then
+            fail("OutputCollision", "executable path overlaps an object: " .. dest)
+          end
+          for j = 1, #item.tree.files do
+            const file = item.tree.files[j].file
+            if dest == canonical_output(file.display_path) or dest == file.canonical_path then
+              fail("OutputCollision", "executable path overlaps an input: " .. dest)
+            end
+          end
+          for j = 1, #item.checked.observations do
+            const resolved? = item.checked.observations[j].resolved
+            if resolved and dest == resolved then
+              fail("OutputCollision", "executable path overlaps an input: " .. dest)
+            end
           end
         end
       end
-    end
-    for i = 1, #self.graph.bindings do
-      const provider? = self.graph.bindings[i].provider
-      if provider and dest == provider.canonical_path then fail("OutputCollision", "executable path overlaps a provider: " .. dest) end
-    end
-    if extra_objs then
-      for i = 1, #extra_objs do
-        if dest == absolute(extra_objs[i]) then fail("OutputCollision", "executable path overlaps an input: " .. dest) end
+      for i = 1, #self.graph.bindings do
+        const provider? = self.graph.bindings[i].provider
+        if provider and dest == provider.canonical_path then fail("OutputCollision", "executable path overlaps a provider: " .. dest) end
       end
-    end
-    const c_inputs? = self.request.c_sources
-    if c_inputs then
-      for i = 1, #c_inputs do
-        if dest == absolute(c_inputs[i]) then fail("OutputCollision", "executable path overlaps an input: " .. dest) end
+      if extra_objs then
+        for i = 1, #extra_objs do
+          if dest == canonical_output(extra_objs[i]) then fail("OutputCollision", "executable path overlaps an input: " .. dest) end
+        end
+      end
+      const c_inputs? = self.request.c_sources
+      if c_inputs then
+        for i = 1, #c_inputs do
+          if dest == canonical_output(c_inputs[i]) then fail("OutputCollision", "executable path overlaps an input: " .. dest) end
+        end
       end
     end
   end

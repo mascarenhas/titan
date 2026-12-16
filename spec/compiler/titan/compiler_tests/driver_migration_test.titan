@@ -31,6 +31,13 @@ local function issue_label(issue: diagnostic.Issue): string
   end
 end
 
+local function issue_message(issue: diagnostic.Issue): string
+  case issue.reason
+  when located(problem) then return problem.message
+  when external(_, _, text) then return text
+  end
+end
+
 local function expect_ok<|T|>(result: diagnostic.Result<|T|>): T
   case result
   when ok(data) then return data
@@ -197,23 +204,36 @@ function test_target_source_selection_rows_and_reserved_suffixes(_: test.Context
   const miscase_inactive = resolver.memory({["src/m/m.titan"] = "", ["src/m/m.Windows.titan"] = ""})
   expect_failed(expect_ok(resolver.sources(miscase_inactive, {"src"}, target.SourceLabel.linux(), {})):select("m", active), "MisCasedTarget")
 
-  -- 3. No-variant contributor order is preserved when any one member becomes a variant (L14772).
+  -- 3. Same-name root/folder precedence (L14731) and bytewise logical-filename contributor
+  -- sorting with a-common / a / a_extra (L14754, L14772: '-'=45 < '.'=46 < '_'=95 distinguishes
+  -- sorting logical filenames "a-common.titan" < "a.titan" < "a_extra.titan" from stems!).
+  const clash_root = resolver.memory({
+    ["r1/same/same.titan"] = "x = 1\n",
+    ["r1/same.titan"] = "x = 2\n",
+    ["r2/flat_first.titan"] = "x = 3\n",
+    ["r3/flat_first/flat_first.titan"] = "x = 4\n",
+  })
+  const u_same = select_unit(clash_root, {"r1", "r2", "r3"}, target.SourceLabel.linux(), "same")
+  test.assert(path.to_slash(u_same.files[1].canonical_path) == "r1/same/same.titan")
+  const u_ff = select_unit(clash_root, {"r1", "r2", "r3"}, target.SourceLabel.linux(), "flat_first")
+  test.assert(path.to_slash(u_ff.files[1].canonical_path) == "r2/flat_first.titan")
+
   const plain_f = resolver.memory({
     ["src/pkg/pkg.titan"] = "a = 1\n",
-    ["src/pkg/alpha.titan"] = "local b = 2\n",
-    ["src/pkg/beta.titan"] = "local c = 3\n",
-    ["src/pkg/gamma.titan"] = "local d = 4\n",
+    ["src/pkg/a_extra.titan"] = "local b = 2\n",
+    ["src/pkg/a.titan"] = "local c = 3\n",
+    ["src/pkg/a-common.titan"] = "local d = 4\n",
   })
   const var_f = resolver.memory({
     ["src/pkg/pkg.titan"] = "a = 1\n",
-    ["src/pkg/alpha.titan"] = "local b = 2\n",
-    ["src/pkg/beta.native.titan"] = "local c = 3\n",
-    ["src/pkg/gamma.titan"] = "local d = 4\n",
+    ["src/pkg/a_extra.titan"] = "local b = 2\n",
+    ["src/pkg/a.native.titan"] = "local c = 3\n",
+    ["src/pkg/a-common.titan"] = "local d = 4\n",
   })
   test.assert(same_list(basenames(select_unit(plain_f, {"src"}, target.SourceLabel.linux(), "pkg")),
-      {"pkg.titan", "alpha.titan", "beta.titan", "gamma.titan"}))
+      {"pkg.titan", "a-common.titan", "a.titan", "a_extra.titan"}))
   test.assert(same_list(basenames(select_unit(var_f, {"src"}, target.SourceLabel.linux(), "pkg")),
-      {"pkg.titan", "alpha.titan", "beta.native.titan", "gamma.titan"}))
+      {"pkg.titan", "a-common.titan", "a.native.titan", "a_extra.titan"}))
 
   -- 4. Never reads inactive syntax/headers, and selected read/list failures do NOT fall back (L14805, L14830).
   const base_mem = resolver.memory({
@@ -460,48 +480,115 @@ mut_var: { boolean } = {}
   test.assert(#g_arr:diagnostics() == 0)
   const arr_pub = expect_ok(metadata.encode_public(checked_of(g_arr, "arrs"):declared_interface(), spec))
   const arr_dec = expect_ok(metadata.read_public(arr_pub, "arrs", spec, reader, active))
-  local saw_maybe_field, saw_ro_var, saw_mut_var = false, false, false
+  local saw_rec_view, saw_iface_view, saw_id_view, saw_opt_view, saw_ro_var, saw_mut_var = false, false, false, false, false, false
   for i = 1, #arr_dec.exports do
     case arr_dec.exports[i]
     when record_type(_, fields) then
-      case fields[1].ty when array(q) then case q when view() then saw_maybe_field = true end end
-    when variable(name, _, is_const) then
-      if name == "ro_var" then test.assert(is_const); saw_ro_var = true end
-      if name == "mut_var" then test.assert(not is_const); saw_mut_var = true end
+      case fields[1].ty when array(q) then case q when view() then saw_rec_view = true end end
+    when interface_type(_, fields) then
+      case fields[1].ty when array(q) then case q when view() then saw_iface_view = true end end
+    when func(c) then
+      if c.name == "identity" then
+        case c.declared.inputs[1] when array(qi) then
+          case c.declared.results[1] when array(qo) then
+            case qi when view() then case qo when view() then saw_id_view = true end end
+          end
+        end
+      elseif c.name == "optional" then
+        case c.declared.inputs[1] when option(ti) then
+          case ti when array(qi) then
+            case c.declared.results[1] when option(to) then
+              case to when array(qo) then
+                case qi when view() then case qo when view() then saw_opt_view = true end end
+              end
+            end
+          end
+        end
+      end
+    when variable(name, ty, is_const) then
+      if name == "ro_var" then
+        case ty when array(q) then case q when immutable() then test.assert(is_const); saw_ro_var = true end end
+      elseif name == "mut_var" then
+        case ty when array(q) then case q when mutable() then test.assert(not is_const); saw_mut_var = true end end
+      end
     end
   end
-  test.assert(saw_maybe_field and saw_ro_var and saw_mut_var)
+  test.assert(saw_rec_view and saw_iface_view and saw_id_view and saw_opt_view and saw_ro_var and saw_mut_var)
 
   const quals: const {types.Qualifier} = {types.Qualifier.mutable(), types.Qualifier.immutable(), types.Qualifier.view()}
   for i = 1, #quals do
     const a = types.Type.array(quals[i], types.Type.boolean())
+    const expected_o = a:optional()
+    const expected_m = types.Type.map(types.Type.string(), a)
+    const expected_n = types.Type.array(types.Qualifier.mutable(), a)
     const snap = types.InterfaceSnapshot("aq", spec.abi_key, {
       types.Export.variable("a", a, false),
-      types.Export.variable("o", a:optional(), false),
-      types.Export.variable("m", types.Type.map(types.Type.string(), a), false),
-      types.Export.variable("n", types.Type.array(types.Qualifier.mutable(), a), false),
+      types.Export.variable("o", expected_o, false),
+      types.Export.variable("m", expected_m, false),
+      types.Export.variable("n", expected_n, false),
     }, {}, {}, {}, {})
     const back = expect_ok(metadata.read_public(expect_ok(metadata.encode_public(snap, spec)), "aq", spec, reader, active))
     test.assert(#back.exports == 4)
+    for k = 1, 4 do
+      case back.exports[k]
+      when variable(vname, vty) then
+        if vname == "a" then test.assert(vty:same(a))
+        elseif vname == "o" then test.assert(vty:same(expected_o))
+        elseif vname == "m" then test.assert(vty:same(expected_m))
+        elseif vname == "n" then test.assert(vty:same(expected_n))
+        else raise "unexpected var " .. vname end
+      else raise "expected variable export" end
+    end
   end
 
   -- 3. Hostile raw TTMD with invalid Array qualifier union tag is rejected (L3044).
-  const sp = protobuf.serialize(metadata.StringPage({"items"}))
-  const bad_arr_page = protobuf.serialize(metadata.TypePage({metadata.TypeRow.boolean(), metadata.TypeRow.array(types.Qualifier.view(), 1)}))
-  -- TypeRow.array is encoded inside TypePage; build a raw TTMD with invalid qualifier field tag 9 inside TypeRow.array.
-  const hostile_tp = "\10\2\40\1\10\6\90\4\10\2\72\0"  -- malformed Qualifier tag 9 inside array
-  const dp = protobuf.serialize(metadata.DeclarationPage({metadata.Declaration.variable(1, 2, false)}))
-  const pages: const {metadata.PageRef} = {
-    metadata.PageRef(2, 1, 1, #sp),
-    metadata.PageRef(4, 1, 2, #hostile_tp),
-    metadata.PageRef(5, 1, 1, #dp),
-  }
-  const dir_bytes = protobuf.serialize(metadata.Directory("aq", "0.7", spec.triple, spec.abi_key, nil, nil, pages))
-  const body = dir_bytes .. sp .. hostile_tp .. dp
-  const hdr = "TTMD\1\3\0\0" .. strings.pack("<I4I4", #dir_bytes, #body - #dir_bytes)
-  const raw_packet = hdr .. sha256.digest(hdr .. body) .. body
-  test.assert(#bad_arr_page > 0)
-  expect_failed(metadata.read_public(raw_packet, "aq", spec, reader, active), "InvalidMetadata")
+  -- Start from real metadata.encode_public (positive control passes read_public), mutate ONLY
+  -- the Qualifier arm tag byte (3 -> 9) inside TypeRow.array, re-sign SHA-256, and assert
+  -- specific qualifier/protobuf rejection (NOT framing, row count, or checksum).
+  const q_snap = types.InterfaceSnapshot("aq", spec.abi_key, {
+    types.Export.variable("items", types.Type.array(types.Qualifier.view(), types.Type.boolean()), false),
+  }, {}, {}, {}, {})
+  const valid_env = expect_ok(metadata.encode_public(q_snap, spec))
+  const ok_back = expect_ok(metadata.read_public(valid_env, "aq", spec, reader, active))
+  test.assert(#ok_back.exports == 1)
+  const arr_row = protobuf.serialize(metadata.TypeRow.array(types.Qualifier.view(), 1))
+  const env_prefix = strings.sub(valid_env, 1, 16)
+  const env_body = strings.sub(valid_env, 49)
+  const row_pos? = strings.find(env_body, arr_row)
+  test.assert(row_pos ~= nil, "expected TypeRow.array bytes inside real encoded TypePage")
+  const q_off? = strings.find(arr_row, "\x1a\0")
+  test.assert(q_off ~= nil, "expected Qualifier.view tag 0x1a 0x00 inside TypeRow.array")
+  const bad_row = strings.sub(arr_row, 1, (q_off as integer) - 1) .. "\x4a\0" .. strings.sub(arr_row, (q_off as integer) + 2)
+  const bad_body = strings.sub(env_body, 1, (row_pos as integer) - 1) .. bad_row ..
+                   strings.sub(env_body, (row_pos as integer) + #arr_row)
+  test.assert(#bad_body == #env_body)
+  const mutated_env = env_prefix .. sha256.digest(env_prefix .. bad_body) .. bad_body
+  case metadata.read_public(mutated_env, "aq", spec, reader, active)
+  when failed(issues) then
+    const msg = issue_message(issues[1])
+    test.assert(issue_label(issues[1]) == "InvalidMetadata", msg)
+    test.assert(strings.find(msg, "unsupported metadata") == nil and
+                strings.find(msg, "row count mismatch") == nil and
+                strings.find(msg, "checksum") == nil, "unexpected framing error: " .. msg)
+  else raise "expected InvalidMetadata on mutated Qualifier tag" end
+
+  -- 3b. L2012: two valid physical plans differing ONLY in a valid field layout produce
+  -- distinct public metadata envelopes, while identical plans match byte-for-byte.
+  const lay_owner = types.Owner("phys", "Pair", types.OwnerKind.record_type())
+  const lay_rec = types.Export.record_type(lay_owner, {
+    types.Field("a", types.Type.integer(), false, 0),
+    types.Field("b", types.Type.integer(), false, 1),
+  }, false, nil)
+  const lay_a = types.InterfaceSnapshot("phys", spec.abi_key, {lay_rec}, {},
+      {types.Layout(lay_owner, 0, 16, 8, {types.Storage.native(0, 8, 8), types.Storage.native(8, 8, 8)})},
+      {}, {})
+  const lay_b = types.InterfaceSnapshot("phys", spec.abi_key, {lay_rec}, {},
+      {types.Layout(lay_owner, 0, 24, 8, {types.Storage.native(0, 8, 8), types.Storage.native(16, 8, 8)})},
+      {}, {})
+  const enc_a1 = expect_ok(metadata.encode_public(lay_a, spec))
+  const enc_a2 = expect_ok(metadata.encode_public(lay_a, spec))
+  const enc_b = expect_ok(metadata.encode_public(lay_b, spec))
+  test.assert(enc_a1 == enc_a2 and enc_a1 ~= enc_b)
 
   -- 4. Portable C99 metadata: primitives, void*, callbacks, owned, Void alias, reject value-facing void (L3104..L3225).
   const cint = cmodel.CType.integer(3, 32, true)
@@ -521,16 +608,38 @@ mut_var: { boolean } = {}
   const c_back = expect_ok(metadata.read_public(expect_ok(metadata.encode_public(c_snap, spec)), "c99", spec, reader, active))
   test.assert(#c_back.exports == 4)
 
-  -- L3124: C function pointers in TValue-backed slots (Option, Array, Map, Record field).
-  const cb_owner = types.Owner("c99", "Hold", types.OwnerKind.record_type())
-  const cb_fields: const {types.Field} = {types.Field("cb", cb_ty, false, 0)}
+  -- L3124: C function pointers in TValue-backed slots (Option, Array, Map, Record, Union, Interface)
+  -- round-trip with exact callback prototype equality!
+  const cb_rec_owner = types.Owner("c99", "Hold", types.OwnerKind.record_type())
+  const cb_union_owner = types.Owner("c99", "Choice", types.OwnerKind.union_type())
+  const cb_iface_owner = types.Owner("c99", "Hook", types.OwnerKind.interface_type())
+  const cb_arr_ty = types.Type.array(types.Qualifier.mutable(), cb_ty)
+  const cb_opt_ty = cb_ty:optional()
+  const cb_map_ty = types.Type.map(types.Type.string(), cb_ty)
+  const cb_arm_sig = types.Signature({cb_ty}, nil, {types.Type.nominal(cb_union_owner, {})}, nil)
+  const cb_arm_ctor = types.Callable("c99", cb_union_owner, "fn_arm", {"cb"}, nil, cb_arm_sig, cb_arm_sig)
   const tv_snap = types.InterfaceSnapshot("c99", spec.abi_key, {
-    types.Export.record_type(cb_owner, cb_fields, false, nil),
-    types.Export.variable("opt_cb", cb_ty:optional(), false),
-    types.Export.variable("map_cb", types.Type.map(types.Type.string(), cb_ty), false),
+    types.Export.record_type(cb_rec_owner, {types.Field("cb", cb_ty, false, 0)}, false, nil),
+    types.Export.union_type(cb_union_owner, {types.Variant("fn_arm", 0, {types.Field("cb", cb_ty, false, 0)}, cb_arm_ctor)}, 1),
+    types.Export.interface_type(cb_iface_owner, {types.Field("cb", cb_ty, false, 0)}, {}),
+    types.Export.variable("opt_cb", cb_opt_ty, false),
+    types.Export.variable("arr_cb", cb_arr_ty, false),
+    types.Export.variable("map_cb", cb_map_ty, false),
   }, {}, {}, {}, {})
   const tv_back = expect_ok(metadata.read_public(expect_ok(metadata.encode_public(tv_snap, spec)), "c99", spec, reader, active))
-  test.assert(#tv_back.exports == 3)
+  test.assert(#tv_back.exports == 6)
+  for k = 1, 6 do
+    case tv_back.exports[k]
+    when record_type(_, fields) then test.assert(fields[1].ty:same(cb_ty))
+    when union_type(_, variants) then test.assert(variants[1].parts[1].ty:same(cb_ty))
+    when interface_type(_, fields) then test.assert(fields[1].ty:same(cb_ty))
+    when variable(vname, vty) then
+      if vname == "opt_cb" then test.assert(vty:same(cb_opt_ty))
+      elseif vname == "arr_cb" then test.assert(vty:same(cb_arr_ty))
+      elseif vname == "map_cb" then test.assert(vty:same(cb_map_ty))
+      else raise "unexpected var " .. vname end
+    else raise "unexpected export kind" end
+  end
 
   -- L3169: public raw C declaration round-trips without granting source authority.
   const raw_proto = cmodel.Prototype({cint}, {"x"}, cint, false, cmodel.CallConv.c(), {})
@@ -668,8 +777,11 @@ function PreflightTools:lock(_: string, _: build.Product, _: diagnostic.Cancel):
 end
 function PreflightTools:close() end
 
-local record DummyEmitter end
+local record DummyEmitter
+  emit_calls: integer
+end
 function DummyEmitter:emit(module: verifier.VerifiedModule, _: diagnostic.Cancel): diagnostic.Result<|backend.ObjectSet|>
+  self.emit_calls = self.emit_calls + 1
   const name = module.ir.name
   const rel = (strings.gsub(name, "\\.", function(_: string): string return "/" end)) .. ".o"
   const meta = expect_ok(metadata.encode_public(module.ir.declared, module.ir.target))
@@ -697,10 +809,11 @@ end
 -- and shallow-to-exact binary candidate order.
 function test_build_preflight_main_aliases_generic_refusal_and_prefixes(_: test.Context)
   const pack = wasm_pack()
-  const run_build = function(files: resolver.Files, bin: const {string}, req: build.Request): (diagnostic.Result<|build.Report|>, PreflightStage?)
+  const run_build = function(files: resolver.Files, bin: const {string}, req: build.Request): (diagnostic.Result<|build.Report|>, PreflightStage?, DummyEmitter)
     const tools = PreflightTools(nil)
-    const res = build.run(files, {"src"}, bin, nil, build.Services(pack, DummyEmitter(), tools), req, active)
-    return res, tools.stage
+    const emitter = DummyEmitter(0)
+    const res = build.run(files, {"src"}, bin, nil, build.Services(pack, emitter, tools), req, active)
+    return res, tools.stage, emitter
   end
 
   -- 1. L5063: main via local, self-qualified (M.Result), and imported source aliases selects program!
@@ -720,6 +833,38 @@ function main(args: Arguments): Code return #args end
   case (st_alias as PreflightStage).last_product
   when program(filename) then test.assert(filename == path.normalize("out/app.mjs"))
   else raise "expected standalone program via transparent main aliases" end
+
+  -- 1b. L1322: inferred executable uses __main suffix for folder modules (standalone & --test)
+  -- and plain logical stem for flat modules; L14277: pre-worker collision on .wasm.map and
+  -- .wasm.trace.gz fails OutputCollision with emit_calls == 0!
+  const folder_main = resolver.memory({
+    ["src/pkg/mod/mod.titan"] = "function main(_: {string}): integer return 0 end\n",
+    ["src/pkg/flat.titan"] = "function main(_: {string}): integer return 0 end\n",
+  })
+  const r_fm, st_fm? = run_build(folder_main, {}, build.Request({"pkg.mod"}, "out", build.Product.infer(false), false))
+  expect_ok(r_fm)
+  case (st_fm as PreflightStage).last_product
+  when program(filename) then test.assert(filename == path.normalize("out/pkg/mod__main.mjs"), filename)
+  else raise "expected folder __main browser program" end
+  const r_fl, st_fl? = run_build(folder_main, {}, build.Request({"pkg.flat"}, "out", build.Product.infer(false), false))
+  expect_ok(r_fl)
+  case (st_fl as PreflightStage).last_product
+  when program(filename) then test.assert(filename == path.normalize("out/pkg/flat.mjs"), filename)
+  else raise "expected flat browser program" end
+
+  const map_collide_files = resolver.memory({
+    ["src/app.titan"] = "function main(_: {string}): integer return 0 end\n",
+  })
+  const r_map_col, _, em_map = run_build(map_collide_files, {},
+      build.Request({"app"}, "out", build.Product.program("out/app.mjs"), false, false, nil, nil, false, nil, 1, false,
+                    {"out/app.wasm.map"}, nil))
+  expect_failed(r_map_col, "OutputCollision")
+  test.assert(em_map.emit_calls == 0, "map collision must fail before worker emit")
+  const r_trace_col, _, em_trace = run_build(map_collide_files, {},
+      build.Request({"app"}, "out", build.Product.program("out/app.mjs"), false, false, nil, nil, false, nil, 1, false,
+                    {"out/app.wasm.trace.gz"}, nil))
+  expect_failed(r_trace_col, "OutputCollision")
+  test.assert(em_trace.emit_calls == 0, "trace collision must fail before worker emit")
 
   -- 2. L5087: main via binary-provider archive alias (checked_types.Args) selects program!
   const prov_types = make_provider_archive("checked_types", "type Args = {string}\n")

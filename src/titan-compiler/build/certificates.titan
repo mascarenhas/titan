@@ -197,7 +197,7 @@ local function Job:restore(item: resolver.SourceModule, filename: string, recipe
     local remaining = file_limit - #bytes
     for i = 1, #expected do
       const hint = expected[i]
-      const file = path.join(path.dirname(full), path.from_slash(hint.path))
+      const file = raw_join(raw_parent(full), path.from_slash(hint.path))
       const companion? = self:cached_file(file)
       if not companion or #companion > remaining then return nil end
       remaining = remaining - #companion

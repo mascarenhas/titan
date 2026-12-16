@@ -1,5 +1,9 @@
 local resolver = import "titan-compiler.resolver"
 
+function host_target(): string?
+  return nil
+end
+
 function exe_dir(): string?
   return nil
 end

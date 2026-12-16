@@ -281,7 +281,7 @@ const prodTestOpt = readFileSync(optLog, 'utf8');
 assert(prodTestOpt.includes('-O2'), prodTestOpt);
 assert(prodTestOpt.includes('--skip-pass=inlining-optimizing'), prodTestOpt);
 assert(prodTestOpt.includes('--skip-pass=duplicate-function-elimination'), prodTestOpt);
-await execProduct(join(prodTestDir, 'suite/folder_test/folder_test.mjs'), true, 10);
+await execProduct(join(prodTestDir, 'suite/folder_test__main.mjs'), true, 10);
 
 writeFileSync(optLog, '');
 const valTestDir = join(root, 'val-test-check');

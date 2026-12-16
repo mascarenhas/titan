@@ -3,7 +3,12 @@ local fs = import "fs"
 local os = import "os"
 local path = import "path"
 local strings = import "string"
+local host_os = import "titanc_host_os"
 local resolver = import "titan-compiler.resolver"
+
+function host_target(): string?
+  return host_os.name()
+end
 
 function exe_dir(): string?
   return path.dirname(os.exepath())
@@ -17,11 +22,25 @@ catch
   return path.dirname(path.dirname(os.exepath()))
 end
 
+local function has_parent_component(value: string): boolean
+  const slashed = path.to_slash(value)
+  return slashed == ".." or strings.sub(slashed, 1, 3) == "../" or
+         strings.sub(slashed, -3) == "/.." or strings.find(slashed, "/../") ~= nil
+end
+
+-- Match titan_path.c:titan_path_push_root: join relative values to cwd without
+-- premature lexical collapse, resolve via realpath only when a '..' component
+-- is present (falling back lexically on realpath failure), and preserve
+-- ordinary symlink spellings otherwise.
 function compiler_root(override: string?): (string?, string?)
   if override and #override > 0 then
-    if path.is_absolute(override) then return path.normalize(override), nil end
-    const cwd = os.cwd()
-    return path.normalize(path.join(cwd, override)), nil
+    local raw = override
+    if not path.is_absolute(override) then raw = os.cwd() .. path.separator .. override end
+    if has_parent_component(raw) then
+      return fs.realpath(raw), nil
+    catch
+    end
+    return path.normalize(raw), nil
   end
   const physical = fs.realpath(os.exepath())
   return path.dirname(path.dirname(physical)), nil

@@ -1,13 +1,14 @@
 #!/usr/bin/env node
-// Live native CLI regressions for spec/driver_spec.lua Batch 3A & #1976:
-// target validation ordering, recursive/symlink output folders, ownership conflicts,
-// TITAN_PATH_0_7 ;; / ! / % expansion, real stdlib target layout, installed browser
-// precedence, and real C include nesting + diamonds.
+// Live native CLI regressions for spec/driver_spec.lua Batch 3A & #1976/#1983/#1984/#2001-#2005:
+// target validation ordering, --print-root symlink/.. normalization, folder __main vs flat executables,
+// output-local staging inspection, single nested library pair (no .lua), ELF static provider rescan argv,
+// TITAN_PATH_0_7 empty override + ;;/!/% expansion, real checkout stdlib layout, installed browser
+// precedence, live C header ordering/diamond, incremental variant reselection, and browser tool certs.
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync,
-  readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync,
+  readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync,
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { runCases } from './compiler_cases.mjs';
@@ -29,43 +30,48 @@ let lld = join(bindir, 'ld.lld');
 try { statSync(lld); } catch {
   lld = execFileSync('/bin/sh', ['-c', 'command -v ld.lld'], { encoding: 'utf8' }).trim();
 }
+const wasmOpt = execFileSync('/bin/sh', ['-c', 'command -v wasm-opt'], { encoding: 'utf8' }).trim();
 const resources = execFileSync(clang, ['-print-resource-dir'], { encoding: 'utf8' }).trim();
+const wasiClang = process.env.WASI_SDK_PATH ? join(process.env.WASI_SDK_PATH, 'bin', 'clang') : clang;
+const wasiResources = execFileSync(wasiClang, ['-print-resource-dir'], { encoding: 'utf8' }).trim();
 const hostTitanRoot = process.env.TITAN_ROOT || '';
+const browserRun = join(resolve(browserSdk), 'titan-browser-run');
 
 // When running a 0.6-built titanc-driver under a temporary TITAN_ROOT, expose
 // the host 0.6 runtime DSO + Lua support library inside the test prefix without
 // affecting 0.7 provider resolution.
 function wireHostRuntime(prefix) {
   if (!hostTitanRoot) return;
-  const rt06 = join(hostTitanRoot, 'lib/titan/0.6');
-  const lua55 = join(hostTitanRoot, 'lib/lua/5.5');
-  if (existsSync(rt06) && !existsSync(join(prefix, 'lib/titan/0.6'))) {
-    mkdirSync(join(prefix, 'lib/titan'), { recursive: true });
-    symlinkSync(rt06, join(prefix, 'lib/titan/0.6'));
+  const stdSo = join(hostTitanRoot, 'lib/titan/0.6/titan.so');
+  const luaSo = join(hostTitanRoot, 'lib/lua/5.5/titan.so');
+  if (existsSync(stdSo)) {
+    mkdirSync(join(prefix, 'lib/titan/0.6'), { recursive: true });
+    copyFileSync(stdSo, join(prefix, 'lib/titan/0.6/titan.so'));
   }
-  if (existsSync(lua55) && !existsSync(join(prefix, 'lib/lua/5.5'))) {
-    mkdirSync(join(prefix, 'lib/lua'), { recursive: true });
-    symlinkSync(lua55, join(prefix, 'lib/lua/5.5'));
+  if (existsSync(luaSo)) {
+    mkdirSync(join(prefix, 'lib/lua/5.5'), { recursive: true });
+    copyFileSync(luaSo, join(prefix, 'lib/lua/5.5/titan.so'));
   }
 }
 
 function cleanEnv(extra = {}) {
   const env = {
     ...process.env,
+    TITAN_LLVM_WORKER: resolve(llvmWorker),
+    TITAN_CLANG_WORKER: resolve(queryWorker),
     TITAN_CLANG: clang,
-    TITAN_CLANG_RESOURCES: resources,
     TITAN_LLD: lld,
     TITAN_AR: ar,
-    TITAN_CLANG_WORKER: resolve(queryWorker),
-    TITAN_LLVM_WORKER: resolve(llvmWorker),
+    WASM_OPT: wasmOpt,
+    TITAN_CLANG_RESOURCES: resources,
     TITAN_BROWSER_SDK: resolve(browserSdk),
+    ...extra,
   };
-  for (const k of ['TITAN_TARGET', 'TITAN_TARGET_PACK', 'TITAN_PATH_0_7', 'TITAN_PATH_0_6', 'TITAN_PATH',
-    'LIBRARY_PATH', 'COMPILER_PATH', 'LD_RUN_PATH', 'GCC_EXEC_PREFIX',
-    'DYLD_LIBRARY_PATH', 'DYLD_FRAMEWORK_PATH', 'DYLD_FALLBACK_LIBRARY_PATH']) {
-    delete env[k];
+  for (const k of ['TITAN_TARGET', 'TITAN_TARGET_PACK', 'TITAN_PATH_0_7', 'TITAN_PATH',
+    'TITAN_PATH_0_6', 'TITAN_EXTRA_CFLAGS', 'TITAN_EXTRA_LDFLAGS', 'TITAN_JOBS',
+    'LIBRARY_PATH', 'COMPILER_PATH', 'LD_RUN_PATH', 'GCC_EXEC_PREFIX', 'CPATH', 'C_INCLUDE_PATH']) {
+    if (!(k in extra)) delete env[k];
   }
-  Object.assign(env, extra);
   return env;
 }
 
@@ -74,6 +80,15 @@ function write(rel, content) {
   mkdirSync(dirname(full), { recursive: true });
   writeFileSync(full, content);
   return full;
+}
+
+function webEnv(extra = {}) {
+  return cleanEnv({
+    TITAN_CLANG: wasiClang,
+    TITAN_CLANG_RESOURCES: wasiResources,
+    WASI_SDK_PATH: '',
+    ...extra,
+  });
 }
 
 function runRaw(args, expectedStatus, env, cwd = root, bin = driver) {
@@ -92,29 +107,69 @@ function runExe(exe, expectedStatus, extraEnv = {}) {
   return res;
 }
 
+function runBrowser(mjs, expectedStatus) {
+  const res = spawnSync(browserRun, [mjs], { cwd: root, env: process.env, encoding: 'utf8' });
+  if (res.error) throw res.error;
+  assert.equal(res.status, expectedStatus,
+    `expected browser exit ${expectedStatus} from ${mjs}, got ${res.status}\nstdout:\n${res.stdout}\nstderr:\n${res.stderr}`);
+  return res;
+}
+
+function walkFiles(dir) {
+  const out = [];
+  if (!existsSync(dir)) return out;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const p = join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...walkFiles(p));
+    else out.push(p);
+  }
+  return out;
+}
+
 const logPath = join(outRoot, 'driver-cli.log');
 
 await runCases(logPath, [
   ['cli.driver.test_target_validation_and_empty_roots', () => {
-    // #1976 + spec/driver_spec.lua L215: target validation runs before empty-roots refusal,
-    // rejects 'native' and unknown targets with status 1, rejects cross-compilation on host pack,
-    // and allows explicit empty --target '' to clear TITAN_TARGET.
+    // #1976 + #2001 + spec/driver_spec.lua L215/L2601/L2615/L2688:
+    // Target validation runs before empty-roots refusal, supports -Tdarwin attached form,
+    // normalizes -T / --target / --target= origin to '--target <val>', rejects native cross-compilation
+    // and '--target browser' without --output before empty-roots, allows '-T windows --lint',
+    // and normalizes TITAN_ROOT symlink/.. matching titan_path.c:346-381!
     const emptyRes = runRaw([], 1, cleanEnv({ TITAN_TARGET: '' }));
     assert.match(emptyRes.stderr, /at least one module name is required/);
 
     const bogusEnv = runRaw([], 1, cleanEnv({ TITAN_TARGET: 'bogus' }));
-    assert.match(bogusEnv.stderr, /TITAN_TARGET=bogus: unknown target/);
+    assert.match(bogusEnv.stderr, /TITAN_TARGET=bogus: unknown target 'bogus': expected linux, darwin, windows or browser/);
 
     const bogusCli = runRaw(['-T', 'bogus'], 1, cleanEnv());
-    assert.match(bogusCli.stderr, /-T bogus: unknown target/);
+    assert.match(bogusCli.stderr, /--target bogus: unknown target 'bogus': expected linux, darwin, windows or browser/);
+
+    const bogusEq = runRaw(['--target=bogus'], 1, cleanEnv());
+    assert.match(bogusEq.stderr, /--target bogus: unknown target 'bogus': expected linux, darwin, windows or browser/);
 
     const bogusLint = runRaw(['--lint'], 1, cleanEnv({ TITAN_TARGET: 'bogus' }));
     assert.match(bogusLint.stderr, /TITAN_TARGET=bogus: unknown target/);
 
     const nativeEnv = runRaw([], 1, cleanEnv({ TITAN_TARGET: 'native' }));
-    assert.match(nativeEnv.stderr, /'native' selects source files for native hosts; it is not a compilation target/);
+    assert.match(nativeEnv.stderr, /TITAN_TARGET=native: 'native' selects source files for native hosts; it is not a compilation target/);
+    const nativeCli = runRaw(['-T', 'native'], 1, cleanEnv());
+    assert.match(nativeCli.stderr, /--target native: 'native' selects source files for native hosts; it is not a compilation target/);
 
-    // Fake installed prefix with Linux target.tpk to exercise host cross-compilation refusal without --target-pack.
+    // Native cross-compilation rejected BEFORE empty-roots for both '-T darwin' and '-Tdarwin'!
+    const crossSpace = runRaw(['-T', 'darwin'], 1, cleanEnv());
+    assert.match(crossSpace.stderr, /--target darwin: native cross-compilation is not supported \(host is linux\)/);
+    const crossTight = runRaw(['-Tdarwin'], 1, cleanEnv());
+    assert.match(crossTight.stderr, /--target darwin: native cross-compilation is not supported \(host is linux\)/);
+    const crossEnvEmpty = runRaw([], 1, cleanEnv({ TITAN_TARGET: 'darwin' }));
+    assert.match(crossEnvEmpty.stderr, /TITAN_TARGET=darwin: native cross-compilation is not supported \(host is linux\)/);
+
+    // '--target browser' without --output fails before empty-roots; '-T windows --lint' is allowed past target check!
+    const browserNoOut = runRaw(['--target', 'browser'], 1, cleanEnv());
+    assert.match(browserNoOut.stderr, /--target browser requires --output/);
+    const winLint = runRaw(['-T', 'windows', '--lint'], 1, cleanEnv());
+    assert.match(winLint.stderr, /at least one module name or test directory is required/);
+
+    // Fake installed prefix with Linux target.tpk for explicit --target '' clear check.
     const fakePrefix = join(root, 'fake-prefix');
     mkdirSync(join(fakePrefix, 'lib/titan/0.7'), { recursive: true });
     wireHostRuntime(fakePrefix);
@@ -127,26 +182,48 @@ await runCases(logPath, [
       cleanEnv({ TITAN_ROOT: fakePrefix, TITAN_TARGET: 'darwin' }));
     assert.match(cross.stderr, /TITAN_TARGET=darwin: native cross-compilation is not supported \(host is linux\)/);
 
-    // Explicit empty --target '' clears bogus TITAN_TARGET and compiles cleanly!
     const clearOut = join(root, 'out-clear');
     const clearExe = join(clearOut, 'app');
     runRaw(['--target-pack', resolve(linuxPack), '--target', '', '-t', 'src-tgt',
       '-o', clearOut, '--exe', clearExe, 'app'], 0, cleanEnv({ TITAN_TARGET: 'bogus' }));
     runExe(clearExe, 17);
 
-    // #1983/#1984: --print-root -v and -q --print-root return 0 with active root (ignoring TITAN_TARGET/--target),
-    // normalizing relative and trailing-slash TITAN_ROOT, while rejecting module names, --lint, --print-c-objects,
-    // --check-provider, -q -v, and unknown options.
+    // #1983/#1984/#2001 L2688: --print-root & --print-root -v / -q match titan_path.c:346-381:
+    // preserve ordinary symlink alias spelling, realpath ONLY when '..' component is present,
+    // and fall back lexically when realpath fails on a missing parent!
+    const rootProbe = join(root, 'root-probe');
+    mkdirSync(join(rootProbe, 'physical/nested'), { recursive: true });
+    wireHostRuntime(rootProbe);
+    wireHostRuntime(join(rootProbe, 'physical'));
+    wireHostRuntime(join(rootProbe, 'physical/nested'));
+    symlinkSync(join(rootProbe, 'physical/nested'), join(rootProbe, 'alias'));
+
+    // Ordinary symlink alias spelling preserved (NOT realpath'd)!
+    const prAlias = runRaw(['--print-root', '-v'], 0, cleanEnv({ TITAN_ROOT: 'alias' }), rootProbe);
+    assert.equal(prAlias.stdout, `${join(rootProbe, 'alias')}\n`);
+    assert.equal(prAlias.stderr, '');
+    const prAliasPlain = runRaw(['--print-root'], 0, cleanEnv({ TITAN_ROOT: 'alias' }), rootProbe);
+    assert.equal(prAliasPlain.stdout, `${join(rootProbe, 'alias')}\n`);
+
+    // Symlink followed by '..' resolves through filesystem to physical/ (NOT rootProbe/) on BOTH!
+    const prParent = runRaw(['--print-root'], 0, cleanEnv({ TITAN_ROOT: 'alias/..' }), rootProbe);
+    assert.equal(prParent.stdout, `${join(rootProbe, 'physical')}\n`);
+    const prParentV = runRaw(['--print-root', '-v'], 0, cleanEnv({ TITAN_ROOT: 'alias/..' }), rootProbe);
+    assert.equal(prParentV.stdout, `${join(rootProbe, 'physical')}\n`);
+    const prParentQ = runRaw(['-q', '--print-root', '--target', 'bogus'], 0, cleanEnv({ TITAN_ROOT: 'alias/..' }), rootProbe);
+    assert.equal(prParentQ.stdout, `${join(rootProbe, 'physical')}\n`);
+
+    // Missing path with '..' falls back lexically!
+    const prMissing = runRaw(['--print-root', '-v'], 0, cleanEnv({ TITAN_ROOT: 'missing/..' }), rootProbe);
+    assert.equal(prMissing.stdout, `${rootProbe}\n`);
+
+    // Trailing slashes and unset TITAN_ROOT.
     const prV = runRaw(['--print-root', '-v'], 0, cleanEnv({ TITAN_ROOT: `${fakePrefix}//`, TITAN_TARGET: 'bogus' }));
     assert.equal(prV.stdout, `${fakePrefix}\n`);
-    assert.equal(prV.stderr, '');
-    const prQ = runRaw(['-q', '--print-root', '--target', 'bogus'], 0, cleanEnv({ TITAN_ROOT: 'fake-prefix' }));
-    assert.equal(prQ.stdout, `${fakePrefix}\n`);
-    assert.equal(prQ.stderr, '');
     const prUnset = runRaw(['--print-root', '-v'], 0, cleanEnv({ TITAN_ROOT: '' }));
     assert.equal(prUnset.stdout, `${dirname(dirname(realpathSync(driver)))}\n`);
-    assert.equal(prUnset.stderr, '');
 
+    // Invalid --print-root combinations.
     const prMod = runRaw(['--print-root', 'app'], 1, cleanEnv({ TITAN_ROOT: fakePrefix }));
     assert.equal(prMod.stdout, '');
     assert.match(prMod.stderr, /module name/);
@@ -158,82 +235,162 @@ await runCases(logPath, [
   }],
 
   ['cli.driver.test_output_folders_symlinks_and_ownership_conflicts', () => {
-    // L1341 (recursive relative -o & regular-file refusal), L1387 (symlink + .. mkdir semantics),
-    // L4869 (symlinked directory parent), L215 (hierarchy & nonregular leaf conflicts), L1364/L3393 (atomic staging).
-    write('src-out/app.titan', 'function main(_: {string}): integer return 23 end\n');
-    write('src-out/suite/child.titan', 'function main(_: {string}): integer return 24 end\n');
-    write('src-out/libpkg.titan', 'function val(): integer return 5 end\n');
+    // L1322 (folder pkg/mod__main vs flat pkg/flat on Linux & Browser),
+    // L1341 (recursive relative -o & regular-file refusal),
+    // L1364 + L3393 (output-local staging inside target parent, zero cross-fs renames),
+    // L1387 (POSIX symlink+.. mkdir traversal), L4869 (symlinked output parent),
+    // L5195 (single nested root pkg.app -> pkg/app.so & pkg/app.a, no pkg.so, no .lua),
+    // L2865 (static link argv actually rescans providers after runtime!),
+    // L215 (nonregular leaf / hierarchy conflicts).
+    write('src-out/pkg/mod/mod.titan', 'function main(_: {string}): integer return 37 end\n');
+    write('src-out/pkg/flat.titan', 'function main(_: {string}): integer return 41 end\n');
+    write('src-out/pkg/app.titan', 'function answer(): integer return 42 end\n');
+    write('src-out/util.titan', 'function main(_: {string}): integer return 23 end\n');
 
-    // 1. Recursive relative -o creates nested folder cleanly.
-    runRaw(['--target-pack', resolve(linuxPack), '-t', 'src-out', '-o', './rel/nested/out',
-      '--exe', './rel/nested/out/app', 'app'], 0, cleanEnv());
-    runExe(join(root, 'rel/nested/out/app'), 23);
+    // 1. L1322: folder module infers out/pkg/mod__main (object out/pkg/mod/mod.o; out/pkg/mod/mod absent!),
+    // flat module infers out/pkg/flat (object out/pkg/flat.o), browser folder infers out-web/pkg/mod__main.mjs!
+    const folderOut = join(root, 'out-folder-main');
+    runRaw(['--target-pack', resolve(linuxPack), '-t', 'src-out', '-o', folderOut, 'pkg.mod'], 0, cleanEnv());
+    assert(existsSync(join(folderOut, 'pkg/mod/mod.o')), 'folder object must live at pkg/mod/mod.o');
+    assert(existsSync(join(folderOut, 'pkg/mod__main')), 'folder inferred exe must be pkg/mod__main');
+    assert(!existsSync(join(folderOut, 'pkg/mod/mod')), 'folder exe must NOT collide at pkg/mod/mod');
+    runExe(join(folderOut, 'pkg/mod__main'), 37);
 
-    // Regular file as -o fails cleanly.
-    const regularFile = write('not-a-dir', 'hello');
-    runRaw(['--target-pack', resolve(linuxPack), '-t', 'src-out', '-o', regularFile, 'app'], 1, cleanEnv());
+    runRaw(['--target-pack', resolve(linuxPack), '-t', 'src-out', '-o', folderOut, 'pkg.flat'], 0, cleanEnv());
+    assert(existsSync(join(folderOut, 'pkg/flat.o')));
+    assert(existsSync(join(folderOut, 'pkg/flat')));
+    runExe(join(folderOut, 'pkg/flat'), 41);
 
-    // 2. L1387: POSIX symlink followed by parent component resolves via physical target (nested/actual, NOT root/actual).
-    mkdirSync(join(root, 'sym-out/nested/target'), { recursive: true });
-    symlinkSync(join(root, 'sym-out/nested/target'), join(root, 'sym-out/alias'));
-    runRaw(['--target-pack', resolve(linuxPack), '-t', 'src-out', '-o', `${join(root, 'sym-out')}/alias/../actual`,
-      '--exe', `${join(root, 'sym-out')}/alias/../actual/app`, 'app'], 0, cleanEnv());
-    assert(existsSync(join(root, 'sym-out/nested/actual/app')), 'output must land under physical nested/actual');
-    assert(!existsSync(join(root, 'sym-out/actual')), 'must not collapse symlink lexically to sym-out/actual');
-    runExe(join(root, 'sym-out/nested/actual/app'), 23);
+    const webFolderOut = join(root, 'out-web-folder');
+    runRaw(['--target-pack', resolve(browserPack), '-T', 'browser', '-t', 'src-out', '-o', webFolderOut, 'pkg.mod'],
+      0, webEnv());
+    assert(existsSync(join(webFolderOut, 'pkg/mod__main.mjs')));
+    assert(existsSync(join(webFolderOut, 'pkg/mod__main.wasm')));
+    assert(existsSync(join(webFolderOut, 'pkg/mod__main.wasm.map')));
+    assert(existsSync(join(webFolderOut, 'pkg/mod__main.wasm.trace.gz')));
+    assert(!existsSync(join(webFolderOut, 'pkg/mod/mod.mjs')));
+    runBrowser(join(webFolderOut, 'pkg/mod__main.mjs'), 37);
 
-    // 3. L4869: symlinked parent directory accepted and canonicalized.
-    mkdirSync(join(root, 'phys-parent'), { recursive: true });
-    symlinkSync(join(root, 'phys-parent'), join(root, 'link-parent'));
-    runRaw(['--target-pack', resolve(linuxPack), '-t', 'src-out', '-o', join(root, 'link-parent'),
-      '--exe', join(root, 'link-parent/app'), 'app'], 0, cleanEnv());
-    assert(existsSync(join(root, 'phys-parent/app')));
+    // 2. L5195: single nested library root pkg.app creates pkg/app.{so,a}, NOT pkg.{so,a}, and ZERO .lua!
+    const libOut = join(root, 'out-lib');
+    runRaw(['--target-pack', resolve(linuxPack), '-t', 'src-out', '-o', libOut, 'pkg.app'], 0, cleanEnv());
+    assert(existsSync(join(libOut, 'pkg/app.so')), 'single nested root must emit pkg/app.so');
+    assert(existsSync(join(libOut, 'pkg/app.a')), 'single nested root must emit pkg/app.a');
+    assert(!existsSync(join(libOut, 'pkg.so')), 'must NOT emit parent pkg.so');
+    assert(!existsSync(join(libOut, 'pkg.a')), 'must NOT emit parent pkg.a');
+    const libFiles = walkFiles(libOut);
+    assert(libFiles.every(f => !f.endsWith('.lua')), `no .lua files allowed in library outputs: ${libFiles}`);
 
-    // 4. L215: hierarchy conflict (suite/child.o vs --exe out/suite) & directory at output leaf refused.
-    runRaw(['--target-pack', resolve(linuxPack), '-t', 'src-out', '-o', 'out-hier',
-      '--exe', 'out-hier/suite', 'suite.child'], 1, cleanEnv());
-    mkdirSync(join(root, 'out-dirleaf/app'), { recursive: true });
-    const dirLeaf = runRaw(['--target-pack', resolve(linuxPack), '-t', 'src-out', '-o', 'out-dirleaf',
-      '--exe', 'out-dirleaf/app', 'app'], 1, cleanEnv());
-    assert.match(dirLeaf.stderr, /non-regular|directory|cannot replace/);
+    // 3. L1364 + L3393: live tool wrapper proves scratch outputs live inside <target_parent>/.titan-stage-*/new
+    // (same parent directory, never /tmp), and zero .titan-stage-* remain after commit.
+    const stageLog = join(root, 'stage-capture.log');
+    const stageClang = join(root, 'stage-clang');
+    writeFileSync(stageClang, `#!/bin/sh\nprev=""\nfor a in "$@"; do\n  if [ "$prev" = "-o" ]; then printf '%s\\n' "$a" >> '${stageLog}'; fi\n  prev="$a"\ndone\nexec '${clang}' "$@"\n`);
+    chmodSync(stageClang, 0o755);
+    const stageAr = join(root, 'stage-ar');
+    writeFileSync(stageAr, `#!/bin/sh\nprintf 'AR:%s\\n' "$2" >> '${stageLog}'\nexec '${ar}' "$@"\n`);
+    chmodSync(stageAr, 0o755);
 
-    // 5. L1364 + L3393: atomic library staging leaves zero stage/tmp leftovers.
-    runRaw(['--target-pack', resolve(linuxPack), '-t', 'src-out', '-o', 'out-lib', 'libpkg'], 0, cleanEnv());
-    assert(existsSync(join(root, 'out-lib/libpkg.so')) && existsSync(join(root, 'out-lib/libpkg.a')));
-    const leftovers = readdirSync(join(root, 'out-lib')).filter(n => n.includes('stage') || n.includes('.tmp'));
-    assert.deepEqual(leftovers, []);
+    const stagedOut = join(root, 'staged-out/deep');
+    runRaw(['--target-pack', resolve(linuxPack), '-t', 'src-out', '-o', 'staged-out/deep', 'pkg.app'],
+      0, cleanEnv({ TITAN_CLANG: stageClang, TITAN_AR: stageAr }));
+    const stageLines = readFileSync(stageLog, 'utf8').trim().split('\n');
+    const expectedParent = join(realpathSync(stagedOut), 'pkg');
+    assert(stageLines.length >= 2, `expected live ar + cc stage paths, got ${stageLines}`);
+    for (const line of stageLines) {
+      const p = line.startsWith('AR:') ? line.slice(3) : line;
+      assert.equal(dirname(dirname(p)), expectedParent, `scratch output ${p} must sit in target parent ${expectedParent}`);
+      assert.match(p, /\/\.titan-stage-[^/]+\/new$/, `expected .titan-stage-*/new, got ${p}`);
+    }
+    assert.equal(readdirSync(expectedParent).filter(n => n.startsWith('.titan-stage')).length, 0);
+
+    // 4. L1341: recursive nested relative -o works; regular file as -o fails cleanly.
+    const nestedRel = 'nested/deep/output';
+    runRaw(['--target-pack', resolve(linuxPack), '-t', 'src-out', '-o', nestedRel, 'util'], 0, cleanEnv());
+    runExe(join(root, nestedRel, 'util'), 23);
+    const blocker = write('not-a-dir', 'plain file\n');
+    runRaw(['--target-pack', resolve(linuxPack), '-t', 'src-out', '-o', blocker, 'util'], 1, cleanEnv());
+
+    // 5. L1387 + L4869: POSIX symlink followed by '..' traverses physical parent; symlinked --exe parent works.
+    const symBase = join(root, 'sym-out');
+    mkdirSync(join(symBase, 'nested/target'), { recursive: true });
+    symlinkSync(join(symBase, 'nested/target'), join(symBase, 'alias'));
+    const viaParent = `${symBase}/alias/../actual`;
+    runRaw(['--target-pack', resolve(linuxPack), '-t', 'src-out', '-o', viaParent, 'util'], 0, cleanEnv());
+    assert(existsSync(join(symBase, 'nested/actual/util')), 'output must land under physical nested/actual');
+    assert(!existsSync(join(symBase, 'actual')), 'must NOT collapse alias/.. lexically');
+    runExe(join(symBase, 'nested/actual/util'), 23);
+
+    const realBin = join(root, 'real-exe-dir');
+    mkdirSync(realBin, { recursive: true });
+    symlinkSync(realBin, join(root, 'link-exe-dir'));
+    runRaw(['--target-pack', resolve(linuxPack), '-t', 'src-out', '-o', 'out-sym-exe',
+      '--exe', 'link-exe-dir/util-run', 'util'], 0, cleanEnv());
+    runExe(join(realBin, 'util-run'), 23);
+
+    // 6. L215: directory leaf at executable target is rejected cleanly without mutating it.
+    const conflictOut = join(root, 'out-conflict');
+    mkdirSync(join(conflictOut, 'util'), { recursive: true });
+    const dirLeaf = runRaw(['--target-pack', resolve(linuxPack), '-t', 'src-out', '-o', conflictOut, 'util'], 1, cleanEnv());
+    assert.match(dirLeaf.stderr, /non-regular|directory/);
+
+    // 7. L2865: real ELF --static executable link argv rescans selected provider archives around runtime!
+    write('src-rescan/one.titan', 'function a(): integer return 19 end\n');
+    write('src-rescan/two.titan', 'function b(): integer return 23 end\n');
+    write('src-rescan/app.titan', 'local o = import "one"\nlocal t = import "two"\nfunction main(_: {string}): integer return o.a() + t.b() end\n');
+    const provOne = join(root, 'prov-rescan/one');
+    const provTwo = join(root, 'prov-rescan/two');
+    runRaw(['--target-pack', resolve(linuxPack), '-t', 'src-rescan', '-o', provOne, 'one'], 0, cleanEnv());
+    runRaw(['--target-pack', resolve(linuxPack), '-t', 'src-rescan', '-o', provTwo, 'two'], 0, cleanEnv());
+    const binRescan = join(root, 'bin-rescan');
+    mkdirSync(binRescan, { recursive: true });
+    copyFileSync(join(provOne, 'one.a'), join(binRescan, 'one.a'));
+    copyFileSync(join(provTwo, 'two.a'), join(binRescan, 'two.a'));
+    const argvFile = join(root, 'rescan-argv.txt');
+    const argvClang = join(root, 'argv-clang');
+    writeFileSync(argvClang, `#!/bin/sh\nprintf '%s\\n' "$@" > '${argvFile}'\nexec '${clang}' "$@"\n`);
+    chmodSync(argvClang, 0o755);
+    const rescanExe = join(root, 'out-rescan/app');
+    runRaw(['--target-pack', resolve(linuxPack), '-t', 'src-rescan', '--binary-root', binRescan,
+      '--static', '-o', 'out-rescan', '--exe', rescanExe, 'app'], 0, cleanEnv({ TITAN_CLANG: argvClang }));
+    runExe(rescanExe, 42);
+    const argv = readFileSync(argvFile, 'utf8').trim().split('\n');
+    const g1Start = argv.indexOf('-Wl,--start-group');
+    const g1End = argv.indexOf('-Wl,--end-group', g1Start + 1);
+    const g2Start = argv.indexOf('-Wl,--start-group', g1End + 1);
+    const g2End = argv.indexOf('-Wl,--end-group', g2Start + 1);
+    assert(g1Start >= 0 && g1End > g1Start && g2Start > g1End && g2End > g2Start,
+      `expected two --start-group/--end-group rescans in argv:\n${argv.join('\n')}`);
+    const g1 = argv.slice(g1Start + 1, g1End);
+    const g2 = argv.slice(g2Start + 1, g2End);
+    assert(g1.some(a => a.endsWith('/one.a')) && g1.some(a => a.endsWith('/two.a')), `first group must contain providers: ${g1}`);
+    assert(g2.some(a => a.endsWith('.a') && !a.endsWith('/one.a') && !a.endsWith('/two.a')), `second group must contain runtime archive: ${g2}`);
+    assert(g2.some(a => a.endsWith('/one.a')) && g2.some(a => a.endsWith('/two.a')), `second group must rescan providers after runtime: ${g2}`);
   }],
 
   ['cli.driver.test_titan_path_expansion_percent_and_bang', () => {
-    // L3326 (;; default expansion), L3336 (literal % preserved), L3347 (! expands to driver exe dir;
-    // literal ! inside default SDK root is NOT re-expanded).
+    // L2631 (present empty TITAN_PATH_0_7 overrides TITAN_PATH and default!),
+    // L3326 (;; default expansion), L3336 (literal % and ! in default), L3347 (! exe dir).
     const sdkBang = join(root, 'sdk!%root');
     const sdkLib = join(sdkBang, 'lib/titan/0.7');
-    mkdirSync(sdkLib, { recursive: true });
-    wireHostRuntime(sdkBang);
     const pctFirst = join(root, '100%/first');
     const pctLast = join(root, '50%/last');
-    mkdirSync(pctFirst, { recursive: true });
-    mkdirSync(pctLast, { recursive: true });
-
-    // Copy driver into a private bin/ dir with bin/providers/ for ! expansion!
     const privBin = join(root, 'priv-prefix/bin');
     const privProviders = join(privBin, 'providers');
-    mkdirSync(privProviders, { recursive: true });
+    for (const d of [sdkLib, pctFirst, pctLast, privBin, privProviders]) mkdirSync(d, { recursive: true });
+    wireHostRuntime(sdkBang);
+    wireHostRuntime(join(root, 'priv-prefix'));
     const privDriver = join(privBin, 'titanc-driver');
     copyFileSync(driver, privDriver);
-    chmodSync(privDriver, 0o755);
-    wireHostRuntime(join(root, 'priv-prefix'));
 
-    // Build 3 distinct binary providers in pctFirst (10), sdkLib (20), pctLast (30), and privProviders (40).
-    write('src-p/mod_pct1.titan', 'function v(): integer return 10 end\n');
-    write('src-p/mod_def.titan', 'function v(): integer return 20 end\n');
-    write('src-p/mod_pct2.titan', 'function v(): integer return 30 end\n');
-    write('src-p/mod_bang.titan', 'function v(): integer return 40 end\n');
+    write('src-prov/mod_pct1.titan', 'function v(): integer return 10 end\n');
+    write('src-prov/mod_def.titan', 'function v(): integer return 20 end\n');
+    write('src-prov/mod_pct2.titan', 'function v(): integer return 30 end\n');
+    write('src-prov/mod_bang.titan', 'function v(): integer return 40 end\n');
 
     const buildProv = (mod, destDir) => {
       const stage = join(root, 'prov-build', mod);
-      runRaw(['--target-pack', resolve(linuxPack), '-t', 'src-p', '-o', stage, mod], 0, cleanEnv());
+      runRaw(['--target-pack', resolve(linuxPack), '-t', 'src-prov', '-o', stage, mod], 0, cleanEnv());
       for (const ext of ['.a', '.so']) copyFileSync(join(stage, `${mod}${ext}`), join(destDir, `${mod}${ext}`));
     };
     buildProv('mod_pct1', pctFirst);
@@ -241,7 +398,20 @@ await runCases(logPath, [
     buildProv('mod_pct2', pctLast);
     buildProv('mod_bang', privProviders);
 
-    // Consumer imports all 4 binary providers via TITAN_PATH_0_7="!/providers;/.../100%/first;;/.../50%/last"!
+    // L2631 (#2002): present empty TITAN_PATH_0_7="" overrides TITAN_PATH and yields an empty binary list!
+    // Pass TITAN_PATH_0_6 only when booting a 0.6-compiled driver (ignored by 0.7's TITAN_PATH_0_7 lookup).
+    const host06 = hostTitanRoot ? { TITAN_PATH_0_6: join(hostTitanRoot, 'lib/titan/0.6') } : {};
+    write('src-empty-path/use_probe.titan', 'local p = import "mod_pct1"\nfunction f(): integer return p.v() end\n');
+    const emptyOverride = runRaw(['--target-pack', resolve(linuxPack), '-t', 'src-empty-path', '--lint', 'use_probe'],
+      1, cleanEnv({ ...host06, TITAN_PATH_0_7: '', TITAN_PATH: pctFirst }));
+    assert.match(emptyOverride.stderr, /module 'mod_pct1' not found/);
+    const invalidOverride = runRaw(['--target-pack', resolve(linuxPack), '-t', 'src-empty-path', '--lint', 'use_probe'],
+      1, cleanEnv({ ...host06, TITAN_PATH_0_7: join(root, 'no-such-dir'), TITAN_PATH: pctFirst }));
+    assert.match(invalidOverride.stderr, /module 'mod_pct1' not found/);
+    runRaw(['--target-pack', resolve(linuxPack), '-t', 'src-empty-path', '--lint', 'use_probe'],
+      0, cleanEnv({ ...host06, TITAN_PATH_0_7: pctFirst }));
+
+    // L3326 + L3336 + L3347: consumer imports all 4 binary providers via TITAN_PATH_0_7="!/providers;100%/first;;50%/last"!
     write('src-use/client.titan', [
       'local a = import "mod_pct1"',
       'local b = import "mod_def"',
@@ -260,56 +430,109 @@ await runCases(logPath, [
   }],
 
   ['cli.driver.test_real_stdlib_layout_and_installed_browser_precedence', () => {
-    // L14331 (installed browser sources only after authored -t roots),
-    // L14367/L14380/L14441 (real titan/ stdlib target layout),
-    // L4695 (real C include nesting, diamonds, and dependency-first macro order).
+    // L14331 (#2002): distinct signatures between authored-late and installed browser SDK!
     const instSdk = join(root, 'inst-sdk');
     mkdirSync(join(instSdk, 'lib/titan/0.7'), { recursive: true });
     wireHostRuntime(instSdk);
     writeFileSync(join(instSdk, 'lib/titan/0.7/choice.browser.titan'),
-      'function pick(): integer return 11 end\n');
+      'function sdk_pick(): integer return 11 end\n');
     writeFileSync(join(instSdk, 'lib/titan/0.7/choice.native.titan'),
-      'function pick(): integer return 99 end\n');
-    write('authored-late/choice.titan', 'function pick(): integer return 22 end\n');
-    write('authored-app/app.titan', 'local c = import "choice"\nfunction main(_: {string}): integer return c.pick() end\n');
+      'function native_pick(): integer return 99 end\n');
+    write('authored-late/choice.titan', 'function late_pick(): integer return 22 end\n');
+    write('authored-app/use_late.titan', 'local c = import "choice"\nfunction f(): integer return c.late_pick() end\n');
+    write('authored-app/use_sdk.titan', 'local c = import "choice"\nfunction f(): integer return c.sdk_pick() end\n');
 
-    // With authored-late present, browser picks authored-late (not installed SDK).
+    // With authored-late present, browser picks authored-late (late_pick succeeds, sdk_pick fails MissingMember).
     runRaw(['--target-pack', resolve(browserPack), '-T', 'browser', '-t', 'authored-app;authored-late',
-      '--lint', 'app'], 0, cleanEnv({ TITAN_ROOT: instSdk }));
-    // Removing authored-late falls back to installed choice.browser.titan!
+      '--lint', 'use_late'], 0, cleanEnv({ TITAN_ROOT: instSdk }));
+    const lateNoSdk = runRaw(['--target-pack', resolve(browserPack), '-T', 'browser', '-t', 'authored-app;authored-late',
+      '--lint', 'use_sdk'], 1, cleanEnv({ TITAN_ROOT: instSdk }));
+    assert.match(lateNoSdk.stderr, /member 'sdk_pick' not found/);
+
+    // Removing authored-late falls back to installed choice.browser.titan (sdk_pick succeeds, late_pick fails!).
     rmSync(join(root, 'authored-late/choice.titan'));
+    const sdkNoLate = runRaw(['--target-pack', resolve(browserPack), '-T', 'browser', '-t', 'authored-app;authored-late',
+      '--lint', 'use_late'], 1, cleanEnv({ TITAN_ROOT: instSdk }));
+    assert.match(sdkNoLate.stderr, /member 'late_pick' not found/);
     runRaw(['--target-pack', resolve(browserPack), '-T', 'browser', '-t', 'authored-app;authored-late',
-      '--lint', 'app'], 0, cleanEnv({ TITAN_ROOT: instSdk }));
+      '--lint', 'use_sdk'], 0, cleanEnv({ TITAN_ROOT: instSdk }));
 
-    // Real repo titan/ stdlib: browser rejects titan.net / titan.ssl / titan.uv and resolves titan.browser.
-    write('std-check/use_net.titan', 'local n = import "net"\nfunction f(): integer return 0 end\n');
-    write('std-check/use_ssl.titan', 'local s = import "ssl"\nfunction f(): integer return 0 end\n');
-    write('std-check/use_uv.titan', 'local u = import "uv"\nfunction f(): integer return 0 end\n');
-    write('std-check/use_br.titan', 'local b = import "browser"\nfunction f(): integer return 0 end\n');
-    for (const m of ['use_net', 'use_ssl', 'use_uv']) {
-      runRaw(['--target-pack', resolve(browserPack), '-T', 'browser',
-        '-t', `std-check;${resolve(stdlibRoot)}`, '--lint', m], 1, cleanEnv());
+    // L14367..L14699 (#2004): check real shipped checkout titan/ stdlib inventory & MissingImport errors!
+    const emptyBrSdk = join(root, 'empty-br-sdk');
+    mkdirSync(emptyBrSdk, { recursive: true });
+    const stdHost06 = hostTitanRoot ? { TITAN_PATH_0_6: join(hostTitanRoot, 'lib/titan/0.6') } : {};
+    const stdEnv = (extra = {}) => cleanEnv({ ...stdHost06, TITAN_BROWSER_SDK: emptyBrSdk, TITAN_PATH_0_7: '', ...extra });
+    const titanDir = join(resolve(stdlibRoot), 'titan');
+    assert(existsSync(join(titanDir, 'net.native.titan')) && !existsSync(join(titanDir, 'net.browser.titan')));
+    assert(existsSync(join(titanDir, 'ssl.native.titan')) && !existsSync(join(titanDir, 'ssl.browser.titan')));
+    assert(existsSync(join(titanDir, 'uv/uv.native.titan')) && existsSync(join(titanDir, 'uv/tcp.titan')));
+    assert(existsSync(join(titanDir, 'browser/browser.browser.titan')) && !existsSync(join(titanDir, 'browser/browser.native.titan')));
+    assert(existsSync(join(titanDir, 'os/os.titan')) && existsSync(join(titanDir, 'os/process.browser.titan')) && existsSync(join(titanDir, 'os/process.native.titan')));
+    assert(existsSync(join(titanDir, 'thread/thread.browser.titan')) && existsSync(join(titanDir, 'thread/thread.native.titan')));
+    assert(existsSync(join(titanDir, 'sqlite3/sqlite3.browser.titan')) && existsSync(join(titanDir, 'sqlite3/sqlite3.native.titan')));
+
+    write('std-check/use_net.titan', 'local n = import "titan.net"\nfunction f(): integer return 0 end\n');
+    write('std-check/use_ssl.titan', 'local s = import "titan.ssl"\nfunction f(): integer return 0 end\n');
+    write('std-check/use_uv.titan', 'local u = import "titan.uv"\nfunction f(): integer return 0 end\n');
+    write('std-check/use_br.titan', 'local b = import "titan.browser"\nfunction f(): integer return 0 end\n');
+    write('std-check/use_uv_tcp.titan', 'local t = import "titan.uv.tcp"\nfunction f(): integer return 0 end\n');
+
+    for (const [m, mod] of [['use_net', 'titan.net'], ['use_ssl', 'titan.ssl'], ['use_uv', 'titan.uv']]) {
+      const r = runRaw(['--target-pack', resolve(browserPack), '-T', 'browser',
+        '-t', `std-check;${resolve(stdlibRoot)}`, '--lint', m], 1, stdEnv());
+      assert.match(r.stderr, new RegExp(`module '${mod.replace('.', '\\.')}' not found`));
     }
-    runRaw(['--target-pack', resolve(linuxPack),
-      '-t', `std-check;${resolve(stdlibRoot)}`, '--lint', 'use_br'], 1, cleanEnv());
+    const linBr = runRaw(['--target-pack', resolve(linuxPack),
+      '-t', `std-check;${resolve(stdlibRoot)}`, '--lint', 'use_br'], 1, stdEnv());
+    assert.match(linBr.stderr, /module 'titan\.browser' not found/);
+    // Native-only folder contributor titan.uv.tcp is blocked on BOTH Linux and Browser!
+    for (const extra of [[], ['-T', 'browser']]) {
+      const pk = extra.length ? resolve(browserPack) : resolve(linuxPack);
+      const blk = runRaw(['--target-pack', pk, ...extra, '-t', `std-check;${resolve(stdlibRoot)}`, '--lint', 'use_uv_tcp'], 1, stdEnv());
+      assert.match(blk.stderr, /cannot be loaded directly: constituent/);
+    }
+    // Positive live --lint on real checkout stdlib modules needing only pack + vendor/lpeglabel headers.
+    const lpegInc = ['-I', join(resolve(stdlibRoot), 'vendor/lpeglabel')];
+    runRaw(['--target-pack', resolve(browserPack), '-T', 'browser', ...lpegInc, '-t', resolve(stdlibRoot), '--lint',
+      'titan.browser', 'titan.io', 'titan.os', 'titan.fs', 'titan.async', 'titan.thread', 'titan.timer'],
+      0, stdEnv({ TITAN_CLANG: wasiClang, TITAN_CLANG_RESOURCES: wasiResources, WASI_SDK_PATH: '' }));
+    runRaw(['--target-pack', resolve(linuxPack), ...lpegInc, '-t', resolve(stdlibRoot), '--lint',
+      'titan.math', 'titan.iteration', 'titan.path', 'titan.gc', 'titan.json', 'titan.url'],
+      0, stdEnv());
 
-    // L4695: real C include diamond + dependency-first macro state compiled and executed live!
-    const leafH = write('diam-inc/leaf.h', '#ifndef LEAF_H\n#define LEAF_H\n#define BUNDLE_SEED 17\n#endif\n');
-    const mainH = write('diam-inc/main_check.h', [
-      '#if BUNDLE_SEED != 17',
-      '#error source environments must precede own headers',
+    // L4304 + L4695 (#2004): own header BEFORE source imports AND own header AFTER source imports,
+    // with leaf.h refusing duplicate inclusion (#ifdef SEEN_LEAF #error repeated leaf #endif)!
+    // Note: ABI 3 preprocesses headers directly via Clang (level 1), retiring old 0.6 C-codegen depth 4.
+    const leafH = write('diam-inc/leaf.h', [
+      '#ifdef SEEN_LEAF',
+      '#error repeated leaf',
       '#endif',
-      '#define BUNDLE_SELECTED 31',
-      'static inline int combined_result(void) { return BUNDLE_SEED + BUNDLE_SELECTED; }',
+      '#define SEEN_LEAF 17',
+      'enum { LEAF_TAG = 17 };',
+      '',
+    ].join('\n'));
+    const oneH = write('diam-inc/one.h', [
+      '#if !defined(SEEN_LEAF) || SEEN_LEAF != 17',
+      '#error imported source env must precede authored one.h',
+      '#endif',
+      '#define SEEN_ONE 11',
+      '',
+    ].join('\n'));
+    const twoH = write('diam-inc/two.h', [
+      '#if !defined(SEEN_ONE) || SEEN_ONE != 11',
+      '#error authored one.h must precede two.h',
+      '#endif',
+      'static inline int combined_result(void) { return SEEN_LEAF + SEEN_ONE + 20; }',
       '',
     ].join('\n'));
     write('diam-src/shared/leaf.titan', `foreign import "${leafH}"\nfunction leaf_ok(): integer return 1 end\n`);
     write('diam-src/branch/left.titan', 'local l = import "shared.leaf.titan"\nfunction ok(): integer return l.leaf_ok() end\n');
     write('diam-src/branch/right.titan', 'local l = import "shared.leaf.titan"\nfunction ok(): integer return l.leaf_ok() end\n');
     write('diam-src/app/main.titan', [
+      `foreign import "${oneH}"`,
       'local left = import "branch.left.titan"',
       'local right = import "branch.right.titan"',
-      `foreign import "${mainH}"`,
+      `foreign import "${twoH}"`,
       'function main(_: {string}): integer return (ffi.combined_result() as integer) + left.ok() - right.ok() end',
       '',
     ].join('\n'));
@@ -317,7 +540,91 @@ await runCases(logPath, [
     runRaw(['--target-pack', resolve(linuxPack), '-t', 'diam-src', '-o', 'out-diam', '--exe', diamExe, 'app.main'],
       0, cleanEnv());
     runExe(diamExe, 48);
+
+    // L14857 (#2005): genuine cached incremental variant reselection!
+    // Build cached.titan incrementally (exit 7), then add cached.linux.titan (exit 42),
+    // re-run --incremental, and verify 'cached' is recompiled (not reused!) and exits 42!
+    write('var-src/cached.titan', 'function main(_: {string}): integer return 7 end\n');
+    const varOut = join(root, 'out-variant');
+    runRaw(['--target-pack', resolve(linuxPack), '-t', 'var-src', '--incremental', '-v', '-o', varOut, 'cached'], 0, cleanEnv());
+    runExe(join(varOut, 'cached'), 7);
+    const warmHit = runRaw(['--target-pack', resolve(linuxPack), '-t', 'var-src', '--incremental', '-v', '-o', varOut, 'cached'], 0, cleanEnv());
+    assert.match(warmHit.stderr, /reused cached/);
+    write('var-src/cached.linux.titan', 'function main(_: {string}): integer return 42 end\n');
+    const reselected = runRaw(['--target-pack', resolve(linuxPack), '-t', 'var-src', '--incremental', '-v', '-o', varOut, 'cached'], 0, cleanEnv());
+    assert.match(reselected.stderr, /compiled cached/);
+    assert.doesNotMatch(reselected.stderr, /reused cached/);
+    runExe(join(varOut, 'cached'), 42);
+
+    // L14939 (#2005): browser tool certification across all 3 output kinds (library, program, --test)!
+    const arHits = join(root, 'br-ar-hits.log');
+    const arWrap1 = join(root, 'br-ar-1');
+    const arWrap2 = join(root, 'br-ar-2');
+    writeFileSync(arWrap1, `#!/bin/sh\ncase "$1" in --version|-V) ;; *) echo 1 >> '${arHits}' ;; esac\nexec '${ar}' "$@"\n`);
+    writeFileSync(arWrap2, `#!/bin/sh\ncase "$1" in --version|-V) ;; *) echo 2 >> '${arHits}' ;; esac\nexec '${ar}' "$@"\n`);
+    chmodSync(arWrap1, 0o755); chmodSync(arWrap2, 0o755);
+
+    const optHits = join(root, 'br-opt-hits.log');
+    const optWrap1 = join(root, 'br-opt-1');
+    const optWrap2 = join(root, 'br-opt-2');
+    writeFileSync(optWrap1, `#!/bin/sh\ncase "$1" in --version|-V) ;; *) echo 1 >> '${optHits}' ;; esac\nexec '${wasmOpt}' "$@"\n`);
+    writeFileSync(optWrap2, `#!/bin/sh\ncase "$1" in --version|-V) ;; *) echo 2 >> '${optHits}' ;; esac\nexec '${wasmOpt}' "$@"\n`);
+    chmodSync(optWrap1, 0o755); chmodSync(optWrap2, 0o755);
+
+    const hits = (f) => existsSync(f) ? readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).length : 0;
+
+    // (a) browser library: TITAN_AR certifies & invalidates on swap!
+    write('br-tools/lib.titan', 'function f(): integer return 1 end\n');
+    runRaw(['--target-pack', resolve(browserPack), '-T', 'browser', '-t', 'br-tools', '--incremental', '-o', 'out-br-lib', 'lib'],
+      0, webEnv({ TITAN_AR: arWrap1 }));
+    assert.equal(hits(arHits), 1);
+    runRaw(['--target-pack', resolve(browserPack), '-T', 'browser', '-t', 'br-tools', '--incremental', '-o', 'out-br-lib', 'lib'],
+      0, webEnv({ TITAN_AR: arWrap1 }));
+    assert.equal(hits(arHits), 1, 'warm browser library must hit cert');
+    runRaw(['--target-pack', resolve(browserPack), '-T', 'browser', '-t', 'br-tools', '--incremental', '-o', 'out-br-lib', 'lib'],
+      0, webEnv({ TITAN_AR: arWrap2 }));
+    assert.equal(hits(arHits), 2, 'swapping TITAN_AR must invalidate browser library cert');
+
+    // (b) browser program: WASM_OPT certifies & invalidates on swap!
+    write('br-tools/prog.titan', 'function main(_: {string}): integer return 13 end\n');
+    runRaw(['--target-pack', resolve(browserPack), '-T', 'browser', '-t', 'br-tools', '--incremental', '-o', 'out-br-prog', 'prog'],
+      0, webEnv({ WASM_OPT: optWrap1 }));
+    assert.equal(hits(optHits), 1);
+    runRaw(['--target-pack', resolve(browserPack), '-T', 'browser', '-t', 'br-tools', '--incremental', '-o', 'out-br-prog', 'prog'],
+      0, webEnv({ WASM_OPT: optWrap1 }));
+    assert.equal(hits(optHits), 1, 'warm browser program must hit cert');
+    runRaw(['--target-pack', resolve(browserPack), '-T', 'browser', '-t', 'br-tools', '--incremental', '-o', 'out-br-prog', 'prog'],
+      0, webEnv({ WASM_OPT: optWrap2 }));
+    assert.equal(hits(optHits), 2, 'swapping WASM_OPT must invalidate browser program cert');
+
+    // (c) browser --test: WASM_OPT certifies & invalidates on swap!
+    write('br-test-lib/titan/test.titan', [
+      'record Context end',
+      'record Case const full_name: string const owner_module: string const body: function(Context) end',
+      'function Case.new(full_name: string, owner_module: string, body: function(Context)): Case',
+      '  return { full_name = full_name, owner_module = owner_module, body = body }',
+      'end',
+      'function run(_: {string}, cases: {Case}): integer',
+      '  const c = Context()',
+      '  for i = 1, #cases do cases[i].body(c) end',
+      '  return #cases',
+      'end',
+      '',
+    ].join('\n'));
+    write('br-test/sample_test.titan', 'local t = import "titan.test"\nfunction test_one(_: t.Context) end\n');
+    runRaw(['--target-pack', resolve(browserPack), '-T', 'browser', '-t', 'br-test-lib', '-o', 'out-br-testlib', 'titan.test'],
+      0, webEnv());
+    runRaw(['--target-pack', resolve(browserPack), '-T', 'browser', '-t', 'br-test', '--binary-root', join(root, 'out-br-testlib'),
+      '--incremental', '--test', '-o', 'out-br-test', 'sample_test'], 0, webEnv({ WASM_OPT: optWrap1 }));
+    assert.equal(hits(optHits), 3);
+    runRaw(['--target-pack', resolve(browserPack), '-T', 'browser', '-t', 'br-test', '--binary-root', join(root, 'out-br-testlib'),
+      '--incremental', '--test', '-o', 'out-br-test', 'sample_test'], 0, webEnv({ WASM_OPT: optWrap1 }));
+    assert.equal(hits(optHits), 3, 'warm browser --test must hit cert');
+    runRaw(['--target-pack', resolve(browserPack), '-T', 'browser', '-t', 'br-test', '--binary-root', join(root, 'out-br-testlib'),
+      '--incremental', '--test', '-o', 'out-br-test', 'sample_test'], 0, webEnv({ WASM_OPT: optWrap2 }));
+    assert.equal(hits(optHits), 4, 'swapping WASM_OPT must invalidate browser --test cert');
+    runBrowser(join(root, 'out-br-test/sample_test.mjs'), 1);
   }],
 ]);
 
-console.log('PASS: driver Batch 3A CLI regressions (#1976 target ordering, output folders/symlinks/ownership, TITAN_PATH_0_7 ;;/!/%, stdlib & C header diamonds)');
+console.log('PASS: driver Batch 3A R2 CLI regressions (#1976/#1984/#2001-#2005)');

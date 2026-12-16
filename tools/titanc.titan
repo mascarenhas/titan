@@ -115,13 +115,24 @@ local function destination_prefix(value: string, origin: string?): string
   return (origin or "--target") .. " " .. value
 end
 
-local function validate_destination(value: string?, origin: string?)
+local function validate_destination(config: Options)
+  const value? = config.destination
   if not value then return end
-  const prefix = destination_prefix(value, origin)
+  const prefix = destination_prefix(value, config.destination_origin)
   if value == "native" then
     reject(prefix .. ": 'native' selects source files for native hosts; it is not a compilation target")
   elseif value ~= "linux" and value ~= "darwin" and value ~= "windows" and value ~= "browser" then
     reject(prefix .. ": unknown target '" .. value .. "': expected linux, darwin, windows or browser")
+  end
+  if not config.linting and not config.check_provider then
+    if value == "browser" then
+      if not config.output then reject(prefix .. " requires --output") end
+    else
+      const host? = installation.host_target()
+      if host and value ~= host then
+        reject(prefix .. ": native cross-compilation is not supported (host is " .. host .. ")")
+      end
+    end
   end
 end
 
@@ -266,9 +277,13 @@ local function options(args: {string}): Options
       if i > #args then raise Usage("expected an argument for " .. arg) end
       const val = args[i]
       if #val == 0 then config.destination, config.destination_origin = nil, nil
-      else config.destination, config.destination_origin = val, arg end
+      else config.destination, config.destination_origin = val, "--target" end
     elseif strings.sub(arg, 1, 9) == "--target=" then
       const val = strings.sub(arg, 10)
+      if #val == 0 then config.destination, config.destination_origin = nil, nil
+      else config.destination, config.destination_origin = val, "--target" end
+    elseif strings.sub(arg, 1, 2) == "-T" then
+      const val = strings.sub(arg, 3)
       if #val == 0 then config.destination, config.destination_origin = nil, nil
       else config.destination, config.destination_origin = val, "--target" end
     elseif arg == "--binary-root" then add_roots(config.binaries, argument(arg))
@@ -339,7 +354,7 @@ local function options(args: {string}): Options
     if #config.roots > 0 then reject("--print-root cannot be combined with module names") end
     return config
   end
-  if not config.manifest then validate_destination(config.destination, config.destination_origin) end
+  if not config.manifest then validate_destination(config) end
   if config.linting then
     const conflict? = lint_conflict(config)
     if conflict then reject("--lint cannot be combined with " .. conflict .. ": linting builds no outputs") end
@@ -504,10 +519,15 @@ local function inputs(config: Options, pack: target.TargetPack, files: resolver.
   const browser_root = variable("TITAN_BROWSER_SDK") or path.join(root, "lib", "titan-browser", "0.7")
   const binaries: {string} = {}
   for i = 1, #config.binaries do binaries[#binaries + 1] = config.binaries[i] end
-  const custom? = variable("TITAN_PATH_0_7") or variable("TITAN_PATH")
-  if custom then
-    const fallback = browser and "" or (".;" .. path.join(root, "lib", "titan", "0.7"))
-    add_roots(binaries, expand_bin_path(custom, fallback, installation.exe_dir()))
+  -- Match titan_path.c: a present empty TITAN_PATH_0_7 overrides TITAN_PATH
+  -- and yields an empty search list rather than falling back to defaults.
+  local custom? = os.getenv("TITAN_PATH_0_7")
+  if custom == nil then custom = os.getenv("TITAN_PATH") end
+  if custom ~= nil then
+    if #custom > 0 then
+      const fallback = browser and "" or (".;" .. path.join(root, "lib", "titan", "0.7"))
+      add_roots(binaries, expand_bin_path(custom, fallback, installation.exe_dir()))
+    end
   elseif not browser then
     binaries[#binaries + 1] = "."
     binaries[#binaries + 1] = path.join(root, "lib", "titan", "0.7")
