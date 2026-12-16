@@ -73,6 +73,8 @@ local function Frame:c_argument(arg: syntax.Expr, ty: cmodel.CType, context: str
   if not expr then return nil end
   const address? = c_address(expr, ty)
   if address then return Actual(address, types.Conversion.identity()) end
+  const borrowed? = self.state:borrow(expr, to, false, true, context)
+  if borrowed then return Actual(borrowed, types.Conversion.identity()) end
   const plan? = self.state:adjustment(arg.span, expr.ty, to, context)
   if plan then return Actual(expr, plan) end
   return nil

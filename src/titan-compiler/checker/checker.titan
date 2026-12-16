@@ -24,6 +24,8 @@ record Binding
   const is_const: boolean
   const storage: StorageClass
   const span: source.Span
+  -- Lexical companion, not an alias of the replaceable source binding.
+  const borrow: Binding?
 end
 
 record Function
@@ -114,6 +116,7 @@ union StatementKind
   numeric_for(index: Binding, first: Expression, last: Expression, step: Expression, body: Block, mode: types.Step)
   iterate(plan: IteratorPlan, body: Block)
   break_loop()
+  scope(body: Block)
   evaluate(Expression)
   return_values(values: const {Expression})
   raise_error(payload: Expression?, trace: Expression?)
@@ -124,6 +127,7 @@ union PlacePlan
   binding(Binding)
   field(receiver: Expression, field: types.Field)
   c_field(receiver: Expression, field: cmodel.CField)
+  c_index(receiver: Expression, key: Expression, element: cmodel.CType, bounds: types.IndexBounds)
   index(receiver: Expression, key: Expression)
   global(module: string, name: string)
 end
@@ -175,6 +179,8 @@ union ExpressionKind
   map(entries: const {MapEntry})
   c_literal(layout: cmodel.CRecordLayout, fields: const {CInit})
   c_bytes(input: Expression, count: Expression?, test_only: boolean)
+  borrow(owner: Expression, target: cmodel.CType)
+  allocate_c(payload: cmodel.CType, count: Expression?, storage: types.CStorage)
   from_foreign(input: Expression, target: types.Type)
   address(binding: Binding)
   function_address(symbol: RawSymbol)

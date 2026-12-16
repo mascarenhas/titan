@@ -169,7 +169,13 @@ local function State:adjustment(span: source.Span, from: types.Type, to: types.T
   return plan
 end
 
-local function State:adjust(expr: Expression, to: types.Type, context: string): Expression?
+local function State:adjust(expr: Expression, to: types.Type, context: string, temporary_ok: boolean?): Expression?
+  if borrow_target(to) then
+    const before = #self.issues
+    const borrowed? = self:borrow(expr, to, false, temporary_ok == true, context)
+    if borrowed then return borrowed end
+    if #self.issues > before then return nil end
+  end
   const plan? = self:match(expr.span, expr.ty, to, context)
   if not plan then return nil end
   return apply_plan(expr, to, plan)

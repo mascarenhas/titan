@@ -19,6 +19,7 @@ local record Scope
   const ordered: {Symbol}
   const names: {string: Symbol}
   type_names: {string: types.Export}?
+  retains_owner: boolean?
 end
 
 local function Scope:type_item(name: string): types.Export?
@@ -205,7 +206,7 @@ local function Frame:lookup(name: string): Symbol?
 end
 
 local function Frame:declare(name: syntax.Identifier, ty: types.Type, is_const: boolean,
-                            parameter: boolean, pending: boolean, control: boolean?): Binding
+                            parameter: boolean, pending: boolean, control: boolean?, borrow: Binding?): Binding
   if name.text == "L" or name.text == "M" then
     self.state:problem(name.span, "BuiltinShadow", "cannot declare " .. (parameter and "parameter" or "local") ..
                        " '" .. name.text .. "' because it shadows a built-in local")
@@ -217,7 +218,8 @@ local function Frame:declare(name: syntax.Identifier, ty: types.Type, is_const: 
     if self.raw then self.state:problem(name.span, "RawLocal", "a foreign function local must have a C type") end
   end
   if control == true then storage = StorageClass.loop_control() end
-  const binding = Binding(name.text, ty, is_const, storage, name.span)
+  if borrow then self.current.retains_owner = true end
+  const binding = Binding(name.text, ty, is_const, storage, name.span, borrow)
   const symbol = Symbol(name.text, SymbolKind.binding(binding, parameter), name.span, nil, #self.current.ordered + 1)
   self.current:put(symbol)
   if pending then self.pending[binding] = true end

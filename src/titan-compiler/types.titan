@@ -236,6 +236,21 @@ union Step
   floating()
 end
 
+--- C indexing is zero-based. An uncounted raw view has no length to test,
+-- but ordinary Titan must still check it for a null base.
+union IndexBounds
+  unchecked()
+  fixed(count: integer)
+  owned()
+end
+
+union CStorage
+  owned()
+  automatic_object()
+  automatic_array(count: integer)
+  automatic_view(count: integer)
+end
+
 union Absence
   keep_nil()
   require_present()

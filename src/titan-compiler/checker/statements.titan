@@ -6,12 +6,13 @@ local record Values
   const types: {types.Type}
 end
 
-local function Frame:values(expressions: const {syntax.Expr}, wanted: integer, expected: const? {types.Type}): Values?
+local function Frame:values(expressions: const {syntax.Expr}, wanted: integer, expected: const? {types.Type},
+                            direct_local: boolean?): Values?
   const values: {Expression}, slots: {types.Type} = {}, {}
   local valid = true
   for i = 1, #expressions do
     const demand = i == #expressions and remaining(wanted, i) or 1
-    const item? = self:expression(expressions[i], demand, expected[i])
+    const item? = self:expression(expressions[i], demand, expected[i], direct_local)
     if item then
       values[i], slots[i] = item, item.ty
       if demand > 1 then
@@ -26,10 +27,11 @@ local function Frame:values(expressions: const {syntax.Expr}, wanted: integer, e
   return Values(values, slots)
 end
 
-local function State:adjust_slot(values: Values, index: integer, ty: types.Type, context: string)
+local function State:adjust_slot(values: Values, index: integer, ty: types.Type, context: string,
+                                 temporary_ok: boolean?)
   const items = values.expressions
   if index <= #items then
-    const adjusted? = self:adjust(items[index], ty, context)
+    const adjusted? = self:adjust(items[index], ty, context, temporary_ok)
     if adjusted then items[index] = adjusted end
   elseif not values.types[index]:same(ty) then
     self:problem(items[#items].span, "ProjectionAdjustment", "additional result requires an unsupported scalar conversion")
@@ -50,7 +52,7 @@ local function Frame:bind(is_const: boolean, names: const {syntax.Binding},
     const annotation? = names[i].annotation
     if annotation then annotations[i] = self.state:resolve(annotation) end
   end
-  const values? = self:values(expressions, #names, annotations)
+  const values? = self:values(expressions, #names, annotations, true)
   if values == nil then return nil end
   const empty = #expressions == 0
   if not empty and not self.state:enough(values, #names, expressions) then return nil end
@@ -68,8 +70,9 @@ local function Frame:bind(is_const: boolean, names: const {syntax.Binding},
       if self.raw and empty and not ty:accepts_nil() then
         self.state:problem(binding.name.span, "RawInitializer", "a local declaration inside a foreign function requires an initializer")
       end
-      if not empty then self.state:adjust_slot(values, i, ty, "declaration of local variable " .. binding.name.text) end
-      bindings[i] = self:declare(binding.name, ty, is_const, false, empty and not ty:accepts_nil())
+      if not empty then self.state:adjust_slot(values, i, ty, "declaration of local variable " .. binding.name.text, true) end
+      bindings[i] = self:declare(binding.name, ty, is_const, false, empty and not ty:accepts_nil(), nil,
+                                 anchor(values.expressions[i]))
     end
   end
   return StatementKind.bind(bindings as const {Binding}, values.expressions as const {Expression})
@@ -192,8 +195,15 @@ local function Frame:statements(block: syntax.Block, items: {Statement}, until_e
       current, items = current:fork(), {}
     when scope(body) then
       const child = current:fork()
+      const extent = #items
       child:statements(body, items)
       current:follow(child)
+      if child.current.retains_owner == true then
+        const nested: {Statement} = {}
+        for j = extent + 1, #items do nested[j - extent] = items[j] end
+        for j = #items, extent + 1, -1 do items[j] = nil end
+        kind = StatementKind.scope(Block(nested as const {Statement}, body.span))
+      end
     end
     if kind then items[#items + 1] = Statement(stmt.span, kind) end
   end

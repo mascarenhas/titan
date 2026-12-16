@@ -1,0 +1,209 @@
+-- Decay borrows the value of the owner at the projection, not the variable
+-- or field that happened to contain it. A lexical binding retains a separate
+-- home for that exact owner. Direct call arguments need only a call-lived pin.
+local function c_element(ty: cmodel.CType): cmodel.CType?
+  case cmodel.normalized(ty)
+  when array(item) then return item
+  when pointer(item) then return item
+  else return nil
+  end
+end
+
+local function compatible_pointee(a: cmodel.CType, b: cmodel.CType): boolean
+  const from, immutable, volatile = cmodel.normalized(a)
+  const to, target_const, target_volatile = cmodel.normalized(b)
+  if (immutable and not target_const) or (volatile and not target_volatile) then return false end
+  return from:same(to) or c_void(to)
+end
+
+local function borrow_target(ty: types.Type): cmodel.CType?
+  case ty:required()
+  when foreign(raw) then case cmodel.normalized(raw) when pointer() then return raw end
+  end
+  return nil
+end
+
+local function temporary_owner(input: Expression): boolean
+  case input.kind
+  when read() then return false
+  when logical(a, b) then return temporary_owner(a) or temporary_owner(b)
+  when convert(operand) then return temporary_owner(operand)
+  else return true
+  end
+end
+
+local function State:borrow(input: Expression, target: types.Type, explicit: boolean, temporary_ok: boolean,
+                             context: string): Expression?
+  const raw? = borrow_target(target)
+  if not raw then return nil end
+  const to = c_element(raw)
+  const owner_type = input.ty:required()
+  case owner_type
+  when string() then
+    const _, immutable = cmodel.normalized(to)
+    if not character_buffer(to) or (not explicit and not immutable) then return nil end
+  when owned(storage) then
+    const item? = c_element(storage)
+    if not item or not compatible_pointee(item, to) then return nil end
+    if not temporary_ok and temporary_owner(input) then
+      self:problem(input.span, "TemporaryOwner", "temporary owned C value of type '" .. input.ty:display() ..
+                   "' cannot implicitly decay to borrowed pointer '" .. target:display() .. "' in " .. context ..
+                   " because no variable or owner retains it; store it in an 'owned' field or local, or use a non-escaping argument")
+      return nil
+    end
+  when foreign(storage) then
+    case cmodel.normalized(storage)
+    when array(item) then if not compatible_pointee(item, to) then return nil end
+    else return nil
+    end
+  else return nil
+  end
+  const owner? = self:adjust(input, owner_type, "borrowed buffer")
+  if not owner then return nil end
+  const view = Expression(target:required(), input.span, ExpressionKind.borrow(owner, raw))
+  if target == target:required() then return view end
+  return Expression(target, input.span, ExpressionKind.convert(view, types.Conversion.wrap(target)))
+end
+
+local function anchor(expr: Expression?): Binding?
+  if not expr then return nil end
+  case expr.kind
+  when borrow(owner) then
+    case owner.ty when foreign() then return nil end
+    return Binding("", owner.ty, true, StorageClass.stable(), owner.span)
+  when convert(inner) then return anchor(inner)
+  end
+  return nil
+end
+
+local function integral_index(ty: types.Type): boolean
+  if ty:same(integer_type) then return true end
+  case ty when foreign(raw) then
+    case cmodel.normalized(raw)
+    when plain_char() then return true
+    when integer() then return true
+    end
+  end
+  return false
+end
+
+local function Frame:c_index(base: Expression, key: Expression, storage: cmodel.CType, counted: boolean, write: boolean): Access?
+  const item? = c_element(storage)
+  if not item or c_void(item) or c_prototype(storage) then
+    self.state:problem(base.span, "InvalidIndex", "cannot index a value of type '" .. base.ty:display() .. "'")
+    return nil
+  end
+  const elem, immutable = cmodel.normalized(item)
+  case elem
+  when tag(_, kind, complete) then
+    case kind
+    when c_enum() then
+    else
+      if not complete then
+        self.state:problem(base.span, "IncompleteCType", "cannot index an incomplete C element type")
+        return nil
+      end
+      if not self.state:c_layout(item, base.span) then return nil end
+    end
+  end
+  if write and immutable then self.state:problem(base.span, "ConstCElement", "cannot assign to a const C element") end
+  if not integral_index(key.ty:required()) then
+    self.state:problem(key.span, "CIndexType", "C indexing requires an integer index")
+    return nil
+  end
+  const index? = self.state:adjust(key, key.ty:required(), "C index")
+  if not index then return nil end
+  local bounds = types.IndexBounds.unchecked()
+  case cmodel.normalized(storage)
+  when array(_, count) then
+    if counted then bounds = types.IndexBounds.owned()
+    elseif count then
+      bounds = types.IndexBounds.fixed(count)
+      if write then
+        case base.kind
+        when read(place) then case place when c_field() then self.state:check_c_storage(base, base.span) end
+        end
+      end
+    end
+  end
+  return Access(PlacePlan.c_index(base, index, item, bounds), types.Type.foreign(elem), nil)
+end
+
+local function allocation_callee(expr: syntax.Expr): (syntax.TypeSyntax?, syntax.Identifier?)
+  case expr.kind
+  when member(base, id) then
+    case base.kind when c_type(ty) then return ty, id end
+  end
+  return nil, nil
+end
+
+local function literal_extent(expr: syntax.Expr): integer?
+  case expr.kind
+  when literal(item) then case item when integer(n) then if n > 0 then return n end end
+  end
+  return nil
+end
+
+local function as_foreign(ty: types.Type?): cmodel.CType?
+  if ty then case ty when foreign(raw) then return raw end end
+  return nil
+end
+
+local function Frame:allocate_c(span: source.Span, annotation: syntax.TypeSyntax, operation: syntax.Identifier,
+                                 args: const {syntax.Expr}, expected: types.Type?, direct: boolean): Expression?
+  const payload? = self.state:c_type(annotation)
+  if not payload then return nil end
+  const array = operation.text == "new_array"
+  if not array and operation.text ~= "new" then
+    self.state:problem(operation.span, "CTypeMember", "unknown C type operation '" .. operation.text .. "'")
+    return nil
+  end
+  if self.raw or c_void(payload) then
+    self.state:problem(operation.span, "CAllocation", "cannot allocate C storage here")
+    return nil
+  end
+  local aggregate = false
+  case cmodel.normalized(payload)
+  when tag(_, kind, complete) then
+    case kind when c_enum() then else aggregate = true end
+    if not complete then self.state:problem(annotation.span, "IncompleteCType", "cannot allocate an incomplete C type"); return nil end
+  end
+  const layout? = aggregate and self.state:c_layout(payload, annotation.span)
+  if aggregate and not layout then return nil end
+  const flex = layout ~= nil and #layout.fields > 0 and layout.fields[#layout.fields].is_flexible
+  if flex and array then
+    self.state:problem(operation.span, "FlexibleCArray", "cannot allocate an array of records with a flexible array member")
+    return nil
+  end
+  const arity = (array or flex) and 1 or 0
+  if #args ~= arity then
+    self.state:problem(span, "CAllocationArity", "C allocation '" .. operation.text .. "' expects " .. arity .. " argument(s)")
+    return nil
+  end
+  local count: Expression?
+  if arity == 1 then
+    count = self:expression(args[1], 1, integer_type)
+    if not count then return nil end
+    if not integral_index(count.ty) then
+      self.state:problem(count.span, "CCount", "C allocation count must be an integer")
+      return nil
+    end
+  end
+  const raw? = as_foreign(expected)
+  if direct and array and (not expected or raw) then
+    const extent? = literal_extent(args[1])
+    if extent then
+      const fixed = cmodel.CType.array(payload, extent)
+      if not expected then return Expression(types.Type.foreign(fixed), span,
+                        ExpressionKind.allocate_c(payload, count, types.CStorage.automatic_array(extent))) end
+      const item? = c_element(raw)
+      if item and compatible_pointee(payload, item) then
+        return Expression(expected, span, ExpressionKind.allocate_c(payload, count, types.CStorage.automatic_view(extent)))
+      end
+    end
+  elseif direct and not array and aggregate and not flex and (not expected or (raw and raw:same(payload))) then
+    return Expression(types.Type.foreign(payload), span, ExpressionKind.allocate_c(payload, nil, types.CStorage.automatic_object()))
+  end
+  const storage = array and cmodel.CType.array(payload, nil) or cmodel.CType.pointer(payload)
+  return Expression(types.Type.owned(storage), span, ExpressionKind.allocate_c(payload, count, types.CStorage.owned()))
+end

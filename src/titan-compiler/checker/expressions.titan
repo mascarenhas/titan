@@ -179,6 +179,8 @@ local function Frame:index(receiver: syntax.Expr, key: syntax.Expr, write: boole
     end
     expected, result = integer_type, element:optional()
   when map(key_type, element) then expected, result = key_type, element:optional()
+  when foreign(raw) then return self:c_index(base, index, raw, false, write)
+  when owned(raw) then return self:c_index(base, index, raw, true, write)
   else
     self.state:problem(receiver.span, "InvalidIndex", "expression in indexing is not an array, map, C pointer, C array, or owned C array but " .. base.ty:display())
     return nil
@@ -200,7 +202,7 @@ local function Frame:access(expr: syntax.Expr, write: boolean): Access?
   end
 end
 
-local function Frame:expression(expr: syntax.Expr, demand: integer, expected: types.Type?): Expression?
+local function Frame:expression(expr: syntax.Expr, demand: integer, expected: types.Type?, direct_local: boolean?): Expression?
   const span = expr.span
   case expr.kind
   when literal(item) then
@@ -229,7 +231,10 @@ local function Frame:expression(expr: syntax.Expr, demand: integer, expected: ty
   when type_apply() then
     self.state:problem(span, "TypeArgumentPlacement", "explicit type arguments are only supported in a direct call")
     return nil
-  when call(callee, args) then return self:call(span, callee, args, nil, nil, demand, expected)
+  when call(callee, args) then
+    const payload?, operation? = allocation_callee(callee)
+    if payload then return self:allocate_c(span, payload, operation, args, expected, direct_local == true) end
+    return self:call(span, callee, args, nil, nil, demand, expected)
   when named_call(callee, args, opener) then return self:call(span, callee, {}, args, opener, demand, expected)
   else
     const entry? = self:raw_designator(expr, false)

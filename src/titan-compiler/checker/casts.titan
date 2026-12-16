@@ -80,6 +80,16 @@ local function Frame:cast(span: source.Span, written: syntax.Expr, annotation: s
     return nil
   end
   const before = #self.state.issues
+  if not self.raw and borrow_target(target) then
+    const borrowed? = self.state:borrow(expr, target, true, true, "cast")
+    if borrowed then
+      if test_only then
+        const plan = types.Adjustment.scalar(types.Conversion.foreign(borrow_target(target)))
+        return Expression(boolean_type, span, ExpressionKind.type_test(expr, target, plan))
+      end
+      return Expression(target, span, borrowed.kind)
+    end
+  end
   const plan? = self.state:written(expr.ty, target, span, test_only)
   if not plan then
     if #self.state.issues == before then

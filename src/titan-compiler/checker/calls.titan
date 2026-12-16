@@ -89,7 +89,14 @@ local function available_parameters(names: const {string}): string
   return out:drain()
 end
 
-local function State:actual(expr: Expression, target: types.Type, span: source.Span, context: string): Actual?
+local function State:actual(expr: Expression, target: types.Type, span: source.Span, context: string,
+                            temporary_ok: boolean?): Actual?
+  if borrow_target(target) then
+    const before = #self.issues
+    const borrowed? = self:borrow(expr, target, false, temporary_ok == true, context)
+    if borrowed then return Actual(borrowed, types.Conversion.identity()) end
+    if #self.issues > before then return nil end
+  end
   const plan? = self:match(span, expr.ty, target, context)
   if not plan then return nil end
   case plan when scalar(step) then return Actual(expr, step) end
@@ -121,7 +128,7 @@ local function Frame:named(callable: types.Callable, inputs: const {types.Type},
       self.state:label(field.name, callable, index)
       if expr then
         const context = "named argument '" .. name .. "' of function '" .. callable:qualified_name() .. "'"
-        const actual? = self.state:actual(expr, inputs[index], field.name.span, context)
+        const actual? = self.state:actual(expr, inputs[index], field.name.span, context, true)
         if actual then actuals[i], slots[index] = actual, Slot.take(i, 1) end
       end
     end
@@ -162,7 +169,7 @@ local function Frame:positional(inputs: const {types.Type}, args: const {syntax.
     const expr? = (prepared and prepared[i]) or self:expression(args[i], demand, inputs[i])
     if expr then
       if i <= #inputs then
-        actuals[i] = self.state:actual(expr, inputs[i], expr.span, "argument " .. i .. suffix)
+        actuals[i] = self.state:actual(expr, inputs[i], expr.span, "argument " .. i .. suffix, true)
         slots[i] = Slot.take(i, 1)
       else actuals[i] = Actual(expr, types.Conversion.identity()) end
       supplied = i

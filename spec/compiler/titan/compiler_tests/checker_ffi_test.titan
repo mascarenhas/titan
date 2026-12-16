@@ -293,7 +293,104 @@ end]])
   else raise "missing home" end
 end
 
+local function check_borrowed_buffers()
+  const prefix = 'foreign import "invoke.h"\n'
+  const module = checked(inspect(parse("app", prefix .. [[function bytes(text:string, n:integer):integer
+  do
+    const p,q = text as foreign const *unsigned char, n
+    text = "other"
+    ffi.take_bytes(text, text .. "new", text as foreign const *unsigned char)
+    if q > 0 then return p[0] as integer end
+  end
+  return 0
+end
+function counted(n:integer):string
+  const slab:owned unsigned char[] = foreign unsigned char.new_array(n)
+  slab[0] = 65
+  const p:foreign *unsigned char = slab
+  return p as string(n)
+end
+function fixed():integer
+  local fixed = foreign int.new_array(4)
+  fixed[0] = 5
+  return fixed[0] as integer
+end
+function view(n:integer)
+  local p:foreign *int = foreign int.new_array(n)
+  local q:foreign *int = foreign int.new_array(8)
+  ffi.take_bytes("p", "q", "z")
+end]]), {}))
+  case module.functions[1].body.statements[1].kind
+  when scope(body) then
+    case body.statements[1].kind
+    when bind(bindings, values) then
+      test.assert(#bindings == 2 and #values == 2 and not bindings[2].borrow)
+      test.assert(bindings[1].borrow ~= nil and bindings[1].borrow.ty:same(types.Type.string()))
+      case values[1].kind
+      when borrow(owner, pointer) then
+        test.assert(owner.span:text() == "text" and bindings[1].ty:same(types.Type.foreign(pointer)))
+        test.assert(owner.ty:same(bindings[1].borrow.ty))
+      else raise "byte alias has no checked owner" end
+    else raise "lost lexical pointer binding" end
+    case body.statements[3].kind
+    when evaluate(exp) then
+      const actuals = call(exp).actuals
+      for i = 1, 3 do
+        case actuals[i].expr.kind
+        when borrow(owner, pointer) then
+          test.assert(owner.ty:same(types.Type.string()) and actuals[i].expr.ty:same(types.Type.foreign(pointer)))
+        else raise "calling a C byte consumer must pin its operand" end
+      end
+    else raise "missing byte consumer" end
+    case body.statements[4].kind
+    when branch(_, yes) then
+      case returned(yes).kind when from_foreign(item) then
+        case item.kind when read(place) then
+          case place when c_index(_, _, _, bounds) then
+            case bounds when unchecked() then else raise "pointer acquired fictitious bounds" end
+          else raise "missing C index" end
+        else raise "missing element read" end
+      else raise "C element lost representation" end
+    else raise "missing checked read" end
+  else raise "hidden owner escaped its lexical extent" end
+  const counted = module.functions[2].body
+  case counted.statements[2].kind
+  when assign(places) then
+    case places[1] when c_index(base, _, _, bounds) then
+      case bounds when owned() then test.assert(base.ty:display() == "owned unsigned char[]")
+      else raise "lost counted bounds" end
+    else raise "expected an owned write" end
+  else raise "lost counted store" end
+  case returned(counted).kind
+  when c_bytes(_, count, test_only) then test.assert(not test_only and count.span:text() == "n")
+  else raise "lost explicit byte count" end
+  case module.functions[3].body.statements[2].kind
+  when assign(places) then
+    case places[1] when c_index(_, _, _, bounds) then
+      case bounds when fixed(n) then test.assert(n == 4) else raise "automatic bounds lost" end
+    else raise "not a fixed index" end
+  else raise "missing fixed store" end
+  const statements = module.functions[4].body.statements
+  case statements[1].kind when bind(bindings, values) then
+    test.assert(bindings[1].borrow.ty:display() == "owned int[]")
+    case values[1].kind when borrow(input) then
+      case input.kind when allocate_c(_, count, storage) then
+        case storage when owned() then test.assert(count.span:text() == "n")
+        else raise "runtime count incorrectly placed in automatic storage" end
+      else raise "missing allocated owner" end
+    else raise "dynamic raw pointer has no owner" end
+  else raise "not a borrowed binding" end
+  case initializer(statements[2]).kind
+  when allocate_c(_, _, storage) then
+    case storage when automatic_view(n) then test.assert(n == 8) else raise "literal extent did not select automatic view" end
+  else raise "no automatic pointer backing" end
+  rejection(inspect(parse("app", "function f(x:string) local p:foreign *char = x end"), {}), "TypeMismatch")
+  rejection(inspect(parse("app", "function f():foreign *int return foreign int.new_array(3) end"), {}), "TemporaryOwner")
+  rejection(inspect(parse("app", "function f(p:foreign const *char) p[1]=4 end"), {}), "ConstCElement")
+end
+
 function test_character_identity(_: test.Context)
+  check_borrowed_buffers()
   const prefix = 'foreign import "invoke.h"\n'
   const module = checked(inspect(parse("app", prefix .. [[function read(p: foreign const *char,
   s: foreign const *signed char, u: foreign const *unsigned char): integer
