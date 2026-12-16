@@ -58,13 +58,16 @@ local function Image:variant_constructor(owner: types.Owner, arms: const {types.
     self:branch(self:binary(eq,tag,self:integer(arm.tag)),hit,next)
     self:position(hit)
     const fields, storage = arm.constructor.erased.inputs,self:variant_layout(owner,arm)
+    const items = self:helper(abi.Helper.projection_input(),{state,input,self:int(#fields)})
     const base = self:helper(abi.Helper.values_open(),{state,self:int(1)})
     const object = self:helper(abi.Helper.new_nominal(),{state,self:size(storage.size),self:int(storage.uv_count),
         self:metatable(module,owner),base,self:int(0),self:int(arm.tag)})
-    const value = self:snapshot()
-    for j = 1, #fields do
-      self:helper(abi.Helper.projection_load(),{state,input,self:int(#fields),self:int(j),value})
-      self:construct_field(fn,state,module,object,storage.fields[j],fields[j],value)
+    if #fields > 0 then
+      const value = self:snapshot()
+      for j = 1, #fields do
+        self:external("titan_projection_item",void,{ptr,i32,ptr},{items,self:int(j),value})
+        self:construct_field(fn,state,module,object,storage.fields[j],fields[j],value)
+      end
     end
     self:helper(abi.Helper.gc_poll(),{state})
     self:external("titan_value_userdata",void,{ptr,ptr,ptr},{state,result,object})

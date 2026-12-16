@@ -1281,10 +1281,14 @@ void titan_projection_parse(lua_State *L, const TValue *value, void *out) {
     memcpy(out, &number, sizeof(number));
 }
 
-void titan_projection_load(lua_State *L, const TValue *source, int arity, int index, TValue *out) {
+Table *titan_projection_input(lua_State *L, const TValue *source, int arity) {
     Table *items = titan_vector_backing(L, source, 2);
     if (!items) luaL_error(L, "reflected construction requires an Array projection");
     if (titan_array_length(items) > (lua_Unsigned)arity) luaL_error(L, "reflected construction has too many values");
+    return items;
+}
+
+void titan_projection_item(Table *items, int index, TValue *out) {
     if (tagisempty(titan_array_get(items, index, out))) setnilvalue(out);
 }
 

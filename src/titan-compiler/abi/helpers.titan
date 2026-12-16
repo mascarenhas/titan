@@ -79,7 +79,7 @@ union Helper
   restore_bound()
   project_empty()
   restore_empty()
-  projection_load()
+  projection_input()
   trace_function()
   recovery_keys()
   recovery_raise()
@@ -210,7 +210,7 @@ function Helper:effects(): Effects
   when restore_bound() then return installation
   when project_empty() then return poll
   when restore_empty() then return installation
-  when projection_load() then return poll
+  when projection_input() then return poll
   when trace_function() then return poll
   when recovery_keys() then return text
   when recovery_raise() then return poll
@@ -296,7 +296,7 @@ function Helper:symbol(): string
   when restore_bound() then return "titan_transfer_restore_bound"
   when project_empty() then return "titan_transfer_project_empty"
   when restore_empty() then return "titan_transfer_restore_empty"
-  when projection_load() then return "titan_projection_load"
+  when projection_input() then return "titan_projection_input"
   when trace_function() then return "titan_trace_function"
   when recovery_keys() then return "titan_recovery_keys"
   when recovery_raise() then return "titan_recovery_raise"
@@ -382,7 +382,7 @@ local const project_bound = Signature({pointer, collectable, pointer, pointer, p
 local const restore_bound = Signature({pointer, collectable, i32, pointer, pointer, pointer, pointer, i32, pointer}, nil)
 local const project_empty = Signature({pointer, collectable, pointer}, nil)
 local const restore_empty = Signature({pointer, collectable, pointer, pointer, pointer, pointer}, nil)
-local const projection_load = Signature({pointer, boxed, i32, i32, pointer}, nil)
+local const projection_input = Signature({pointer, boxed, i32}, collectable)
 local const trace_function = Signature({pointer, pointer, pointer, pointer, pointer}, nil)
 local const recovery_raise = Signature({pointer, boxed, collectable}, nil)
 local const recovery_report = Signature({pointer, i32}, nil)
@@ -467,7 +467,7 @@ local function Helper:signature(target: targets.TargetSpec): Signature
   when restore_bound() then return restore_bound
   when project_empty() then return project_empty
   when restore_empty() then return restore_empty
-  when projection_load() then return projection_load
+  when projection_input() then return projection_input
   when trace_function() then return trace_function
   when recovery_keys() then return unwind_close
   when recovery_raise() then return recovery_raise

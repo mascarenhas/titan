@@ -16,24 +16,28 @@ end
 local function Projection:aggregate(value: integer, count: integer,
                                      visit: function(integer, integer))
   const image, state = self.image, self.state
-  local array = 0
-  if not self.writing then
-    array = image:external("titan_projection_array",ptr,{ptr,i64},{state,image:integer(count)})
+  local array: integer
+  if self.writing then
+    array = image:helper(abi.Helper.projection_input(), {state, value, image:int(count)})
+  else
+    array = image:external("titan_projection_array", ptr, {ptr, i64}, {state, image:integer(count)})
   end
-  const item = image:snapshot()
-  visit(item,array)
-  if not self.writing then image:external("titan_projection_result",void,{ptr,ptr},{state,value}) end
+  if count > 0 then
+    const item = image:snapshot()
+    visit(item, array)
+  end
+  if not self.writing then image:external("titan_projection_result", void, {ptr, ptr}, {state, value}) end
 end
 
-local function Projection:member(ct: cmodel.CType, address: integer, parent: integer, child: integer,
-                                 array: integer, count: integer, index: integer, field: cmodel.CField?)
+local function Projection:member(ct: cmodel.CType, address: integer, array: integer, child: integer,
+                                 index: integer, field: cmodel.CField?)
   const image = self.image
   if self.writing then
-    image:helper(abi.Helper.projection_load(), {self.state,parent,image:int(count),image:cast(trunc,index,i32),child})
+    image:external("titan_projection_item", void, {ptr, i32, ptr}, {array, image:cast(trunc, index, i32), child})
   end
-  self:walk(ct,address,child,field)
+  self:walk(ct, address, child, field)
   if not self.writing then
-    image:external("titan_projection_append",void,{ptr,ptr,i64,ptr},{self.state,array,index,child})
+    image:external("titan_projection_append", void, {ptr, ptr, i64, ptr}, {self.state, array, index, child})
   end
 end
 
@@ -46,10 +50,10 @@ local function Projection:walk(ct: cmodel.CType, address: integer, value: intege
   when array(element, count) then
     if not count or count > 0x7fffffff then self:unsupported(ct); return end
     const item = image:c_object(element)
-    self:aggregate(value,count,function(child: integer, array: integer)
-      image:each_index(self.fn,image:integer(count),function(i: integer)
-        const location = image:index(address,i,item.size)
-        self:member(element,location,value,child,array,count,image:binary(add,i,image:integer(1)))
+    self:aggregate(value, count, function(child: integer, array: integer)
+      image:each_index(self.fn, image:integer(count), function(i: integer)
+        const location = image:index(address, i, item.size)
+        self:member(element, location, array, child, image:binary(add, i, image:integer(1)))
       end)
     end)
     return
@@ -63,10 +67,10 @@ local function Projection:walk(ct: cmodel.CType, address: integer, value: intege
         const member = layout.fields[i]
         if member.name == "" or member.is_flexible or member.bit_width == 0 then self:unsupported(ct); return end
       end
-      self:aggregate(value,count,function(child: integer, array: integer)
+      self:aggregate(value, count, function(child: integer, array: integer)
         for i = 1, count do
           const member = layout.fields[i]
-          self:member(member.ty,address,value,child,array,count,image:integer(i),member)
+          self:member(member.ty, address, array, child, image:integer(i), member)
         end
       end)
       return

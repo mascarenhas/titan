@@ -345,4 +345,59 @@ function missing(): integer
   return fn(1) as integer
 end
 
+local function fresh_c_int(n: integer): (foreign int)?
+  return n as foreign int
+end
+
+function shift_c_opt(): integer
+  local a: (foreign int)?, b: (foreign int)?, c: (foreign int)?
+  for i = 1, 6 do
+    const next? = fresh_c_int(i)
+    if next ~= nil then a, b, c = next, a, b end
+  end
+  if a == nil or b == nil or c == nil then return 88 end
+  return (a as integer) * 20 + (b as integer) * 2 + (c as integer)
+end
+
+local function make_pair(n: integer): foreign Pair
+  return foreign Pair { x = n as foreign int, d = n * 0.5 }
+end
+
+function shift_c_pair(): integer
+  local a = make_pair(0)
+  local b = make_pair(0)
+  local c = make_pair(0)
+  for i = 1, 6 do
+    const next = make_pair(i)
+    a, b, c = next, a, b
+  end
+  a, b = b, a
+  a, b = b, a
+  return (a.x as integer) * 20 + (b.x as integer) * 2 + (c.x as integer)
+end
+
+local record GapInline
+  first: foreign Pair
+  const gap: integer
+  second: foreign Pair
+end
+
+function inline_gap(): integer
+  const box = GapInline {
+    first = foreign Pair.new(),
+    gap = 7,
+    second = foreign Pair.new(),
+  }
+  box.first.x = 12
+  box.second.x = 18
+  return box.first.x as integer + box.gap + box.second.x as integer
+end
+
+function bad_nested_projection(): {value}
+  const elems: {integer} = {1, 2, 3, 4, 5}
+  const sample: {value} = {elems, 39}
+  const bits: {integer} = {6, -5, 1}
+  return {sample, bits, -1, "0x1.4p+0"}
+end
+
 function main(_: {string}): integer return 37 end

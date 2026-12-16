@@ -162,5 +162,5 @@ function test_managed_helper_boundaries(_: test.Context)
   const concat = abi.Helper.string_concat()
   test.assert(abi.contract(concat, wasm).signature:same(abi.Signature({p, p, i}, gc)))
   test.assert(abi.contract(concat, native64).signature:same(abi.Signature({p, p, abi.Rep.i64()}, gc)))
-  test.assert(abi.Helper.record_bind():effects().raises and abi.Helper.projection_load():effects().collects)
+  test.assert(abi.Helper.record_bind():effects().raises and abi.Helper.projection_input():effects().collects)
 end

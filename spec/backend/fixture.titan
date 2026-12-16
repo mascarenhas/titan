@@ -773,7 +773,80 @@ local union ZCase
   local hidden(integer)
   visible(integer)
 end
+record ZEmpty end
+function zero_values(): {integer} return {} end
 function one_value(n: integer): {integer} return {n} end
+function three_values(): {value} return {17, "ok", 99} end
+
+local record ZGapNode
+  const id: integer
+  const prev: ZGapNode?
+end
+
+local function fresh_cell(n: integer): Cell? return Cell("n", n) end
+local function fresh_int(n: integer): integer? return n end
+local function fresh_gap(n: integer, prev: ZGapNode?): ZGapNode?
+  if n == 2 then return nil end
+  return ZGapNode(n, prev)
+end
+
+function shift_node(): integer
+  local a: Cell?, b: Cell?, c: Cell?
+  for i = 1, 6 do
+    const next? = fresh_cell(i)
+    if next then a, b, c = next, a, b end
+  end
+  if not a or not b or not c then return 88 end
+  return a.count * 20 + b.count * 2 + c.count
+end
+
+function shift_opt_int(): integer
+  local a: integer?, b: integer?, c: integer?
+  for i = 1, 6 do
+    const next? = fresh_int(i)
+    if next then a, b, c = next, a, b end
+  end
+  if not a or not b or not c then return 88 end
+  return a * 20 + b * 2 + c
+end
+
+function swap_opt(steps: integer): integer
+  local a: Cell?, b: Cell? = fresh_cell(3), fresh_cell(7)
+  local x: integer?, y: integer? = fresh_int(11), fresh_int(19)
+  for _ = 1, steps do
+    a, b = b, a
+    x, y = y, x
+  end
+  if not a or not b or not x or not y then return 0 end
+  return a.count * 1000 + b.count * 100 + x * 10 + y
+end
+
+function gap_cursor(): integer
+  local cursor: ZGapNode?
+  const seen: {ZGapNode} = {}
+  for i = 1, 6 do
+    const next? = i > 0 and fresh_gap(i, cursor)
+    if next then cursor, seen[i] = next, next end
+  end
+  const first?, third?, sixth? = seen[1], seen[3], seen[6]
+  if not first or not third or not sixth then return 1 end
+  if third.prev ~= first then return 2 end
+  if sixth.prev ~= seen[5] then return 3 end
+  return 37
+end
+
+function nested_shift(): integer
+  local outer: Cell? = fresh_cell(10)
+  for i = 1, 3 do
+    local inner: Cell? = fresh_cell(i)
+    for j = 1, 2 do
+      const next? = fresh_cell(i * 10 + j)
+      if next then inner = next end
+    end
+    if inner and outer then outer = fresh_cell(outer.count + inner.count) end
+  end
+  return outer and outer.count or 0
+end
 
 function main(args: {string}): integer
   return 63

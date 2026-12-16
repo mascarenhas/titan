@@ -79,6 +79,13 @@ local function Image:aggregate_result(ty: types.Type): CObject?
   return nil
 end
 
+local function Image:is_snapshot(ty: types.Type): boolean
+  const object? = self:aggregate_result(ty)
+  if object then return object.size > 0 end
+  case abi.parameter(ty) when boxed() then return true end
+  return false
+end
+
 local function Image:result_slot(ty: types.Type): integer
   const object? = self:aggregate_result(ty)
   if object then return self:storage(object.size, object.align) end
@@ -275,7 +282,7 @@ local function Activation:flow(image: Image, fn: Function, entry: tir.Block, dis
   const scope = image:subprogram(fn, entry.span, display)
   local owner: tir.Def?
   if not self.raw then owner = self.ir.entry:body().parameters[2] end
-  return Flow(image, fn, {}, {}, {}, {}, owner, scope,
+  return Flow(image, fn, {}, {}, {}, {}, {}, {}, owner, scope,
               self.slots, 0, 0, self.depth > 1, self, outline, is_cleanup, 0, nil)
 end
 
@@ -416,7 +423,7 @@ local function Flow:success(plan: Outline)
   const route = image:load(self:route(), i32, 4)
   for i = 1, #plan.exits do
     const next = image:block(self.fn)
-    const target = self:edge(image.current, plan.exits[i])
+    const target = self:edge(image.current, plan.exits[i], true, plan.entry.span)
     image:branch(image:binary(eq, route, image:int(i)), target, next)
     image:position(next)
   end
@@ -503,7 +510,7 @@ local function Flow:cleanup(plan: Outline)
       when unwind() then
       else
         const next = image:block(self.fn)
-        const target = self:edge(image.current, arm.target)
+        const target = self:edge(image.current, arm.target, true, plan.region.cleanup.span)
         image:branch(image:binary(eq, action, image:int(self.frame.actions[arm.action])), target, next)
         image:position(next)
       end

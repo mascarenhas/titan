@@ -55,6 +55,12 @@ static int project_native(lua_State *L) {
     TitanReflectView view;
     if (!ttisfulluserdata(&source) || !titan_reflect_metatable(L, uvalue(&source)->metatable, &view))
         return luaL_error(L, "missing reflected Projection");
+    if (lua_gettop(L) >= 2) {
+        fields = lua_totvalue(L, 2);
+        titan_reflect_construct(L, &view, 0, &fields, &value);
+        lua_pushtvalue(L, value);
+        return 1;
+    }
     Table *args = titan_reflect_projection_array(L, 4);
     for (int i = 1; i <= 4; ++i) {
         titan_reflect_project(L, uvalue(&source), i, &value);
@@ -153,7 +159,10 @@ int check(void) {
         "assert(not pcall(m.tail_part,-1,step) and calls==1 and m.tail_part(3,step)==42 and calls==2) end\n"
         "do local p,q=project_native(m.projected()); collectgarbage('collect')\n"
         "assert(p[1][1][2]==23 and p[1][2]==39 and p[2][1]==6 and p[2][2]==-5 and p[3]==-1 and tonumber(p[4])==1.25)\n"
-        "local r=project_native(q); assert(r[1][1][2]==23 and r[1][2]==39 and r[2][2]==-5 and r[3]==-1 and r[4]==p[4]) end\n"
+        "local r=project_native(q); assert(r[1][1][2]==23 and r[1][2]==39 and r[2][2]==-5 and r[3]==-1 and r[4]==p[4])\n"
+        "local ok, why = pcall(project_native, m.projected(), m.bad_nested_projection())\n"
+        "assert(not ok and why:find('reflected construction has too many values', 1, true), why) end\n"
+        "assert(m.shift_c_opt() == 134 and m.shift_c_pair() == 134 and m.inline_gap() == 37)\n"
         "do local w=m.wide_make(); assert(m.wide_exact(w))\n"
         "assert(not pcall(function() return w.item end) and not pcall(function() w.item='bad' end))\n"
         "assert(m.wide_exact(w)); w.item=nil; assert(w.item==nil); w.item=42; assert(w.item==42) end\n"

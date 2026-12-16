@@ -70,12 +70,29 @@ local record Incoming
   const input: tir.Def
 end
 
+local record Copy
+  const destination: integer
+  const source: integer
+  const ty: types.Type
+end
+
+local record Trampoline
+  const block: integer
+  const target: integer
+  const copies: const {Copy}
+  const scope: integer
+  const span: source.Span
+  const origin: integer
+end
+
 local record Flow
   const image: Image
   const fn: Function
   const blocks: {tir.Block: integer}
   const values: {tir.Def: integer}
   const incoming: {tir.Def: {Incoming}}
+  const snapshots: {tir.Def: boolean}
+  const trampolines: {Trampoline}
   const order: {tir.Block}
   const owner: tir.Def?
   body_scope: integer
@@ -102,25 +119,13 @@ end
 local function Flow:declare(entry: tir.Block, cancel: diagnostic.Cancel): boolean
   self:discover(entry)
   const image = self.image
+  const direct: {tir.Def: boolean} = {}
   const visit = function(edge: tir.Edge, _: tir.ExitEdge?) self:discover(edge.target) end
   local i = 1
   while i <= #self.order do
     if cancel:cancelled() then return false end
     const block = self.order[i]
     const body = block:body()
-    for j = 1, #body.parameters do
-      const def = body.parameters[j]
-      if block == entry then
-        local index = j - 1
-        if self.frame.raw and #self.frame.ir.symbol.erased.results > 0 then index = index + 1 end
-        self.values[def] = image:parameter(self.fn, index)
-      else
-        const id = image:new_value()
-        image:command(4, strings.pack("<I4I4B", id, self.blocks[block], image:carrier(def.rep)))
-        self.values[def] = id
-        self.incoming[def] = {}
-      end
-    end
     const cleanup? = self:cleanup_site(block)
     if cleanup then
       if cleanup.arms then
@@ -140,6 +145,8 @@ local function Flow:declare(entry: tir.Block, cancel: diagnostic.Cancel): boolea
           if region.cleanup then self:discover(abandon.target) end
         else
           case op
+          when inline_storage() then direct[normal.continuation.target:body().parameters[1]] = true
+          when scope_publish() then direct[normal.continuation.target:body().parameters[1]] = true
           when map_set() then self.reserve = true
           when map_init() then self.reserve = true
           when map_get() then self.reserve = true
@@ -172,31 +179,110 @@ local function Flow:declare(entry: tir.Block, cancel: diagnostic.Cancel): boolea
     end
     i = i + 1
   end
+  for k = 1, #self.order do
+    const block = self.order[k]
+    const body = block:body()
+    for j = 1, #body.parameters do
+      const def = body.parameters[j]
+      if block == entry then
+        local index = j - 1
+        if self.frame.raw and #self.frame.ir.symbol.erased.results > 0 then index = index + 1 end
+        self.values[def] = image:parameter(self.fn, index)
+      elseif direct[def] ~= true and image:is_snapshot(def.ty) then
+        -- Indirect by-value block parameters own dedicated stack storage so
+        -- loop-carried values never alias an overwritten per-Def result alloca.
+        self.snapshots[def] = true
+      else
+        const id = image:new_value()
+        image:command(4, strings.pack("<I4I4B", id, self.blocks[block], image:carrier(def.rep)))
+        self.values[def] = id
+        self.incoming[def] = {}
+      end
+    end
+  end
   return true
 end
 
-local function Flow:edge(predecessor: integer, edge: tir.Edge): integer
+local function Flow:copy_snapshot(destination: integer, ty: types.Type, source_value: integer)
+  const image = self.image
+  const object? = image:aggregate_result(ty)
+  if object then image:copy_bytes(destination, source_value, object.size); return end
+  if self.frame.raw then
+    image:copy_bytes(destination, source_value, image.spec.runtime_layout:structure("TValue").size)
+  else
+    image:external("titan_value_copy", void, {ptr, ptr, ptr}, {self.state, destination, source_value})
+  end
+end
+
+local function Flow:collect_copies(edge: tir.Edge): {Copy}
+  const params = edge.target:body().parameters
+  const copies: {Copy} = {}
+  for i = 1, #params do
+    const param = params[i]
+    if self.snapshots[param] == true then
+      const dst, src = self.values[param], self.values[edge.arguments[i]]
+      if dst ~= src then copies[#copies + 1] = Copy(dst, src, param.ty) end
+    end
+  end
+  return copies
+end
+
+-- Stage any source that another transfer in the same parallel edge overwrites
+-- so shifts (a, b, c = next, a, b) and swaps (a, b = b, a) stay exact.
+local function Flow:emit_copies(copies: const {Copy})
+  if #copies == 0 then return end
+  const written: {integer: boolean} = {}
+  for i = 1, #copies do written[copies[i].destination] = true end
+  const staged: {integer: integer} = {}
+  for i = 1, #copies do
+    const item = copies[i]
+    if written[item.source] == true and staged[item.source] == nil then
+      const temp = self.image:result_slot(item.ty)
+      self:copy_snapshot(temp, item.ty, item.source)
+      staged[item.source] = temp
+    end
+  end
+  for i = 1, #copies do
+    const item = copies[i]
+    self:copy_snapshot(item.destination, item.ty, staged[item.source] or item.source)
+  end
+end
+
+local function Flow:edge(predecessor: integer, edge: tir.Edge, split: boolean?, span: source.Span?): integer
+  const copies = self:collect_copies(edge)
+  local from, target = predecessor, self.blocks[edge.target]
+  if #copies > 0 then
+    if split then
+      const bridge = self.image:block(self.fn)
+      self.trampolines[#self.trampolines + 1] = Trampoline(bridge, target, copies as const {Copy},
+                                                           self.body_scope, span or edge.target.span,
+                                                           self.image.inline_origin)
+      from, target = bridge, bridge
+    else self:emit_copies(copies as const {Copy}) end
+  end
   const params = edge.target:body().parameters
   for i = 1, #params do
-    const inputs = self.incoming[params[i]]
-    inputs[#inputs + 1] = Incoming(predecessor, edge.arguments[i])
+    const inputs? = self.incoming[params[i]]
+    if inputs then inputs[#inputs + 1] = Incoming(from, edge.arguments[i]) end
   end
-  return self.blocks[edge.target]
+  return target
 end
 
 local function Flow:attach(block: tir.Block)
   const params = block:body().parameters
   for i = 1, #params do
     const phi = params[i]
-    const inputs = self.incoming[phi]
-    const row = strings.writer()
-    defer row:close()
-    row:write(strings.pack("<I4I4", self.values[phi], #inputs))
-    for j = 1, #inputs do
-      const edge = inputs[j]
-      row:write(strings.pack("<I4I4", edge.predecessor, self.values[edge.input]))
+    const inputs? = self.incoming[phi]
+    if inputs then
+      const row = strings.writer()
+      defer row:close()
+      row:write(strings.pack("<I4I4", self.values[phi], #inputs))
+      for j = 1, #inputs do
+        const edge = inputs[j]
+        row:write(strings.pack("<I4I4", edge.predecessor, self.values[edge.input]))
+      end
+      self.image:command(6, row:drain())
     end
-    self.image:command(6, row:drain())
   end
 end
 
@@ -422,7 +508,8 @@ local function Flow:exit(block: tir.Block, term: tir.Term)
     for i = 1, #choices do
       const choice = choices[i]
       const next_arm = image:block(self.fn)
-      image:branch(image:binary(eq, tag, image:int(choice.variant.tag)), self:edge(image.current, choice.target), next_arm)
+      image:branch(image:binary(eq, tag, image:int(choice.variant.tag)),
+                   self:edge(image.current, choice.target, true, block.span), next_arm)
       image:position(next_arm)
       image:location(self.body_scope, block.span)
     end
@@ -434,10 +521,14 @@ local function Flow:exit(block: tir.Block, term: tir.Term)
       -- LLVM indexes PHIs by predecessor, not by edge. Give the second
       -- transfer its own identity even when both successors are the same.
       const split = image:block(self.fn)
-      image:branch(predicate, self:edge(current, yes), split)
+      image:branch(predicate, self:edge(current, yes, true, block.span), split)
       image:position(split)
+      image:location(self.body_scope, block.span)
       image:jump(self:edge(split, no))
-    else image:branch(predicate, self:edge(current, yes), self:edge(current, no)) end
+    else
+      image:branch(predicate, self:edge(current, yes, true, block.span),
+                   self:edge(current, no, true, block.span))
+    end
   when invoke(op, normal, failure, abandon, span) then
     image:location(self.body_scope, span)
     case op
@@ -506,7 +597,16 @@ local function Flow:emit(entry: tir.Block, cancel: diagnostic.Cancel): boolean
     const block_scope = image:lexical(self.body_scope, block.span)
     image:position(self.blocks[block])
     image:location(block_scope, block.span)
-    if i == 1 then self:open_frame() end
+    if i == 1 then
+      for k = 2, #self.order do
+        const params = self.order[k]:body().parameters
+        for m = 1, #params do
+          const param = params[m]
+          if self.snapshots[param] == true then self.values[param] = image:result_slot(param.ty) end
+        end
+      end
+      self:open_frame()
+    end
     const cleanup? = self:cleanup_site(block)
     if cleanup then self:cleanup(cleanup)
     else
@@ -518,6 +618,14 @@ local function Flow:emit(entry: tir.Block, cancel: diagnostic.Cancel): boolean
       end
       self:exit(block, body.terminator)
     end
+  end
+  for i = 1, #self.trampolines do
+    const item = self.trampolines[i]
+    image.inline_origin = item.origin
+    image:position(item.block)
+    image:location(item.scope, item.span)
+    self:emit_copies(item.copies)
+    image:jump(item.target)
   end
   image.inline_origin = 0
   for i = 2, #self.order do self:attach(self.order[i]) end

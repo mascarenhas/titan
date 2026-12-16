@@ -292,16 +292,19 @@ local function Image:constructor(name: string, plan: RecordPlan): integer
   const state, module, tag = self:parameter(fn, 0), self:parameter(fn, 1), self:parameter(fn, 2)
   const input, result = self:parameter(fn, 3), self:parameter(fn, 4)
   self:require(fn, self:binary(eq, tag, self:constant(i64, strings.pack("<i8", 0))), state, input, "record tag 0")
+  const items = self:helper(abi.Helper.projection_input(), {state, input, self:int(#plan.fields)})
   -- Construction bypasses any user-defined new. Anchor the unfinished
   -- object before its first conversion; a later conversion can collect.
   const base = self:helper(abi.Helper.values_open(), {state,self:int(1)})
   const layout = plan.layout
   const object = self:helper(abi.Helper.new_nominal(), {state,self:size(layout.size),self:int(layout.uv_count),
       self:metatable(module,plan.owner),base,self:int(0),self:int(-1)})
-  const snapshot = self:snapshot()
-  for i = 1, #plan.fields do
-    self:helper(abi.Helper.projection_load(), {state,input,self:int(#plan.fields),self:int(i),snapshot})
-    self:construct_field(fn,state,module,object,layout.fields[i],plan.fields[i].ty,snapshot)
+  if #plan.fields > 0 then
+    const snapshot = self:snapshot()
+    for i = 1, #plan.fields do
+      self:external("titan_projection_item", void, {ptr, i32, ptr}, {items, self:int(i), snapshot})
+      self:construct_field(fn,state,module,object,layout.fields[i],plan.fields[i].ty,snapshot)
+    end
   end
   self:helper(abi.Helper.gc_poll(),{state})
   self:external("titan_value_userdata", void, {ptr, ptr, ptr}, {state, result, object})

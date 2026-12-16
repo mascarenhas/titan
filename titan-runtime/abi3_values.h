@@ -181,7 +181,8 @@ TITAN_RUNTIME_FUNC double titan_projection_float(lua_State *L, const TValue *val
 TITAN_RUNTIME_FUNC void *titan_projection_pointer(lua_State *L, const TValue *value);
 TITAN_RUNTIME_FUNC void titan_projection_format(lua_State *L, const void *input, TValue *out);
 TITAN_RUNTIME_FUNC void titan_projection_parse(lua_State *L, const TValue *value, void *out);
-TITAN_RUNTIME_FUNC void titan_projection_load(lua_State *L, const TValue *source, int arity, int index, TValue *out);
+TITAN_RUNTIME_FUNC Table *titan_projection_input(lua_State *L, const TValue *source, int arity);
+TITAN_RUNTIME_FUNC void titan_projection_item(Table *items, int index, TValue *out);
 /* Compile-time field policy only. All GC-bearing state and metatables are
  * resolved from the declaring state on each invocation. */
 typedef struct TitanWireField {

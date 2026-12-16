@@ -33,6 +33,28 @@ static int name_is(const TitanReflectionModule *arena, uint32_t id, const char *
            !memcmp(arena->strings[id].data, name, strlen(name));
 }
 
+static int construct_call(lua_State *L) {
+    const TitanReflectView *view = lua_touserdata(L, 1);
+    lua_Integer tag = lua_tointeger(L, 2);
+    TValue args = lua_totvalue(L, 3), out;
+    titan_reflect_construct(L, view, tag, &args, &out);
+    lua_pushtvalue(L, out);
+    return 1;
+}
+
+static int try_construct(lua_State *L, const TitanReflectView *view, lua_Integer tag,
+                         const TValue *args, const char *expected_error) {
+    lua_pushcfunction(L, construct_call);
+    lua_pushconstlightuserdata(L, view);
+    lua_pushinteger(L, tag);
+    lua_pushtvalue(L, *args);
+    int status = lua_pcall(L, 3, 1, 0);
+    int ok = status != LUA_OK && lua_isstring(L, -1) &&
+             strstr(lua_tostring(L, -1), expected_error) != NULL;
+    lua_pop(L, 1);
+    return ok;
+}
+
 static int reflected(lua_State *L) {
     const TitanReflectionModule *arena = fixture_symbols(TITAN_REFLECTION_SYMBOL);
     CHECK(arena && arena->transfer == fixture_runtime()->transfer);
@@ -98,7 +120,31 @@ static int reflected(lua_State *L) {
     TValue n;
     titan_reflect_project(L, uvalue(&out), 1, &n);
     CHECK(ttisinteger(&n) && ivalue(&n) == 17);
-    lua_pop(L, 4);
+    /* Zero-field union/record arity and non-Array checks, plus trailing optional nil. */
+    CHECK(luaL_dostring(L, "local f=require('fixture'); return f.zero_values(), f.three_values(), 17") == LUA_OK);
+    TValue empty_args = lua_totvalue(L, -3), three_args = lua_totvalue(L, -2), scalar = lua_totvalue(L, -1);
+    titan_reflect_construct(L, &view, 2, &empty_args, &out);
+    lua_pushtvalue(L, out);
+    titan_reflect_union(L, uvalue(&out), &tag, &count);
+    CHECK(tag == 2 && count == 0);
+    lua_pop(L, 1);
+    CHECK(try_construct(L, &view, 2, &args, "reflected construction has too many values"));
+    CHECK(try_construct(L, &view, 2, &scalar, "reflected construction requires an Array projection"));
+    TitanReflectView empty_rec, maybe_rec;
+    CHECK(titan_reflect_named(L, "fixture.ZEmpty", 14, &empty_rec));
+    titan_reflect_construct(L, &empty_rec, 0, &empty_args, &out);
+    CHECK(try_construct(L, &empty_rec, 0, &args, "reflected construction has too many values"));
+    CHECK(try_construct(L, &empty_rec, 0, &scalar, "reflected construction requires an Array projection"));
+    CHECK(titan_reflect_named(L, "fixture.Maybe", 13, &maybe_rec));
+    titan_reflect_construct(L, &maybe_rec, 0, &args, &out);
+    lua_pushtvalue(L, out);
+    titan_reflect_project(L, uvalue(&out), 1, &n);
+    CHECK(ttisinteger(&n) && ivalue(&n) == 17);
+    titan_reflect_project(L, uvalue(&out), 2, &n);
+    CHECK(ttisnil(&n));
+    lua_pop(L, 1);
+    CHECK(try_construct(L, &maybe_rec, 0, &three_args, "reflected construction has too many values"));
+    lua_pop(L, 7);
     return 0;
 }
 
@@ -216,6 +262,8 @@ static int consume(lua_State *L) {
         "assert(f.nested_lambda(99)(14)()==21 and f.inline_cleanup(10)==15)\n"
         "local funcs=f.by_iteration();full();assert(funcs[3]()==3 and funcs[1]()==1 and funcs[2]()==2)\n"
         "local keep=f.generic_capture('hi'); full(); assert(keep()=='hi')\n"
+        "assert(f.shift_node()==134 and f.shift_opt_int()==134)\n"
+        "assert(f.swap_opt(1)==7501 and f.swap_opt(2)==3829 and f.gap_cursor()==37 and f.nested_shift()==76)\n"
         "local text=f.text_state('s'); for i=1,32 do assert(#text('a')==i+1); full() end\n"
         "local bad=f.counter(7); debug.setupvalue(bad,5,f.Offset(1)); assert(not pcall(bad,1))\n"
         "assert(f.read_borrow(string.rep('B',16000),full)==66 and f.hidden_view(5,full)==38)\n"

@@ -82,6 +82,7 @@ local function Flow:adopt(token: tir.Def, helper: types.Callable, captures: cons
     image:location(self.body_scope, span)
   end
   if done then
-    image:branch(image:binary(eq, status, image:int(0)), self:edge(image.current, done), self:edge(image.current, refused))
+    image:branch(image:binary(eq, status, image:int(0)),
+                 self:edge(image.current, done, true, span), self:edge(image.current, refused, true, span))
   else image:jump(self:edge(image.current, refused)) end
 end
