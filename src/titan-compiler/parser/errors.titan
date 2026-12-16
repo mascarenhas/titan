@@ -15,6 +15,8 @@ local const messages: {string: string} = {
   ["AssignNamedArg"] = "Expected '=' after named argument name.",
   ["ExpNamedArg"] = "Expected an expression after '=' in named argument.",
   ["RCurlyNamedArgs"] = "Expected '}' to close named argument list.",
+  ["TypeType"] = "Expected a type name after '{'.",
+  ["RCurlyType"] = "Expected '}' to close type specification.",
   ["NameFunc"] = "Expected a function name after 'function'.",
   ["LParPList"] = "Expected '(' for the parameter list.",
   ["RParPList"] = "Expected ')' to close the parameter list.",

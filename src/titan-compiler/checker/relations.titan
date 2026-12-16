@@ -16,6 +16,9 @@ local function State:resolve(annotation: syntax.TypeSyntax): types.Type?
   when option(inner) then
     const ty? = self:resolve(inner)
     if ty then return ty:optional() end
+  when array(element) then
+    const item? = self:resolve(element)
+    if item then return types.Type.array(types.Qualifier.mutable(), item:required()) end
   when named(name) then
     if self.probe and self.probe:matches(name.span) then
       self.probe:annotation()

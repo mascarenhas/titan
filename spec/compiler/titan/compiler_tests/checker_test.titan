@@ -97,6 +97,26 @@ local function call(expr: checker.Expression): checker.CallPlan
   case expr.kind when call(plan) then return plan else raise "expected a checked call" end
 end
 
+function test_array_parameter_and_result(_: test.Context)
+  const entry = program("function main(args: {string}): integer return 0 end")
+  const main = entry.functions[1]
+  const argv = types.Type.array(types.Qualifier.mutable(), types.Type.string())
+  test.assert(main.symbol.name == "main" and main.parameters[1].ty:same(argv))
+  test.assert(main.symbol.declared.inputs[1]:same(argv) and main.symbol.declared.results[1]:same(types.Type.integer()))
+  const input = file("app", "function f(xs: { {string?} }?): {string}? return nil end", 2)
+  const tree = assemble(input)
+  case tree.declarations[1].kind
+  when func(_, params) then test.assert(params[1].annotation.span:text() == "{ {string?} }?")
+  else raise "expected an array annotation"
+  end
+  const sig = checked(inspect(tree, {})).functions[1].symbol.declared
+  test.assert(sig.inputs[1]:same(types.Type.array(types.Qualifier.mutable(), argv):optional()))
+  test.assert(sig.results[1]:same(argv:optional()))
+  reject("function f(x: {Missing}) end", "UnknownType")
+  const parsed?, problem? = parser.parse(file("app", "function f(x: {string) end", 3))
+  test.assert(not parsed and problem.label == "RCurlyType" and problem.span.first == 22)
+end
+
 local function assert_slot(slot: checker.Slot, actual: integer, projection: integer)
   case slot
   when take(index, result) then test.assert(index == actual and result == projection)

@@ -18,7 +18,7 @@ local function checked_list<|T|>(file: source.SourceFile, items: {T}, limit: int
   return items as const {T}
 end
 
-local function annotation(name: syntax.Identifier, limit: integer?): syntax.TypeSyntax
+local function annotation(name: syntax.Identifier): syntax.TypeSyntax
   local kind: syntax.TypeKind
   if name.text == "nil" then kind = syntax.TypeKind.nil_type()
   elseif name.text == "boolean" then kind = syntax.TypeKind.boolean()
@@ -27,9 +27,17 @@ local function annotation(name: syntax.Identifier, limit: integer?): syntax.Type
   elseif name.text == "string" then kind = syntax.TypeKind.string()
   elseif name.text == "value" then kind = syntax.TypeKind.value()
   else kind = syntax.TypeKind.named(name) end
-  const base = syntax.TypeSyntax(name.span, kind)
+  return syntax.TypeSyntax(name.span, kind)
+end
+
+local function array_type(file: source.SourceFile, first: integer, element: syntax.TypeSyntax,
+                          limit: integer): syntax.TypeSyntax
+  return syntax.TypeSyntax(source.Span(file, first, limit), syntax.TypeKind.array(element))
+end
+
+local function optional_type(base: syntax.TypeSyntax, limit: integer?): syntax.TypeSyntax
   if limit == nil then return base end
-  const span = source.Span(name.span.file, name.span.first, limit)
+  const span = source.Span(base.span.file, base.span.first, limit)
   return syntax.TypeSyntax(span, syntax.TypeKind.option(base))
 end
 

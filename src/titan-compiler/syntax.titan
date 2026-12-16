@@ -19,6 +19,7 @@ union TypeKind
   string()
   value()
   named(Identifier)
+  array(element: TypeSyntax)
   option(TypeSyntax)
 end
 

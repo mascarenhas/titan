@@ -40,6 +40,7 @@ do
     peg.define_value("import_decl", import_decl), peg.define_value("named", Suffix.named),
     peg.define_value("argument", syntax.NamedArgument.new),
     peg.define_value("annotation", annotation), peg.define_value("parameter", syntax.Parameter.new),
+    peg.define_value("array_type", array_type), peg.define_value("optional_type", optional_type),
     peg.define_value("block", block), peg.define_value("binding", binding),
     peg.define_value("bind", bind), peg.define_value("candidate", candidate),
     peg.define_value("return_values", return_values), peg.define_value("branch", branch),
@@ -85,7 +86,9 @@ do
              block^Statement %END^EndFunc {}) -> top_function S
     parameters <- (%file ((fresh (&%NAME parameter^DeclParList (',' S parameter^DeclParList)*)?) ~> append) {}) -> checked
     parameter <- (name ':'^ParamSemicolon S type^TypeDecl) -> parameter
-    type <- (anyname ('?' {} S / %absent)) -> annotation
+    type <- (base_type ('?' {} S / %absent)) -> optional_type
+    base_type <- anyname -> annotation
+               / (%file {} '{' S type^TypeType '}'^RCurlyType {}) -> array_type S
     results <- '(' S ((fresh (type (',' S type^TypelistType)*)?) ~> append) -> freeze ')'^RParenTypelist S
              / ((fresh type) ~> append) -> freeze
 
