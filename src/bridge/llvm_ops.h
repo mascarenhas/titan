@@ -17,7 +17,9 @@ enum titan_llvm_type {
 };
 enum titan_llvm_linkage { TLB_EXPORT, TLB_LOCAL, TLB_IMPORT };
 enum titan_llvm_extension { TLB_PLAIN, TLB_SIGNEXT, TLB_ZEROEXT };
-enum titan_llvm_attribute { TLB_UWTABLE = 1, TLB_NOINLINE = 2, TLB_NOMERGE = 4 };
+enum titan_llvm_attribute {
+    TLB_UWTABLE = 1, TLB_NOINLINE = 2, TLB_NOMERGE = 4, TLB_NO_TAIL = 8
+};
 enum titan_llvm_section { TLB_RODATA, TLB_METADATA };
 enum titan_llvm_op {
     TLB_FUNCTION = 1, /* function, name, linkage, flags, result type/ext, [type/ext] */

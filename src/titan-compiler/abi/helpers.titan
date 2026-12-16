@@ -35,6 +35,9 @@ union Helper
   record_bind()
   projection_load()
   trace_function()
+  recovery_keys()
+  recovery_raise()
+  recovery_report()
 end
 
 record Contract
@@ -106,6 +109,9 @@ function Helper:effects(): Effects
   when record_bind() then return poll
   when projection_load() then return poll
   when trace_function() then return poll
+  when recovery_keys() then return text
+  when recovery_raise() then return poll
+  when recovery_report() then return cleanup
   end
 end
 
@@ -132,6 +138,9 @@ function Helper:symbol(): string
   when record_bind() then return "titan_bind_record"
   when projection_load() then return "titan_projection_load"
   when trace_function() then return "titan_trace_function"
+  when recovery_keys() then return "titan_recovery_keys"
+  when recovery_raise() then return "titan_recovery_raise"
+  when recovery_report() then return "titan_recovery_report"
   end
 end
 
@@ -160,6 +169,8 @@ local const record_install = Signature({pointer, collectable, pointer, i32, i32,
 local const record_bind = Signature({pointer, collectable, i32, collectable, pointer}, nil)
 local const projection_load = Signature({pointer, boxed, i32, i32, pointer}, nil)
 local const trace_function = Signature({pointer, pointer, pointer, pointer, pointer}, nil)
+local const recovery_raise = Signature({pointer, boxed, collectable}, nil)
+local const recovery_report = Signature({pointer, i32}, nil)
 
 local function Helper:signature(target: targets.TargetSpec): Signature
   case self
@@ -187,6 +198,9 @@ local function Helper:signature(target: targets.TargetSpec): Signature
   when record_bind() then return record_bind
   when projection_load() then return projection_load
   when trace_function() then return trace_function
+  when recovery_keys() then return unwind_close
+  when recovery_raise() then return recovery_raise
+  when recovery_report() then return recovery_report
   end
 end
 

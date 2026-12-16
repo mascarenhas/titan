@@ -121,12 +121,7 @@ end
 
 local function Flow:slot(index: integer): integer
   const image = self.image
-  local offset = self.base
-  if index > 0 then
-    const size = image.spec.runtime_layout:structure("StackValue").size
-    offset = image:binary(add, offset, image:size(index * size))
-  end
-  return image:external("titan_value_slot", ptr, {ptr, image.size_type}, {self.state, offset})
+  return image:external("titan_value_slot", ptr, {ptr, image.size_type}, {self.state, self:offset(index)})
 end
 
 local function Flow:fresh_text(text: integer): integer

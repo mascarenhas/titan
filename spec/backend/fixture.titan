@@ -63,6 +63,102 @@ function real(x: integer): float
   return x
 end
 
+function caught(x: integer): integer
+  do
+    x = x + 1
+    if x < 5 then raise x end
+  catch
+    x = x + 2
+  end
+  return x
+end
+
+function protected_load(m: {string: integer}, key: string): integer
+  do
+    return m[key]
+  catch
+    return 0 - 1
+  end
+end
+
+function raised_again(s: string): integer
+  do
+    raise s, "previous.trace"
+  catch
+    raise
+  end
+end
+
+function observe_trace(s: string): string
+  do
+    raised_again(s)
+    return "no error"
+  catch
+    return traceback
+  end
+end
+
+function pair(n: integer): (integer, string)
+  return n, "pair:" .. n
+end
+
+function record_exit(c: Cell, name: string)
+  c.text = c.text .. name
+end
+
+function ordered(c: Cell): (integer, string)
+  defer record_exit(c, "outer")
+  local label = "inner"
+  defer do record_exit(c, label) end
+  c.count = c.count + 1
+  return pair(c.count)
+end
+
+function replacing(c: Cell): integer
+  defer record_exit(c, "after")
+  defer raise "replacement"
+  return 42
+end
+
+function early(c: Cell, fail: boolean): integer
+  defer record_exit(c, "done")
+  do
+    if fail then raise nil end
+    return 19
+  catch
+    return 23
+  end
+end
+
+function resumed(c: Cell)
+  do
+    defer record_exit(c, "cleanup")
+    c.text = c.text .. "body"
+  end
+  c.text = c.text .. "after"
+end
+
+function rescue(c: Cell): string
+  do
+    defer record_exit(c, "left")
+    raise "abort", "pinned.trace"
+  catch
+    return traceback
+  end
+end
+
+function guarded_map(c: Cell, input: {string: integer}): integer
+  do
+    defer do c.count = c.count + 1 end
+    defer do c.count = c.count + 1 end
+    return input["missing"]
+  catch
+    c.count = c.count + 40
+    c.text = error
+    return c.count
+  end
+end
+
 function main(args: {string}): integer
   return 63
 end

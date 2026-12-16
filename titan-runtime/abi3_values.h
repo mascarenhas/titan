@@ -9,6 +9,9 @@
  * A pointer from titan_value_slot is valid only until the next moving call. */
 TITAN_RUNTIME_FUNC ptrdiff_t titan_values_open(lua_State *L, int count);
 TITAN_RUNTIME_FUNC void titan_values_close(lua_State *L, ptrdiff_t base);
+TITAN_RUNTIME_FUNC void titan_recovery_keys(lua_State *L, ptrdiff_t first);
+TITAN_RUNTIME_FUNC void titan_recovery_raise(lua_State *L, const TValue *error, TString *trace);
+TITAN_RUNTIME_FUNC void titan_recovery_report(lua_State *L, int status);
 TITAN_RUNTIME_FUNC TValue *titan_value_slot(lua_State *L, ptrdiff_t offset);
 TITAN_RUNTIME_FUNC void *titan_value_payload(Udata *object);
 TITAN_RUNTIME_FUNC void titan_value_copy(lua_State *L, TValue *out, const TValue *input);

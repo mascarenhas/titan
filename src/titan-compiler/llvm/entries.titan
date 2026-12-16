@@ -142,7 +142,7 @@ local function Image:wrapper(entry: Entry, display: string, payload: integer, st
   const wrapper = Wrapper(self, fn, state, span, scope, strict)
   const carrier = wrapper:carrier(entry, payload)
   const shape = entry.ir.symbol.erased
-  if shape.vararg or shape.flex or #shape.results > 1 then
+  if shape.vararg or shape.flex then
     raise located(span, "unsupported Lua entry result or argument tail")
   end
   const hidden = flag(strict)
@@ -151,8 +151,17 @@ local function Image:wrapper(entry: Entry, display: string, payload: integer, st
   const module = self:pointer(carrier, self:field("CClosure", "upvalue") + self:field("TValue", "value_"))
   const args = {state, module, carrier}
   for i = 1, #shape.inputs do args[3 + i] = wrapper:input(shape.inputs[i], i + hidden, module) end
+  if #shape.results > 1 then
+    -- No stack growth or allocation once a native result is unrooted.
+    self:external("luaL_checkstack", void, {ptr, i32, ptr}, {state, self:int(#shape.results), self:c_string("returning results")})
+    for i = 2, #shape.results do args[#args + 1] = self:result_slot(shape.results[i]) end
+  end
   const result = self:call(entry.native, args as const {integer})
   if #shape.results > 0 then wrapper:output(shape.results[1], result) end
+  for i = 2, #shape.results do
+    const ty = shape.results[i]
+    wrapper:output(ty, self:load_result(args[#shape.inputs + i + 2], ty))
+  end
   const errfunc = self:offset(state, self:field("lua_State", "errfunc"))
   self:command(20, strings.pack("<I4I4I4", errfunc, previous, self.pointer_bytes))
   self:ret(self:int(#shape.results))

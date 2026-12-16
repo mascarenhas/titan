@@ -90,9 +90,22 @@ static int consume(lua_State *L) {
         "cell.text = 'reset'; cell.count = -2; collectgarbage('collect')\n"
         "for i=1,60 do local x = string.rep('x',200)..i; cell.text = x; collectgarbage('step'); assert(f.label(cell) == x) end\n"
         "assert(f.count('a\\0b') == 9)\n"
+        "assert(f.caught(2)==5 and f.caught(4)==5 and f.caught(7)==8)\n"
+        "local alive = f.Cell('',7); local n, label = f.ordered(alive)\n"
+        "assert(n==8 and label=='pair:8' and alive.text=='innerouter' and alive.count==8)\n"
+        "local accepted, why = pcall(f.replacing,alive); assert(not accepted and why=='replacement')\n"
+        "assert(alive.text=='innerouterafter' and f.early(alive,false)==19 and f.early(alive,true)==23)\n"
+        "assert(alive.text=='innerouterafterdonedone')\n"
+        "alive.text=''; f.resumed(alive); assert(alive.text=='bodycleanupafter')\n"
+        "assert(f.observe_trace('original')=='previous.trace')\n"
+        "assert(f.rescue(alive)=='pinned.trace' and alive.text=='bodycleanupafterleft')\n"
+        "alive.text=''; collectgarbage('collect'); assert(f.ordered(alive)==9)\n"
+        "assert(f.protected_load({},'missing') == -1 and f.protected_load({y=31},'y') == 31)\n"
         "local m = setmetatable({raw=23, bad='23'}, {__index=fallback})\n"
         "assert(f.lookup(m,'raw') == 23 and f.lookup(m,'absent') == 60 and f.lookup(m,'again') == 61)\n"
         "local ok1, err1 = pcall(f.lookup, m, 'bad'); assert(not ok1 and err1:find('expected integer',1,true), err1)\n"
+        "assert(f.protected_load(m,'shrink') == 62)\n"
+        "assert(f.protected_load({bad='31'},'bad') == -1)\n"
         "assert(not pcall(f.lookup, {}, 'absent'))\n"
         "assert(f.update(m,'raw',72) == 72 and m.raw == 72)\n"
         "assert(f.literal('key',92) == 92 and f.literal('other',92) == 77)\n"
@@ -145,6 +158,8 @@ static int consume(lua_State *L) {
     return 0;
 }
 
+extern void check_protection(void);
+
 int check(void) {
     lua_State *a = luaL_newstate(), *b = luaL_newstate();
     CHECK(a && b);
@@ -155,6 +170,7 @@ int check(void) {
     if (!status) CHECK(fixture_init(a) != fixture_init(b));
     lua_close(b);
     lua_close(a);
+    if (!status) check_protection();
     return status;
 }
 

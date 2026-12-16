@@ -103,7 +103,7 @@ function linkNative(dir, provider, launcher, marker, imported) {
     '-D_GNU_SOURCE', '-DLUA_USE_LINUX', '-DTITAN_BUILD_ABI3', `-I${dir}/include/runtime`, `-I${dir}/include/lua`];
   const libs = [provider, `${dir}/lib/titan-runtime.a`, `${dir}/lib/liblua.a`,
     `${dir}/lib/libbacktrace.a`, '-lm', '-ldl', '-pthread'];
-  cmd('clang', [...flags, '-O2', 'spec/backend/emit_client.c', ...libs, '-o', client]);
+  cmd('clang', [...flags, '-O2', 'spec/backend/emit_client.c', 'spec/backend/emit_protection.c', ...libs, '-o', client]);
   cmd(client, []);
   cmd('clang', [...flags, launcher, ...imported, ...libs, '-o', program]);
   assert(readFileSync(client).includes(marker));
@@ -114,11 +114,14 @@ function linkNative(dir, provider, launcher, marker, imported) {
 
 async function linkBrowser(dir, provider, launcher, identity, marker, imported) {
   const { cc, flags } = toolchain;
-  const client = join(dir, 'client.o');
-  cmd(cc, [...flags, '-DTITAN_BUILD_ABI3', '-Wall', '-Wextra', '-Werror', '-c', 'spec/backend/emit_client.c', '-o', client]);
+  const clients = ['emit_client', 'emit_protection'].map(name => {
+    const object = join(dir, `${name}.o`);
+    cmd(cc, [...flags, '-DTITAN_BUILD_ABI3', '-Wall', '-Wextra', '-Werror', '-c', `spec/backend/${name}.c`, '-o', object]);
+    return object;
+  });
   for (const test of [true, false]) {
     const wasm = join(dir, test ? 'with-client.wasm' : 'program.wasm');
-    cmd(cc, [launcher, ...imported, ...(test ? [client, '-Wl,--export=check'] : []), provider,
+    cmd(cc, [launcher, ...imported, ...(test ? [...clients, '-Wl,--export=check'] : []), provider,
       `${dir}/lib/titan-runtime.a`, `${dir}/lib/liblua.a`, '-mexec-model=reactor', '-mexception-handling',
       '-Wl,--gc-sections,--stack-first,-z,stack-size=1048576,--export-table',
       ...exports.map(name => `-Wl,--export=${name}`),
@@ -129,13 +132,22 @@ async function linkBrowser(dir, provider, launcher, identity, marker, imported) 
       '--enable-sign-ext', '--enable-nontrapping-float-to-int', '--enable-reference-types']);
     const bytes = readFileSync(wasm);
     assert.equal(bytes.includes(marker), test, 'wrong TTMD retention after Binaryen');
-    let context;
-    const image = createApp(async bridge => { context = await instantiate(bridge); return context; },
+    let context, continuations;
+    const image = createApp(async bridge => {
+      context = await instantiate(bridge);
+      continuations = bridge.backend;
+      return context;
+    },
       { wasmModule: await WebAssembly.compile(bytes), traceBytes: null, requireTrace: false,
         stderr: bytes => { process.stderr.write(bytes); } }, { identity, wasm });
     try {
       await image.initialize();
-      if (test) assert.equal(context.exports.check(), 0);
+      // The client can park/resume a real minicoro through JSPI.
+      if (test) {
+        const check = WebAssembly.promising(context.exports.check);
+        assert.equal(await continuations.enter(check, 0n, 0), 0);
+        assert.equal(continuations.hasParkedContexts(), false);
+      }
       const run = await image.run(test ? [] : ['one', '', '\0three']);
       assert.equal(run.status, imported.length ? 14 : 63);
       assert.equal(run.kind, 'returned');
@@ -161,6 +173,12 @@ export async function checkEmission(native, image, worker, buildPack) {
       assert.deepEqual(browserResult, result, 'different native/Node object, IR, launcher or key');
       const { object, launcher, ir, identity } = transcript(result);
       assert.match(ir, /!DISubprogram\(name: "fixture.adjust"/);
+      assert.match(ir, /!DISubprogram\(name: "fixture\.ordered", linkageName: "[^"]+_titan__protected_2"/);
+      assert.match(ir, /define internal .*@".*ordered_titan__protected_1".*\(ptr/);
+      assert.match(ir, /"disable-tail-calls"="true"/);
+      assert.match(ir, /call .*@titan_protect_close\(/);
+      assert.match(ir, /call .*@titan_protect_snapshot\(/);
+      assert.match(ir, /call .*@titan_unwind_close\(/);
       assert.match(ir, /!DILocation\(line: \d+, column: \d+/);
       if (profile === 'validation') assert.match(ir, /phi i64/);
       const { marker, envelope } = publicEnvelope(object);
@@ -172,6 +190,7 @@ export async function checkEmission(native, image, worker, buildPack) {
       const dwarf = execFileSync('llvm-dwarfdump', ['--debug-info', '--debug-line', provider]).toString();
       assert.match(dwarf, /fixture\.titan/);
       assert.match(dwarf, /fixture\.adjust/);
+      assert.match(dwarf, /ordered_titan__protected_2/);
       if (label === 'linux') linkNative(dir, provider, main, marker, []);
       else await linkBrowser(dir, provider, main, identity, marker, []);
 
@@ -190,7 +209,8 @@ export async function checkEmission(native, image, worker, buildPack) {
       else await linkBrowser(dir, provider, consumerLauncher, imported.identity, marker, [consumerObject]);
       const final = readFileSync(join(dir, label === 'linux' ? 'program' : 'program.wasm'));
       assert(!final.includes(consumerWire.marker), 'program retained the consumer metadata');
-      console.log(`${label} ${profile}: ${object.length} B ${hash(object)}; native/Node parity, DWARF, Lua/strict, binary import and section GC`);
+      console.log(`${label} ${profile}: ${object.length} B ${hash(object)}; native/Node parity, DWARF, Lua/strict, ` +
+                  'protected returns, OOM, replacement, abandonment, binary import and section GC');
     }
   }
 }

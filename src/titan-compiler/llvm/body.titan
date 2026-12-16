@@ -54,6 +54,10 @@ local record Flow
   state: integer
   base: integer
   reserve: boolean
+  const frame: Activation
+  const outline: Outline?
+  const is_cleanup: boolean
+  environment: integer
 end
 
 -- Breadth-first discovery puts every strict dominator before its uses, with
@@ -83,32 +87,41 @@ local function Flow:declare(entry: tir.Block, cancel: diagnostic.Cancel): boolea
         self.incoming[def] = {}
       end
     end
-    case body.terminator
-    when invoke(op, normal, failure, abandon, span) then
-      case op
-      when map_set() then self.reserve = true
-      when map_init() then self.reserve = true
+    const cleanup? = self:cleanup_site(block)
+    if cleanup then
+      if cleanup.arms then
+        for j = 1, #cleanup.arms do
+          const arm = cleanup.arms[j]
+          case arm.action when unwind() then else self:discover(arm.target.target) end
+        end
       end
-      -- An unprotected call leaves by ordinary Lua transfer. Only a plain
-      -- propagate/unwind sink may be elided; recovery needs status dispatch.
-      if failure then
-        const sink = failure.continuation.target:body()
-        case sink.terminator
-        when propagate(payload, trace) then
-          if #sink.instructions ~= 0 or #sink.parameters ~= 2 or payload ~= sink.parameters[1] or
-             trace ~= sink.parameters[2] or failure.continuation.arguments[1] ~= failure.produced[1] or
-             failure.continuation.arguments[2] ~= failure.produced[2] then raise located(span, "nontrivial error transfer") end
-        else raise located(span, "protected call requires a status handler") end
-      end
-      if abandon then
-        const sink = abandon.target:body()
-        case sink.terminator
-        when unwind() then
-          if #sink.instructions ~= 0 or #sink.parameters ~= 0 then raise located(span, "nontrivial unwind transfer") end
-        else raise located(span, "protected call requires an abandonment handler") end
-      end
-      self:discover(normal.continuation.target)
-    else body.terminator:each_edge(visit) end
+    else
+      case body.terminator
+      when invoke(op, normal, failure, abandon, span) then
+        case op
+        when protect(region) then
+          const plan = self.frame.regions[region]
+          for j = 1, #plan.exits do self:discover(plan.exits[j].target) end
+          self:discover(failure.continuation.target)
+          if region.cleanup then self:discover(abandon.target) end
+        else
+          case op
+          when map_set() then self.reserve = true
+          when map_init() then self.reserve = true
+          when map_get() then self.reserve = true
+          when alloc_map() then self.reserve = true
+          when alloc_record() then self.reserve = true
+          when number_text() then self.reserve = true
+          when concat() then self.reserve = true
+          end
+          if not body.scope then check_escape(failure, abandon, span) end
+          self:discover(normal.continuation.target)
+        end
+      when leave() then
+      when raise_error() then self.reserve = true
+      when dispatch() then
+      else body.terminator:each_edge(visit) end
+    end
     i = i + 1
   end
   return true
@@ -152,6 +165,15 @@ local function Flow:operation(inst: tir.Inst): integer
       const pool = image:object_at(values[self.owner], image.pool_slot)
       return image:object_at(pool, image.pool[text])
     end
+  when result_address(_, ty) then return image:result_slot(ty)
+  when load(home) then return self:read_home(home)
+  when store(home, input) then
+    image:store(self:local_address(home), values[input], image:result_alignment(home.ty))
+    return 0
+  when save_exit(region, action) then
+    image:store(self:selector(self.frame.regions[region]), image:int(self.frame.actions[action]), 4)
+    return 0
+  when resume_exit() then return 0
   when null_closure() then return image:none()
   when module_ref(module) then
     const offset = image.modules[module]
@@ -201,49 +223,86 @@ local function Flow:exit(block: tir.Block, term: tir.Term)
       image:position(split)
       image:jump(self:edge(split, no))
     else image:branch(predicate, self:edge(current, yes), self:edge(current, no)) end
-  when invoke(op, normal, _, _, span) then
+  when invoke(op, normal, failure, abandon, span) then
     image:location(self.body_scope, span)
-    const result = self:operation(tir.Inst(normal.produced, op, span))
-    if #normal.produced > 0 then self.values[normal.produced[1]] = result end
-    image:jump(self:edge(image.current, normal.continuation))
-  when ret(results) then
-    if self.base ~= 0 then
-      image:external("titan_values_close", void, {ptr, image.size_type}, {self.state, self.base})
+    case op
+    when protect(region) then self:protect(self.frame.regions[region], failure, abandon, span)
+    else
+      const result = self:operation(tir.Inst(normal.produced, op, span))
+      if #normal.produced > 0 then self.values[normal.produced[1]] = result end
+      case op
+      when native_call(_, _, args) then
+        for i = 2, #normal.produced do
+          const slot = self.values[args[#args - #normal.produced + i]]
+          const output = normal.produced[i]
+          self.values[output] = image:load_result(slot, output.ty)
+        end
+      end
+      image:jump(self:edge(image.current, normal.continuation))
     end
-    if #results == 0 then image:ret() else image:ret(self.values[results[1]]) end
+  when leave(region, edge) then
+    image:store(self:route(), image:int(self.frame.regions[region].ids[edge.target]), 4)
+    image:ret()
+  when dispatch() then image:ret()
+  when raise_error(input, mode, _, span) then
+    local trace = image:none()
+    case mode when pin(t) then trace = self.values[t] when rethrow(t) then trace = self.values[t] end
+    image:location(self.body_scope, span)
+    const payload = image:boxed(self.state, input.ty, self.values[input])
+    image:helper(abi.Helper.recovery_raise(), {self.state, payload, trace})
+    image:external("lua_error", i32, {ptr}, {self.state})
+    image:command(25, "")
+  when ret(results) then
+    const returned: {integer} = {}
+    for i = 1, #results do returned[i] = self.values[results[i]] end
+    image:location(self.body_scope, #results > 0 and results[1].span or block.span)
+    self:finish(returned as const {integer})
   when unreachable() then image:command(25, "")
   else raise located(block.span, "unsupported physical terminator")
   end
 end
 
-local function Image:body(ir: tir.Func, fn: Function, display: string, cancel: diagnostic.Cancel): boolean
-  const scope = self:subprogram(fn, ir.entry.span, display)
-  self.active = fn
-  const params = ir.entry:body().parameters
-  const flow = Flow(self, fn, {}, {}, {}, {}, params[2], scope, {}, 0, 0, #ir.homes > 0)
-  if not flow:declare(ir.entry, cancel) then return false end
-  flow.state = flow.values[params[1]]
-  for i = 1, #ir.homes do flow.slots[ir.homes[i]] = i end
-  for i = 1, #flow.order do
+local function Flow:emit(entry: tir.Block, cancel: diagnostic.Cancel): boolean
+  const image = self.image
+  image.active = self.fn
+  if not self:declare(entry, cancel) then return false end
+  for i = 1, #self.order do
     if cancel:cancelled() then return false end
-    const block = flow.order[i]
+    const block = self.order[i]
     const body = block:body()
-    const block_scope = self:lexical(scope, block.span)
-    self:position(flow.blocks[block])
-    self:location(block_scope, block.span)
-    if i == 1 and flow.reserve then
-      -- Slot zero is scratch for allocating operations and the boxed
-      -- Map lookup key/result. Fixed homes are one-based after that.
-      flow.base = self:helper(abi.Helper.values_open(), {flow.state, self:int(#ir.homes + 1)})
+    const block_scope = image:lexical(self.body_scope, block.span)
+    image:position(self.blocks[block])
+    image:location(block_scope, block.span)
+    if i == 1 then self:open_frame() end
+    const cleanup? = self:cleanup_site(block)
+    if cleanup then self:cleanup(cleanup)
+    else
+      for j = 1, #body.instructions do
+        const inst = body.instructions[j]
+        image:location(block_scope, inst.span)
+        const result = self:operation(inst)
+        if #inst.outputs > 0 then self.values[inst.outputs[1]] = result end
+      end
+      self:exit(block, body.terminator)
     end
-    for j = 1, #body.instructions do
-      const inst = body.instructions[j]
-      self:location(block_scope, inst.span)
-      const result = flow:operation(inst)
-      if #inst.outputs > 0 then flow.values[inst.outputs[1]] = result end
-    end
-    flow:exit(block, body.terminator)
   end
-  for i = 2, #flow.order do flow:attach(flow.order[i]) end
+  for i = 2, #self.order do self:attach(self.order[i]) end
+  return true
+end
+
+local function Image:body(ir: tir.Func, fn: Function, display: string, cancel: diagnostic.Cancel): boolean
+  const frame = activation(self, ir, fn)
+  const root = frame:flow(self, fn, ir.entry, display, nil, false)
+  if not root:emit(ir.entry, cancel) then return false end
+  for i = 1, #ir.regions do
+    const plan = frame.regions[ir.regions[i]]
+    const child = frame:flow(self, plan.body, plan.entry, display, plan, false)
+    if not child:emit(plan.entry, cancel) then return false end
+    if plan.cleanup then
+      const first = plan.region.cleanup
+      const cleanup = frame:flow(self, plan.cleanup, first, display, plan, true)
+      if not cleanup:emit(first, cancel) then return false end
+    end
+  end
   return true
 end

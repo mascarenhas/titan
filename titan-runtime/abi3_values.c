@@ -24,6 +24,37 @@ void titan_value_push(lua_State *L, const TValue *input) {
     setobj2s(L, L->top.p, input);
     L->top.p++;
 }
+/* The caller reserved three distinct slots. Intern before installing a
+ * boundary, so even OOM recovery can clear the trace without allocating. */
+void titan_recovery_keys(lua_State *L, ptrdiff_t first) {
+    TString *key = luaS_newliteral(L, TITAN_BACKTRACE_KEY);
+    setsvalue2s(L, restorestack(L, first), key);
+    key = luaS_newliteral(L, TITAN_TRACE_PINNED);
+    setsvalue2s(L, restorestack(L, first) + 1, key);
+    key = luaS_newliteral(L, "");
+    setsvalue2s(L, restorestack(L, first) + 2, key);
+}
+
+/* Preserve the throw PC in generated code: this helper only sets up Lua's
+ * single error operand and optional original trace, never calls lua_error. */
+void titan_recovery_raise(lua_State *L, const TValue *error, TString *trace) {
+    TValue saved = *error;
+    if (trace) {
+        lua_pushliteral(L, TITAN_BACKTRACE_KEY);
+        setsvalue2s(L, L->top.p, trace);
+        L->top.p++;
+        lua_rawset(L, LUA_REGISTRYINDEX);
+        lua_pushliteral(L, TITAN_TRACE_PINNED);
+        lua_pushboolean(L, 1);
+        lua_rawset(L, LUA_REGISTRYINDEX);
+    }
+    titan_value_push(L, &saved);
+}
+
+void titan_recovery_report(lua_State *L, int status) {
+    titan_unwind_report(L, (TStatus)status);
+}
+
 void titan_value_nil(TValue *out) { setnilvalue(out); }
 void titan_value_boolean(TValue *out, int value) {
     if (value) setbtvalue(out); else setbfvalue(out);

@@ -152,7 +152,8 @@ static const char *declare(Job *j, Reader *r) {
     uint32_t n = word(r);
     REQUIRE(id && id <= j->function_count && !j->functions[id].ref, "invalid or duplicate function ID");
     REQUIRE(valid_name(j, name), "invalid or duplicate function name");
-    REQUIRE(linkage <= TLB_IMPORT && !(flags & ~(TLB_UWTABLE | TLB_NOINLINE | TLB_NOMERGE)), "invalid function flags");
+    REQUIRE(linkage <= TLB_IMPORT && !(flags & ~(TLB_UWTABLE | TLB_NOINLINE | TLB_NOMERGE | TLB_NO_TAIL)),
+            "invalid function flags");
     REQUIRE(result < TLB_TYPE_COUNT && valid_extension(result, ext), "invalid function return type or extension");
     REQUIRE(n <= 65535 && r->left == 2 * n && !r->bad, "invalid function arity");
     const uint8_t *parameters = take(r, 2 * n);
@@ -185,6 +186,11 @@ static const char *declare(Job *j, Reader *r) {
     if (flags & TLB_UWTABLE) LLVMAddAttributeAtIndex(fn, LLVMAttributeFunctionIndex, attribute(j, "uwtable", 2));
     if (flags & TLB_NOINLINE) LLVMAddAttributeAtIndex(fn, LLVMAttributeFunctionIndex, attribute(j, "noinline", 0));
     if (flags & TLB_NOMERGE) LLVMAddAttributeAtIndex(fn, LLVMAttributeFunctionIndex, attribute(j, "nomerge", 0));
+    if (flags & TLB_NO_TAIL) {
+        const char key[] = "disable-tail-calls";
+        LLVMAddAttributeAtIndex(fn, LLVMAttributeFunctionIndex,
+            LLVMCreateStringAttribute(j->context, key, sizeof(key) - 1, "true", 4));
+    }
     return NULL;
 }
 

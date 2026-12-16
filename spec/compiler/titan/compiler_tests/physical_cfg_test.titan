@@ -67,15 +67,18 @@ function test_physical_backedge(_: test.Context)
   end
 end
 
-function test_unlowered_exit_is_located(_: test.Context)
+function test_raise_payload_and_location(_: test.Context)
   const entry = tir.Block(span)
   const x = tir.Def(int, nil, span)
   entry:seal(tir.Body({x}, {}, tir.Term.raise_error(x, tir.TraceMode.capture(), nil, span)))
   case physical.lower(graph(entry, {entry}), Running())
-  when failed(issues) then
-    case issues[1].reason
-    when located(problem) then test.assert(problem.span == span and problem.label == "PhysicalLowering")
-    else raise "source span lost" end
-  else raise "unlowered exit reached the backend"
+  when ok(proof) then
+    const body = proof.ir.functions[1].entry:body()
+    case body.terminator
+    when raise_error(payload, _, exit, site) then
+      test.assert(payload == body.parameters[4] and payload.rep:same(abi.Rep.i64()))
+      test.assert(site == span and exit == nil)
+    else raise "error exit was not lowered" end
+  else raise "failed to lower a typed raise"
   end
 end

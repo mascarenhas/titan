@@ -12,6 +12,7 @@ local const imported = 2
 local const uwtable = 1
 local const noinline = 2
 local const nomerge = 4
+local const no_tail = 8
 local const add = 8
 local const sub = 9
 local const slt = 10
@@ -123,10 +124,12 @@ local function Image:declare(name: string, linkage: integer, result: integer,
   return fn
 end
 
-local function Image:native(name: string, signature: abi.Signature, linkage: integer?): Function
+local function Image:native(name: string, signature: abi.Signature, linkage: integer?, protected: boolean?): Function
   const params: {integer} = {}
   for i = 1, #signature.parameters do params[i] = self:carrier(signature.parameters[i]) end
-  return self:declare(name, linkage or public, self:carrier(signature.result), params as const {integer}, uwtable | noinline)
+  local flags = uwtable | noinline
+  if protected then flags = flags | nomerge | no_tail end
+  return self:declare(name, linkage or public, self:carrier(signature.result), params as const {integer}, flags)
 end
 
 local function Image:address(fn: Function): integer
