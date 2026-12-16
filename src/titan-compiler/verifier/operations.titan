@@ -94,8 +94,21 @@ local function Module:global(module: string, name: string, ty: types.Type, span:
   end
   const expected? = self.globals[key]
   if expected then
-    if not ty:same(expected) then raise problem(span, "GlobalType", "incompatible global access") end
+    const storage = self.physical and types.erase(expected, nil, nil) or expected
+    if not ty:same(storage) then raise problem(span, "GlobalType", "incompatible global access") end
   else raise problem(span, "MissingRequirement", "unrecorded global access to " .. key) end
+end
+
+local function Graph:write_global(module: string, name: string, input: tir.Def, span: source.Span)
+  const key = qualify(module, name)
+  if not self.module.globals[key] then raise problem(span, "GlobalStore", "no writable variable " .. key) end
+  if self.module.immutable[key] then
+    local permitted = false
+    case self.fn.role when initializer() then permitted = module == self.module.ir.name end
+    if not permitted then raise problem(span, "ConstGlobal", "cannot assign to const " .. key) end
+  end
+  self.module:global(module, name, input.ty, span)
+  if self.module.physical then ordinary_carrier(input) end
 end
 
 local function Graph:home(home: tir.Home, root: boolean)
@@ -182,6 +195,14 @@ local function Graph:operation(op: tir.Op, outputs: const {tir.Def}, span: sourc
     const ty = self.module:field(owner, field, span)
     if field.is_const then raise problem(span, "ConstField", "cannot replace a const field") end
     expect(input, ty); no_result(outputs, span)
+  -- The physical store includes the owning module's backward barrier.
+  when global_read(module, name) then
+    const value = single(outputs, span)
+    self.module:global(module, name, value.ty, span)
+    if physical_phase then ordinary_carrier(value) end
+  when global_write(module, name, input) then
+    self:write_global(module, name, input, span)
+    no_result(outputs, span)
   when keep_alive() then no_result(outputs, span)
   when protect(region, entry) then
     self:region(region, span)
@@ -297,8 +318,6 @@ local function Graph:semantic_op(op: tir.Op, outputs: const {tir.Def}, span: sou
     no_result(outputs, span)
   when map_get(owner, key) then self:result(outputs, index_type(owner, key, false, false), span)
   when map_set(owner, key, input) then expect(input, index_type(owner, key, false, true)); no_result(outputs, span)
-  when global_read(module, name) then self.module:global(module, name, single(outputs, span).ty, span)
-  when global_write(module, name, input) then self.module:global(module, name, input.ty, span); no_result(outputs, span)
   when close_protected(region) then self:region(region, span); no_result(outputs, span)
   else raise problem(span, "PhysicalOperation", "physical operation in semantic TIR")
   end
@@ -365,13 +384,6 @@ local function Graph:physical_op(op: tir.Op, outputs: const {tir.Def}, span: sou
   when map_init() then self:managed(op, outputs, span)
   when map_get() then self:managed(op, outputs, span)
   when map_set() then self:managed(op, outputs, span)
-  when global_read(module, name) then
-    if not self.module.calls[qualify(module, name)] then
-      raise problem(span, "SemanticOperation", "module variable still lacks a physical storage plan")
-    end
-    const value = single(outputs, span)
-    self.module:global(module, name, value.ty, span)
-    ordinary_carrier(value)
   when module_ref(name) then
     local found = false
     const imports = self.module.ir.declared.imports

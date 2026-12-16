@@ -40,6 +40,7 @@ local record Module
   const physical: boolean
   const calls: {string: types.Callable}
   const globals: {string: types.Type}
+  const immutable: {string: boolean}
   const records: {string: const {types.Field}}
   const unions: {string: UnionShape}
   const interfaces: {string: const {types.Callable}}
@@ -85,7 +86,10 @@ end
 local function Module:collect_requirement(item: types.Requirement): string
   case item
   when callable(symbol) then self.calls[symbol_key(symbol)] = symbol; return symbol.module
-  when variable(module, name, ty) then self.globals[qualify(module, name)] = ty; return module
+  when variable(module, name, ty, is_const) then
+    const key = qualify(module, name)
+    self.globals[key], self.immutable[key] = ty, is_const
+    return module
   when record_shape(id, fields, literal, scheme) then
     const key = qualify(id.module, id.name)
     self.records[key], self.literals[key], self.schemes[key] = fields, literal, scheme
@@ -112,7 +116,9 @@ local function Module:collect_declarations(entries: const {types.Export})
   dense(entries, nil)
   for i = 1, #entries do
     case entries[i]
-    when variable(name, ty) then self.globals[qualify(self.ir.name, name)] = ty
+    when variable(name, ty, is_const) then
+      const key = qualify(self.ir.name, name)
+      self.globals[key], self.immutable[key] = ty, is_const
     when record_type(owner, fields, _, _, scheme) then
       if owner.module ~= self.ir.name then raise problem(nil, "RecordOwner", "record declared by another module") end
       const key = qualify(owner.module, owner.name)
@@ -154,10 +160,24 @@ local function Module:collect()
   if #ir.requirements > 0 then
     const imports: {string: boolean} = {}
     dense(ir.declared.imports, nil)
-    for i = 1, #ir.declared.imports do imports[ir.declared.imports[i].name] = true end
+    for i = 1, #ir.declared.imports do
+      const edge = ir.declared.imports[i]
+      -- A later plain alias cannot revoke an earlier explicit capability.
+      if edge.source_required or imports[edge.name] == nil then imports[edge.name] = edge.source_required end
+    end
     for i = 1, #ir.requirements do
-      const owner = self:collect_requirement(ir.requirements[i])
-      if not imports[owner] then raise problem(nil, "UnknownImport", "no import edge for requirement from " .. owner) end
+      const item = ir.requirements[i]
+      const owner = self:collect_requirement(item)
+      const direct? = imports[owner]
+      if direct == nil then raise problem(nil, "UnknownImport", "no import edge for requirement from " .. owner) end
+      local private = false
+      case item
+      when callable(_, source_only) then private = source_only == true
+      when variable(_, _, _, _, source_only) then private = source_only == true
+      end
+      if private and not direct then
+        raise problem(nil, "SourceAuthority", "private member requires a direct source import of " .. owner)
+      end
     end
   end
   self:source_overlays()
@@ -209,7 +229,7 @@ local function verify(ir: tir.TirModule, physical: boolean, cancel: diagnostic.C
   when physical() then if not physical then raise problem(nil, "Phase", "expected semantic TIR") end
   end
   const module: Module = {
-    ir = ir, physical = physical, calls = {}, globals = {}, records = {}, literals = {},
+    ir = ir, physical = physical, calls = {}, globals = {}, immutable = {}, records = {}, literals = {},
     unions = {}, interfaces = {}, schemes = {}, prefixes = {}, tags = {}, checked_variants = {}, erased = {},
     layouts = {}, raw = {}, bridges = {},
   }

@@ -102,6 +102,67 @@ function test_physical_erasure_is_recursive(_: test.Context)
   rejected(physical(scalar_symbol({item}, {}), {entry}, {}), "Erasure")
 end
 
+function test_private_requirement_needs_its_direct_edge(_: test.Context)
+  const lib = imported_source([[local value = 7
+    local function hidden():integer return 2 end]])
+  const text = [[local rich=import 'lib.titan'
+    local plain=import 'lib'
+    function f():integer return rich.value + rich.hidden() end]]
+  const view = lib:source_view()
+  const ir = ok(verifier.semantic(ok(lower.build(check(text, {view, view}), After(nil))), After(nil)))
+  const public = types.InterfaceSnapshot(ir.name, ir.target.abi_key, ir.declared.exports,
+                                         {types.Import("lib", false)}, {}, {}, {})
+  local mask = 0
+  for i = 1, #ir.requirements do
+    const item = ir.requirements[i]
+    case item
+    when variable(_, _, _, _, source_only) then test.assert(source_only == true); mask = mask | 1
+    when callable(_, source_only) then test.assert(source_only == true); mask = mask | 2
+    else raise "unexpected private requirement" end
+    const forged = tir.TirModule(ir.name, ir.target, ir.phase, public, {item}, ir.functions, nil, {}, {}, {}, {})
+    rejected(verifier.semantic(forged, After(nil)), "SourceAuthority")
+  end
+  test.assert(mask == 3)
+end
+
+local function global_store(initializer: boolean, imported: boolean): diagnostic.Result<|verifier.VerifiedModule|>
+  const span, target_spec = location(), destination()
+  const params = hidden(span)
+  const fn = scalar_symbol({}, {})
+  const home = tir.Def(int, abi.Rep.i64(), span)
+  const read = tir.Def(int, abi.Rep.i64(), span)
+  const owner = imported and "lib" or "app"
+  const block = tir.Block(span)
+  block:seal(tir.Body(params as const {tir.Def}, {iconst(home, 9),
+      tir.Inst({}, tir.Op.global_write(owner, "n", home), span),
+      tir.Inst({read}, tir.Op.global_read(owner, "n"), span)}, tir.Term.ret({})))
+  const role = initializer and tir.Role.initializer() or tir.Role.body()
+  const body = tir.Func(fn, role, abi.signature(fn, target_spec), block, {block}, {}, {})
+  local view: types.InterfaceSnapshot
+  local requirements: const {types.Requirement}
+  if imported then
+    view = types.InterfaceSnapshot("app", target_spec.abi_key, {}, {types.Import("lib", true)}, {}, {}, {})
+    requirements = {types.Requirement.variable("lib", "n", int, true, true)}
+  else
+    view = types.InterfaceSnapshot("app", target_spec.abi_key, {types.Export.variable("n", int, true)}, {}, {}, {}, {})
+    requirements = {}
+  end
+  return verifier.physical(tir.TirModule("app", target_spec, tir.Phase.physical(), view, requirements,
+                                         {body}, nil, {}, {}, {}, {}), After(nil))
+end
+
+function test_only_the_own_initializer_can_store_a_const(_: test.Context)
+  rejected(global_store(false, false), "ConstGlobal")
+  rejected(global_store(true, true), "ConstGlobal")
+  const ir = ok(global_store(true, false)).ir
+  const code = ir.functions[1].entry:body().instructions
+  case code[2].op
+  when global_write(owner, name, input) then
+    test.assert(owner == "app" and name == "n" and input == code[1].outputs[1])
+    test.assert(code[3].outputs[1].rep:same(input.rep))
+  else raise "missing initialization write" end
+end
+
 function test_adjustment_witness_cannot_redirect_a_method(_: test.Context)
   const module = compile([[interface Reader function read(): integer end
     record R end
