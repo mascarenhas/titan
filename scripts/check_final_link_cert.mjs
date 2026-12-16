@@ -291,6 +291,18 @@ await runCases(logPath, [
     runCli(['-T', 'browser', '-t', 'src-noop', '--incremental', '-o', webOut, '--exe', webMjs, 'app'], 0, browserPack, webEnv);
     assert(existsSync(traceGz), 'missing browser trace companion must trigger relink');
     assert.equal(countLines(ccCount), wc1 + 1);
+
+    // #1960: output basenames matching capability identifiers must still hit warm zero-link cert!
+    for (const stem of ['titanBrowserStorage', 'titanBrowserSql']) {
+      const mjsNamed = join(webOut, `${stem}.mjs`);
+      runCli(['-T', 'browser', '-t', 'src-noop', '--incremental', '-o', webOut, '--exe', mjsNamed, 'app'], 0, browserPack, webEnv);
+      utimesSync(mjsNamed, past, past);
+      const savedNamed = statSync(mjsNamed).mtimeMs;
+      const wcNamed = countLines(ccCount);
+      runCli(['-T', 'browser', '-t', 'src-noop', '--incremental', '-o', webOut, '--exe', mjsNamed, 'app'], 0, browserPack, webEnv);
+      assert.equal(countLines(ccCount), wcNamed, `warm ${stem}.mjs must run ZERO link jobs`);
+      assert.equal(statSync(mjsNamed).mtimeMs, savedNamed, `warm ${stem}.mjs must preserve mtime`);
+    }
   }],
 
   ['cli.final_link.test_invalidation_certs_rollback_and_tools', () => {

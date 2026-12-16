@@ -362,8 +362,8 @@ local function Transaction:verify_link_cert(files: resolver.Files, cert_file: st
 
   if is_wasm_prog then
     if not mjs_data then return nil end
-    const needs_worker = strings.find(mjs_data, "titanBrowserStorage") ~= nil
-    const needs_sql = strings.find(mjs_data, "titanBrowserSql") ~= nil
+    const needs_worker = strings.find(mjs_data, "\nfunction titanBrowserStorage(") ~= nil
+    const needs_sql = strings.find(mjs_data, "\nfunction titanBrowserSql(") ~= nil
     if needs_worker ~= (n >= 5) or needs_sql ~= (n == 6) then return nil end
   end
 
