@@ -190,7 +190,7 @@ local function Builder:field_address(place: checker.PlacePlan, ty: types.Type, s
                                       anchor: checker.Binding?): tir.Def
   local pointer: tir.Def
   local path: const {cmodel.CField} = {}
-  case self:place(place, span)
+  case self:place(place, span, true)
   when c_field(base, members) then pointer, path = self:field_root(base, span), members
   when c_pointer(owner, pointee, field, at) then
     pointer, path = self:dereference(owner, pointee, at), {field}

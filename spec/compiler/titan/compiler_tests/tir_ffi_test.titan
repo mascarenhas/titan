@@ -416,6 +416,46 @@ end]]).ordered[1])
   test.assert(guarded and local_home and global)
 end
 
+function test_rvalue_field_const_address(_: test.Context)
+  const ir = verified(graph([[foreign import "ffi_values.h"
+function make_sample():foreign Sample return foreign Sample {value=11} end
+function literal():integer return ffi.pointed((foreign Sample {value=7}).value) as integer end
+function result():integer return ffi.pointed(make_sample().value) as integer end]], nil, true).ordered[1])
+  for i = 2, 3 do
+    const fn = ir.functions[i]
+    const call, block = forward(fn, "pointed")
+    local snapshot: tir.Def?
+    case call
+    when foreign(_, _, args) then
+      case producer(fn, args[1])
+      when c_field_address(pointer, fields) then
+        test.assert(#fields == 1 and fields[1].name == "value")
+        case producer(fn, pointer)
+        when address(slot) then
+          const code = block:body().instructions
+          for j = 1, #code do
+            case code[j].op when store(home, value) then if home == slot then snapshot = value end end
+          end
+        end
+      when c_reference(scalar) then
+        case producer(fn, scalar)
+        when c_read(value, field) then test.assert(field.name == "value"); snapshot = value
+        end
+      end
+    end
+    test.assert(snapshot ~= nil)
+    if i == 2 then
+      case producer(fn, snapshot) when c_literal() then else raise "lost literal receiver" end
+    else
+      case fn.entry:body().terminator
+      when invoke(op, normal) then
+        case op when direct(symbol) then test.assert(symbol.name == "make_sample") else raise "expected aggregate call" end
+        test.assert(normal.continuation.target == block and snapshot == block:body().parameters[1])
+      else raise "aggregate result was not evaluated before its field address" end
+    end
+  end
+end
+
 function test_scope_adoption(_: test.Context)
   const ir = verified(graph([[local foreign function use(token:titan_scope_token, input:int):int
   local result:int=0

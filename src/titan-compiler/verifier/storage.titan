@@ -13,10 +13,13 @@ local record State
   out: Slots?
 end
 
-local function tracked(def: tir.Def): boolean
+-- Raw C entries have no implicit Lua state or root frame. Their C caller
+-- owns borrowed Udata/TValue lifetimes; managed entries must publish even
+-- these carriers. Stack-derived addresses are checked in either context.
+local function Graph:tracked(def: tir.Def): boolean
   case def.rep
-  when collectable() then return true
-  when boxed() then return true
+  when collectable() then return not raw(self.fn) or not udata_type(def.ty)
+  when boxed() then return not raw(self.fn) or not tvalue_type(def.ty)
   when stack_address() then return true
   else return false
   end
@@ -27,7 +30,7 @@ local function Graph:liveness(states: {Node: State})
     const node = self.order[i]
     const live = states[node].live_in
     const read = function(def: tir.Def)
-      if self.sites[def].node ~= node and tracked(def) then live[def] = true end
+      if self.sites[def].node ~= node and self:tracked(def) then live[def] = true end
     end
     const code = node.body.instructions
     for j = 1, #code do code[j].op:each_input(read) end
@@ -226,7 +229,7 @@ local function Graph:check_storage(node: Node, states: {Node: State})
   const last: {tir.Def: integer} = {}
   local position = #code + 2
   const use = function(def: tir.Def)
-    if not last[def] and not self.sites[def].exit and tracked(def) then last[def] = position end
+    if not last[def] and not self.sites[def].exit and self:tracked(def) then last[def] = position end
   end
   for i = 1, #node.outgoing do
     const arc = node.outgoing[i]
@@ -293,7 +296,7 @@ local function Graph:storage()
   elseif not needs_check then
     for def in iteration.pairs(self.sites) do
       const site = self.sites[def]
-      if tracked(def) and (site.position ~= 0 or site.node.block ~= self.fn.entry) then needs_check = true; break end
+      if self:tracked(def) and (site.position ~= 0 or site.node.block ~= self.fn.entry) then needs_check = true; break end
     end
   end
   if not needs_check then return end

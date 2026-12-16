@@ -37,6 +37,57 @@ function test_live_collectable_requires_continuous_root(_: test.Context)
   test.assert(returned(fn.blocks[2])[1] == fn.entry:body().instructions[1].outputs[1])
 end
 
+-- The same genuine C carrier is caller-owned in a raw entry and root-bearing
+-- in a managed one. Pass through a nonentry block parameter so an initial
+-- argument alone cannot witness a root at its last use.
+local function borrowed_handle(ct: cmodel.CType, raw_body: boolean): diagnostic.Result<|verifier.VerifiedModule|>
+  const span, spec = location(), destination()
+  const ty = types.Type.foreign(ct)
+  const entry, call, done, failure = tir.Block(span), tir.Block(span), tir.Block(span), tir.Block(span)
+  const input, handle = tir.Def(ty, abi.parameter(ty), span), tir.Def(ty, abi.parameter(ty), span)
+  local params: {tir.Def}
+  if raw_body then params = {input} else params = hidden(span); params[4] = input end
+  entry:seal(tir.Body(params as const {tir.Def}, {}, tir.Term.jump(tir.Edge(call, {input}))))
+  if not raw_body then
+    call:seal(tir.Body({handle}, {}, poll(span, done, failure)))
+    done:seal(tir.Body({}, {tir.Inst({}, tir.Op.keep_alive(handle), span)}, tir.Term.ret({})))
+    return physical(scalar_symbol({ty}, {}), {entry, call, done, failure}, {})
+  end
+  const proto = cmodel.Prototype({ct}, {"handle"}, cmodel.CType.void_type(), false, cmodel.CallConv.c(), {})
+  const raw = types.RawEntry("app", "visit", proto)
+  const sig = types.Signature({ty}, nil, {}, nil)
+  const symbol = types.Callable("app", nil, cmodel.raw_body("app", raw.name, "app"), proto.names, nil, sig, sig)
+  const reverse = cmodel.Adapter.reverse(cmodel.raw_entry("app", raw.name), symbol.name, proto)
+  const dropped = tir.Block(span)
+  const err, trace = tir.Def(value_type, abi.Rep.boxed(), span), tir.Def(string_type, abi.Rep.collectable(), span)
+  const a, b = tir.Def(value_type, abi.Rep.boxed(), span), tir.Def(string_type, abi.Rep.collectable(), span)
+  failure:seal(tir.Body({a,b}, {}, tir.Term.propagate(a,b)))
+  dropped:seal(tir.Body({}, {}, tir.Term.unwind()))
+  done:seal(tir.Body({}, {}, tir.Term.ret({})))
+  call:seal(tir.Body({handle}, {}, tir.Term.invoke(tir.Op.raw_call(raw, {handle}), result_edge(done, {}),
+    result_edge(failure, {err,trace}), tir.Edge(dropped, {}), span)))
+  const fn = tir.Func(symbol, tir.Role.raw(raw), abi.raw_signature(proto), entry, {entry,call,done,failure,dropped}, {}, {})
+  const view = types.InterfaceSnapshot("app", spec.abi_key, {}, {}, {}, {}, {})
+  const unit = cmodel.Environment("app", {}, {}, {}, spec.abi_key)
+  const ir = tir.TirModule("app", spec, tir.Phase.physical(), view, {}, {fn}, unit, {reverse}, {}, {}, {})
+  return verifier.physical(ir, After(nil))
+end
+
+function test_raw_c_handles_remain_borrowed_only_in_raw_bodies(_: test.Context)
+  const root = destination().abi_key .. "pack:lua"
+  for i = 1, 2 do
+    const origin = cmodel.Origin(root, "lobject.h", cmodel.Namespace.tag(), "file", i == 1 and "TValue" or "Udata")
+    local ct = cmodel.CType.tag(origin, cmodel.TagKind.c_struct(), true)
+    if i == 2 then ct = cmodel.CType.pointer(ct) end
+    rejected(borrowed_handle(ct, false), "MissingRoot")
+    const body = ok(borrowed_handle(ct, true)).ir.functions[1].blocks[2]:body()
+    case body.terminator
+    when invoke(op) then
+      case op when raw_call(_, args) then test.assert(args[1] == body.parameters[1]) else raise "expected C call" end
+    else raise "missing C invoke" end
+  end
+end
+
 local function aliases_at_poll(disagree: boolean): diagnostic.Result<|verifier.VerifiedModule|>
   const span = location()
   const entry, join, done, failure = tir.Block(span), tir.Block(span), tir.Block(span), tir.Block(span)
@@ -143,20 +194,22 @@ function test_helper_effects_and_returning_unwind(_: test.Context)
   test.assert(close.suspends and not close.raises and close.moves_stack)
 end
 
-local function field_store(barrier: tir.Barrier?, slot: integer?, stored: types.Type?): diagnostic.Result<|verifier.VerifiedModule|>
+local function field_store(barrier: tir.Barrier?, slot: integer?, stored: types.Type?,
+                           carrier: types.Type?): diagnostic.Result<|verifier.VerifiedModule|>
   const span = location()
   const id = types.Owner("app", "Box", types.OwnerKind.record_type())
   const ty = types.Type.nominal(id, {})
   const field = types.Field("item", stored or string_type, false, 2)
   const params = hidden(span)
   const object = tir.Def(ty, abi.Rep.collectable(), span)
-  const input = tir.Def(field.ty, abi.parameter(field.ty), span)
+  const actual = carrier or field.ty
+  const input = tir.Def(actual, abi.parameter(actual), span)
   params[4], params[5] = object, input
   const code = {tir.Inst({}, tir.Op.field_write(object, field, input), span)}
   if barrier then code[2] = tir.Inst({}, tir.Op.barrier(object, input, barrier), span) end
   const entry = tir.Block(span)
   entry:seal(tir.Body(params as const {tir.Def}, code as const {tir.Inst}, tir.Term.ret({})))
-  const symbol = scalar_symbol({ty, field.ty}, {})
+  const symbol = scalar_symbol({ty, actual}, {})
   const spec = destination()
   const fn = tir.Func(symbol, tir.Role.body(), abi.signature(symbol, spec), entry, {entry}, {}, {})
   const layout = slot and types.Layout(id, 1, 0, 1, {types.Storage.traced(slot)}) or abi.layout(id, {field}, spec)
@@ -180,6 +233,62 @@ function test_boxed_scalar_option_stores_in_native_payload(_: test.Context)
   test.assert(layout.uv_count == 0 and layout.size == 16)
   rejected(field_store(nil, nil, string_type:optional()), "MissingBarrier")
   rejected(field_store(nil, 0, int:optional()), "InvalidLayout")
+end
+
+function test_nongeneric_owner_stores_erased_nominal_application(_: test.Context)
+  const channel = types.Owner("queue", "Channel", types.OwnerKind.record_type())
+  const applied = types.Type.nominal(channel, {int})
+  const erased = types.Type.nominal(channel, {})
+  const proof = ok(field_store(tir.Barrier.backward(), nil, applied, erased))
+  case proof.ir.functions[1].entry:body().instructions[1].op
+  when field_write(_, member, input) then
+    test.assert(member.ty:same(applied) and input.ty:same(erased))
+  else raise "missing applied field write" end
+  rejected(field_store(tir.Barrier.backward(), nil, applied), "Erasure")
+end
+
+local function callback_storage(owned_storage: boolean): diagnostic.Result<|verifier.VerifiedModule|>
+  const span, spec = location(), destination()
+  const lua = cmodel.Origin(spec.abi_key .. "pack:lua", "lobject.h", cmodel.Namespace.tag(), "file", "TValue")
+  const owner = cmodel.Origin("include:1", "bridge.h", cmodel.Namespace.tag(), "file", "Callbacks")
+  const slot = cmodel.CType.tag(lua, cmodel.TagKind.c_struct(), true)
+  const payload = cmodel.CType.tag(owner, cmodel.TagKind.c_struct(), true)
+  const layout = cmodel.CRecordLayout(16, 8, {cmodel.CField("handler", slot, 0, nil, 8, false)})
+  const decl = cmodel.Declaration(owner, payload, layout)
+  const entry = tir.Block(span)
+  const blocks = {entry}
+  const params = hidden(span) as const {tir.Def}
+  if owned_storage then
+    const ty = types.Type.owned(cmodel.CType.pointer(payload))
+    const result, used = tir.Def(ty, abi.parameter(ty), span), tir.Def(ty, abi.parameter(ty), span)
+    const done, failure = tir.Block(span), tir.Block(span)
+    const err, trace = tir.Def(value_type, abi.Rep.boxed(), span), tir.Def(string_type, abi.Rep.collectable(), span)
+    const a, b = tir.Def(value_type, abi.Rep.boxed(), span), tir.Def(string_type, abi.Rep.collectable(), span)
+    const op = tir.Op.allocate_c(payload, nil, types.CStorage.owned())
+    entry:seal(tir.Body(params, {}, tir.Term.invoke(op, result_edge(done, {result}), result_edge(failure, {err, trace}), nil, span)))
+    done:seal(tir.Body({used}, {tir.Inst({}, tir.Op.keep_alive(used), span)}, tir.Term.ret({})))
+    failure:seal(tir.Body({a, b}, {}, tir.Term.propagate(a, b)))
+    blocks[2], blocks[3] = done, failure
+  else
+    const ty = types.Type.foreign(payload)
+    const op = tir.Op.allocate_c(payload, nil, types.CStorage.automatic_object())
+    entry:seal(tir.Body(params, {tir.Inst({tir.Def(ty, abi.parameter(ty), span)}, op, span)}, tir.Term.ret({})))
+  end
+  const symbol = scalar_symbol({}, {})
+  const fn = tir.Func(symbol, tir.Role.body(), abi.signature(symbol, spec), entry, blocks as const {tir.Block}, {}, {})
+  const view = types.InterfaceSnapshot("app", spec.abi_key, {types.Export.func(symbol)}, {}, {}, {}, {})
+  const ir = tir.TirModule("app", spec, tir.Phase.physical(), view, {}, {fn}, nil, {}, {}, {}, {}, {decl})
+  return verifier.physical(ir, After(nil))
+end
+
+function test_allocated_c_callback_slots_are_not_automatic_snapshots(_: test.Context)
+  const proof = ok(callback_storage(true))
+  const op = invoke(proof.ir.functions[1].entry)
+  case op
+  when allocate_c(_, _, storage) then
+    case storage when owned() then else raise "callback storage lost its owner" end
+  else raise "missing C owner allocation" end
+  rejected(callback_storage(false), "CStorage")
 end
 
 local function pin_case(overwrite: boolean, release: boolean): diagnostic.Result<|verifier.VerifiedModule|>

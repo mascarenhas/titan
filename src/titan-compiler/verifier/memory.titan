@@ -213,7 +213,12 @@ local function Graph:allocation_plan(payload: cmodel.CType, count: tir.Def?, sto
   if self.module.physical then
     if count then ordinary_carrier(count) end
     ordinary_carrier(result)
-    if not flexible then abi.c_storage(payload, self.module.ir.target, self.module.ir.c_declarations) end
+    if not flexible then
+      const ir = self.module.ir
+      case storage
+      when owned() then abi.allocated_storage(payload, ir.target, ir.c_declarations)
+      else abi.c_storage(payload, ir.target, ir.c_declarations) end
+    end
   end
 catch
   if not (error is abi.LayoutError) then raise end

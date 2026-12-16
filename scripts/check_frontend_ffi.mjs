@@ -27,7 +27,7 @@ const cases = mode
     'inline_storage_in_lexical_order', 'lua_storage_bridges',
     'mismatched_adapter_and_storage', 'no_hidden_state_in_raw_body', 'numeric_cast_modes',
     'original_interior_owners_survive_reassignment', 'plain_character', 'projected_call_owners', 'promoted_storage',
-    'raw_automatic_extent_and_character_array', 'raw_numeric_loop', 'scope_adoption',
+    'raw_automatic_extent_and_character_array', 'raw_numeric_loop', 'rvalue_field_const_address', 'scope_adoption',
     'stable_subobject_address', 'variadic_witness']
   : ['aggregate_plans', 'callback_and_aliases', 'character_identity', 'closed_completion', 'counter_calls',
     'foreign_diagnostics', 'qualified_storage', 'query_recovery', 'transitive_copies', 'variadic_and_layout_closure'];

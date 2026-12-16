@@ -47,9 +47,8 @@ end
 
 local function Module:member_type(ty: types.Type, scheme: types.Scheme?, args: const {types.Type},
                                   span: source.Span): types.Type
-  if self.physical then
-    return scheme and types.erase(ty, scheme, nil) or ty
-  end
+  -- A nongeneric owner can still contain an applied nominal type.
+  if self.physical then return types.erase(ty, scheme, nil) end
   const projection? = instantiate(scheme, args, span)
   return projection and projection:rewrite(ty) or ty
 end
@@ -426,7 +425,7 @@ local function Graph:semantic_op(op: tir.Op, outputs: const {tir.Def}, span: sou
       for i = 1, #args do
         local ty = fields[i].ty
         if applied then ty = applied:rewrite(ty)
-        elseif self.module.physical and scheme then ty = types.erase(ty, scheme, nil) end
+        elseif self.module.physical then ty = types.erase(ty, scheme, nil) end
         expect(args[i], ty)
       end
     else raise problem(span, "RecordShape", "expected a nominal result") end

@@ -11,7 +11,7 @@ local union Place
   map(owner: tir.Def, key: tir.Def)
 end
 
-local function Builder:place(plan: checker.PlacePlan, decl_span: source.Span): Place
+local function Builder:place(plan: checker.PlacePlan, decl_span: source.Span, address: boolean?): Place
   case plan
   when binding(binding) then return Place.binding(binding)
   when global(module, name) then return Place.global(module, name)
@@ -21,7 +21,15 @@ local function Builder:place(plan: checker.PlacePlan, decl_span: source.Span): P
     const pointee? = pointer_type(receiver.ty)
     if pointee then return Place.c_pointer(self:expression(receiver), pointee, field, receiver.span) end
     const path: {cmodel.CField} = {}
-    const base = self:c_place(receiver, path)
+    local base? = self:c_place(receiver, path)
+    if not base and address then
+      -- Only a checked non-escaping const argument can borrow a temporary.
+      -- Copy the receiver once; the field address must survive later actuals.
+      const value = self:expression(receiver)
+      const slot = self:home(receiver.ty, tir.HomeKind.stable_local(), receiver.span)
+      self:store(slot, value, receiver.span)
+      base = CBase.home(slot)
+    end
     path[#path + 1] = field
     return Place.c_field(base, path as const {cmodel.CField})
   when c_index(receiver, index, element, bounds) then
