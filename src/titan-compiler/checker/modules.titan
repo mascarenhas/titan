@@ -224,6 +224,7 @@ local function State:variable(decl: syntax.Decl, order: integer, is_const: boole
     value_expr = self:adjust(literal(name.span, syntax.Literal.nil_value()), ty, "module initializer")
   end
   if ty == nil or value_expr == nil then return end
+  self:require_nominal(ty)
   if not decl.is_local then self:public_type(decl.span, ty) end
   const item = types.Export.variable(name.text, ty, is_const)
   const symbol = Symbol(name.text, SymbolKind.declaration(self.module.name, item), name.span, nil, order)
@@ -336,6 +337,8 @@ local function State:program(): CheckedModule?
     if unit.pending then return nil end
   end
   if #self.issues > 0 or self.probe then return nil end
+  self:retain_declarations(exports)
+  self:retain_declarations(private)
   const snapshot = types.InterfaceSnapshot(module.name, self.destination.abi_key,
       exports as const {types.Export}, self.imports as const {types.Import}, {}, {}, {})
   return {
@@ -362,7 +365,7 @@ local function run(module: syntax.ModuleSyntax, imports: const {Imported}, desti
     witnesses = {}, checking_pairs = {}, frontier = nil,
     requirements = {}, required = {}, nominals = {}, owners = {},
     private_owners = {}, imported_shapes = {}, source_orders = {}, source_calls = {}, source_variables = {},
-    catalog = public_catalog, registered = {}, probe = probe, c = nil, stopped = false,
+    catalog = public_catalog, registered = {}, retained = {}, probe = probe, c = nil, stopped = false,
   }
   if state:cancelled() then return state, nil end
   state:reserve()

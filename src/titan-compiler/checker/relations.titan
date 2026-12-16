@@ -98,7 +98,10 @@ local function State:assignment(from: types.Type, to: types.Type, span: source.S
   when foreign(raw) then if from_c(raw, to) then return types.Adjustment.from_foreign(to) end
   end
   const step? = conversion(from, to)
-  if step then return types.Adjustment.scalar(step) end
+  if step then
+    case step when strict(target) then self:require_nominal(target) end
+    return types.Adjustment.scalar(step)
+  end
   if widening(from, to) then return types.Adjustment.view(to) end
   const a, b = from:required(), to:required()
   if a ~= from or b ~= to then

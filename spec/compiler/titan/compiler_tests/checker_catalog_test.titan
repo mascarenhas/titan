@@ -1,0 +1,91 @@
+-- A source-free consumer only imports the facade, never the rows module.
+local test = import "test"
+local strings = import "string"
+local source = import "titan-compiler.source"
+local parser = import "titan-compiler.parser"
+local diagnostic = import "titan-compiler.diagnostic"
+local target = import "titan-compiler.target"
+local checker = import "titan-compiler.checker"
+local metadata = import "titan-compiler.metadata"
+local types = import "titan-compiler.types"
+
+local record Catalog
+  const rows: types.InterfaceSnapshot?
+end
+function Catalog:cancelled(): boolean return false end
+function Catalog:public_view(name: string): types.InterfaceSnapshot?
+  if name == "rows" then return self.rows end
+  return nil
+end
+
+local function ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(item) then return item
+  when cancelled() then raise "unexpected cancellation"
+  when failed(issues) then
+    case issues[1].reason
+    when located(detail) then raise detail:format()
+    when external(_, label, text) then raise label .. ": " .. text
+    end
+  end
+end
+
+local function check(spec: target.TargetSpec, name: string, text: string,
+                     imports: const {checker.Imported}, catalog: Catalog): checker.CheckedModule
+  const file = source.SourceFile(name, name, text, 1)
+  const tree = ok(checker.assemble(name, {ok(parser.parse_request(file, catalog))}))
+  const result = ok(checker.check(tree, imports, spec, nil, catalog, nil, catalog))
+  if #result.issues > 0 then
+    case result.issues[1].reason when located(detail) then raise detail:format() end
+  end
+  return result.checked
+end
+
+function test_alias_and_inferred_owners_survive_metadata(_: test.Context)
+  const runtime = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf", {}, {})
+  const digest = strings.rep("a", 32)
+  const spec = target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), runtime, digest)
+  const rows = check(spec, "rows", "record Row count:integer end record Box<|T|> item:T end", {}, Catalog(nil))
+  const catalog = Catalog(rows:declared_interface())
+  const facade = check(spec, "facade", [[local r = import "rows"
+type RowAlias = r.Row
+type BoxAlias = r.Box
+function make():r.Row return {count=7} end
+function consume(item:r.Row) end
+function list(items:{r.Row}):{r.Row} return items end]], {rows:source_view()}, catalog)
+  const api = checker.Imported.public(facade:declared_interface())
+  const cases = {"shared=f.make()", "local cached=f.make()",
+    "function pass(x:f.RowAlias):f.RowAlias return x end",
+    "function pass(x:f.BoxAlias<|integer|>):f.BoxAlias<|integer|> return x end",
+    "function check(x:value):boolean return x is f.RowAlias end",
+    "function cast(x:value):f.RowAlias return x as f.RowAlias end",
+    "function use(x:value) f.consume(x) end", "nested=f.list"}
+  for i = 1, #cases do
+    const client = check(spec, "client", "local f=import 'facade' " .. cases[i], {api}, catalog)
+    local found = false
+    for j = 1, #client.requirements do
+      case client.requirements[j] when record_shape(owner, fields, allocate) then
+        test.assert(not found and owner.module == "rows" and not allocate)
+        test.assert(owner.name == (i == 4 and "Box" or "Row") and #fields == 1)
+        found = true
+      end
+    end
+    test.assert(found, cases[i])
+    const encoded = ok(metadata.encode_public(client:declared_interface(), spec))
+    const reader = metadata.reader()
+    const public = ok(metadata.read_public(encoded, "client", spec, reader, catalog))
+    const edges = public.imports
+    test.assert(#edges == 2 and edges[1].name == "facade" and edges[2].name == "rows" and not edges[2].source_required)
+    const deps: {metadata.Dependency} = {}
+    for j = 1, #edges do deps[j] = metadata.Dependency(edges[j].name, false, digest, digest, digest) end
+    case client:source_view() when source(_, hidden) then
+      const checksum = ok(metadata.checksum(encoded, false))
+      const receipt = metadata.SourceRecord("client", digest, {}, deps as const {metadata.Dependency}, hidden, {}, {})
+      const payload = ok(metadata.encode_source(receipt, spec, checksum, digest, public))
+      const paired = ok(metadata.read_source(payload, "client", spec, checksum, digest, reader, catalog, public))
+      if i == 2 then test.assert(paired.private_entries[1]:name() == "cached") end
+      test.assert(paired.dependencies[2].name == "rows" and not paired.dependencies[2].source_required)
+    else raise "missing source projection" end
+  end
+end

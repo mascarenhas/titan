@@ -65,6 +65,7 @@ local record State
   const source_orders: {string: integer}
   const catalog: Catalog?
   const registered: {string: boolean}
+  const retained: {types.Type: boolean}
   const probe: Probe?
   c: ForeignUnit?
   stopped: boolean
@@ -117,6 +118,14 @@ local function State:closed_union(owner: types.Owner, total: integer)
   end
 end
 
+local function State:dependency(module: string)
+  if not self.registered[module] then
+    -- Written imports were all recorded before checking declarations.
+    self.imports[#self.imports + 1] = types.Import(module, false)
+    self.registered[module] = true
+  end
+end
+
 local function State:require_entry(module: string, item: types.Export, literal: boolean?)
   if module == self.module.name then return end
   case item
@@ -135,11 +144,7 @@ local function State:require_entry(module: string, item: types.Export, literal: 
   const key = module .. "\0" .. item:name()
   const previous? = self.required[key]
   if previous and not literal then return end
-  if self.registered[module] == false then
-    -- Written imports were all recorded before checking declarations.
-    self.imports[#self.imports + 1] = types.Import(module, false)
-    self.registered[module] = true
-  end
+  self:dependency(module)
   -- A field read requires the shape, but only raw allocation requires the
   -- provider to retain literal construction authority.
   const slot = previous or #self.requirements + 1

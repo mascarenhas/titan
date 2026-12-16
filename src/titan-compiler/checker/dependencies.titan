@@ -1,0 +1,66 @@
+-- An alias or an inferred result can introduce a nominal whose declaring
+-- module is not a lexical import. Guards and stored declarations need its
+-- public shape; merely discarding a call result does not.
+local function State:require_nominal(ty: types.Type)
+  if self.retained[ty] then return end
+  self.retained[ty] = true
+  case ty
+  when nominal(owner, args) then
+    if owner.module ~= self.module.name then
+      const item? = self:shape(owner)
+      if item then self:require_entry(owner.module, item) end
+      self:dependency(owner.module)
+    end
+    for i = 1, #args do self:require_nominal(args[i]) end
+  when option(base) then self:require_nominal(base)
+  when array(_, element) then self:require_nominal(element)
+  when map(key, item) then self:require_nominal(key); self:require_nominal(item)
+  when callable(sig) then self:require_signature(sig)
+  end
+end
+
+local function State:require_signature(sig: types.Signature)
+  for i = 1, #sig.inputs do self:require_nominal(sig.inputs[i]) end
+  if sig.vararg then self:require_nominal(sig.vararg) end
+  for i = 1, #sig.results do self:require_nominal(sig.results[i]) end
+  if sig.flex then self:require_nominal(sig.flex) end
+end
+
+-- Both public and source-private pages share this direct dependency list.
+-- Record and variant constructors and methods are also ordinary signatures.
+local function State:require_callable(fn: types.Callable)
+  if fn.receiver then self:require_nominal(fn.receiver) end
+  self:require_signature(fn.declared)
+  self:require_signature(fn.erased)
+  if fn.scheme then self:require_bounds(fn.scheme) end
+end
+
+local function State:require_bounds(scheme: types.Scheme)
+  for i = 1, #scheme.parameters do
+    const constraint? = scheme.parameters[i].constraint
+    if constraint then self:require_nominal(constraint) end
+  end
+end
+
+local function State:retain_declarations(entries: const? {types.Export})
+  for i = 1, #entries do
+    const entry = entries[i]
+    const scheme? = entry:scheme()
+    case entry
+    when alias(_, target) then self:require_nominal(target)
+    when variable(_, ty) then self:require_nominal(ty)
+    when func(fn) then self:require_callable(fn)
+    when record_type(_, fields, _, ctor) then
+      if scheme then self:require_bounds(scheme) end
+      for j = 1, #fields do self:require_nominal(fields[j].ty) end
+      if ctor then self:require_callable(ctor) end
+    when interface_type(_, fields, methods) then
+      if scheme then self:require_bounds(scheme) end
+      for j = 1, #fields do self:require_nominal(fields[j].ty) end
+      for j = 1, #methods do self:require_callable(methods[j]) end
+    when union_type(_, variants) then
+      if scheme then self:require_bounds(scheme) end
+      for j = 1, #variants do self:require_callable(variants[j].constructor) end
+    end
+  end
+end

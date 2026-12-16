@@ -353,6 +353,7 @@ end
 
 local function State:alias_application(id: syntax.Identifier, target: types.Type,
                                        args: syntax.TypeArguments?): types.Type?
+  self:require_nominal(target)
   case target
   when nominal(owner, fixed) then
     const binder? = self:owner_binder(owner)

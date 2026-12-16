@@ -29,7 +29,10 @@ local function State:written(from: types.Type, to: types.Type, span: source.Span
   if from:same(to) then return types.Adjustment.scalar(types.Conversion.identity()) end
   case from
   when value() then
-    if guardable(to) then return types.Adjustment.scalar(types.Conversion.dynamic(to)) end
+    if guardable(to) then
+      self:require_nominal(to)
+      return types.Adjustment.scalar(types.Conversion.dynamic(to))
+    end
   when foreign(c) then
     if from_c(c, to) then return types.Adjustment.from_foreign(to) end
     case to
