@@ -68,7 +68,7 @@ local function Plan:c_extent(ty: c.CType, depth: integer): Extent?
       const decl = self.declarations[i]
       const layout? = decl.layout
       if layout and base:same(c.normalized(decl.ty)) then
-        for j = 1, #layout.fields do
+        for j = 1, layout:physical_count() do
           const field = layout.fields[j]
           if field.is_flexible or not self:c_extent(field.ty, depth + 1) then
             raise LayoutError("C aggregate contains a flexible or traced member: " .. field.name)
