@@ -1,0 +1,340 @@
+// Live native CLI + Linux/JSPI execution regressions for spec/browser_target_spec.lua (Batch 4B):
+//   - L1026, L1055, L1084, L1231, L1363, L1969, L1997: WASM_OPT > BINARYEN_ROOT > PATH,
+//     WASI_SDK_PATH tool selection, missing/failing tool and pack diagnostics without traceback
+//   - L215, L657, L672, L732, L843, L1544, L1750: pack asset integrity (PackChanged),
+//     relative & symlink-parent -I FFI resolution, native vs browser SDK path isolation,
+//     validation vs production wasm-opt profile flags
+//   - L2070, L2107: live Linux & Browser JSPI verification of TITAN_COROUTINE_STACK_SIZE
+//     (2 MiB native vs 256 KiB browser) and TITAN_CODEC_DEPTH_LIMIT (128 on both)
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import {
+  chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync,
+  readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync,
+} from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { runCases } from './compiler_cases.mjs';
+
+const [
+  outRoot, cli, linuxPack, browserValPack, browserProdPack, llvmWorker, queryWorker, browserSdk, repoRoot,
+] = process.argv.slice(2);
+assert(repoRoot,
+  'usage: check_browser_target.mjs OUT DRIVER LINUX_PACK BROWSER_VAL_PACK BROWSER_PROD_PACK LLVM_WORKER QUERY_WORKER BROWSER_SDK REPO_ROOT');
+
+mkdirSync(resolve(outRoot), { recursive: true });
+const root = mkdtempSync(join(resolve(outRoot), 'browser-target-'));
+const tool = resolve(cli);
+const bindir = execFileSync('llvm-config', ['--bindir'], { encoding: 'utf8' }).trim();
+const clang = join(bindir, 'clang');
+const ar = join(bindir, 'llvm-ar');
+const resources = execFileSync(clang, ['-print-resource-dir'], { encoding: 'utf8' }).trim();
+const wasiSdk = process.env.WASI_SDK_PATH || '/var/home/mascarenhas/.local/wasi-sdk-34.0';
+const wasiClang = join(wasiSdk, 'bin/clang');
+const wasiLd = join(wasiSdk, 'bin/wasm-ld');
+const wasiAr = join(wasiSdk, 'bin/llvm-ar');
+const wasiResources = execFileSync(wasiClang, ['-print-resource-dir'], { encoding: 'utf8' }).trim();
+const realWasmOpt = execFileSync('which', [process.env.WASM_OPT || 'wasm-opt'], { encoding: 'utf8' }).trim();
+
+function cleanEnv(extra = {}) {
+  const env = {
+    ...process.env,
+    TITAN_CLANG: clang,
+    TITAN_CLANG_RESOURCES: resources,
+    TITAN_AR: ar,
+    TITAN_LLVM_WORKER: resolve(llvmWorker),
+    TITAN_CLANG_WORKER: resolve(queryWorker),
+    TITAN_BROWSER_SDK: resolve(browserSdk),
+    WASM_OPT: realWasmOpt,
+    ...extra,
+  };
+  for (const k of ['TITAN_TARGET', 'TITAN_TARGET_PACK', 'TITAN_PATH_0_7', 'TITAN_PATH',
+    'TITAN_PATH_0_6', 'TITAN_EXTRA_CPPFLAGS', 'TITAN_EXTRA_CFLAGS', 'TITAN_EXTRA_LDFLAGS',
+    'TITAN_JOBS', 'BINARYEN_ROOT', 'LIBRARY_PATH', 'COMPILER_PATH', 'LD_RUN_PATH',
+    'GCC_EXEC_PREFIX', 'CPATH', 'C_INCLUDE_PATH']) {
+    if (!(k in extra)) delete env[k];
+  }
+  return env;
+}
+
+const webEnv = (extra = {}) => cleanEnv({
+  TITAN_CLANG: wasiClang,
+  TITAN_CLANG_RESOURCES: wasiResources,
+  WASI_SDK_PATH: '',
+  ...extra,
+});
+
+function runRaw(args, expectedStatus, env, cwd = root) {
+  const res = spawnSync(tool, args, { cwd, env, encoding: 'utf8' });
+  assert.equal(res.status, expectedStatus,
+    `expected ${expectedStatus}, got ${res.status} for ${args.join(' ')}\nstdout:\n${res.stdout}\nstderr:\n${res.stderr}`);
+  return res;
+}
+
+function write(rel, content) {
+  const file = join(root, rel);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, content);
+  return file;
+}
+
+async function runBrowserImage(mjsPath) {
+  const mod = await import(`${pathToFileURL(mjsPath).href}?t=${Date.now()}-${Math.random()}`);
+  const inst = await mod.default({ requireTrace: true });
+  try {
+    const res = await inst.run();
+    assert.equal(res.kind, 'returned', `unexpected browser outcome: ${JSON.stringify(res)}`);
+    return { code: res.status, trace: inst.trace };
+  } finally {
+    await inst.dispose();
+  }
+}
+
+const hits = (file) => existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n').filter(Boolean) : [];
+const logFile = join(resolve(outRoot), 'browser-target-cli.log');
+
+await runCases(logFile, [
+  ['cli.browser_target.test_tool_selection_binaryen_root_and_missing_diagnostics', () => {
+    write('tool-src/prog.titan', 'function main(_: {string}): integer return 19 end\n');
+    write('tool-src/lib.titan', 'function f(): integer return 2 end\n');
+
+    // L1084: WASM_OPT > BINARYEN_ROOT > PATH, and explicit missing WASM_OPT never falls back!
+    const optExpLog = join(root, 'opt-exp.log');
+    const optBinLog = join(root, 'opt-bin.log');
+    const optPathLog = join(root, 'opt-path.log');
+    const makeOptWrap = (dir, log) => {
+      mkdirSync(dir, { recursive: true });
+      const p = join(dir, 'wasm-opt');
+      writeFileSync(p, `#!/bin/sh\ncase "$1" in --version|-V) ;; *) echo "$@" >> '${log}' ;; esac\nexec '${realWasmOpt}' "$@"\n`);
+      chmodSync(p, 0o755);
+      return p;
+    };
+    const optExplicit = makeOptWrap(join(root, 'opt-explicit'), optExpLog);
+    const binaryenRoot = join(root, 'binaryen-root');
+    makeOptWrap(join(binaryenRoot, 'bin'), optBinLog);
+    const pathOptDir = join(root, 'path-opt-bin');
+    makeOptWrap(pathOptDir, optPathLog);
+
+    // 1a. WASM_OPT wins over BINARYEN_ROOT and PATH
+    runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'tool-src',
+      '-o', join(root, 'out-opt-1'), 'prog'], 0,
+      webEnv({ WASM_OPT: optExplicit, BINARYEN_ROOT: binaryenRoot, PATH: `${pathOptDir}:${process.env.PATH}` }));
+    assert.equal(hits(optExpLog).length, 1);
+    assert.equal(hits(optBinLog).length, 0);
+    assert.equal(hits(optPathLog).length, 0);
+
+    // 1b. Unset/empty WASM_OPT -> BINARYEN_ROOT/bin/wasm-opt wins over PATH
+    runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'tool-src',
+      '-o', join(root, 'out-opt-2'), 'prog'], 0,
+      webEnv({ WASM_OPT: '', BINARYEN_ROOT: binaryenRoot, PATH: `${pathOptDir}:${process.env.PATH}` }));
+    assert.equal(hits(optBinLog).length, 1);
+    assert.equal(hits(optPathLog).length, 0);
+
+    // 1c. Unset/empty WASM_OPT and BINARYEN_ROOT -> PATH wasm-opt selected
+    runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'tool-src',
+      '-o', join(root, 'out-opt-3'), 'prog'], 0,
+      webEnv({ WASM_OPT: '', BINARYEN_ROOT: '', PATH: `${pathOptDir}:${process.env.PATH}` }));
+    assert.equal(hits(optPathLog).length, 1);
+
+    // 1d. Explicit missing WASM_OPT fails cleanly without falling back to BINARYEN_ROOT or PATH
+    const missOpt = runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'tool-src',
+      '-o', join(root, 'out-opt-miss'), 'prog'], 1,
+      webEnv({ WASM_OPT: join(root, 'no-such/wasm-opt'), BINARYEN_ROOT: binaryenRoot,
+        PATH: `${pathOptDir}:${process.env.PATH}` }));
+    assert.equal(hits(optBinLog).length, 1, 'missing explicit WASM_OPT must not fall back to BINARYEN_ROOT');
+    assert.equal(hits(optPathLog).length, 1, 'missing explicit WASM_OPT must not fall back to PATH');
+    assert(!missOpt.stderr.includes('stack traceback'));
+
+    // L1055: WASI_SDK_PATH selects <sdk>/bin/{clang,wasm-ld,llvm-ar} when TITAN_AR unset;
+    // empty WASI_SDK_PATH falls back to TITAN_CLANG/TITAN_AR!
+    const fakeWasi = join(root, 'fake-wasi');
+    mkdirSync(join(fakeWasi, 'bin'), { recursive: true });
+    const wasiCcLog = join(root, 'wasi-cc.log');
+    const wasiArLog = join(root, 'wasi-ar.log');
+    writeFileSync(join(fakeWasi, 'bin/clang'),
+      `#!/bin/sh\ncase "$1" in -print-resource-dir|--version) ;; *) echo 1 >> '${wasiCcLog}' ;; esac\nexec '${wasiClang}' "$@"\n`);
+    writeFileSync(join(fakeWasi, 'bin/wasm-ld'), `#!/bin/sh\nexec '${wasiLd}' "$@"\n`);
+    writeFileSync(join(fakeWasi, 'bin/llvm-ar'),
+      `#!/bin/sh\ncase "$1" in --version|-V) ;; *) echo 1 >> '${wasiArLog}' ;; esac\nexec '${wasiAr}' "$@"\n`);
+    chmodSync(join(fakeWasi, 'bin/clang'), 0o755);
+    chmodSync(join(fakeWasi, 'bin/wasm-ld'), 0o755);
+    chmodSync(join(fakeWasi, 'bin/llvm-ar'), 0o755);
+
+    const wasiEnv = cleanEnv({ WASI_SDK_PATH: fakeWasi, TITAN_CLANG_RESOURCES: wasiResources });
+    delete wasiEnv.TITAN_CLANG;
+    delete wasiEnv.TITAN_AR;
+    runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'tool-src',
+      '-o', join(root, 'out-wasi-lib'), 'lib'], 0, wasiEnv);
+    assert.equal(hits(wasiArLog).length, 1, 'WASI_SDK_PATH must select <sdk>/bin/llvm-ar for browser archives');
+    runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'tool-src',
+      '-o', join(root, 'out-wasi-prog'), 'prog'], 0, wasiEnv);
+    assert.equal(hits(wasiCcLog).length, 1, 'WASI_SDK_PATH must select <sdk>/bin/clang for browser link');
+
+    // L1026 + L1231 + L1363 + L1969 + L1997: missing/failing tools and missing target.tpk exit 1 with zero traceback!
+    const failTool = join(root, 'fail-tool');
+    writeFileSync(failTool, '#!/bin/sh\necho "fixture tool failure" >&2\nexit 42\n');
+    chmodSync(failTool, 0o755);
+    const noLdWasi = join(root, 'no-ld-wasi');
+    mkdirSync(join(noLdWasi, 'bin'), { recursive: true });
+    writeFileSync(join(noLdWasi, 'bin/clang'),
+      `#!/bin/sh\nexec '${wasiClang}' -fuse-ld='${join(noLdWasi, 'bin/no-such-wasm-ld')}' "$@"\n`);
+    chmodSync(join(noLdWasi, 'bin/clang'), 0o755);
+    for (const [label, args, env] of [
+      ['missing clang', ['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'tool-src', '-o', join(root, 'm-cc'), 'prog'], webEnv({ TITAN_CLANG: join(root, 'no-such/clang') })],
+      ['missing llvm-ar', ['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'tool-src', '-o', join(root, 'm-ar'), 'lib'], webEnv({ TITAN_AR: join(root, 'no-such/llvm-ar') })],
+      ['missing wasm-ld', ['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'tool-src', '-o', join(root, 'm-ld'), 'prog'], webEnv({ TITAN_CLANG: join(noLdWasi, 'bin/clang') })],
+      ['failing wasm-opt', ['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'tool-src', '-o', join(root, 'f-opt'), 'prog'], webEnv({ WASM_OPT: failTool })],
+      ['failing clang', ['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'tool-src', '-o', join(root, 'f-cc'), 'prog'], webEnv({ TITAN_CLANG: failTool })],
+      ['failing llvm-ar', ['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'tool-src', '-o', join(root, 'f-ar'), 'lib'], webEnv({ TITAN_AR: failTool })],
+      ['missing target.tpk', ['--target-pack', join(root, 'empty-pack'), '-T', 'browser', '-t', 'tool-src', '-o', join(root, 'f-pk'), 'lib'], webEnv()],
+    ]) {
+      const r = runRaw(args, 1, env);
+      assert(r.stderr.length > 0, `${label}: expected diagnostic on stderr`);
+      assert(!r.stderr.includes('stack traceback'), `${label}: unexpected traceback:\n${r.stderr}`);
+    }
+  }],
+
+  ['cli.browser_target.test_pack_asset_integrity_includes_and_sdk_paths', async () => {
+    // L1544: tampering with lib/liblua.a or lib/titan-runtime.a inside a pack is rejected (PackChanged)!
+    write('pk-src/prog.titan', 'function main(_: {string}): integer return 11 end\n');
+    const tamperedPack = join(root, 'tampered-pack');
+    cpSync(resolve(browserValPack), tamperedPack, { recursive: true });
+    writeFileSync(join(tamperedPack, 'lib/liblua.a'), 'tampered archive bytes');
+    const rTamperLua = runRaw(['--target-pack', tamperedPack, '-T', 'browser', '-t', 'pk-src',
+      '-o', join(root, 'out-tamper-lua'), 'prog'], 1, webEnv());
+    assert.match(rTamperLua.stderr, /modified|digest|target pack|PackChanged/i);
+
+    const tamperedRt = join(root, 'tampered-rt-pack');
+    cpSync(resolve(browserValPack), tamperedRt, { recursive: true });
+    writeFileSync(join(tamperedRt, 'lib/titan-runtime.a'), 'tampered runtime bytes');
+    const rTamperRt = runRaw(['--target-pack', tamperedRt, '-T', 'browser', '-t', 'pk-src',
+      '-o', join(root, 'out-tamper-rt'), 'prog'], 1, webEnv());
+    assert.match(rTamperRt.stderr, /modified|digest|target pack|PackChanged/i);
+
+    // L657 + L672 + L732: relative -I and symlink-parent -I (sym/link/../real-inc -> physical 37 vs lexical 99)
+    // plus missing -I tolerated when unused!
+    write('rel-inc/rel_hdr.h', '#define REL_BASE 10\n');
+    write('physical/real-inc/sym_hdr.h', '#define SYM_DELTA 27\n');
+    mkdirSync(join(root, 'physical/sub'), { recursive: true });
+    write('sym-route/real-inc/sym_hdr.h', '#define SYM_DELTA 99\n');
+    symlinkSync(join(root, 'physical/sub'), join(root, 'sym-route/link'));
+    write('inc-src/app.titan', [
+      'foreign import "rel_hdr.h"',
+      'foreign import "sym_hdr.h"',
+      'function main(_: {string}): integer return (ffi.REL_BASE + ffi.SYM_DELTA) as integer end',
+      '',
+    ].join('\n'));
+    const incOut = join(root, 'out-inc');
+    runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'inc-src',
+      '-I', 'rel-inc', '-I', 'sym-route/link/../real-inc', '-I', 'nonexistent-inc',
+      '-o', incOut, 'app'], 0, webEnv());
+    const incRes = await runBrowserImage(join(incOut, 'app.mjs'));
+    assert.equal(incRes.code, 37, 'symlink-parent -I must resolve physical ../real-inc (10+27=37, not lexical 99)');
+    assert.equal(incRes.trace.state, 'ready');
+
+    // L1750: browser build searches TITAN_BROWSER_SDK (lib/titan-browser/0.7) and does NOT read lib/titan/0.7!
+    write('sdk-src/web_mod.titan', 'function val(): integer return 37 end\n');
+    write('sdk-src/nat_mod.titan', 'function val(): integer return 99 end\n');
+    const sdkIso = join(root, 'sdk-iso-prefix');
+    mkdirSync(join(sdkIso, 'lib/titan/0.7'), { recursive: true });
+    mkdirSync(join(sdkIso, 'lib/titan-browser/0.7'), { recursive: true });
+    // Copy runtime files for the 0.6-compiled host driver to run cleanly if needed, keep 0.7 clean
+    const natBuild = join(root, 'nat-mod-out');
+    runRaw(['--target-pack', resolve(linuxPack), '-t', 'sdk-src', '-o', natBuild, 'nat_mod'], 0, cleanEnv());
+    copyFileSync(join(natBuild, 'nat_mod.a'), join(sdkIso, 'lib/titan/0.7/nat_mod.a'));
+    const webBuild = join(root, 'web-mod-out');
+    runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'sdk-src', '-o', webBuild, 'web_mod'],
+      0, webEnv());
+    copyFileSync(join(webBuild, 'web_mod.a'), join(sdkIso, 'lib/titan-browser/0.7/web_mod.a'));
+    for (const leaf of readdirSync(resolve(browserSdk))) {
+      if (leaf.endsWith('.mjs')) {
+        copyFileSync(join(resolve(browserSdk), leaf), join(sdkIso, 'lib/titan-browser/0.7', leaf));
+      }
+    }
+    write('sdk-app/use_web.titan', 'local w = import "web_mod"\nfunction main(_: {string}): integer return w.val() end\n');
+    write('sdk-app/use_nat.titan', 'local n = import "nat_mod"\nfunction main(_: {string}): integer return n.val() end\n');
+    const isoWebEnv = webEnv({ TITAN_BROWSER_SDK: join(sdkIso, 'lib/titan-browser/0.7') });
+    const isoWebOut = join(root, 'out-iso-web');
+    runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'sdk-app',
+      '-o', isoWebOut, 'use_web'], 0, isoWebEnv);
+    assert.equal((await runBrowserImage(join(isoWebOut, 'use_web.mjs'))).code, 37);
+    const isoNatFail = runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'sdk-app',
+      '-o', join(root, 'out-iso-nat'), 'use_nat'], 1, isoWebEnv);
+    assert.match(isoNatFail.stderr, /nat_mod|not found/i);
+
+    // L215 + L843: validation vs production profile drives wasm-opt flags (-O3 vs -g), both execute cleanly!
+    const profLogVal = join(root, 'opt-val-args.log');
+    const profLogProd = join(root, 'opt-prod-args.log');
+    const makeArgWrap = (name, log) => {
+      const p = join(root, name);
+      writeFileSync(p, `#!/bin/sh\ncase "$1" in --version|-V) ;; *) echo "$@" >> '${log}' ;; esac\nexec '${realWasmOpt}' "$@"\n`);
+      chmodSync(p, 0o755);
+      return p;
+    };
+    const outVal = join(root, 'out-prof-val');
+    const outProd = join(root, 'out-prof-prod');
+    runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'pk-src',
+      '-o', outVal, 'prog'], 0, webEnv({ WASM_OPT: makeArgWrap('opt-val', profLogVal) }));
+    runRaw(['--target-pack', resolve(browserProdPack), '-T', 'browser', '-t', 'pk-src',
+      '-o', outProd, 'prog'], 0, webEnv({ WASM_OPT: makeArgWrap('opt-prod', profLogProd) }));
+    const valArgs = readFileSync(profLogVal, 'utf8');
+    const prodArgs = readFileSync(profLogProd, 'utf8');
+    assert(!valArgs.includes('-O3'), `validation profile should not pass -O3: ${valArgs}`);
+    assert(prodArgs.includes('-O3') || prodArgs.includes('-O2') || prodArgs.includes('-Oz'),
+      `production profile must optimize via wasm-opt: ${prodArgs}`);
+    assert.equal((await runBrowserImage(join(outVal, 'prog.mjs'))).code, 11);
+    assert.equal((await runBrowserImage(join(outProd, 'prog.mjs'))).code, 11);
+  }],
+
+  ['cli.browser_target.test_stack_size_and_codec_depth_macros_on_linux_and_browser', async () => {
+    // L2070 + L2107: verify live C macro values on BOTH Linux ELF and Browser Node 26 JSPI!
+    write('macro-src/check_linux.titan', [
+      'foreign import "titan.h"',
+      'foreign import "transfer.h"',
+      'function main(_: {string}): integer',
+      '  if ffi.TITAN_COROUTINE_STACK_SIZE ~= 2097152 then return 1 end',
+      '  if ffi.TITAN_CODEC_DEPTH_LIMIT ~= 128 then return 2 end',
+      '  return 37',
+      'end',
+      '',
+    ].join('\n'));
+    write('macro-src/check_browser.titan', [
+      'foreign import "titan.h"',
+      'foreign import "transfer.h"',
+      'function main(_: {string}): integer',
+      '  if ffi.TITAN_COROUTINE_STACK_SIZE ~= 262144 then return 1 end',
+      '  if ffi.TITAN_CODEC_DEPTH_LIMIT ~= 128 then return 2 end',
+      '  return 37',
+      'end',
+      '',
+    ].join('\n'));
+
+    const linOut = join(root, 'out-macro-linux');
+    runRaw(['--target-pack', resolve(linuxPack), '-t', 'macro-src', '--static',
+      '-o', linOut, '--exe', join(linOut, 'check_linux'), 'check_linux'], 0, cleanEnv());
+    const linRes = spawnSync(join(linOut, 'check_linux'), [], { encoding: 'utf8' });
+    assert.equal(linRes.status, 37, `Linux stack/codec macro check failed: status=${linRes.status}\n${linRes.stderr}`);
+
+    const brOut = join(root, 'out-macro-browser');
+    runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'macro-src',
+      '-o', brOut, 'check_browser'], 0, webEnv());
+    const brRes = await runBrowserImage(join(brOut, 'check_browser.mjs'));
+    assert.equal(brRes.code, 37, `Browser stack/codec macro check failed: code=${brRes.code}`);
+    assert.equal(brRes.trace.state, 'ready');
+
+    // Header & stdlib invariants from L2070 / L2107
+    const mco = readFileSync(join(resolve(repoRoot), 'titan-runtime/minicoro.h'), 'utf8');
+    assert(mco.includes('#ifndef MCO_MIN_STACK_SIZE\n#define MCO_MIN_STACK_SIZE 32768'),
+      'minicoro.h must pin MCO_MIN_STACK_SIZE = 32768');
+    const titanH = readFileSync(join(resolve(repoRoot), 'titan-runtime/titan.h'), 'utf8');
+    assert(!titanH.includes('MCO_DEFAULT_STACK_SIZE') && !titanH.includes('MCO_MIN_STACK_SIZE'),
+      'titan.h must not define MCO stack macros directly');
+    assert(!titanH.includes('TITAN_JSON_WRITER_DEPTH_LIMIT'),
+      'titan.h must not impose a target JSON writer depth cap');
+    const coro = readFileSync(join(resolve(repoRoot), 'titan/coroutine.titan'), 'utf8');
+    assert(coro.includes('foreign import "titan.h"') && coro.includes('ffi.TITAN_COROUTINE_STACK_SIZE') &&
+      !coro.includes('local STACK_SIZE ='), 'titan/coroutine.titan must consume ffi.TITAN_COROUTINE_STACK_SIZE');
+  }],
+]);
+
+console.log('PASS: browser_target Batch 4B CLI & live Linux/JSPI regressions');

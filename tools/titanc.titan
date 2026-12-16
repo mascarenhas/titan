@@ -511,11 +511,12 @@ local function inputs(config: Options, pack: target.TargetPack, files: resolver.
   const sdk? = variable("WASI_SDK_PATH")
   const cc = browser and sdk and path.join(sdk, "bin", "clang") or variable("TITAN_CLANG") or "clang"
   const linker = browser and sdk and path.join(sdk, "bin", "wasm-ld") or variable("TITAN_LLD") or "ld.lld"
+  const ar = variable("TITAN_AR") or (browser and sdk and path.join(sdk, "bin", "llvm-ar")) or "llvm-ar"
   const system? = system_roots(pack, files)
   local resources = variable("TITAN_CLANG_RESOURCES") or ""
   if #resources == 0 then resources = installation.clang_resources(cc) end
   const chain = target.Toolchain(cc, variable("TITAN_CLANG_WORKER") or path.join(tool, "query"), linker,
-      variable("TITAN_AR") or "llvm-ar", "llvm-ranlib", resources, pack.build_key, system)
+      ar, "llvm-ranlib", resources, pack.build_key, system)
   const browser_root = variable("TITAN_BROWSER_SDK") or path.join(root, "lib", "titan-browser", "0.7")
   const binaries: {string} = {}
   for i = 1, #config.binaries do binaries[#binaries + 1] = config.binaries[i] end
@@ -579,7 +580,9 @@ local function service(config: Options, pack: target.TargetPack, files: resolver
   const worker = variable("TITAN_LLVM_WORKER") or path.join(root, "libexec", "titan", "0.7", "llvm-worker")
   const emitter = llvm.open(pack, llvm.worker(pack, worker, job.chain), config.emit_ir)
   const queries = clang.open(pack, job.chain)
-  const tools = build.tools(pack, job.chain, variable("WASM_OPT") or "wasm-opt", job.browser_root)
+  const binaryen? = variable("BINARYEN_ROOT")
+  const optimizer = variable("WASM_OPT") or (binaryen and path.join(binaryen, "bin", "wasm-opt")) or "wasm-opt"
+  const tools = build.tools(pack, job.chain, optimizer, job.browser_root)
   local transferred = false
   defer do if not transferred then queries:close(); emitter:close(); tools:close() end end
   const services = build.Services(pack, emitter, tools)

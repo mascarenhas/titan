@@ -1,0 +1,296 @@
+-- Portable dual-host migration regressions for spec/browser_target_spec.lua (Batch 4B):
+-- Exhaustive TPK\1 browser target-pack decoding, validation, profile separation,
+-- path canonicalization, identity sensitivity, and malformed-manifest refusals.
+local strings = import "string"
+local test = import "test"
+local diagnostic = import "titan-compiler.diagnostic"
+local sha256 = import "titan-compiler.sha256"
+local target = import "titan-compiler.target"
+
+local function word(n: integer): string
+  return strings.pack("<I4", n)
+end
+
+local function text(s: string): string
+  return word(#s) .. s
+end
+
+local function list_bytes(items: const {string}): string
+  const w = strings.writer()
+  defer w:close()
+  w:write(word(#items))
+  for i = 1, #items do w:write(text(items[i])) end
+  return w:drain()
+end
+
+local function asset_list(names: const {string}): string
+  const w = strings.writer()
+  defer w:close()
+  w:write(word(#names))
+  for i = 1, #names do
+    w:write(text(names[i]))
+    w:write(sha256.digest(names[i]))
+  end
+  return w:drain()
+end
+
+local record PackOpts
+  abi_rev: integer
+  const label: string
+  cpu: string
+  features: const {string}
+  lua_config: string
+  triple: string
+  format: string
+  const layout: string
+  pointers: integer
+  const longs: integer
+  endian: integer
+  const profile: string
+  tool_identity: string
+  sysroot: string
+  includes: const {string}
+  defines: const {string}
+  runtime: const {string}
+  drop_scalar: string?
+  dup_scalar: boolean
+  bad_align: boolean
+  drop_record: string?
+  bad_field: boolean
+  trailing: string
+end
+
+local function browser_opts(profile: string): PackOpts
+  return PackOpts(
+    3, "browser", "generic",
+    {"+bulk-memory", "+exception-handling", "+multivalue", "+reference-types", "+sign-ext"},
+    "lua-5.5.1;bf74ad6ef643eba5b7c9724ffc5378d295a5edef;wasi-sdk=34;sjlj=wasm-exnref;LUAI_MAXCCALLS=100",
+    "wasm32-unknown-wasip1", "wasm", "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-n32:64-S128",
+    32, 32, 1,
+    profile,
+    "clang-23-wasi-sdk-34;wasm-opt-133",
+    "sysroot",
+    {"include/runtime", "include/lua", "sysroot/include/wasm32-wasip1"},
+    {"TITAN_BUILD_ABI3", "LUA_USE_BROWSER", "LUAI_MAXCCALLS=100", "TITAN_TARGET_BROWSER=1",
+     "TITAN_COROUTINE_STACK_SIZE=262144"},
+    {"lib/titan-runtime.a", "lib/liblua.a"},
+    nil, false, false, nil, false, ""
+  )
+end
+
+local function encode_pack(opts: PackOpts): string
+  const fw = strings.writer()
+  defer fw:close()
+  fw:write(word(opts.abi_rev))
+  fw:write(text(opts.label))
+  fw:write(text(opts.cpu))
+  fw:write(list_bytes(opts.features))
+  fw:write(text(opts.lua_config))
+  fw:write(text("wasi-libc"))
+  fw:write(text("wasip1"))
+  fw:write(text("wasm32"))
+  fw:write(text("wasm-exnref"))
+  fw:write(text("reactor"))
+  fw:write(text(opts.triple))
+  fw:write(text(opts.format))
+  fw:write(text(opts.layout))
+  fw:write(strings.char(opts.pointers, opts.longs, opts.endian))
+
+  -- Scalars: name, bits, alignment, rank, sign (0=float, 1=signed, 2=unsigned)
+  const sc_names: const {string} = {"int", "lua_Integer", "lua_Number", "ptrdiff_t", "size_t"}
+  const sc_bits: const {integer} = {32, 64, 64, opts.pointers, opts.pointers}
+  const sc_align: const {integer} = {4, 8, 8, opts.pointers // 8, opts.pointers // 8}
+  const sc_rank: const {integer} = {3, 5, 0, 4, 4}
+  const sc_sign: const {integer} = {1, 1, 0, 1, 2}
+  const kept: {integer} = {}
+  for i = 1, #sc_names do
+    if sc_names[i] ~= opts.drop_scalar then kept[#kept + 1] = i end
+  end
+  if opts.dup_scalar then kept[#kept + 1] = 1 end
+  fw:write(word(#kept))
+  for i = 1, #kept do
+    const k = kept[i]
+    const align = (opts.bad_align and i == 1) and 3 or sc_align[k]
+    fw:write(text(sc_names[k]) .. word(sc_bits[k]) .. word(align) .. strings.char(sc_rank[k], sc_sign[k]))
+  end
+
+  -- Required records: TValue, UValue, lua_State, TitanRuntimeModule
+  const rec_names: const {string} = {"TValue", "UValue", "lua_State", "TitanRuntimeModule"}
+  const rkept: {integer} = {}
+  for i = 1, #rec_names do
+    if rec_names[i] ~= opts.drop_record then rkept[#rkept + 1] = i end
+  end
+  fw:write(word(#rkept))
+  for i = 1, #rkept do
+    const name = rec_names[rkept[i]]
+    if opts.bad_field and i == 1 then
+      fw:write(text(name) .. word(16) .. word(8) .. word(1) .. text("bad") .. word(200) .. word(0xffffffff))
+    else
+      fw:write(text(name) .. word(16) .. word(8) .. word(1) .. text("tag") .. word(0) .. word(0xffffffff))
+    end
+  end
+
+  const facts = fw:drain()
+  const sw = strings.writer()
+  defer sw:close()
+  sw:write(text(opts.profile))
+  sw:write(text(opts.tool_identity))
+  sw:write(text(opts.sysroot))
+  sw:write(list_bytes(opts.includes))
+  sw:write(list_bytes(opts.defines))
+  sw:write(asset_list({}))
+  sw:write(asset_list(opts.runtime))
+  sw:write(asset_list({}))
+  sw:write(list_bytes({"-lc-printscan-long-double", "-lsetjmp", "-lwasi-emulated-process-clocks"}))
+  sw:write(sha256.digest("headers"))
+  const settings = sw:drain()
+
+  const abi_key = sha256.digest(facts)
+  const bh = sha256.Context()
+  bh:write(abi_key, 1, #abi_key)
+  bh:write(settings, 1, #settings)
+  const build_key = bh:finish()
+
+  return "TPK\1" .. abi_key .. build_key .. word(#facts) .. facts .. word(#settings) .. settings .. opts.trailing
+end
+
+local function expect_ok(res: diagnostic.Result<|target.TargetPack|>): target.TargetPack
+  case res
+  when ok(pack) then return pack
+  when failed(issues) then
+    case issues[1].reason
+    when external(_, code, msg) then raise code .. ": " .. msg
+    when located(p) then raise p.label .. ": " .. p.message
+    end
+  when cancelled() then raise "cancelled"
+  end
+end
+
+local function expect_invalid(bytes: string, substr: string)
+  case target.load(bytes, "/pack")
+  when failed(issues) then
+    test.assert(#issues == 1)
+    case issues[1].reason
+    when external(loc, code, msg) then
+      test.assert(loc == "/pack" and code == "InvalidTargetPack", code .. ": " .. msg)
+      test.assert(strings.find(msg, substr) ~= nil, "expected '" .. substr .. "' in '" .. msg .. "'")
+    else raise "expected external InvalidTargetPack" end
+  else raise "expected InvalidTargetPack containing '" .. substr .. "'" end
+end
+
+-- L215, L247, L320, L334, L824, L843:
+-- Decode both browser validation and production TPK\1 packs without tools, retain all facts,
+-- verify deterministic bytes and identity sensitivity to revision/features/profile/includes/defines.
+function test_browser_pack_profiles_facts_and_identity_sensitivity(_: test.Context)
+  const val_bytes = encode_pack(browser_opts("validation"))
+  const prod_bytes = encode_pack(browser_opts("production"))
+  const val = expect_ok(target.load(val_bytes, "/sdk/browser-val"))
+  const prod = expect_ok(target.load(prod_bytes, "/sdk/browser-prod"))
+
+  -- Both decode identically without running any external tool and preserve distinct profiles.
+  test.assert(val.spec.triple == "wasm32-unknown-wasip1" and val.spec.cpu == "generic")
+  test.assert(val.spec.pointer_bits == 32 and val.spec.long_bits == 32 and val.spec.abi_revision == 3)
+  case val.spec.source_label when browser() then else raise "expected browser label" end
+  case val.spec.object_format when wasm() then else raise "expected wasm format" end
+  case val.spec.profile when validation() then else raise "expected validation profile" end
+  case prod.spec.profile when production() then else raise "expected production profile" end
+
+  -- Same facts => identical abi_key, distinct profile => distinct build_key!
+  test.assert(val.spec.abi_key == prod.spec.abi_key, "profiles sharing facts share abi_key")
+  test.assert(val.build_key ~= prod.build_key, "validation vs production must have distinct build_key")
+
+  -- Relocating pack root rebases includes/sysroot cleanly while keeping abi_key & build_key identical!
+  const reloc = expect_ok(target.load(val_bytes, "/relocated/pack"))
+  test.assert(reloc.spec.abi_key == val.spec.abi_key and reloc.build_key == val.build_key)
+  test.assert(reloc.sysroot == "/relocated/pack/sysroot")
+  test.assert(reloc.includes[1] == "/relocated/pack/include/runtime")
+
+  -- L824: changing lua_config revision, wasm features, defines, includes, or tool identity changes keys!
+  const rev_opts = browser_opts("validation")
+  rev_opts.lua_config = "lua-5.5.1;bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb;wasi-sdk=34;sjlj=wasm-exnref"
+  const rev = expect_ok(target.load(encode_pack(rev_opts), "/pack"))
+  test.assert(rev.spec.abi_key ~= val.spec.abi_key and rev.build_key ~= val.build_key)
+
+  const feat_opts = browser_opts("validation")
+  feat_opts.features = {"+bulk-memory", "+exception-handling"}
+  const feat = expect_ok(target.load(encode_pack(feat_opts), "/pack"))
+  test.assert(feat.spec.abi_key ~= val.spec.abi_key)
+
+  const def_opts = browser_opts("validation")
+  def_opts.defines = {"TITAN_BUILD_ABI3", "CHANGED=1"}
+  const def = expect_ok(target.load(encode_pack(def_opts), "/pack"))
+  test.assert(def.spec.abi_key == val.spec.abi_key and def.build_key ~= val.build_key)
+
+  const inc_opts = browser_opts("validation")
+  inc_opts.includes = {"include/other"}
+  const inc = expect_ok(target.load(encode_pack(inc_opts), "/pack"))
+  test.assert(inc.build_key ~= val.build_key)
+
+  const tool_opts = browser_opts("validation")
+  tool_opts.tool_identity = "clang-23-other"
+  const tool = expect_ok(target.load(encode_pack(tool_opts), "/pack"))
+  test.assert(tool.build_key ~= val.build_key)
+end
+
+-- L409, L644, L815:
+-- Reject malformed TPK\1 manifests even with valid SHA-256 keys, unknown build profiles,
+-- inconsistent target/data-model facts, missing required scalars/records, and noncanonical paths.
+function test_browser_pack_rejects_malformed_profiles_paths_and_facts(_: test.Context)
+  const good = encode_pack(browser_opts("validation"))
+
+  -- Magic, checksum tampering, trailing bytes
+  expect_invalid("BAD\1" .. strings.sub(good, 5), "unsupported target pack format")
+  const bad_abi_key = "TPK\1" .. strings.rep("x", 32) .. strings.sub(good, 37)
+  expect_invalid(bad_abi_key, "compatibility key mismatch")
+  const bad_build_key = strings.sub(good, 1, 36) .. strings.rep("y", 32) .. strings.sub(good, 69)
+  expect_invalid(bad_build_key, "build key mismatch")
+  const trail = browser_opts("validation"); trail.trailing = "\0"
+  expect_invalid(encode_pack(trail), "trailing target pack data")
+
+  -- L815: unknown build profile (even with valid SHA-256!)
+  const bad_prof = browser_opts("release")
+  expect_invalid(encode_pack(bad_prof), "invalid target profile")
+
+  -- Wrong ABI revision
+  const bad_abi = browser_opts("validation"); bad_abi.abi_rev = 2
+  expect_invalid(encode_pack(bad_abi), "expected target ABI 3")
+
+  -- Inconsistent destination label / format / triple / pointer & long widths / endian / cpu
+  const bad_triple = browser_opts("validation"); bad_triple.triple = "wasm32-unknown-emscripten"
+  expect_invalid(encode_pack(bad_triple), "inconsistent or unsupported target")
+  const bad_fmt = browser_opts("validation"); bad_fmt.format = "elf"
+  expect_invalid(encode_pack(bad_fmt), "inconsistent or unsupported target")
+  const bad_ptr = browser_opts("validation"); bad_ptr.pointers = 64
+  expect_invalid(encode_pack(bad_ptr), "inconsistent or unsupported target")
+  const bad_end = browser_opts("validation"); bad_end.endian = 0
+  expect_invalid(encode_pack(bad_end), "invalid target data model")
+  const bad_cpu = browser_opts("validation"); bad_cpu.cpu = ""
+  expect_invalid(encode_pack(bad_cpu), "invalid target data model")
+
+  -- Missing / duplicate / bad-alignment scalars, missing required records, out-of-bounds field
+  const no_int = browser_opts("validation"); no_int.drop_scalar = "lua_Integer"
+  expect_invalid(encode_pack(no_int), "inconsistent target scalar facts")
+  const dup_sc = browser_opts("validation"); dup_sc.dup_scalar = true
+  expect_invalid(encode_pack(dup_sc), "invalid target scalar")
+  const bad_al = browser_opts("validation"); bad_al.bad_align = true
+  expect_invalid(encode_pack(bad_al), "invalid target alignment")
+  const no_tv = browser_opts("validation"); no_tv.drop_record = "TValue"
+  expect_invalid(encode_pack(no_tv), "missing target record facts")
+  const bad_fld = browser_opts("validation"); bad_fld.bad_field = true
+  expect_invalid(encode_pack(bad_fld), "field outside target record")
+
+  -- Missing tool identity
+  const no_tool = browser_opts("validation"); no_tool.tool_identity = ""
+  expect_invalid(encode_pack(no_tool), "missing tool identity")
+
+  -- L644: noncanonical, absolute, or escaping pack-relative paths rejected across sysroot, includes, assets!
+  const bad_paths: const {string} = {"/abs/path", "../escape", "include/../lua", "a\\b", ".", "include/./lua"}
+  for i = 1, #bad_paths do
+    const p1 = browser_opts("validation"); p1.sysroot = bad_paths[i]
+    expect_invalid(encode_pack(p1), "canonical pack-relative path")
+    const p2 = browser_opts("validation"); p2.includes = {bad_paths[i]}
+    expect_invalid(encode_pack(p2), "canonical pack-relative path")
+    const p3 = browser_opts("validation"); p3.runtime = {bad_paths[i]}
+    expect_invalid(encode_pack(p3), "canonical pack-relative path")
+  end
+end
