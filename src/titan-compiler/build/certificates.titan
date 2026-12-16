@@ -79,6 +79,25 @@ local record Projection
   const requires_digest: string
 end
 
+local function layouts_key(hash: sha256.Context, layouts: const {types.Layout})
+  count(hash, #layouts)
+  for i = 1, #layouts do
+    const item = layouts[i]
+    token(hash, item.owner.module)
+    token(hash, item.owner.name)
+    count(hash, item.uv_count)
+    count(hash, item.size)
+    count(hash, item.alignment)
+    count(hash, #item.fields)
+    for j = 1, #item.fields do
+      case item.fields[j]
+      when traced(slot) then count(hash, 1); count(hash, slot)
+      when native(offset, size, alignment) then count(hash, 2); count(hash, offset); count(hash, size); count(hash, alignment)
+      end
+    end
+  end
+end
+
 local function semantic_key(view: types.InterfaceSnapshot): string
   const hash = sha256.Context()
   token(hash, "titan.interface.3.1")
@@ -91,6 +110,42 @@ local function semantic_key(view: types.InterfaceSnapshot): string
     token(hash, row.key); token(hash, row.callable_key or "")
   end
   return hash:finish()
+end
+
+local function contextual_owners(checked: checker.CheckedModule, imports: const {types.Import}): const {string}
+  const direct: {string: boolean} = {[checked.name] = true}
+  for i = 1, #imports do direct[imports[i].name] = true end
+  const seen: {string: boolean} = {}
+  const owners: {string} = {}
+  const add = function(name: string)
+    if not direct[name] and not seen[name] then
+      seen[name] = true
+      owners[#owners + 1] = name
+    end
+  end
+  for i = 1, #checked.requirements do
+    case checked.requirements[i]
+    when callable(symbol) then add(symbol.module)
+    when variable(owner) then add(owner)
+    when record_shape(owner) then add(owner.module)
+    when union_shape(owner) then add(owner.module)
+    when interface_shape(owner) then add(owner.module)
+    when alias(owner) then add(owner)
+    when raw(symbol) then add(symbol.module)
+    end
+  end
+  const layouts = checked:imported_layouts()
+  for i = 1, #layouts do add(layouts[i].owner.module) end
+  for i = 2, #owners do
+    const current = owners[i]
+    local j = i - 1
+    while j >= 1 and current < owners[j] do
+      owners[j + 1] = owners[j]
+      j = j - 1
+    end
+    owners[j + 1] = current
+  end
+  return owners as const {string}
 end
 
 local function entries(module: checker.CheckedModule): const {types.Export}
@@ -155,6 +210,21 @@ local function Job:recipe(item: resolver.SourceModule): Recipe
     token(hash, view.interface_digest); token(hash, private); token(hash, view.requires_digest)
     dependencies[i] = metadata.Dependency(dep.name, dep.source_required, view.interface_digest, private, view.requires_digest)
   end
+  const contextual = contextual_owners(item.checked, imports)
+  count(hash, #contextual)
+  for i = 1, #contextual do
+    const dep_name = contextual[i]
+    token(hash, dep_name)
+    if self.by_name[dep_name] or self.providers[dep_name] then
+      const view = self:projection(dep_name)
+      token(hash, view.interface_digest)
+      token(hash, view.requires_digest)
+    else
+      token(hash, empty_digest)
+      token(hash, empty_digest)
+    end
+  end
+  layouts_key(hash, item.checked:imported_layouts())
   return Recipe(hash:finish(), sources as const {metadata.Input}, dependencies as const {metadata.Dependency})
 end
 

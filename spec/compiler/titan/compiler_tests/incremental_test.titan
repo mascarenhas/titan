@@ -1095,3 +1095,113 @@ function test_declared_only_source_replacement_raises_inconsistent_selection(_: 
   const ok_report = expect_ok(run_build(store, {"root"}, "out3", false, WasmEmitter({}, false, nil), nil, {"bin"}))
   test.assert(#ok_report.compiled == 3)
 end
+
+-- L1871 + L2006 (incremental_compilation): a contextual owner not directly imported
+-- by app (app -> facade -> owner.Item) invalidates app when owner.Item's layout
+-- shifts, while a body-only edit in owner cuts off both facade and app!
+function test_contextual_owner_layout_and_record_changes_invalidate_indirect_consumer(_: test.Context)
+  const store = make_store({
+    ["src/owner.titan"] = [[
+record Item
+  local hidden: integer
+  a: integer
+  value: integer
+end
+function Item:read(): integer return self.hidden end
+function make(): Item return Item.new(1, 2, 71) end
+]],
+    ["src/facade.titan"] = [[
+local owner = import "owner"
+function make(): owner.Item return owner.make() end
+]],
+    ["src/app.titan"] = [[
+local facade = import "facade"
+function main(_: {string}): integer
+  local item = facade.make()
+  return item.value + item:read()
+end
+]],
+    ["src/src_imp.titan"] = [[
+local owner = import "owner.titan"
+function inspect(): integer
+  local item = owner.Item.new(3, 4, 5)
+  return item.hidden + item.value
+end
+]],
+  })
+
+  -- Cold build of app (app -> facade -> owner) + src_imp (direct .titan source edge)
+  const e1 = WasmEmitter({}, false, nil)
+  const r1 = expect_ok(run_build(store, {"app", "src_imp"}, "out", true, e1))
+  test.assert(#r1.compiled == 4 and #r1.reused == 0)
+
+  -- Warm hit reuses all 4 modules
+  const e2 = WasmEmitter({}, false, nil)
+  const r2 = expect_ok(run_build(store, {"app", "src_imp"}, "out", true, e2))
+  test.assert(#r2.compiled == 0 and #r2.reused == 4 and #e2.emitted == 0)
+
+  -- Body-only edit in owner cuts off facade, app, and src_imp (only owner recompiles!)
+  store:put("src/owner.titan", [[
+record Item
+  local hidden: integer
+  a: integer
+  value: integer
+end
+function Item:read(): integer return self.hidden + 10 end
+function make(): Item return Item.new(1, 2, 71) end
+]])
+  const e3 = WasmEmitter({}, false, nil)
+  const r3 = expect_ok(run_build(store, {"app", "src_imp"}, "out", true, e3))
+  test.assert(#r3.compiled == 1 and r3.compiled[1] == "owner" and #r3.reused == 3,
+      "body-only edit must cut off facade, app, and src_imp")
+
+  -- Private-field layout edit on owner.Item invalidates owner and direct source importer src_imp,
+  -- while public prefix layout stays unchanged for ordinary facade/app!
+  store:put("src/owner.titan", [[
+record Item
+  local hidden: integer
+  local extra: integer
+  a: integer
+  value: integer
+end
+function Item:read(): integer return self.hidden + self.extra end
+function make(): Item return Item.new(1, 2, 3, 71) end
+]])
+  store:put("src/src_imp.titan", [[
+local owner = import "owner.titan"
+function inspect(): integer
+  local item = owner.Item.new(3, 4, 5, 6)
+  return item.hidden + item.extra + item.value
+end
+]])
+  const e4 = WasmEmitter({}, false, nil)
+  const r4 = expect_ok(run_build(store, {"app", "src_imp"}, "out", true, e4))
+  test.assert(#r4.compiled == 2 and #r4.reused == 2,
+      "private field edit must recompile owner & src_imp while keeping ordinary prefix consumers warm")
+
+  -- Public-field layout shift on contextual owner (inserting b: integer before value!)
+  -- leaves facade's public signature make(): owner.Item UNCHANGED, yet MUST invalidate
+  -- app (which accesses item.value without directly importing owner)!
+  store:put("src/owner.titan", [[
+record Item
+  local hidden: integer
+  local extra: integer
+  a: integer
+  b: integer
+  value: integer
+end
+function Item:read(): integer return self.hidden + self.extra end
+function make(): Item return Item.new(1, 2, 3, 4, 72) end
+]])
+  store:put("src/src_imp.titan", [[
+local owner = import "owner.titan"
+function inspect(): integer
+  local item = owner.Item.new(3, 4, 5, 6, 7)
+  return item.hidden + item.extra + item.value
+end
+]])
+  const e5 = WasmEmitter({}, false, nil)
+  const r5 = expect_ok(run_build(store, {"app", "src_imp"}, "out", true, e5))
+  test.assert(#r5.compiled == 4 and #r5.reused == 0,
+      "contextual owner layout change MUST invalidate indirect consumer app (got compiled=" .. #r5.compiled .. ")")
+end
