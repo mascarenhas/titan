@@ -1,0 +1,214 @@
+--- Dual-host numeric operator semantics tests (Lua 5.5 parity) migrated from
+-- spec/coder/numeric_semantics_spec.lua (all 36 live execution registrations
+-- plus live 0x8000000000000000 verification). Runs identically on native & browser.
+local test = import "test"
+local lua = import "lua"
+local m = import "compiler_tests.execution.numeric_mod"
+
+local function run_lua(script: string)
+  const chunk = lua.load("local test = require 'compiler_tests.execution.numeric_mod'\n" .. script,
+                         "=numeric_test", nil)
+  chunk()
+end
+
+function test_integer_wrap_div_mod_and_shifts(_: test.Context)
+  test.assert(m.min_int_hex() == -9223372036854775807 - 1)
+  run_lua([[
+    -- Unary (-) and two's-complement wrap for (+), (-), (*).
+    assert(test.neg_i(math.mininteger) == math.mininteger)
+    assert(test.neg_i(math.mininteger) == -math.mininteger)
+    assert(test.neg_i(5) == -5)
+    assert(test.min_int_hex() == math.mininteger)
+
+    assert(test.add_i(math.maxinteger, 1) == (math.maxinteger + 1))
+    assert(test.add_i(math.maxinteger, 1) == math.mininteger)
+    assert(test.add_i(math.maxinteger, math.maxinteger) == (math.maxinteger + math.maxinteger))
+    assert(test.add_i(math.mininteger, -1) == (math.mininteger + -1))
+    assert(test.add_i(math.mininteger, -1) == math.maxinteger)
+
+    assert(test.sub_i(math.mininteger, 1) == (math.mininteger - 1))
+    assert(test.sub_i(math.mininteger, 1) == math.maxinteger)
+    assert(test.sub_i(math.maxinteger, -1) == (math.maxinteger - -1))
+
+    assert(test.mul_i(math.maxinteger, 2) == (math.maxinteger * 2))
+    assert(test.mul_i(math.maxinteger, 2) == -2)
+    assert(test.mul_i(math.mininteger, 2) == (math.mininteger * 2))
+    assert(test.mul_i(math.mininteger, 2) == 0)
+    assert(test.mul_i(math.maxinteger, math.maxinteger) == (math.maxinteger * math.maxinteger))
+
+    -- (//) and (%)
+    assert(10 // 3 == test.idiv_i(10, 3))
+    assert(10 // -3 == test.idiv_i(10, -3))
+    assert(-10 // 3 == test.idiv_i(-10, 3))
+    assert(-10 // -3 == test.idiv_i(-10, -3))
+    assert(math.mininteger == test.idiv_i(math.mininteger, -1))
+
+    assert(10 % 3 == test.mod_i(10, 3))
+    assert(10 % -3 == test.mod_i(10, -3))
+    assert(-10 % 3 == test.mod_i(-10, 3))
+    assert(-10 % -3 == test.mod_i(-10, -3))
+    assert(0 == test.mod_i(math.mininteger, -1))
+
+    -- (>>) and (<<)
+    assert(0xdead >> 1 == test.shr_i(0xdead, 1))
+    assert(0xdead >> -1 == test.shr_i(0xdead, -1))
+    assert(0 == test.shr_i(0xdead, 100))
+    assert(0 == test.shr_i(0xdead, -100))
+    assert(0 == test.shr_i(0xdead, math.maxinteger))
+    assert(0 == test.shr_i(0xdead, math.mininteger))
+
+    assert(test.shl_i(0xdead, 1) == (0xdead << 1))
+    assert(test.shl_i(0xdead, -1) == (0xdead << -1))
+    assert(test.shl_i(0xdead, 100) == (0xdead << 100) and test.shl_i(0xdead, 100) == 0)
+    assert(test.shl_i(0xdead, -100) == (0xdead << -100) and test.shl_i(0xdead, -100) == 0)
+    assert(test.shl_i(0xdead, math.maxinteger) == 0)
+    assert(test.shl_i(0xdead, math.mininteger) == 0)
+
+    -- (&), (|), binary (~), unary (~)
+    assert(test.band_i(0xf0, 0x3c) == (0xf0 & 0x3c))
+    assert(test.band_i(-1, 0x55) == (-1 & 0x55))
+    assert(test.band_i(-8, -3) == (-8 & -3))
+    assert(test.band_i(math.mininteger, -1) == (math.mininteger & -1))
+    assert(test.band_i(math.mininteger, math.mininteger) == (math.mininteger & math.mininteger))
+
+    assert(test.bor_i(0xf0, 0x0c) == (0xf0 | 0x0c))
+    assert(test.bor_i(-8, 0x55) == (-8 | 0x55))
+    assert(test.bor_i(math.mininteger, 1) == (math.mininteger | 1))
+    assert(test.bor_i(math.mininteger, math.maxinteger) == (math.mininteger | math.maxinteger))
+
+    assert(test.bxor_i(0xff, 0x0f) == (0xff ~ 0x0f) and test.bxor_i(0xff, 0x0f) == 0xf0)
+    assert(test.bxor_i(-1, 0) == (-1 ~ 0))
+    assert(test.bxor_i(-1, -1) == (-1 ~ -1))
+    assert(test.bxor_i(-8, 3) == (-8 ~ 3))
+    assert(test.bxor_i(math.mininteger, math.mininteger) == (math.mininteger ~ math.mininteger))
+    assert(test.bxor_i(math.mininteger, -1) == (math.mininteger ~ -1))
+
+    assert(test.bnot_i(0) == (~0) and test.bnot_i(0) == -1)
+    assert(test.bnot_i(5) == (~5))
+    assert(test.bnot_i(-1) == (~(-1)))
+    assert(test.bnot_i(math.mininteger) == (~math.mininteger))
+    assert(test.bnot_i(math.maxinteger) == (~math.maxinteger))
+  ]])
+end
+
+function test_signed_length_comparisons(_: test.Context)
+  run_lua([[
+    for _, s in ipairs({ "", "a", "hello" }) do
+      for _, n in ipairs({ -1, -100, math.mininteger, 0, 1, 5, 6 }) do
+        assert(test.str_gt(s, n) == (#s > n))
+        assert(test.str_ge(s, n) == (#s >= n))
+        assert(test.str_lt(s, n) == (#s < n))
+        assert(test.str_le(s, n) == (#s <= n))
+        assert(test.str_eq(s, n) == (#s == n))
+        assert(test.str_ne(s, n) == (#s ~= n))
+      end
+    end
+    assert(test.empty_arr_gt(-1) == true)
+    assert(test.two_arr_gt(-1) == true)
+    assert(test.map_gt({}, -1) == true)
+    assert(test.map_gt({ [1] = 10 }, -1) == true)
+    assert(test.vararg_gt(-1) == true)
+    assert(test.vararg_gt(-1, 1, 2) == true)
+    assert(test.best_len_loop() == -1)
+    assert(test.best_len_loop("") == 0)
+    assert(test.best_len_loop("", "hi", "titan") == 5)
+  ]])
+end
+
+function test_float_ops_literals_and_precision(_: test.Context)
+  run_lua([[
+    -- Float modulo with Lua-faithful sign (luai_nummod)
+    assert(test.fmod_f(5.0, -3.0) == (5.0 % -3.0))
+    assert(test.fmod_f(-5.0, 3.0) == (-5.0 % 3.0))
+    assert(test.fmod_f(5.5, 2.0) == (5.5 % 2.0))
+    assert(test.fmod_f(-5.5, -2.0) == (-5.5 % -2.0))
+    assert(test.fmod_f(-7.3, 2.5) == (-7.3 % 2.5))
+    assert(test.fmod_f(5.0, -3.0) == -1.0)
+    assert(test.fmod_f(-5.5, -2.0) == -1.5)
+
+    -- Exponentiation & x^2.0 == x*x exact match
+    assert(test.pow_f(2.0, 3.0) == 8.0 and test.pow_f(2.0, 3.0) == (2.0 ^ 3.0))
+    local x = 1.0006623000003867
+    assert(test.pow2_f(x) == x * x and test.pow2_f(x) == (x ^ 2.0))
+    assert(test.pow_f(2.0, 10.0) == (2.0 ^ 10.0) and test.pow_f(2.0, 10.0) == 1024.0)
+    assert(test.pow_f(2.0, 0.5) == (2.0 ^ 0.5))
+
+    -- Float formatting and range-checked float->integer conversion
+    assert(test.fmt_f(3.0) == '3.0' and test.fmt_f(3.0) == tostring(3.0))
+    assert(test.fmt_f(2.5) == '2.5')
+    assert(test.toi_f(3.0) == 3)
+    assert(pcall(function() return test.toi_f(2.0 ^ 64) end) == false)
+
+    -- Literal precision and expressions.md documented examples
+    assert(test.lit_pi() == 3.14159265358979)
+    assert(test.lit_tenth() == 0.1)
+    assert(test.lit_denorm() == 5e-324)
+    assert(test.doc_idiv() == (-10 // 3) and test.doc_idiv() == -4)
+    assert(test.doc_fmod() == (10 % -3) and test.doc_fmod() == -2)
+    assert(test.doc_shl() == (1 << 100) and test.doc_shl() == 0)
+    assert(test.doc_shr() == (4 >> -1) and test.doc_shr() == 8)
+
+    -- Integral-valued float literals stay floating-point and 0.0/0.0 is NaN
+    assert(test.lit_half() == 0.5)
+    assert(test.lit_negidiv() == (-1.0 // 2.0) and test.lit_negidiv() == -1.0)
+    assert(test.lit_prod() == 6.0)
+    assert(test.lit_diff() == -3.0)
+    local ln = test.lit_nan()
+    assert(ln ~= ln)
+    assert(test.lit_inf() == math.huge)
+  ]])
+end
+
+function test_mixed_int_float_comparisons_and_errors(_: test.Context)
+  run_lua([[
+    local i53 = 1 << 53
+    local nan = 0.0 / 0.0
+    local cases = {
+      { math.maxinteger,  2.0 ^ 63 },
+      { math.mininteger, -(2.0 ^ 63) },
+      { i53,              2.0 ^ 53 },
+      { i53 + 1,          2.0 ^ 53 },
+      { 3,                3.5 },
+      { 3,                3.0 },
+      { 0,                nan },
+    }
+    local ops = {
+      { "==", test.intf_eq, test.flti_eq, function(a, b) return a == b end },
+      { "~=", test.intf_ne, test.flti_ne, function(a, b) return a ~= b end },
+      { "<",  test.intf_lt, test.flti_lt, function(a, b) return a <  b end },
+      { "<=", test.intf_le, test.flti_le, function(a, b) return a <= b end },
+      { ">",  test.intf_gt, test.flti_gt, function(a, b) return a >  b end },
+      { ">=", test.intf_ge, test.flti_ge, function(a, b) return a >= b end },
+    }
+    for _, row in ipairs(ops) do
+      local op, intf, flti, ref = row[1], row[2], row[3], row[4]
+      for _, c in ipairs(cases) do
+        local i, f = c[1], c[2]
+        assert(intf(i, f) == ref(i, f), "intf mismatch for " .. tostring(i) .. " " .. op .. " " .. tostring(f))
+        assert(flti(f, i) == ref(f, i), "flti mismatch for " .. tostring(f) .. " " .. op .. " " .. tostring(i))
+      end
+    end
+
+    -- Documented headline edge answers
+    assert(test.intf_eq(math.maxinteger, 2.0 ^ 63) == false)
+    assert(test.intf_lt(math.maxinteger, 2.0 ^ 63) == true)
+    assert(test.intf_gt(math.maxinteger, 2.0 ^ 63) == false)
+    assert(test.intf_eq((1 << 53) + 1, 2.0 ^ 53) == false)
+    assert(test.intf_gt((1 << 53) + 1, 2.0 ^ 53) == true)
+    assert(test.intf_eq(3, nan) == false)
+    assert(test.intf_lt(3, nan) == false)
+    assert(test.intf_gt(3, nan) == false)
+
+    -- Errors and IEEE float behavior
+    local ok1, e1 = pcall(test.idiv_i, 1, 0)
+    assert(not ok1 and tostring(e1):find("zero", 1, true), tostring(e1))
+    local ok2, e2 = pcall(test.mod_i, 1, 0)
+    assert(not ok2 and tostring(e2):find("zero", 1, true), tostring(e2))
+    assert(test.div_f(1.0, 0.0) == math.huge)
+    assert(test.div_f(-1.0, 0.0) == -math.huge)
+    local dn = test.div_f(0.0, 0.0)
+    assert(dn ~= dn)
+    local ok3, e3 = pcall(test.band_f, 3.5)
+    assert(not ok3 and tostring(e3):find("no integer representation", 1, true), tostring(e3))
+  ]])
+end

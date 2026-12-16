@@ -1,0 +1,152 @@
+--- Dual-host compiler IR and checker tests for error-handling invariants
+-- migrated from spec/coder/error_handling_spec.lua
+-- (L278 bare raise rejection, L1820 entry-try protect ordering,
+-- L1967 finally vs catch-only boundaries).
+local test = import "test"
+local strings = import "string"
+local checker = import "titan-compiler.checker"
+local diagnostic = import "titan-compiler.diagnostic"
+local lower = import "titan-compiler.lower"
+local parser = import "titan-compiler.parser"
+local physical = import "titan-compiler.physical"
+local source = import "titan-compiler.source"
+local target = import "titan-compiler.target"
+local tir = import "titan-compiler.tir"
+
+local record Running end
+function Running:cancelled(): boolean return false end
+
+local const active = Running()
+
+local function ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(item) then return item
+  when failed(issues) then
+    case issues[1].reason
+    when located(problem) then raise problem:format()
+    when external(_, _, message) then raise message
+    end
+  when cancelled() then raise "unexpected cancellation"
+  end
+end
+
+local function make_target(): target.TargetSpec
+  const scalars: const {target.Scalar} = {
+    target.Scalar("int", 32, 4, 3, true),
+    target.Scalar("lua_Integer", 64, 8, 5, true),
+  }
+  const records: const {target.RecordLayout} = {
+    target.RecordLayout("UValue", 16, 8, {}),
+    target.RecordLayout("TValue", 16, 8, {}),
+  }
+  const runtime = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf", scalars, records)
+  return target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+                           "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3,
+                           target.Profile.validation(), runtime, strings.rep("e", 32))
+end
+
+local function lower_physical(name: string, text: string): tir.TirModule
+  const file = source.SourceFile("test.titan", "/src/test.titan", text, 1)
+  const tree = ok(parser.parse_request(file, active))
+  const mod = ok(checker.assemble(name, {tree}))
+  const result = ok(checker.check(mod, {}, make_target(), nil, active))
+  test.assert(#result.issues == 0 and result.checked ~= nil)
+  const sem = ok(lower.build(result.checked, active))
+  return ok(physical.lower(sem, active)).ir
+end
+
+local function find_fn(ir: tir.TirModule, name: string): tir.Func
+  for i = 1, #ir.functions do
+    if ir.functions[i].symbol.name == name then return ir.functions[i] end
+  end
+  raise "missing function " .. name
+end
+
+function test_bare_raise_rejected_at_compile_time(_: test.Context)
+  -- L278: bare 'raise' outside catch is rejected at compile time.
+  const text = [[
+function boom(): integer
+  raise
+end
+]]
+  const file = source.SourceFile("test.titan", "/src/test.titan", text, 1)
+  const tree = ok(parser.parse_request(file, active))
+  const mod = ok(checker.assemble("bare_raise", {tree}))
+  const result = ok(checker.check(mod, {}, make_target(), nil, active))
+  test.assert(#result.issues > 0, "expected bare raise checker error")
+  local msg = ""
+  case result.issues[1].reason
+  when located(problem) then msg = problem:format()
+  when external(_, _, text_msg) then msg = text_msg
+  end
+  test.assert(strings.find(msg, "bare 'raise'", 1, true) ~= nil, msg)
+end
+
+function test_entry_try_and_finally_vs_catch_only_boundaries(_: test.Context)
+  -- L1820: function-level trailing catch starts entry block directly with
+  -- invoke(protect(region)) before any body allocation (allowing llvm/protection
+  -- to skip pre-boundary entry gc_poll).
+  const entry_ir = lower_physical("entry_try", [[
+local function native_callback()
+  const values = {1}
+  if #values == 0 then raise "unreachable" end
+catch
+  return
+end
+
+function call_callback()
+  native_callback()
+end
+]])
+  const cb = find_fn(entry_ir, "native_callback")
+  const entry_body = cb.entry:body()
+  test.assert(#entry_body.instructions == 0, "expected zero instructions before entry protect")
+  local entry_protects = false
+  case entry_body.terminator
+  when invoke(call) then
+    case call
+    when protect(region) then entry_protects = region.handler ~= nil and region.cleanup == nil
+    end
+  end
+  test.assert(entry_protects, "expected entry-block protect with handler and no cleanup")
+
+  -- L1967: defer and close-iterator loops carry cleanup boundaries; catch-only does not.
+  const bound_ir = lower_physical("boundaries", [[
+local function cleanup() end
+
+local function step(limit: integer, n: integer): integer?
+  if n >= limit then return nil end
+  return n + 1
+end
+
+local function close_loop(_: integer) end
+
+function deferred(): integer
+  defer cleanup()
+  return 1
+end
+
+function caught(): integer
+  do
+    cleanup()
+  catch
+    return 2
+  end
+  return 1
+end
+
+function looped(): integer
+  local total = 0
+  for x: integer in step, 3, 0, close_loop do
+    total = total + x
+  end
+  return total
+end
+]])
+  const def_fn = find_fn(bound_ir, "deferred")
+  const cat_fn = find_fn(bound_ir, "caught")
+  const loop_fn = find_fn(bound_ir, "looped")
+  test.assert(#def_fn.regions == 1 and def_fn.regions[1].cleanup ~= nil and def_fn.regions[1].handler == nil)
+  test.assert(#cat_fn.regions == 1 and cat_fn.regions[1].handler ~= nil and cat_fn.regions[1].cleanup == nil)
+  test.assert(#loop_fn.regions == 1 and loop_fn.regions[1].cleanup ~= nil and loop_fn.regions[1].handler == nil)
+end

@@ -1,0 +1,95 @@
+--- Sustained Lua OOM defer/catch recovery fixture migrated from
+-- spec/coder/error_handling_spec.lua@888.
+foreign import "error_oom_runtime.h"
+
+local init_recovered: integer = 0
+
+function init_status(): integer return init_recovered end
+function restore_alloc() ffi.titan_oom_restore(L) end
+function is_armed(): integer return ffi.titan_oom_is_armed() as integer end
+function entered(): integer return ffi.titan_oom_get_entered() as integer end
+function markers(): integer return ffi.titan_oom_get_markers() as integer end
+function trace_order(): integer return ffi.titan_oom_get_trace() as integer end
+function denied_calls(): integer return ffi.titan_oom_get_denied() as integer end
+
+function warm_and_clear_trace()
+  -- titan-lint: allow(extra-do-block-around-try): warms and clears trace keys
+  do
+    raise "warm-trace-keys"
+  catch
+  end
+end
+
+function exercise_sustained_oom(salt: integer): (boolean, string, integer)
+  ffi.titan_oom_reset(L)
+  defer ffi.titan_oom_restore(L)
+  local caught_mem = false
+  local caught_tb = "unset"
+  do
+    defer do
+      if ffi.titan_oom_is_armed() ~= 0 then ffi.titan_oom_step(4, 8) end
+    end
+    do
+      defer do
+        if ffi.titan_oom_is_armed() ~= 0 then ffi.titan_oom_step(2, 2) end
+      end
+      do
+        defer do
+          if ffi.titan_oom_is_armed() ~= 0 then ffi.titan_oom_step(1, 1) end
+        end
+        ffi.titan_oom_arm_and_fail_long_string(L, salt as foreign int)
+        ffi.titan_oom_step(9, 256)
+      end
+      ffi.titan_oom_step(9, 512)
+    catch
+      if ffi.titan_oom_is_armed() ~= 0 then ffi.titan_oom_step(3, 4) end
+      raise
+    end
+    ffi.titan_oom_step(9, 1024)
+  catch
+    if ffi.titan_oom_is_armed() ~= 0 then ffi.titan_oom_step(5, 16) end
+    caught_mem = (error is string) and ((error as string) == "not enough memory")
+    caught_tb = traceback
+  end
+  return caught_mem, caught_tb, ffi.titan_oom_is_armed() as integer
+end
+
+function make_oom_closure(salt: integer): value
+  return function (): (boolean, string)
+    ffi.titan_oom_reset(L)
+    defer ffi.titan_oom_restore(L)
+    local caught_mem = false
+    local caught_tb = "unset"
+    do
+      defer do
+        if ffi.titan_oom_is_armed() ~= 0 then ffi.titan_oom_step(2, 2) end
+      end
+      do
+        defer do
+          if ffi.titan_oom_is_armed() ~= 0 then ffi.titan_oom_step(1, 1) end
+        end
+        ffi.titan_oom_arm_and_fail_long_string(L, salt as foreign int)
+        ffi.titan_oom_step(9, 256)
+      end
+    catch
+      if ffi.titan_oom_is_armed() ~= 0 then ffi.titan_oom_step(3, 4) end
+      caught_mem = (error is string) and ((error as string) == "not enough memory")
+      caught_tb = traceback
+    end
+    return caught_mem, caught_tb
+  end
+end
+
+do
+  ffi.titan_oom_reset(L)
+  defer ffi.titan_oom_restore(L)
+  defer init_recovered = init_recovered + 10
+  do
+    defer init_recovered = init_recovered + 1
+    ffi.titan_oom_arm_and_fail_long_string(L, 0 as foreign int)
+  catch
+    if (error is string) and ((error as string) == "not enough memory") and traceback == "" then
+      init_recovered = init_recovered + 100
+    end
+  end
+end
