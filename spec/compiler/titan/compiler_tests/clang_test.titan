@@ -504,6 +504,31 @@ function test_header_only_query(_: test.Context)
   raise "empty query lost header observations"
 end
 
+function test_sibling_header_origin(_: test.Context)
+  const p = pack(false)
+  const client = service(p)
+  defer client:close()
+  const root, key = config("ROOT"), strings.rep("P",32)
+  const header = c.Header(root .. "/owner/nested.titan", "sibling.h", true)
+  const q = query("Shared", c.Namespace.ordinary())
+  const first = c.Environment("pkg.nested", {header}, {}, {}, key)
+  const result = get(client:resolve(p.spec, first, {q}, Cancel()))
+  const location = result.declarations[1].origin
+  test.assert(location.root == key .. "source:1:parent:1" and location.relative_path == "shared.h")
+  local observed = false
+  for i = 1, #result.observations do
+    const item = result.observations[i]
+    if item.candidate == root .. "/owner/../shared.h" then
+      test.assert(item.resolved == root .. "/shared.h")
+      observed = true
+    end
+  end
+  test.assert(observed)
+  const explicit = c.Environment("pkg.nested", {header}, {}, {root .. "/owner/.."}, key)
+  const known = get(client:resolve(p.spec, explicit, {q}, Cancel())).declarations[1].origin
+  test.assert(known.root == key .. "include:1" and known.relative_path == "shared.h")
+end
+
 function test_quoted_header_owner(_: test.Context)
   const p = pack(false)
   const client = service(p)

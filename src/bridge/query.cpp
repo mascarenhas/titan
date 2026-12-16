@@ -20,16 +20,21 @@ namespace {
 // A successful inclusion alone cannot certify the search: an absent earlier
 // candidate may appear later. Observe actual Clang filesystem probes instead
 // of reconstructing an include search from #include spellings.
-size_t rootOf(llvm::StringRef path, const titan_clang_request &request, llvm::StringRef &relative) {
-    for (size_t i = 0; i < request.batch->root_count; i++) {
-        llvm::StringRef tail = path;
-        auto root = llvm::StringRef(request.batch->roots[i]).rtrim("/\\");
-        if (!tail.consume_front(root)) continue;
-        if (!tail.empty() && !llvm::sys::path::is_separator(tail.front())) continue;
-        relative = tail.ltrim("/\\");
-        return i + 1;
-    }
-    return 0;
+// Keep VFS observations under their original candidate spelling. Declaration
+// identity, unlike a search certificate, cannot contain '.' or '..' hops.
+static bool below(llvm::StringRef path, llvm::StringRef root, llvm::StringRef &relative) {
+    root = root.rtrim("/\\");
+    if (!path.consume_front(root)) return false;
+    if (!path.empty() && !llvm::sys::path::is_separator(path.front())) return false;
+    relative = path.ltrim("/\\");
+    return true;
+}
+
+static bool observedPath(llvm::StringRef path, const titan_clang_request &request) {
+    llvm::StringRef relative;
+    for (size_t i = 0; i < request.batch->root_count; ++i)
+        if (below(path, request.batch->roots[i], relative)) return true;
+    return false;
 }
 
 class Search final : public llvm::vfs::ProxyFileSystem {
@@ -40,8 +45,7 @@ class Search final : public llvm::vfs::ProxyFileSystem {
     void miss(const llvm::Twine &candidate, std::error_code ec) {
         if (ec != std::errc::no_such_file_or_directory && ec != std::errc::not_a_directory) return;
         auto path = candidate.str();
-        llvm::StringRef relative;
-        if (rootOf(path, request, relative) && misses.insert(path).second)
+        if (observedPath(path, request) && misses.insert(path).second)
             state.observations.push_back({std::move(path), {}, {}});
     }
 public:
@@ -90,6 +94,7 @@ class Facts {
     const titan_clang_request &request;
     std::string &data;
     std::string &error;
+    std::vector<llvm::SmallString<128>> roots;
     llvm::DenseSet<const RecordDecl *> emitted, queued;
     std::vector<const RecordDecl *> pending;
     struct Dotted { llvm::StringRef name; const MacroInfo *info; };
@@ -166,13 +171,18 @@ class Facts {
                 llvm::StringRef scope = "file") {
         auto &sm = ctx.getSourceManager();
         auto loc = sm.getExpansionLoc(location);
-        llvm::StringRef path = sm.getFilename(loc), relative;
-        size_t root = rootOf(path, request, relative);
+        llvm::SmallString<128> path(sm.getFilename(loc));
+        llvm::sys::path::remove_dots(path, true);
+        llvm::StringRef relative;
+        size_t root = 0;
+        for (size_t i = 0; i < roots.size(); ++i) {
+            if (below(path, roots[i], relative)) { root = i + 1; break; }
+        }
         if (!root) {
             if (sm.isWrittenInMainFile(loc)) relative = request.filename;
             else if (sm.isWrittenInBuiltinFile(loc)) relative = "<built-in>";
             else if (sm.isWrittenInCommandLineFile(loc)) relative = "<command-line>";
-            else error = "unmapped C declaration origin: " + path.str();
+            else error = "unmapped C declaration origin: " + path.str().str();
         }
         number(root);
         text(llvm::sys::path::convert_to_slash(relative));
@@ -513,7 +523,13 @@ class Facts {
 
 public:
     Facts(CompilerInstance &ci, const titan_clang_request &request, std::string &data, std::string &error)
-        : ci(ci), ctx(ci.getASTContext()), request(request), data(data), error(error) {}
+        : ci(ci), ctx(ci.getASTContext()), request(request), data(data), error(error) {
+        roots.reserve(request.batch->root_count);
+        for (size_t i = 0; i < request.batch->root_count; ++i) {
+            roots.emplace_back(request.batch->roots[i]);
+            llvm::sys::path::remove_dots(roots.back(), true);
+        }
+    }
 
     bool encode(const std::vector<Observation> &observations, titan_clang_result &out) {
         const auto &batch = *request.batch;
