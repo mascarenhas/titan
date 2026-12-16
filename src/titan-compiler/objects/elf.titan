@@ -60,9 +60,16 @@ local function Elf:read_symbols(image: Image, index: integer): const {string}
       if owner == 0xffff then reject("extended ELF section index not supported") end
       section = "#" .. owner
     else section = self:label(owner) end
-    if image.relocatable or table.kind == 11 then
-      image:symbol(name, owner > 0 and owner < 0xff00 and (kind == 2 or kind == 10) and
-                   (binding == 1 or binding == 2) and (visibility & 3) ~= 1 and (visibility & 3) ~= 2)
+    if (image.relocatable or table.kind == 11) and owner > 0 and owner < 0xff00 and
+       (binding == 1 or binding == 2) and (visibility & 3) ~= 1 and (visibility & 3) ~= 2 then
+      const target = self.sections[owner]
+      local function_body = kind == 2 and binding == 1 and target.kind == 1 and (target.flags & 4) ~= 0
+      if function_body then
+        const address = image.relocatable and 0 or target.header:u64(16)
+        const offset = symbol:u64(8) - address
+        function_body = offset >= 0 and offset < target.size and symbol:u64(16) <= target.size - offset
+      end
+      image:symbol(name, function_body)
     end
     -- Section symbols often have an empty name. Include their logical owner
     -- and section-relative value so relocating a reference changes the seal.

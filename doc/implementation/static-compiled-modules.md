@@ -216,7 +216,7 @@ mangled name, even when another archive member defines a matching record.
 | Destination | Public data | Private build data | Definitions |
 |---|---|---|---|
 | Linux x86-64 | `.titan.meta` | `.titan.source` | ELF64 `SYMTAB` for objects, `DYNSYM` for shared images |
-| macOS arm64 | `__TEXT,__titanmeta` | `__TITAN,__src` | Mach-O section definitions, after selecting the requested universal slice |
+| macOS arm64 | `__TEXT,__titanmeta` | `__TITAN,__src` | Mach-O section definitions for objects; the dyld exports trie for shared images |
 | Windows x86-64 | `.ttmeta` | `.ttsrc` | COFF externals or the PE32+ DLL export directory |
 | Browser wasm32 | `.titan.meta` DATA segment | `.titan.source` custom section | `linking` v2 symbol table |
 
@@ -227,6 +227,57 @@ active storage and alignment, relocation spans, memory model, and target
 feature tokens. A Wasm executable is not a relocatable provider. Regular
 archives support short names, GNU name tables, and attached BSD names.
 An auxiliary object has no logical metadata and does not claim a module.
+
+### Checking complete providers
+
+`objects.check_provider` checks the files for a destination as one job.
+It reads the supplied bytes, never opens a DSO, runs a target probe, or
+searches for a source substitute. The caller supplies the target pack's
+`TargetSpec`, one metered `metadata.Reader`, and cancellation. A successful
+`ProviderReport.modules` contains the fully checked interfaces in file and
+member order. Unlike a name lookup, this check decodes even dormant members.
+Both the TTMD revision and the destination's binary ABI key must match.
+
+Each relocatable primary must define its own complete protocol. Protocol
+and public raw C entry points must be strong, externally defined functions.
+A weak alias, data symbol, PE forwarder, or implementation in a sibling
+member cannot supply a missing entry. A shared image is checked using the
+loader-visible exports, not its debugging symbols. An archive must index
+the required symbols at the actual primary member's header offset. The
+reader checks both GNU and BSD index layouts and the optional second COFF
+linker member. A browser object may neither import nor leave undefined
+`dlopen`, `dlsym`, `dlerror`, `backtrace_*`, or `__backtrace_*`.
+
+A shared image and an archive with the same physical stem form one pair.
+Their complete module sets and authenticated envelope digests must agree;
+the two containers need not order their modules identically. Each module
+appears in the report once. A different physical provider cannot repeat a
+logical name or collide with its mangled name.
+
+The policy is explicit:
+
+* With no policy, a public-only object, archive, or shared image must
+  contain at least one module. Renaming a carrier does not rename modules.
+* `ProviderPolicy.modules(root)` takes canonical absolute paths. The
+  carrier's stem relative to `root` must select at least one module by
+  complete dotted prefix. Additional modules must be reachable from a
+  selected module through imports inside the carrier. Their inclusion
+  does not make them discoverable under an unrelated prefix.
+* `ProviderPolicy.support()` accepts nonempty, target-matched relocatable
+  inputs and archives without a Titan claim. This is a separate selection
+  for native support code, not a fallback after a module check fails.
+
+At publication the optional `planned` argument supplies the exact ordered
+inputs to one archive. Each non-index member must match its planned basename
+and bytes, including repeated names and metadata-free companions. The check
+does not guess the contents of a missing build plan from a final archive.
+The LLVM primary has no public split-object manifest, and private build
+records are rejected in all published carriers.
+
+`scripts/check_objects.mjs` compares the native and browser compiler hosts
+on the same real, cross-linked providers. It checks structure and extraction
+evidence, not whether a provider returns its advertised values at runtime.
+The latter requires a separately linked and executed qualification probe.
 
 ### Sealing an object set
 

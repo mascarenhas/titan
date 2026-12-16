@@ -42,9 +42,10 @@ local function Coff:read_symbols(image: Image)
     const name = self:name(row, true)
     const number, ty, class, extra = row:u16(12), row:u16(14), row:u8(16), row:u8(17)
     const section = self:label(number)
-    if class == 2 and number > 0 and number <= #self.sections and (ty & 0x20) ~= 0 then
-      image:symbol(name, true)
-    end
+    if class == 2 and number > 0 and number <= #self.sections then
+      const owner = self.sections[number]
+      image:symbol(name, (ty & 0x30) == 0x20 and (owner.flags & 0x20000000) ~= 0 and row:u32(8) < owner.size)
+    elseif class == 105 then image:symbol(name, false) end
     const label = strings.pack("<s4s4I4I2B", name, section, row:u32(8), ty, class)
     self.symbols[pos // 18] = label
     if image.hash then token(image.hash, label) end
@@ -119,22 +120,27 @@ local function Coff:exports(image: Image, optional: Slice)
   const entries = self:resolve(image.file, exports:u32(28), 4 * functions)
   const names_table = self:resolve(image.file, exports:u32(32), 4 * names)
   const ordinals = self:resolve(image.file, exports:u32(36), 2 * names)
+  local previous = ""
   for i = 0, names - 1 do
     image.file.budget:row()
     const name = self:resolve(image.file, names_table:u32(i * 4), 0):name(0)
+    if name <= previous then reject("unsorted or duplicate PE export name") end
+    previous = name
     const ordinal = ordinals:u16(i * 2)
     if ordinal >= functions then reject("invalid PE export ordinal") end
     const address = entries:u32(ordinal * 4)
+    local executable = false
     if address ~= 0 and (address < rva or address - rva >= length) then
-      -- Data exports are valid PE exports but are not callable protocol entries.
+      -- A forwarder, hole or data export does not define this DLL's entry.
       for j = 1, #self.sections do
         const s = self.sections[j]
         if address >= s.address and address - s.address < s.size then
-          image:symbol(name, (s.flags & 0x20000000) ~= 0)
+          executable = (s.flags & 0x20000000) ~= 0
           break
         end
       end
     end
+    image:symbol(name, executable)
   end
 end
 

@@ -3,6 +3,7 @@ local strings = import "string"
 local diagnostic = import "titan-compiler.diagnostic"
 local metadata = import "titan-compiler.metadata"
 local objects = import "titan-compiler.objects"
+local backend = import "titan-compiler.backend"
 local targets = import "titan-compiler.target"
 
 local record Running end
@@ -50,6 +51,50 @@ function test_archive_name_and_extent_rejections(_: test.Context)
   reject(magic .. member("//", "6") .. "name/\n" .. member("/1", "2") .. "xx", "entry boundary", true)
   reject(magic .. member("#1/8", "2") .. "xx", "enclosing extent", true)
   reject(magic .. member("//", "1") .. "x\0", "padding", true)
+end
+
+local record Stop end
+function Stop:cancelled(): boolean return true end
+
+local function provider_error(result: diagnostic.Result<|objects.ProviderReport|>, expected: string)
+  case result
+  when failed(issues) then
+    case issues[1].reason
+    when external(_, label, message) then
+      test.assert(label == "InvalidObject" and strings.find(message, expected) ~= nil, message)
+    else raise "expected a physical carrier diagnostic" end
+  else raise "accepted invalid provider: " .. expected end
+end
+
+local function custom(name: string, bytes: string): string
+  return strings.char(0, #name + #bytes + 1, #name) .. name .. bytes
+end
+
+function test_planned_support_archive(_: test.Context)
+  -- An empty translation unit with a real linking version and feature set.
+  const object = header .. custom("linking", "\2") .. custom("target_features", "\1+\11bulk-memory")
+  const named = backend.ObjectFile("native/part.o", object)
+  const data = member("part.o/", "" .. #object) .. object .. (#object % 2 == 1 and "\n" or "")
+  const archive = backend.ObjectFile("helpers.a", "!<arch>\n" .. data .. data)
+  const policy = objects.ProviderPolicy.support()
+  const job = metadata.reader()
+  case objects.check_provider({archive}, wasm(), job, Running(), policy, {named, named})
+  when ok(report) then test.assert(#report.modules == 0)
+  else raise "repeated planned members lost" end
+  provider_error(objects.check_provider({archive}, wasm(), job, Running(), policy, {named}), "unplanned")
+  provider_error(objects.check_provider({archive}, wasm(), job, Running(), policy, {named, named, named}), "missing planned")
+  provider_error(objects.check_provider({named}, wasm(), job, Running(), policy, {named}), "requires an archive")
+  provider_error(objects.check_provider({named}, wasm(), job, Running()), "no public")
+  provider_error(objects.check_provider({archive, archive}, wasm(), job, Running(), policy, {named, named}), "single archive")
+end
+
+function test_provider_job_is_cancellable(_: test.Context)
+  const file = backend.ObjectFile("bad.o", "not an object")
+  case objects.check_provider({file}, wasm(), metadata.reader(), Stop())
+  when cancelled() then
+  else raise "parsed a provider after cancellation" end
+  provider_error(objects.check_provider({file}, wasm(), metadata.Reader(0, 0, 128, 8), Running()), "work limit")
+  provider_error(objects.check_provider({}, wasm(), metadata.reader(), Running()), "no provider files")
 end
 
 function test_index_does_not_rescan_on_lookup(_: test.Context)

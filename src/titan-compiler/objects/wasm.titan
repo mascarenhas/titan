@@ -97,10 +97,18 @@ local record Wasm
   features: boolean
 end
 
+local function browser_import(name: string)
+  if name == "dlopen" or name == "dlsym" or name == "dlerror" or
+     strings.sub(name, 1, 10) == "backtrace_" or strings.sub(name, 1, 12) == "__backtrace_" then
+    reject("browser provider imports forbidden symbol " .. name)
+  end
+end
+
 local function Wasm:imports(cur: Cursor)
   for _ = 1, cur:count() do
     cur.data.budget:row()
     const module, name, kind = cur:name(), cur:name(), cur:byte()
+    browser_import(name)
     if module == "GOT.mem" or module == "GOT.func" then reject("unsupported Wasm GOT import") end
     if kind == 0 then
       if cur:word() >= self.types then reject("invalid Wasm function type") end
@@ -222,6 +230,7 @@ local function Wasm:read_symbols(image: Image, cur: Cursor)
       end
       attributes = strings.pack("<I4", index)
     end
+    if not defined then browser_import(name) end
     const label = strings.pack("<BI4s4", kind, flags, name) .. attributes
     self.symbols[i] = label
     if image.hash then token(image.hash, label) end

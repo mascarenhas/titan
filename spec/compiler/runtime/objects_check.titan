@@ -47,6 +47,33 @@ local function destination(label: string, triple: string): targets.TargetSpec
                             true, 3, targets.Profile.validation(), runtime, strings.rep("a", 32))
 end
 
+local function inventory(bytes: string): const {backend.ObjectFile}
+  const files: {backend.ObjectFile} = {}
+  local pos = 1
+  while pos <= #bytes do
+    const name: string, payload: string, after: integer = strings.unpack("<s4s4", bytes, pos)
+    files[#files + 1] = backend.ObjectFile(name, payload)
+    pos = after
+  end
+  return files as const {backend.ObjectFile}
+end
+
+local function check_provider(op: string, root: string, bytes: string, planned: string,
+                              target: targets.TargetSpec, job: metadata.Reader, cancel: Running): string
+  local policy: objects.ProviderPolicy?, expected: (const {backend.ObjectFile})?
+  if op == "installed" then policy = objects.ProviderPolicy.modules(root)
+  elseif op == "support" then policy = objects.ProviderPolicy.support() end
+  if #planned > 0 then expected = inventory(planned) end
+  const report = take(objects.check_provider(inventory(bytes), target, job, cancel, policy, expected))
+  const output = strings.writer()
+  defer output:close()
+  for i = 1, #report.modules do
+    const module = report.modules[i]
+    output:write(module.name .. "\0")
+  end
+  return output:drain()
+end
+
 local function process(args: {string}, input: string): string
   const op, name = args[1], args[2]
   const bytes: string, extra: string, manifest: string = strings.unpack("<s4s4s4", input)
@@ -54,6 +81,9 @@ local function process(args: {string}, input: string): string
   if #manifest > 0 then target = take(targets.load(manifest, "/unused")).spec end
   const cancel = Running(op == "cancel")
   const job = metadata.reader()
+  if op == "check" or op == "installed" or op == "support" then
+    return check_provider(op, name, bytes, extra, target, job, cancel)
+  end
   local helpers: const {backend.ObjectFile} = {}
   local paths: const {metadata.Input} = {}
   if #extra > 0 then
@@ -116,15 +146,31 @@ local function process(args: {string}, input: string): string
   end
 end
 
+local function result(args: {string}, input: string): string
+  return process(args, input)
+catch
+  if not (error is Failure) then raise end
+  const failure: Failure = error
+  return "!" .. failure.message
+end
+
 function main(args: {string}): integer
   const data = strings.writer()
   defer data:close()
   for chunk in os.stdin:read do data:write(chunk) end
-  os.stdout:write(process(args, data:drain()))
-  return 0
-catch
-  if not (error is Failure) then raise end
-  const failure: Failure = error
-  os.stdout:write("!" .. failure.message)
+  const bytes = data:drain()
+  if args[1] ~= "batch" then
+    os.stdout:write(result(args, bytes))
+    return 0
+  end
+  -- Share only the compiler host. Each case still has a new reader,
+  -- cancellation token and input packet, including after a refusal.
+  local pos = 1
+  while pos <= #bytes do
+    const op: string, name: string, label: string, triple: string, input: string, after: integer =
+        strings.unpack("<s4s4s4s4s4", bytes, pos)
+    os.stdout:write(strings.pack("<s4", result({op, name, label, triple}, input)))
+    pos = after
+  end
   return 0
 end

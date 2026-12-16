@@ -14,6 +14,8 @@ local record Mach
   const symbols: {string}
   segment: Slice?
   symtab: Slice?
+  trie: Slice?
+  text_base: integer
 end
 
 local function Mach:label(index: integer): string
@@ -28,6 +30,7 @@ local function Mach:load_segment(image: Image, command: Slice)
   const file = image.file
   if image.relocatable and self.segment then reject("multiple segments in Mach-O object") end
   self.segment = command
+  if not image.relocatable and command:name(8, 16) == "__TEXT" then self.text_base = command:u64(24) end
   const start, length = command:u64(40), command:u64(48)
   file:range(start, length)
   const count = command:u32(64)
@@ -75,11 +78,72 @@ local function Mach:read_symbols(image: Image, command: Slice)
     const name = names:name(table:u32(pos))
     const kind, ordinal = table:u8(pos + 4), table:u8(pos + 5)
     const owner = self:label(ordinal)
-    if kind == 0x0f and ordinal > 0 and (self.sections[ordinal].flags & 0x80000400) ~= 0 and
-       strings.sub(name, 1, 1) == "_" then image:symbol(strings.sub(name, 2), true) end
+    if image.relocatable and kind == 0x0f and ordinal > 0 and strings.sub(name, 1, 1) == "_" then
+      const target = self.sections[ordinal]
+      const offset = table:u64(pos + 8) - target.header:u64(32)
+      image:symbol(strings.sub(name, 2), (table:u16(pos + 6) & 0x80) == 0 and
+                   (target.flags & 0x80000400) ~= 0 and offset >= 0 and offset < target.size)
+    end
     const label = strings.pack("<s4Bs4", name, kind, owner) .. table:part(pos + 6, 10)
     self.symbols[#self.symbols + 1] = label
     if image.hash then token(image.hash, label) end
+  end
+end
+
+-- The dynamic loader uses the exports trie, not LC_SYMTAB. A re-export,
+-- resolver, weak terminal or data address cannot implement a provider hook.
+local record ExportNode
+  const offset: integer
+  const prefix: string
+end
+
+local function Mach:executable(offset: integer): boolean
+  if offset < 0 or offset > 0x7fffffffffffffff - self.text_base then return false end
+  const address = self.text_base + offset
+  for i = 1, #self.sections do
+    const section = self.sections[i]
+    const base = section.header:u64(32)
+    if address >= base and address - base < section.size then
+      return (section.flags & 0x80000400) ~= 0
+    end
+  end
+  return false
+end
+
+local function Mach:read_exports(image: Image, trie: Slice)
+  const queue = {ExportNode(0, "")}
+  const seen: {integer: boolean} = {}
+  local next_node = 1
+  while next_node <= #queue do
+    trie.budget:row()
+    const node = queue[next_node]
+    next_node = next_node + 1
+    if seen[node.offset] then reject("repeated Mach-O export trie node") end
+    seen[node.offset] = true
+    const cur = Cursor(trie, node.offset)
+    const size = cur:word()
+    if size > 0 then
+      const value = Cursor(cur:take(size), 0)
+      const flags = value:word()
+      if flags == 0 then
+        const address = value:leb(64, false)
+        if not value:done() then reject("invalid Mach-O export address") end
+        if strings.sub(node.prefix, 1, 1) == "_" then
+          image:symbol(strings.sub(node.prefix, 2), self:executable(address))
+        end
+      end
+    end
+    const count = cur:byte()
+    trie.budget:spend(count, count * 64)
+    for _ = 1, count do
+      const label = trie:name(cur.pos)
+      if #label == 0 or #node.prefix + #label > 1048576 then reject("invalid Mach-O export label") end
+      cur.pos = cur.pos + #label + 1
+      const offset = cur:word()
+      if offset >= trie.size then reject("invalid Mach-O export offset") end
+      trie.budget:name(#node.prefix + #label)
+      queue[#queue + 1] = ExportNode(offset, node.prefix .. label)
+    end
   end
 end
 
@@ -118,7 +182,7 @@ local function macho(image: Image, target: targets.TargetSpec)
   const n = file:u32(16)
   const commands = file:view(32, file:u32(20))
   if n > 65535 or n > commands.size // 8 then reject("invalid Mach-O command count") end
-  const plan = Mach({}, {}, {}, nil, nil)
+  const plan = Mach({}, {}, {}, nil, nil, nil, 0)
   if image.hash then image:data(file:view(0, 16)); image:data(file:view(24, 8)) end
   local pos = 0
   for i = 1, n do
@@ -128,6 +192,10 @@ local function macho(image: Image, target: targets.TargetSpec)
     const command = commands:view(pos, size)
     plan.commands[i] = command
     if code == 0x19 then plan:load_segment(image, command)
+    elseif not image.relocatable and (code == 0x80000033 or code == 0x80000022 or code == 0x22) then
+      const field = code == 0x80000033 and 8 or 40
+      if size ~= field + 8 or plan.trie then reject("invalid Mach-O export command") end
+      plan.trie = file:view(command:u32(field), command:u32(field + 4))
     elseif code == 2 then
       if plan.symtab or size ~= 24 then reject("invalid Mach-O symbol command") end
       plan.symtab = command
@@ -147,6 +215,7 @@ local function macho(image: Image, target: targets.TargetSpec)
   end
   if pos ~= commands.size or not plan.segment then reject("incomplete Mach-O commands") end
   if plan.symtab then plan:read_symbols(image, plan.symtab) end
+  if plan.trie and plan.trie.size > 0 then plan:read_exports(image, plan.trie) end
   for i = 1, #plan.sections do plan:relocations(image, plan.sections[i]) end
   image.rewrite = Rewrite.macho(plan)
 end

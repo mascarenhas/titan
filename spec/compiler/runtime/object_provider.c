@@ -18,7 +18,12 @@
 #endif
 
 #ifdef AUXILIARY
+#ifdef FORBIDDEN
+extern int dlopen(void);
+API int fixture_helper(void) { return dlopen(); }
+#else
 API int fixture_helper(void) { return PAYLOAD; }
+#endif
 #else
 #ifndef NO_METADATA
 __attribute__((aligned(1), section(SECTION)))
@@ -32,9 +37,21 @@ API const void *m_types(void) { return fixture_record; }
 API const void *m_layouts(void) { return fixture_record; }
 #endif
 #ifndef PARTIAL
+#ifdef RAW_ENTRY
+API int m_\u2133_id_titan(int x) { return x; }
+#endif
+#if defined(DATA_ENTRY)
+API int m_init = PAYLOAD;
+API int luaopen_m(void *state) { return state ? m_init : 0; }
+static int *const slot = &m_init;
+#else
+#ifdef WEAK_ENTRY
+__attribute__((weak))
+#endif
 API int m_init(void) { return PAYLOAD; }
 API int luaopen_m(void *state) { return state ? m_init() : 0; }
 static int (*const slot)(void) = m_init;
+#endif
 API const void *m_runtime(void) { return &slot; }
 API const void *m_symbols(void) { return &m_runtime; }
 #if defined(EXTRA_TYPES) || defined(SECOND_PROTOCOL)

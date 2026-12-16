@@ -15,6 +15,7 @@ local record Search
   const envelopes: {string: string}
   const stems: {string: boolean}
   const orphans: {string: boolean}
+  const audit: Carrier?
 end
 
 local function mangle(name: string): string
@@ -53,10 +54,11 @@ local function Image:envelope(): string
   return data:copy()
 end
 
-local function Search:object(file: Slice, archive_member: boolean, shared: boolean)
+local function Search:object(file: Slice, archive_member: boolean, shared: boolean, member_offset: integer)
   const image = parse(file, self.target, nil)
   if archive_member and not image.relocatable then reject("non-relocatable archive member") end
   if shared and image.relocatable then reject("expected shared provider image") end
+  if self.audit and not shared and not image.relocatable then reject("expected relocatable provider object") end
   if image.private_bytes then reject("private metadata in a published provider") end
   const payload? = image.public_bytes
   const declared: {string: boolean} = {}
@@ -69,14 +71,19 @@ local function Search:object(file: Slice, archive_member: boolean, shared: boole
       if length < 48 or length > 256 * 1024 * 1024 then reject("invalid TTMD record extent") end
       if image.relocatable and length ~= payload.size then reject("multiple records in primary object") end
       const envelope = payload:part(offset, length)
-      const directory = take(metadata.inspect_public(envelope, self.target, self.job, self.cancel))
-      const name = directory.name
+      local name: string
+      local view: types.InterfaceSnapshot?
+      if self.audit then
+        view = take<|types.InterfaceSnapshot|>(metadata.read_public(envelope, nil, self.target, self.job, self.cancel))
+        name = view.name
+      else name = take(metadata.inspect_public(envelope, self.target, self.job, self.cancel)).name end
       const stem = mangle(name)
       if self.stems[stem] then reject("duplicate provider claim: " .. name) end
       image:protocol(stem)
       if image.relocatable then image:sole_stem() end
       self.names[#self.names + 1] = name
-      self.envelopes[name] = envelope
+      if self.audit then self.audit:publish(image, envelope, view, member_offset)
+      else self.envelopes[name] = envelope end
       self.stems[stem], declared[stem] = true, true
       offset = offset + length
     end
@@ -85,7 +92,15 @@ local function Search:object(file: Slice, archive_member: boolean, shared: boole
   -- a different member has a complete claim with the same mangled stem.
   for i = 1, #image.markers do
     const stem = image.markers[i]
-    if not declared[stem] then self.orphans[stem] = true end
+    if not declared[stem] then
+      self.orphans[stem] = true
+      -- An unaccompanied *_types can be an unrelated C export. Reject
+      -- actual or partial protocol families without a corresponding record.
+      if self.audit and (self.audit.support or not payload or image.exports["luaopen_" .. stem] or
+          image.exports[stem .. "_abi"] or image.exports[stem .. "_abi_value"]) then
+        reject("orphan Titan protocol in provider: " .. stem)
+      end
+    end
   end
 end
 
@@ -117,6 +132,8 @@ local function symdef(name: string): boolean
 end
 
 local function Search:archive(file: Slice)
+  local coff = false
+  case self.target.object_format when coff() then coff = true end
   local offset = 8
   local table: Slice? = nil
   while offset < file.size do
@@ -129,7 +146,9 @@ local function Search:archive(file: Slice)
     if name == "//" then
       if table then reject("duplicate GNU archive name table") end
       table = data
-    elseif name ~= "/" and name ~= "/SYM64/" then
+    elseif name == "/" or name == "/SYM64/" then
+      if self.audit then self.audit.archive:linker_member(data, name, coff) end
+    else
       if strings.sub(name, 1, 3) == "#1/" then
         const length = decimal(strings.sub(name, 4))
         name = data:name(0, length)
@@ -137,7 +156,12 @@ local function Search:archive(file: Slice)
       elseif strings.sub(name, 1, 1) == "/" then name = gnu_name(table, decimal(strings.sub(name, 2)))
       elseif strings.sub(name, -1) == "/" then name = strings.sub(name, 1, -2) end
       if #name == 0 then reject("empty archive member name") end
-      if not symdef(name) then self:object(data, true, false) end
+      if symdef(name) then
+        if self.audit then self.audit.archive:linker_member(data, name, coff) end
+      else
+        if self.audit then self.audit:check_member(data, name, offset) end
+        self:object(data, true, false, offset)
+      end
     end
     offset = offset + 60 + size
     if size % 2 == 1 then
@@ -203,13 +227,18 @@ local function select_slice(file: Slice, target: targets.TargetSpec): Slice
 end
 
 local function scan(bytes: string, target: targets.TargetSpec, cancel: diagnostic.Cancel,
-                    job: metadata.Reader, archive: boolean?): Index
+                    job: metadata.Reader, archive: boolean?, audit: Carrier?): Index
   const file = select_slice(input(bytes, Budget(job, cancel, 0, 0)), target)
-  const search = Search(target, cancel, job, {}, {}, {}, {})
+  const search = Search(target, cancel, job, {}, {}, {}, {}, audit)
   const regular = file.size >= 8 and file:u32(0) == 0x72613c21 and file:u32(4) == 0x0a3e6863
-  if archive ~= nil and archive ~= regular then reject("provider container kind mismatch") end
+  if (archive ~= nil and archive ~= regular) or (audit and archive == nil and regular) then
+    reject("provider container kind mismatch")
+  end
   if regular then search:archive(file)
-  else search:object(file, false, archive == false) end
+  else
+    if audit then audit.members = 1 end
+    search:object(file, false, archive == false, 0)
+  end
   file.budget:check()
   return Index(search.names as const {string}, search.envelopes, search.stems, search.orphans)
 end

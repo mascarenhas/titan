@@ -1,7 +1,9 @@
 --- ABI 3 object discovery, sealing and link preparation. No file is mapped
 -- as executable code and no target library is loaded to inspect a candidate.
 local strings = import "string"
+local path = import "path"
 local backend = import "titan-compiler.backend"
+local cmodel = import "titan-compiler.cmodel"
 local diagnostic = import "titan-compiler.diagnostic"
 local metadata = import "titan-compiler.metadata"
 local sha256 = import "titan-compiler.sha256"
@@ -257,9 +259,11 @@ local function Image:data(data: Slice)
   if self.hash then block(self.hash, data) end
 end
 
-local function Image:symbol(name: string, defined: boolean)
-  if not defined or #name == 0 then return end
-  self.exports[name] = true
+-- A weak definition is not a provider entry. Remember its discovery
+-- spelling nevertheless: a partial claim cannot turn into a clean miss.
+local function Image:symbol(name: string, strong: boolean)
+  if #name == 0 then return end
+  if strong then self.exports[name] = true end
   local length = 0
   if strings.sub(name, -6) == "_types" then length = 6
   elseif strings.sub(name, -4) == "_abi" then length = 4

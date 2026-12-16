@@ -1,0 +1,121 @@
+-- The linker extracts by the archive index, not by member inspection order.
+-- Validate index bounds and bind every required symbol to its own primary's
+-- header offset, including the second linker member of a COFF archive.
+local record LinkerMember
+  const data: Slice
+  const wide: boolean
+  const bsd: boolean
+end
+
+local record ArchiveMap
+  const offsets: {integer: boolean}
+  const tables: {LinkerMember}
+  const required: {string: integer}
+  count: integer
+  const darwin: boolean
+end
+
+local function ArchiveMap:require_symbol(name: string, offset: integer)
+  const external = self.darwin and "_" .. name or name
+  if self.required[external] then reject("duplicate provider definition: " .. name) end
+  self.required[external] = offset
+  self.count = self.count + 1
+end
+
+local function ArchiveMap:linker_member(data: Slice, name: string, coff: boolean)
+  const bsd = strings.sub(name, 1, 1) ~= "/"
+  if #self.tables > 0 and (not coff or #self.tables > 1 or name ~= "/" or
+      self.tables[1].wide or self.tables[1].bsd) then reject("duplicate archive symbol index") end
+  const wide = name == "/SYM64/" or strings.sub(name, 1, 12) == "__.SYMDEF_64"
+  self.tables[#self.tables + 1] = LinkerMember(data, wide, bsd)
+end
+
+local function padding(data: Slice, first: integer)
+  if data.size - first > 7 then reject("excess archive index data") end
+  for i = first, data.size - 1 do
+    if data:u8(i) ~= 0 then reject("invalid archive index padding") end
+  end
+end
+
+local function word_at(data: Slice, offset: integer, width: integer): integer
+  if width == 8 then return data:u64(offset) end
+  return data:u32(offset)
+end
+
+local function big_word(data: Slice, offset: integer, width: integer): integer
+  if width == 8 and data:u32(offset) ~= 0 then reject("oversized archive index offset") end
+  return fat_word(data, offset + width - 4, true)
+end
+
+local function ArchiveMap:bind(offset: integer, name: string, seen: {string: boolean}): integer
+  if #name == 0 or not self.offsets[offset] then reject("invalid archive index member") end
+  const required? = self.required[name]
+  if not required then return 0 end
+  if required ~= offset or seen[name] then reject("wrong archive extraction target: " .. name) end
+  seen[name] = true
+  return 1
+end
+
+local function ArchiveMap:bsd(data: Slice, width: integer): integer
+  const length = word_at(data, 0, width)
+  if length % (width * 2) ~= 0 then reject("misaligned archive ranlib table") end
+  const table = data:view(width, length)
+  const names = data:view(width * 2 + length, word_at(data, width + length, width))
+  padding(data, width * 2 + length + names.size)
+  local found = 0
+  const seen: {string: boolean} = {}
+  for pos = 0, length - 1, width * 2 do
+    data.budget:row()
+    const start = word_at(table, pos, width)
+    if start > 0 and names:u8(start - 1) ~= 0 then reject("invalid archive index name offset") end
+    found = found + self:bind(word_at(table, pos + width, width), names:name(start), seen)
+  end
+  return found
+end
+
+local function ArchiveMap:ordered(data: Slice, width: integer, second: boolean): integer
+  local amount, start = 0, 0
+  local positions: Slice? = nil
+  if second then
+    const objects = data:array(4, data:u32(0), 4)
+    for i = 0, objects.size - 1, 4 do
+      data.budget:row()
+      if not self.offsets[objects:u32(i)] then reject("invalid COFF archive index offset") end
+    end
+    amount = data:u32(4 + objects.size)
+    positions = objects
+    start, width = 8 + objects.size, 2
+  else
+    amount = big_word(data, 0, width)
+    start = width
+  end
+  const pointers = data:array(start, amount, width)
+  local cursor, found = start + pointers.size, 0
+  const seen: {string: boolean} = {}
+  for i = 0, pointers.size - 1, width do
+    data.budget:row()
+    local offset: integer
+    if positions then
+      const ordinal = pointers:u16(i)
+      if ordinal == 0 then reject("invalid COFF archive object ordinal") end
+      offset = positions:u32((ordinal - 1) * 4)
+    else offset = big_word(pointers, i, width) end
+    const name = data:name(cursor)
+    cursor = cursor + #name + 1
+    found = found + self:bind(offset, name, seen)
+  end
+  padding(data, cursor)
+  return found
+end
+
+local function ArchiveMap:validate(support: boolean)
+  if not support and #self.tables == 0 then reject("missing archive symbol index") end
+  for i = 1, #self.tables do
+    const member = self.tables[i]
+    const width = member.wide and 8 or 4
+    local found: integer
+    if member.bsd then found = self:bsd(member.data, width)
+    else found = self:ordered(member.data, width, i == 2) end
+    if found ~= self.count then reject("missing required symbol in archive index") end
+  end
+end
