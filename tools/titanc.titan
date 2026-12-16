@@ -45,6 +45,9 @@ local record Options
   const defines: {string}
   const exports: {types.LinkInput}
   const native_links: {build.LinkArg}
+  const extra_objects: {string}
+  const c_sources: {string}
+  print_c_objects: boolean
   const directives: {lint.Directive}
   const areas: {string}
   const excluded: {string}
@@ -93,6 +96,18 @@ local function add_library_dir(items: {build.LinkArg}, dir: string, flag: string
   items[#items + 1] = build.LinkArg.library_dir(dir)
 end
 
+local function add_ldflag(items: {build.LinkArg}, value: string)
+  if #value == 0 then raise Usage("expected an argument for --ldflag") end
+  if strings.find(value, "\0") ~= nil then raise Usage("native argument must be a NUL-free string") end
+  items[#items + 1] = build.LinkArg.flag(value)
+end
+
+local function add_path_input(items: {string}, value: string, flag: string)
+  if #value == 0 then raise Usage("expected an argument for " .. flag) end
+  if strings.find(value, "\0") ~= nil then raise Usage("native argument must be a NUL-free string") end
+  items[#items + 1] = value
+end
+
 local function parse_jobs(raw: string): integer?
   if #raw == 0 then return nil end
   const first = strings.byte(raw, 1)
@@ -128,10 +143,14 @@ local function lint_conflict(config: Options): string?
   if config.provider_root then return "--provider-root" end
   if config.support_only then return "--support-only" end
   if #config.planned > 0 then return "--planned-member" end
+  if #config.extra_objects > 0 then return "-X/--extra-object" end
+  if #config.c_sources > 0 then return "--c-source" end
+  if config.print_c_objects then return "--print-c-objects" end
   if #config.native_links > 0 then
     case config.native_links[1]
     when library_dir() then return "-L/--library-dir"
     when library() then return "-l/--link"
+    when flag() then return "--ldflag"
     end
   end
   if config.jobs_raw ~= nil then return "-j/--jobs" end
@@ -151,7 +170,8 @@ local function options(args: {string}): Options
     compile_only = false, static_link = false, incremental = false, omit_source_records = false,
     verbose = false, quiet = false, jobs_raw = nil, jobs = 4, emit_ir = false,
     check_provider = false, support_only = false, planned = {},
-    exports = {}, native_links = {}, directives = {}, areas = {}, excluded = {}, linting = false, testing = false,
+    exports = {}, native_links = {}, extra_objects = {}, c_sources = {}, print_c_objects = false,
+    directives = {}, areas = {}, excluded = {}, linting = false, testing = false,
   }
   local i = 0
   local print_root = false
@@ -208,6 +228,14 @@ local function options(args: {string}): Options
     elseif arg == "-L" or arg == "--library-dir" then add_library_dir(config.native_links, argument(arg), arg)
     elseif strings.sub(arg, 1, 14) == "--library-dir=" then add_library_dir(config.native_links, strings.sub(arg, 15), "--library-dir")
     elseif strings.sub(arg, 1, 2) == "-L" then add_library_dir(config.native_links, strings.sub(arg, 3), "-L")
+    elseif arg == "--ldflag" then add_ldflag(config.native_links, argument(arg))
+    elseif strings.sub(arg, 1, 9) == "--ldflag=" then add_ldflag(config.native_links, strings.sub(arg, 10))
+    elseif arg == "-X" or arg == "--extra-object" then add_path_input(config.extra_objects, argument(arg), arg)
+    elseif strings.sub(arg, 1, 15) == "--extra-object=" then add_path_input(config.extra_objects, strings.sub(arg, 16), "--extra-object")
+    elseif strings.sub(arg, 1, 2) == "-X" then add_path_input(config.extra_objects, strings.sub(arg, 3), "-X")
+    elseif arg == "--c-source" then add_path_input(config.c_sources, argument(arg), arg)
+    elseif strings.sub(arg, 1, 11) == "--c-source=" then add_path_input(config.c_sources, strings.sub(arg, 12), "--c-source")
+    elseif arg == "--print-c-objects" then config.print_c_objects = true
     elseif arg == "-j" or arg == "--jobs" then config.jobs_raw = argument(arg)
     elseif strings.sub(arg, 1, 7) == "--jobs=" then config.jobs_raw = strings.sub(arg, 8)
     elseif strings.sub(arg, 1, 2) == "-j" then config.jobs_raw = strings.sub(arg, 3)
@@ -257,6 +285,7 @@ local function options(args: {string}): Options
     if config.executable or config.output or config.compile_only or config.static_link or config.incremental or
        config.emit_ir or config.source_first or config.testing or #config.sources > 0 or #config.binaries > 0 or
        #config.defines > 0 or #config.includes > 0 or #config.exports > 0 or #config.native_links > 0 or
+       #config.extra_objects > 0 or #config.c_sources > 0 or config.print_c_objects or
        config.jobs_raw ~= nil or config.support or config.omit_source_records then
       raise Usage("--check-provider does not accept build or search options")
     end
@@ -277,9 +306,23 @@ local function options(args: {string}): Options
   if config.omit_source_records and (config.incremental or config.compile_only) then
     reject("--no-source-records cannot be combined with --incremental or --compile-only")
   end
+  if config.print_c_objects then
+    if not config.compile_only then raise Usage("--print-c-objects requires --compile-only") end
+    if #config.c_sources == 0 then raise Usage("--print-c-objects requires --c-source") end
+  end
   if config.compile_only and config.executable then raise Usage("--exe cannot be combined with --compile-only") end
   if config.compile_only and #config.native_links > 0 then
-    raise Usage("-l and -L cannot be combined with --compile-only")
+    local has_lib = false
+    for j = 1, #config.native_links do
+      case config.native_links[j]
+      when library_dir() then has_lib = true; break
+      when library() then has_lib = true; break
+      end
+    end
+    raise Usage(has_lib and "-l and -L cannot be combined with --compile-only" or "--ldflag cannot be combined with --compile-only")
+  end
+  if config.compile_only and #config.extra_objects > 0 then
+    raise Usage("-X/--extra-object cannot be combined with --compile-only")
   end
   if #config.exports > 0 and (config.compile_only or config.executable) then
     raise Usage("--export-lib and --export-framework require a library build")
@@ -293,7 +336,7 @@ local function options(args: {string}): Options
   if #config.sources == 0 then config.sources[1] = "." end
   if #config.roots == 0 and #config.areas == 0 then
     if config.testing then reject("at least one module name or test directory is required") end
-    reject("at least one module name is required")
+    if not (config.compile_only and #config.c_sources > 0) then reject("at least one module name is required") end
   end
   return config
 end
@@ -330,7 +373,7 @@ local function product(config: Options): build.Product
   return build.Product.infer(config.static_link)
 end
 
-local function logical_roots(out: strings.StringWriter, role: string, roots: {string})
+local function logical_roots(out: strings.StringWriter, role: string, roots: const {string})
   out:write(strings.pack("<s4I4", role, #roots))
   for i = 1, #roots do
     const input = path.normalize(roots[i])
@@ -339,27 +382,29 @@ local function logical_roots(out: strings.StringWriter, role: string, roots: {st
   end
 end
 
--- Only a native pack without a sysroot may use the build host's explicitly
--- selected libc headers. Never pass the running machine's default search to
--- a cross-target Clang job.
-local function system_roots(pack: target.TargetPack): {string}?
+-- Only a native pack without a sysroot may use host libc headers. Never pass
+-- the running machine's default search to a cross-target Clang job.
+local function system_roots(pack: target.TargetPack, files: resolver.Files): (const {string})?
   if pack.sysroot ~= "" or label(pack.spec) == "browser" then return nil end
   const setting? = variable("TITAN_SYSTEM_INCLUDES")
-  if not setting then return nil end
+  if not setting then
+    if label(pack.spec) == "linux" then return installation.default_system_includes(files) end
+    return nil
+  end
   const roots: {string} = {}
   for directory in strings.split(setting, ";") do
     if not path.is_absolute(directory) then raise Usage("TITAN_SYSTEM_INCLUDES expects absolute directories") end
     roots[#roots + 1] = path.normalize(directory)
   end
-  return roots
+  return roots as const {string}
 end
 
-local function settings(config: Options, spec: target.TargetSpec, root: string, system: {string}?): resolver.Options
+local function settings(config: Options, spec: target.TargetSpec, root: string, system: (const {string})?): resolver.Options
   const input = strings.writer()
   defer input:close()
   input:write("titan.roots\1" .. spec.abi_key)
-  logical_roots(input, "source", config.sources)
-  logical_roots(input, "include", config.includes)
+  logical_roots(input, "source", config.sources as const {string})
+  logical_roots(input, "include", config.includes as const {string})
   if system then logical_roots(input, "system", system) end
   const c = checker.ForeignConfig(config.includes as const {string}, config.defines as const {string}, sha256.digest(input:drain()))
   const installed = path.join(root, "lib", "titan", "0.7")
@@ -373,20 +418,17 @@ local record Inputs
   const binaries: const {string}
 end
 
-local function inputs(config: Options, pack: target.TargetPack, root: string): Inputs
+local function inputs(config: Options, pack: target.TargetPack, files: resolver.Files, root: string): Inputs
   const tool = path.join(root, "libexec", "titan", "0.7")
   const browser = label(pack.spec) == "browser"
   const sdk? = variable("WASI_SDK_PATH")
   const cc = browser and sdk and path.join(sdk, "bin", "clang") or variable("TITAN_CLANG") or "clang"
   const linker = browser and sdk and path.join(sdk, "bin", "wasm-ld") or variable("TITAN_LLD") or "ld.lld"
-  const system? = system_roots(pack)
-  local paths: (const {string})?
-  if system then
-    const selected = system
-    paths = selected as const {string}
-  end
+  const system? = system_roots(pack, files)
+  local resources = variable("TITAN_CLANG_RESOURCES") or ""
+  if #resources == 0 and not browser then resources = installation.clang_resources(cc) end
   const chain = target.Toolchain(cc, variable("TITAN_CLANG_WORKER") or path.join(tool, "query"), linker,
-      variable("TITAN_AR") or "llvm-ar", "llvm-ranlib", variable("TITAN_CLANG_RESOURCES") or "", pack.build_key, paths)
+      variable("TITAN_AR") or "llvm-ar", "llvm-ranlib", resources, pack.build_key, system)
   const browser_root = variable("TITAN_BROWSER_SDK") or path.join(root, "lib", "titan-browser", "0.7")
   const binaries: {string} = {}
   for i = 1, #config.binaries do binaries[#binaries + 1] = config.binaries[i] end
@@ -507,7 +549,7 @@ function run(args: {string}, inspected: (function(string))?): integer
     check_provider(config, files, pack.spec, inspected)
     return 0
   end
-  const job = inputs(config, pack, root)
+  const job = inputs(config, pack, files, root)
   if config.linting then return lint_roots(config, pack, files, job) end
   if label(pack.spec) == "browser" and not config.output then raise Usage("browser builds require --output DIR") end
   local roots = config.roots as const {string}
@@ -522,15 +564,22 @@ function run(args: {string}, inspected: (function(string))?): integer
   if #config.exports > 0 then exports = config.exports as const {types.LinkInput} end
   local extra: (const {build.LinkArg})?
   if #config.native_links > 0 then extra = config.native_links as const {build.LinkArg} end
+  local extra_objs: (const {string})?
+  if #config.extra_objects > 0 then extra_objs = config.extra_objects as const {string} end
+  local c_inputs: (const {string})?
+  if #config.c_sources > 0 then c_inputs = config.c_sources as const {string} end
   const request = build.Request(roots, config.output or ".", product(config),
                                 config.incremental and not config.emit_ir, config.output == nil, exports, config.support,
-                                config.omit_source_records, extra, config.jobs, config.testing)
+                                config.omit_source_records, extra, config.jobs, config.testing, extra_objs, c_inputs)
   const result = take(compiler:build(request, Active()))
   if config.verbose then
     report("compiled", result.compiled); report("reused", result.reused)
     report("checked", result.rechecked); report("published", result.outputs)
   end
   show(result.issues)
+  if config.print_c_objects then
+    for i = 1, #result.c_objects do os.stdout:write(result.c_objects[i] .. "\n") end
+  end
   return 0
 catch
   if error is Usage then os.stderr:write("titanc: " .. (error as Usage).message .. "\n"); return 2 end

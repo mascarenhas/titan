@@ -1,4 +1,14 @@
+local resolver = import "titan-compiler.resolver"
+
 -- The runner mounts the selected SDK under a fixed, private VFS prefix.
 function root(): string
   return "/sdk"
+end
+
+function default_system_includes(_: resolver.Files): (const {string})?
+  return nil
+end
+
+function clang_resources(_: string): string
+  return ""
 end

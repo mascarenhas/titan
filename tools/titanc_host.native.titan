@@ -1,6 +1,72 @@
-local path = import "path"
+local async = import "async"
 local os = import "os"
+local path = import "path"
+local strings = import "string"
+local resolver = import "titan-compiler.resolver"
 
 function root(): string
   return path.dirname(path.dirname(os.exepath()))
+end
+
+-- Match clean `clang -E -x c -v` Linux search order when TITAN_SYSTEM_INCLUDES
+-- is unset and the selected pack carries no sysroot.
+local const linux_system_dirs: const {string} = {
+  "/usr/local/include",
+  "/usr/include/x86_64-linux-gnu",
+  "/usr/include",
+}
+
+local function is_directory(files: resolver.Files, dir: string): boolean
+  case files:inspect(dir)
+  when ok(entry) then
+    case entry when directory() then return true end
+  end
+  return false
+end
+
+function default_system_includes(files: resolver.Files): (const {string})?
+  if not is_directory(files, "/usr/include") then return nil end
+  const found: {string} = {}
+  for i = 1, #linux_system_dirs do
+    const dir = linux_system_dirs[i]
+    if is_directory(files, dir) then found[#found + 1] = dir end
+  end
+  return found as const {string}
+end
+
+local function probe_resource_dir(program: string): string
+  const child = os.spawn(program, {"-print-resource-dir"})
+  defer do if child:is_running() then child:kill("kill"); child:wait() end end
+  child.stdin:close()
+  const stdout, stderr = child.stdout, child.stderr
+  defer stdout:close()
+  defer stderr:close()
+  const out = strings.writer()
+  defer out:close()
+  local size = 0
+  for chunk in stdout:read do
+    size = size + #chunk
+    if size > 4096 then return "" end
+    out:write(chunk)
+  end
+  for _ in stderr:read do end
+  const status = child:wait()
+  if status.code ~= 0 or status.signal_number ~= 0 then return "" end
+  local dir = out:drain()
+  while #dir > 0 do
+    const last = strings.byte(dir, #dir)
+    if last == 10 or last == 13 then dir = strings.sub(dir, 1, #dir - 1) else break end
+  end
+  if #dir == 0 or not path.is_absolute(dir) then return "" end
+  return dir
+catch
+  if not (error is async.OperationError) then raise end
+  return ""
+end
+
+function clang_resources(cc: string): string
+  const first = probe_resource_dir(cc)
+  if #first > 0 then return first end
+  if cc == "clang" then return probe_resource_dir("cc") end
+  return ""
 end

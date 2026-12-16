@@ -43,26 +43,45 @@ local function code(command: Command): integer
   end
 end
 
+function Transaction:compile_c(sources: const {string}, _: checker.ForeignConfig?, _: boolean, _: boolean,
+                               _: diagnostic.Cancel): diagnostic.Result<|const {CompiledC}|>
+  if #sources == 0 then return diagnostic.Result.ok({}) end
+  return diagnostic.Result.failed({issue(diagnostic.Stage.link(), nil, "NativeInputs",
+      "--c-source requires the native compiler host")})
+end
+
 local function Transaction:execute(command: Command, inputs: const {string}, output: string, cancel: diagnostic.Cancel)
   const out = strings.writer()
   defer out:close()
   out:write(strings.pack("<c4Bc32I4", "TLK\2", code(command), self.host.pack.build_key, #inputs))
   local remaining = file_limit
   const files = resolver.filesystem()
+  const seen_names: {string: boolean} = {}
   for i = 1, #inputs do
     checkpoint(cancel)
+    const base = path.basename(inputs[i])
+    if seen_names[base] then fail("LinkProtocol", "duplicate link input basename in browser compiler host: " .. base) end
+    seen_names[base] = true
     const bytes = take(files:read(inputs[i], remaining))
     remaining = remaining - #bytes
-    out:write(strings.pack("<s4I4", path.basename(inputs[i]), #bytes))
+    out:write(strings.pack("<s4I4", base, #bytes))
     out:write(bytes)
   end
   local exports: const {types.LinkInput} = {}
   case command
   when shared(items, extra) then
-    if #extra > 0 then fail("LinkInputs", "-l and -L are not supported in the browser compiler host") end
+    if #extra > 0 then
+      const names = native_link_label(extra)
+      const verb = names == "--ldflag" and " is " or " are "
+      fail("LinkInputs", names .. verb .. "not supported in the browser compiler host")
+    end
     exports = items
   when program(items, extra) then
-    if #extra > 0 then fail("LinkInputs", "-l and -L are not supported in the browser compiler host") end
+    if #extra > 0 then
+      const names = native_link_label(extra)
+      const verb = names == "--ldflag" and " is " or " are "
+      fail("LinkInputs", names .. verb .. "not supported in the browser compiler host")
+    end
     exports = items
   when optimize(preserve_frames) then
     if preserve_frames then

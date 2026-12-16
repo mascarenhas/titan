@@ -66,7 +66,9 @@ for (const [label, pack] of [['linux', linux], ['browser', browser]]) {
         ['-o', 'forbidden', '-o/--output'], ['--exe', 'app'], ['-c', null, '-c/--compile-only'],
         ['--static'], ['--source-first'], ['--incremental'], ['--no-source-records'],
         ['--emit-llvm'], ['--export-lib', 'm'], ['--export-framework', 'CoreFoundation'],
-        ['-l', 'm', '-l/--link'], ['-L', 'lib', '-L/--library-dir'], ['-j', '2', '-j/--jobs'],
+        ['-l', 'm', '-l/--link'], ['-L', 'lib', '-L/--library-dir'], ['--ldflag', '-s', '--ldflag'],
+        ['-X', 'x.o', '-X/--extra-object'], ['--c-source', 'x.c', '--c-source'],
+        ['--print-c-objects'], ['-j', '2', '-j/--jobs'],
         ['--check-provider'], ['--provider-root', 'src'], ['--planned-member', 'app.o'],
         ['--provider-support', 'app.tps'], ['--support-only'], ['--print-root'],
       ]) {
@@ -75,7 +77,7 @@ for (const [label, pack] of [['linux', linux], ['browser', browser]]) {
         assert(result.stderr.includes(`--lint cannot be combined with ${display}`), result.stderr);
       }
       for (const args of [
-        ['--c-source', 'x.c'], ['-X', 'x.o'], ['--cflag=-O2'], ['--ldflag=-s'], ['--c-parts', '2'],
+        ['--cflag=-O2'], ['--c-parts', '2'],
         ['--pretty-print'], ['--no-line-directives'], ['--print-ast'], ['--coverage'], ['--coverage-module', 'x'],
         ['--no-uv-bootstrap'],
       ]) {

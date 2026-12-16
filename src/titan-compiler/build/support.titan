@@ -63,3 +63,58 @@ local function Support:revalidate(files: resolver.Files, cancel: diagnostic.Canc
     end
   end
 end
+
+-- User-supplied -X/--extra-object payloads must be metadata-free support
+-- objects or archives matching the selected target. Titan modules belong on
+-- --binary-root, never smuggled in via -X.
+local record ExtraObjects
+  const paths: const {string}
+  const entries: const {backend.ObjectFile}
+end
+
+local function Job:read_extra_objects(paths: const {string}): ExtraObjects
+  local is_library = false
+  case self:product() when library() then is_library = true end
+  const ordered: {string} = {}
+  const entries: {backend.ObjectFile} = {}
+  const digests: {string: string} = {}
+  for i = 1, #paths do
+    checkpoint(self.cancel)
+    const named = paths[i]
+    if #named == 0 or strings.find(named, "\0") ~= nil then
+      fail("ExtraObject", "-X/--extra-object path must be a non-empty NUL-free string")
+    end
+    case take(self.files:inspect(named))
+    when file(canonical) then
+      if is_library and path.extension(canonical) == ".a" then
+        fail("ExtraObject", "library builds accept only object files (.o) for -X/--extra-object; use --provider-support for archives: " .. named)
+      end
+      local digest? = digests[canonical]
+      if not digest then
+        const bytes = take(self.files:read(canonical, file_limit))
+        const check: {backend.ObjectFile} = {backend.ObjectFile(path.basename(canonical), bytes)}
+        take(objects.check_provider(check as const {backend.ObjectFile}, self.services.pack.spec,
+                                    self.reader, self.cancel, objects.ProviderPolicy.support()))
+        digest = sha256.digest(bytes)
+        digests[canonical] = digest
+        entries[#entries + 1] = backend.ObjectFile(canonical, bytes)
+      end
+      ordered[i] = canonical
+      if self.link and digest then
+        token(self.link_key, path.basename(canonical))
+        token(self.link_key, digest)
+      end
+    else fail("ExtraObject", "expected an existing regular file for -X/--extra-object: " .. named) end
+  end
+  return ExtraObjects(ordered as const {string}, entries as const {backend.ObjectFile})
+end
+
+local function ExtraObjects:revalidate(files: resolver.Files, cancel: diagnostic.Cancel)
+  for i = 1, #self.entries do
+    checkpoint(cancel)
+    const item = self.entries[i]
+    if take(files:read(item.name, #item.bytes)) ~= item.bytes then
+      fail("ChangedInput", "extra object changed during build: " .. item.name)
+    end
+  end
+end

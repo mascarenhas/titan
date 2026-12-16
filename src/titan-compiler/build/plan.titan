@@ -125,21 +125,31 @@ local function Job:plan()
   end
   const extra? = self.request.native_links
   if extra and #extra > 0 then
+    const names = native_link_label(extra)
     case self.request.product
-    when objects() then fail("LinkInputs", "-l and -L cannot be combined with --compile-only")
+    when objects() then fail("LinkInputs", names .. " cannot be combined with --compile-only")
     end
     case spec.object_format
-    when wasm() then fail("LinkInputs", "-l and -L require a native target")
+    when wasm() then
+      const verb = names == "--ldflag" and " requires " or " require "
+      fail("LinkInputs", names .. verb .. "a native target")
     end
     for i = 1, #extra do
-      local text: string
+      local text = ""
       case extra[i]
       when library_dir(dir) then text = dir
       when library(name) then text = name
+      when flag(value) then text = value
       end
       if #text == 0 or strings.find(text, "\0") ~= nil then
         fail("LinkInputs", "native link argument must be a non-empty NUL-free string")
       end
+    end
+  end
+  const extra_objs? = self.request.extra_objects
+  if extra_objs and #extra_objs > 0 then
+    case self.request.product
+    when objects() then fail("LinkInputs", "-X/--extra-object cannot be combined with --compile-only")
     end
   end
   const library = not self.entry and not static_link(self.request.product)
@@ -199,7 +209,28 @@ local function Job:plan()
       const provider? = self.graph.bindings[i].provider
       if provider and dest == provider.canonical_path then fail("OutputCollision", "executable path overlaps a provider: " .. dest) end
     end
+    if extra_objs then
+      for i = 1, #extra_objs do
+        if dest == absolute(extra_objs[i]) then fail("OutputCollision", "executable path overlaps an input: " .. dest) end
+      end
+    end
+    const c_inputs? = self.request.c_sources
+    if c_inputs then
+      for i = 1, #c_inputs do
+        if dest == absolute(c_inputs[i]) then fail("OutputCollision", "executable path overlaps an input: " .. dest) end
+      end
+    end
   end
+end
+
+local function native_link_label(items: const {LinkArg}): string
+  for i = 1, #items do
+    case items[i]
+    when library_dir() then return "-l and -L"
+    when library() then return "-l and -L"
+    end
+  end
+  return "--ldflag"
 end
 
 local function Job:external_inputs()

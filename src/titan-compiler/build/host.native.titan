@@ -117,6 +117,7 @@ local function native_link_flags(args: {string}, items: const {LinkArg})
     case items[i]
     when library_dir(dir) then args[#args + 1] = "-L" .. dir
     when library(name) then args[#args + 1] = "-l" .. name
+    when flag(value) then args[#args + 1] = value
     end
   end
 end

@@ -5,6 +5,7 @@ local timer = import "timer"
 local analysis = import "titan-compiler.analysis"
 local backend = import "titan-compiler.backend"
 local build = import "titan-compiler.build"
+local checker = import "titan-compiler.checker"
 local diagnostic = import "titan-compiler.diagnostic"
 local resolver = import "titan-compiler.resolver"
 local source = import "titan-compiler.source"
@@ -55,6 +56,16 @@ end
 
 function MockStage:launcher(file: backend.ObjectFile): diagnostic.Result<|string|>
   return diagnostic.Result.ok(file.name)
+end
+
+function MockStage:compile_c(sources: const {string}, _: checker.ForeignConfig?, _: boolean, _: boolean,
+                             _: diagnostic.Cancel): diagnostic.Result<|const {build.CompiledC}|>
+  const out: {build.CompiledC} = {}
+  for i = 1, #sources do
+    const obj = "/native/" .. i .. ".o"
+    out[i] = build.CompiledC(obj, obj, strings.rep("c", 32), false)
+  end
+  return diagnostic.Result.ok(out as const {build.CompiledC})
 end
 
 function MockStage:link(_: build.Product, _: const {string}, _: const {string}, _: diagnostic.Cancel,
@@ -175,6 +186,31 @@ function test_build_request_rejects_invalid_jobs_and_native_link_args(_: test.Co
   failed(build.run(files, {"src"}, {}, nil, services,
          build.Request({"app"}, "out", build.Product.program("out/app", false), false, false, nil, nil, false,
                        {build.LinkArg.library_dir("bad\0dir")}, 1), active), "LinkInputs")
+  const ldflag: const {build.LinkArg} = {build.LinkArg.flag("-Wl,--as-needed")}
+  failed(build.run(files, {"src"}, {}, nil, services,
+         build.Request({"app"}, "out", build.Product.objects(), false, false, nil, nil, false, ldflag, 1), active),
+         "LinkInputs")
+  failed(build.run(files, {"src"}, {}, nil, browser,
+         build.Request({"app"}, "out", build.Product.program("out/app.mjs", false), false, false, nil, nil, false, ldflag, 1),
+         active), "LinkInputs")
+  failed(build.run(files, {"src"}, {}, nil, services,
+         build.Request({"app"}, "out", build.Product.program("out/app", false), false, false, nil, nil, false,
+                       {build.LinkArg.flag("")}, 1), active), "LinkInputs")
+  failed(build.run(files, {"src"}, {}, nil, services,
+         build.Request({"app"}, "out", build.Product.objects(), false, false, nil, nil, false, nil, 1, false,
+                       {"extra.o"} as const {string}), active), "LinkInputs")
+  -- Standalone -c --c-source compiles without Titan module roots and returns
+  -- ordered object paths; linking without Titan roots still fails MissingRoots.
+  const c_only = build.Request({}, "out", build.Product.objects(), false, false, nil, nil, false, nil, 1, false, nil,
+                               {"a.c", "b.c"} as const {string})
+  case build.run(files, {"src"}, {}, nil, services, c_only, active)
+  when ok(report) then
+    test.assert(#report.c_objects == 2 and report.c_objects[1] == "/native/1.o" and report.c_objects[2] == "/native/2.o",
+                "expected ordered c_objects from standalone -c --c-source")
+  else raise "standalone -c --c-source should succeed" end
+  failed(build.run(files, {"src"}, {}, nil, services,
+         build.Request({}, "out", build.Product.program("out/app", false), false, false, nil, nil, false, nil, 1, false, nil,
+                       {"a.c"} as const {string}), active), "MissingRoots")
 end
 
 local record GuardedStage
@@ -190,6 +226,11 @@ end
 
 function GuardedStage:launcher(file: backend.ObjectFile): diagnostic.Result<|string|>
   return diagnostic.Result.ok(file.name)
+end
+
+function GuardedStage:compile_c(_: const {string}, _: checker.ForeignConfig?, _: boolean, _: boolean,
+                                _: diagnostic.Cancel): diagnostic.Result<|const {build.CompiledC}|>
+  return diagnostic.Result.ok({})
 end
 
 function GuardedStage:link(_: build.Product, _: const {string}, _: const {string}, _: diagnostic.Cancel,
