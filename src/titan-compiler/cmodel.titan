@@ -267,17 +267,27 @@ local function same_convention(a: CallConv, b: CallConv): boolean
   return false
 end
 
-local function same_prototype(a: Prototype, b: Prototype): boolean
+-- Only prototypes branch; scalar, pointer and array comparisons need no memo
+-- allocation unless they reach a function. Equal subgraphs may be shared on
+-- just one side, so key by the pair rather than by either prototype alone.
+local type Compared = {Prototype: {Prototype: boolean}}
+
+local function same_prototype(a: Prototype, b: Prototype, memo: Compared?): boolean
+  if a == b or (memo and memo[a] and memo[a][b]) then return true end
   if a.variadic ~= b.variadic or #a.inputs ~= #b.inputs or #a.attributes ~= #b.attributes or
-     not same_convention(a.convention, b.convention) or not a.result:same(b.result) then
+     not same_convention(a.convention, b.convention) then
     return false
   end
   for i = 1, #a.attributes do
     if a.attributes[i] ~= b.attributes[i] then return false end
   end
+  const seen: Compared = memo or {}
+  if not same_type(a.result, b.result, seen) then return false end
   for i = 1, #a.inputs do
-    if not a.inputs[i]:same(b.inputs[i]) then return false end
+    if not same_type(a.inputs[i], b.inputs[i], seen) then return false end
   end
+  if not seen[a] then seen[a] = {} end
+  seen[a][b] = true
   return true
 end
 
@@ -322,11 +332,9 @@ function normalized(ty: CType): (CType, boolean, boolean)
   end
 end
 
---- Exact normalized type identity, not assignment or call compatibility.
--- Completing a tag does not change its identity. Prototype names are not types.
-function CType:same(other: CType): boolean
-  if self == other then return true end
-  const a, ac, av = normalized(self)
+local function same_type(left: CType, other: CType, memo: Compared?): boolean
+  if left == other then return true end
+  const a, ac, av = normalized(left)
   const b, bc, bv = normalized(other)
   if ac ~= bc or av ~= bv then return false end
   case a
@@ -338,13 +346,19 @@ function CType:same(other: CType): boolean
   when floating(format) then
     case b when floating(f) then return same_float(format, f) end
   when pointer(pointee) then
-    case b when pointer(p) then return pointee:same(p) end
+    case b when pointer(p) then return same_type(pointee, p, memo) end
   when array(element, count) then
-    case b when array(e, n) then return count == n and element:same(e) end
+    case b when array(e, n) then return count == n and same_type(element, e, memo) end
   when tag(origin, kind) then
     case b when tag(o, k) then return same_tag(kind, k) and same_origin(origin, o) end
   when function_type(proto) then
-    case b when function_type(p) then return same_prototype(proto, p) end
+    case b when function_type(p) then return same_prototype(proto, p, memo) end
   end
   return false
+end
+
+--- Exact normalized type identity, not assignment or call compatibility.
+-- Completing a tag does not change its identity. Prototype names are not types.
+function CType:same(other: CType): boolean
+  return same_type(self, other, nil)
 end

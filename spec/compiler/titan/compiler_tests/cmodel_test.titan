@@ -48,6 +48,22 @@ local function callback(name: string, variadic: boolean, convention: c.CallConv,
   return c.CType.pointer(c.CType.function_type(proto))
 end
 
+local function pair(left: c.CType, right: c.CType): c.CType
+  const proto = c.Prototype({left, right}, {"a", "b"}, c.CType.void_type(), false, c.CallConv.c(), {})
+  return c.CType.pointer(c.CType.function_type(proto))
+end
+
+function test_shared_c_prototype_graph(_: test.Context)
+  local left, right = c.CType.integer(3, 32, true), c.CType.integer(3, 32, true)
+  local different = c.CType.integer(3, 32, false)
+  for _ = 1, 24 do
+    different = pair(right, different)
+    left, right = pair(left, left), pair(right, right)
+  end
+  test.assert(left:same(right))
+  test.assert(not left:same(different) and not different:same(left))
+end
+
 function test_c_prototype_identity(_: test.Context)
   const a = callback("first", false, c.CallConv.c(), {"regparm(1)"})
   test.assert(a:same(callback("other", false, c.CallConv.c(), {"regparm(1)"})))
