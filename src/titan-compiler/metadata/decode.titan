@@ -106,9 +106,9 @@ local function Tables:private_page(bytes: string, ref: PageRef)
 end
 
 local function read_pages(bytes: string, directory: Directory, offset: integer, public: boolean,
-                          job: Reader, cancel: diagnostic.Cancel): Tables
+                          job: Reader, cancel: diagnostic.Cancel, target: targets.TargetSpec): Tables
   job:charge(1, 4096)
-  const rows = Tables(graph(job, cancel), {}, {}, {}, {}, {}, {}, nil, {}, {}, {}, {})
+  const rows = Tables(graph(job, cancel, target), {}, {}, {}, {}, {}, {}, nil, {}, {}, {}, {})
   for i = 1, #directory.pages do
     checkpoint(cancel)
     const ref = directory.pages[i]
@@ -134,7 +134,7 @@ end
 local function decode_public(bytes: string, name: string, target: targets.TargetSpec, job: Reader,
                              cancel: diagnostic.Cancel): types.InterfaceSnapshot
   const directory, offset = open(bytes, name, target, public_kind, job, cancel)
-  const rows = read_pages(bytes, directory, offset, true, job, cancel)
+  const rows = read_pages(bytes, directory, offset, true, job, cancel, target)
   const view = types.InterfaceSnapshot(name, directory.abi_key, rows.entries as const {types.Export},
       rows.imports as const {types.Import}, rows.layouts as const {types.Layout},
       rows.obligations as const {string}, rows.docs as const {types.NamedDoc})
@@ -160,7 +160,7 @@ local function decode_source(bytes: string, name: string, target: targets.Target
   if directory.public_digest ~= public_digest or directory.object_digest ~= object_digest then
     invalid("source record binding mismatch")
   end
-  const rows = read_pages(bytes, directory, offset, false, job, cancel)
+  const rows = read_pages(bytes, directory, offset, false, job, cancel, target)
   if not rows.recipe then raise Problem.invalid("missing source recipe") end
   const item = SourceRecord(name, rows.recipe, rows.sources as const {Input},
                             rows.dependencies as const {Dependency}, rows.entries as const {types.Export},

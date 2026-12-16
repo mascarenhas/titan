@@ -104,6 +104,7 @@ union CTypeRow
   tag(origin: OriginRow, kind: cmodel.TagKind, complete: boolean)
   typedef(origin: OriginRow, base: integer)
   function_type(PrototypeRow)
+  plain_char(signed: boolean)
 end
 
 union TypeRow

@@ -86,6 +86,11 @@ decoded declarations and checks capabilities and ownership before returning
 a graph. It checks layout bounds and overlap, not the destination-specific
 classification performed by physical lowering.
 
+A plain C `char` has its own scalar row, separate from the rank-one signed
+and unsigned integer rows. Both producer and reader check its signedness
+against the destination's `char` fact. In particular, equal numeric ranges
+do not make `const char *` and `const signed char *` the same signature.
+
 The writer starts a page at 2,048 strings or 1,024 structured rows. It
 bisects overlong pages at the midpoint, lower half first, and rejects a
 single oversized row. A record is limited to 256 MiB, its directory to

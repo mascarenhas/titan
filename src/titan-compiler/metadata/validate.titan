@@ -23,6 +23,12 @@ local function identifier(text: string, module: boolean)
   end
 end
 
+-- C plain char has its own identity even when its representation matches
+-- signed or unsigned char. Resolve the target fact once for the whole graph.
+local function check_char(fact: targets.Scalar?, signed: boolean)
+  if not fact or fact.signed ~= signed then invalid("plain char signedness does not match target") end
+end
+
 local function file_name(path: string)
   if #path == 0 or strings.find(path, "\0") then invalid("invalid metadata file name") end
 end

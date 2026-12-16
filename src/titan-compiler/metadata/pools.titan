@@ -15,11 +15,12 @@ local record Pool
   const heights: {types.Type: integer}
   const c_heights: {cmodel.CType: integer}
   const scope: Owners
+  const char_fact: targets.Scalar?
   bytes: integer
 end
 
-local function new_pool(scope: Owners): Pool
-  return Pool({}, {}, {}, {}, {}, {}, scope, 0)
+local function new_pool(scope: Owners, target: targets.TargetSpec): Pool
+  return Pool({}, {}, {}, {}, {}, {}, scope, target.runtime_layout:scalar("char"), 0)
 end
 
 local function Pool:add(text: string)
@@ -87,6 +88,7 @@ local function Pool:foreign_type(ty: cmodel.CType, depth: integer): integer
   self.c_heights[ty] = 0
   local child = 0
   case ty
+  when plain_char(signed) then check_char(self.char_fact, signed)
   when tag(origin) then self:origin(origin)
   when typedef(origin, base) then
     self:origin(origin)

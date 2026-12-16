@@ -19,6 +19,7 @@ end
 local record Graph
   const job: Reader
   const cancel: diagnostic.Cancel
+  const char_fact: targets.Scalar?
   const text: {string}
   const used_text: {integer: boolean}
   const owners: {types.Owner}
@@ -34,8 +35,8 @@ local record Graph
   epoch: integer
 end
 
-local function graph(job: Reader, cancel: diagnostic.Cancel): Graph
-  return Graph(job, cancel, {}, {}, {}, {}, {}, {}, {}, {}, 1, 0, 0, 0, 0)
+local function graph(job: Reader, cancel: diagnostic.Cancel, target: targets.TargetSpec): Graph
+  return Graph(job, cancel, target.runtime_layout:scalar("char"), {}, {}, {}, {}, {}, {}, {}, {}, 1, 0, 0, 0, 0)
 end
 
 local function Graph:charge(count: integer)
@@ -150,6 +151,9 @@ local function Graph:c_shape(row: CTypeRow): cmodel.CType
   case row
   when void_type() then return cmodel.CType.void_type()
   when c_bool() then return cmodel.CType.c_bool()
+  when plain_char(signed) then
+    check_char(self.char_fact, signed)
+    return cmodel.CType.plain_char(signed)
   when integer(rank, bits, signed) then
     if rank < 0 or rank > 0xffffffff or bits <= 0 or bits > 0xffffffff then invalid("invalid C integer shape") end
     return cmodel.CType.integer(rank, bits, signed)

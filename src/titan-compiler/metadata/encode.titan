@@ -31,6 +31,7 @@ local function Numbering:c_row(ty: cmodel.CType): CTypeRow
   case ty
   when void_type() then return CTypeRow.void_type()
   when c_bool() then return CTypeRow.c_bool()
+  when plain_char(signed) then return CTypeRow.plain_char(signed)
   when integer(rank, bits, signed) then return CTypeRow.integer(rank, bits, signed)
   when floating(format) then return CTypeRow.floating(format)
   when pointer(pointee) then return CTypeRow.pointer(self:c_id(pointee))
@@ -156,7 +157,7 @@ end
 local function write_public(view: types.InterfaceSnapshot, target: targets.TargetSpec): string
   destination(target)
   if view.abi_key ~= target.abi_key then invalid("incompatible metadata target") end
-  const pool = new_pool(validate_public(view, target, nil))
+  const pool = new_pool(validate_public(view, target, nil), target)
   for i = 1, #view.layouts do pool:add_owner(view.layouts[i].owner) end
   for i = 1, #view.imports do pool:add(view.imports[i].name) end
   pool:add_list(view.obligations)
@@ -194,7 +195,7 @@ local function write_source(item: SourceRecord, target: targets.TargetSpec, publ
                             object_digest: string): string
   destination(target)
   valid_binding(private_kind, public_digest, object_digest)
-  const pool = new_pool(validate_source(item, nil))
+  const pool = new_pool(validate_source(item, nil), target)
   const out = Envelope({}, {}, 0, 0)
   declarations(out, pool, item.private_entries, false)
   section(out, 6, {item.recipe} as const {string}, function (rows: const {string}): string

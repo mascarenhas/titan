@@ -19,8 +19,9 @@ function After:cancelled(): boolean
   return false
 end
 
-local function destination(): targets.TargetSpec
-  const runtime = targets.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf", {}, {})
+local function destination(unsigned_char: boolean?): targets.TargetSpec
+  const runtime = targets.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf",
+                                        {targets.Scalar("char", 8, 1, 1, not unsigned_char)}, {})
   return targets.TargetSpec(targets.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
       "e-p:64:64", targets.ObjectFormat.elf(), 64, 64, true, 3, targets.Profile.validation(), runtime, strings.rep("a", 32))
 end
@@ -126,6 +127,29 @@ end
 
 local function one(section: integer, count: integer, bytes: string): string
   return packet({metadata.PageRef(section, 1, count, #bytes)}, bytes)
+end
+
+function test_plain_char_identity_and_target_signedness(_: test.Context)
+  for index = 1, 2 do
+    const signed = index == 1
+    const target, opposite = destination(not signed), destination(signed)
+    const plain = c.CType.plain_char(signed)
+    const numeric = c.CType.integer(1, 8, signed)
+    const ptr = types.Type.foreign(c.CType.pointer(c.CType.qualified(plain, true, false)))
+    const bytes_ptr = types.Type.foreign(c.CType.pointer(c.CType.qualified(numeric, true, false)))
+    const view = snapshot({types.Export.alias("Text", ptr), types.Export.alias("Bytes", bytes_ptr)})
+    const bytes = ok(metadata.encode_public(view, target))
+    const restored = ok(metadata.read_public(bytes, "m", target, metadata.reader(), After(nil)))
+    case restored.exports[1]
+    when alias(_, ty) then test.assert(ty:same(ptr) and not ty:same(bytes_ptr))
+    else raise "expected a public C pointer alias" end
+    const members = metadata.inventory(restored)
+    test.assert(members[1].key ~= members[2].key)
+    -- Simulate an otherwise intact envelope which disagrees with the target
+    -- facts. The synthetic targets intentionally share their ABI digest.
+    reject(metadata.encode_public(view, opposite), "plain char signedness")
+    reject(metadata.read_public(bytes, "m", opposite, metadata.reader(), After(nil)), "plain char signedness")
+  end
 end
 
 function test_bounded_framing_and_normalization(_: test.Context)
