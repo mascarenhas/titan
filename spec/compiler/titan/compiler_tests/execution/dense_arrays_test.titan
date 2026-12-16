@@ -1,0 +1,258 @@
+-- Portable ABI 3 execution suite for spec/coder/dense_arrays_spec.lua.
+
+local test = import "test"
+local lua = import "lua"
+local _m = import "compiler_tests.execution.dense_arrays_mod"
+
+local function run_lua(chunk: string)
+  const fn = lua.load(chunk, "=dense_arrays_test", nil)
+  const _ = fn()
+end
+
+function test_dense_arrays_core_writers_boundaries_and_order(_: test.Context)
+  -- @74, @228, @295, @379, @498, @608, @648, @665, @748, @834, @1105, @1174, @1300
+  const m_open = _m.map_open_results(function (): (...: integer) return 20, 30 end)
+  test.assert(m_open[1] == 10 and m_open[2] == 20 and m_open[3] == 30)
+
+  run_lua([[
+    local m = require "compiler_tests.execution.dense_arrays_mod"
+    local function fails(f, text)
+      local ok, err = pcall(f)
+      assert(not ok and tostring(err):find(text, 1, true), tostring(err))
+    end
+
+    -- @228 fixed & open construction counts and trailing-nil backscan
+    local fx = m.fixed_vals()
+    assert(#fx == 3 and fx[1] == 1 and fx[2] == nil and fx[3] == 3 and fx[4] == nil)
+    local op = m.opened_vals(function () return 2, nil, 4, nil end)
+    assert(#op == 4 and op[1] == 1 and op[2] == 2 and op[3] == nil and op[4] == 4 and op[5] == nil)
+
+    -- @295, @379 writers per element type
+    local i1, i2 = m.ints_one(), m.ints_two()
+    assert(i1[1] == 1 and i2[1] == 2)
+    m.titan_write_int(i1, 2, 99)
+    assert(i1[2] == 99)
+    fails(function () i1[1] = "bad" end, "expected integer")
+    local bs = m.bools_arr()
+    assert(bs[1] == false)
+    bs[1] = 1
+    assert(bs[1] == true)
+    local ws = m.words_arr()
+    assert(ws[1] == "word")
+    fails(function () ws[1] = 1 end, "expected string")
+    local nv = m.nested_vals()
+    assert(nv[1][1] == 4)
+    fails(function () nv[1] = { 1 } end, "expected array")
+
+    -- @498 highest-present length and canonical Lua identity
+    local a = m.make_vals()
+    assert(type(a) == "userdata" and getmetatable(a) == "Titan array metatable")
+    assert(#a == 3 and a[1] == 10 and a[2] == nil and a[3] == 30 and a[0] == nil and a[-1] == nil)
+    assert(m.echo_vals(a) == a and m.vals_as_value(a) == a and m.vals_from_value(m.vals_as_value(a)) == a)
+    assert(m.stored_vals == m.stored_vals)
+    local nils = m.all_nil_vals()
+    assert(type(nils) == "userdata" and #nils == 0 and nils[1] == nil)
+
+    m.set_val(a, 5, "five"); assert(#a == 5 and a[5] == "five")
+    m.set_val(a, 4, nil); assert(#a == 5)
+    m.set_val(a, 5, nil); assert(#a == 3)
+    m.set_val(a, 3, nil); assert(#a == 1)
+    m.set_val(a, 100, nil); assert(#a == 1)
+    a[4] = "four"; assert(#a == 4 and m.at_val(a, 4) == "four")
+    a[4] = nil; assert(#a == 1)
+
+    fails(function () m.set_val(a, 0, 9) end, "array index must be positive")
+    fails(function () a[-1] = 9 end, "Titan array index must be positive")
+    fails(function () return a[1.5] end, "Titan array index must be an integer")
+    fails(function () a["1"] = 9 end, "Titan array index must be an integer")
+    assert(not pcall(rawget, a, 1) and not pcall(rawset, a, 1, 2) and not pcall(rawlen, a))
+    fails(function () m.echo_vals({ 1, 2, 3 }) end, "expected array")
+    assert(m.int_map_len({ 10, 20, 30 }) == 3)
+
+    local ints = m.make_int3()
+    fails(function () ints[2] = "wrong" end, "expected integer")
+    assert(#ints == 3 and m.int_at(ints, 2) == 2)
+
+    -- @608 Array proxy rejected where Map required
+    local av = m.array_as_val()
+    assert(type(av) == "userdata")
+    local rmok, rmerr = pcall(m.require_map, av)
+    local rmmsg = tostring(rmerr)
+    assert(not rmok and (rmmsg:find("expected { integer : value }", 1, true) or rmmsg:find("expected table", 1, true)), rmmsg)
+    local mv = m.map_as_val()
+    assert(type(mv) == "table" and m.require_map(mv) == mv)
+    local plain = { [1] = "plain" }
+    assert(m.require_map(plain) == plain)
+
+    -- @648 stock-Lua table library on table-like Array proxies
+    local ta = m.make_table_arr()
+    table.insert(ta, 40)
+    assert(#ta == 4 and ta[4] == 40)
+    table.sort(ta)
+    assert(ta[1] == 10 and ta[2] == 20 and ta[3] == 30 and ta[4] == 40)
+    assert(table.remove(ta) == 40 and #ta == 3)
+    assert(table.concat(ta, ",") == "10,20,30")
+
+    -- @665 nested Arrays in Maps, values, records, Lua accessors
+    local mp, hld, boxed = m.make_nested_holders()
+    assert(rawequal(mp.a, hld.items) and rawequal(hld.items, hld.maybe) and rawequal(hld.items, boxed))
+    mp.a[1] = 99
+    assert(hld.items[1] == 99)
+
+    -- @834 variadic & flexible Array/Map/Option dispatch
+    local a1, a2 = m.ints_one(), m.ints_two()
+    local ma, mb = { [1] = 1 }, { [1] = 2 }
+    assert(m.array_variadic(a1, a2) == a1 and m.map_variadic(ma, mb) == ma)
+    assert(m.option_variadic(a1, nil) == a1 and m.option_variadic(nil, a1) == nil)
+    local ax, ay = m.array_flexible(a1); assert(ax == a1 and ay == a1)
+    local mx, my = m.map_flexible(ma); assert(mx == ma and my == ma)
+    local dop = table.pack(m.option_flexible(a1))
+    assert(dop.n == 3 and dop[1] == a1 and dop[2] == nil and dop[3] == a1)
+    local nop = table.pack(m.option_flexible(nil))
+    assert(nop.n == 3 and nop[1] == nil and nop[2] == nil and nop[3] == nil)
+    assert(m.call_array_variadic(function (...) return select(2, ...) end, a1, a2) == a2)
+    assert(m.call_map_variadic(function (...) return select(2, ...) end, ma, mb) == mb)
+    assert(m.call_option_variadic(function (...) return select(2, ...) end, nil, a1) == a1)
+    local gax, gay = m.call_array_flexible(function (v) return v, a2 end, a1)
+    assert(gax == a1 and gay == a2)
+    local gmx, gmy = m.call_map_flexible(function (v) return v, mb end, ma)
+    assert(gmx == ma and gmy == mb)
+    local gop = table.pack(m.call_option_flexible(function (v) return v, nil, a1 end, a1))
+    assert(gop.n == 3 and gop[1] == a1 and gop[2] == nil and gop[3] == a1)
+
+    -- @1105 collectable elements survive when Array is sole owner
+    for _, mode in ipairs({ "incremental", "generational" }) do
+      collectgarbage(mode)
+      local strs, maps, recs, arrs, fns, vals = m.retained_elements()
+      local weak = setmetatable({}, { __mode = "v" })
+      weak[1], weak[2], weak[3], weak[4], weak[5] = maps[1], recs[1], arrs[1], fns[1], vals[1]
+      for i = 1, 2000 do local _ = { i, i + 1 } end
+      collectgarbage("collect"); collectgarbage("collect")
+      assert(#strs[1] == 257 and maps[1].answer == 42 and recs[1].n == 43)
+      assert(arrs[1][1] == 44 and fns[1]() == 45 and vals[1].n == 46)
+      assert(weak[1] == maps[1] and weak[2] == recs[1] and weak[3] == arrs[1])
+      assert(weak[4] == fns[1] and weak[5] == vals[1])
+    end
+    collectgarbage("incremental")
+
+    -- @1174 indexed assignment order and failure order
+    assert(m.run_idx_order() == 123 and m.cur_1174[1] == 99)
+    assert(not pcall(m.bad_idx_order) and m.seen_1174 == 13 and m.cur_1174[1] == 99 and m.cur_1174[0] == nil)
+    assert(m.run_multi_idx() == 123456 and m.cur_1174[1] == 101 and m.oth_1174[1] == 202)
+    assert(not pcall(m.bad_multi_idx) and m.seen_1174 == 123456 and m.cur_1174[1] == 303 and m.oth_1174[1] == 202)
+
+    -- @1300 mixed multi-assignment lvalues before RHS and left-to-right stores
+    assert(m.run_mixed_multi(true) == 12345678)
+    assert(m.map_1300.slot == 100 and m.cell_1300.item == 200 and m.arr_1300[1] == 300)
+    m.map_1300.slot = 41; m.cell_1300.item = 51; m.arr_1300[1] = 61
+    assert(not pcall(m.run_mixed_multi, false) and m.seen_1300 == 12345678)
+    assert(m.map_1300.slot == 100 and m.cell_1300.item == 200 and m.arr_1300[1] == 61)
+  ]])
+end
+
+function test_dense_arrays_const_maybe_const_options_generics_and_adapters(_: test.Context)
+  -- @1538, @1672, @1776, @1880, @1935, @1984, @2029, @2059, @2098, @2140, @2195, @2256, @2334
+  run_lua([[
+    local m = require "compiler_tests.execution.dense_arrays_mod"
+
+    -- @1538, @1672 maybe-const Arrays, casts, linear returns
+    local mut, cst = m.mc_samples()
+    assert(m.maybe_const_sum(mut) == 60 and m.maybe_const_sum(cst) == 600)
+    local fm = m.map_and_freeze(mut)
+    assert(getmetatable(fm) == "Titan const array metatable" and #fm == 3 and fm[1] == 100 and fm[3] == 300)
+    local fc = m.map_and_freeze(cst)
+    assert(getmetatable(fc) == "Titan const array metatable" and #fc == 3 and fc[1] == 1000 and fc[3] == 3000)
+
+    -- @1776 concrete const Arrays in maybe-const contexts
+    local function check_const(xs, exp)
+      assert(getmetatable(xs) == "Titan const array metatable")
+      assert(rawequal(m.as_const_ints(xs), xs))
+      local ok, err = pcall(m.as_mut_ints, xs)
+      assert(not ok and tostring(err):find("expected", 1, true), tostring(err))
+      assert(#xs == #exp)
+      for i, v in ipairs(exp) do assert(xs[i] == v) end
+    end
+    local g, e, opt, cap, crt, arg, col, wr, fx, src = m.mc_direct()
+    check_const(g, { 1 }); check_const(e, {}); check_const(opt, { 8 }); check_const(cap, { 2 })
+    check_const(crt, { 3 }); check_const(arg, { 9, 10 }); check_const(col, { 4, 5 })
+    assert(getmetatable(src) == "Titan array metatable" and rawequal(m.as_mut_ints(src), src))
+    check_const(m.mc_spread_lit(src), { 4, 5 }); check_const(wr, { 6 }); check_const(fx, { 7 })
+    local n1, n2, n3, n4, n5 = m.mc_nested()
+    check_const(n1, { 11 }); check_const(n2, { 12 }); check_const(n3, { 13 })
+    check_const(n4, { 14 }); check_const(n5, { 15 })
+
+    -- @1880 Option widening preserves Array identity & nil
+    local sm, sc = m.str_samples()
+    local function check_views(xs, a, b, c) assert(rawequal(xs, a) and rawequal(xs, b) and rawequal(xs, c)) end
+    check_views(sm, m.widen_mut_str(sm))
+    check_views(sc, m.widen_const_str(sc))
+    assert(m.widen_nil_str(nil) == nil)
+    local ok, err = pcall(m.widen_force_str, nil)
+    local msg = tostring(err)
+    assert(not ok and (msg:find("expected a present value", 1, true) or msg:find("but found nil", 1, true)), msg)
+
+    -- @1935, @1984 guarded maybe-const Option views over gradual Array elements
+    local gm, gc = m.grad_mut(), m.grad_const()
+    assert(m.grad_read_mut(gm, 1) == 24 and m.grad_read_const(gc) == 25)
+    assert(rawequal(m.grad_widen(gm), gm) and m.grad_widen(nil) == nil)
+    assert(m.grad_read_opt(gm, 1) == 24 and m.grad_alias(gm, 37) == 37 and gm[1] == 37)
+    ok, err = pcall(m.grad_read_opt, gm, 2)
+    assert(not ok and tostring(err):find("integer", 1, true), tostring(err))
+    local gw, gf = m.grad_wrap(gm), m.grad_force(gc)
+    assert(rawequal(gm, gw) and rawequal(gc, gf))
+    local gq1, gq2 = m.grad_same_qual(gm)
+    assert(rawequal(gm, gq1) and rawequal(gm, gq2) and m.grad_read_view(gw, 1) == 37)
+    ok, err = pcall(m.grad_read_view, gf, 2)
+    assert(not ok and tostring(err):find("integer", 1, true), tostring(err))
+
+    -- @2059, @2098 finite, iterator, and Interface field snapshot widening (@2029 pending checker/expansion.titan:219)
+    assert(rawequal(m.iter_widen_mc(mut), mut) and m.iter_widen_mc(nil) == nil)
+    local wp, ws, wf = m.widen_finite_slots()
+    assert(wp == 41 and ws == 23 and getmetatable(wf) == "Titan const array metatable" and wf[1] == 42)
+    local wk, wv = next(m.widen_const_key_map())
+    assert(getmetatable(wk) == "Titan const array metatable" and wk[1] == 7 and wv == 33)
+    local si, so = m.snap_arr_iface(mut, mut)
+    assert(rawequal(si, mut) and rawequal(so, mut))
+    local _, sn = m.snap_arr_iface(mut, nil)
+    assert(sn == nil)
+
+    -- @2140 concrete Arrays at inferred and erased generic edges
+    local c1, c2, c3, gl4, gl0, gl5, glfx = m.gen_literals()
+    assert(c1 == 2 and c2 == 3 and c3 == 1 and gl4[1] == 4 and #gl0 == 0 and gl5[1] == 5)
+    assert(getmetatable(gl4) == "Titan const array metatable" and getmetatable(gl0) == "Titan const array metatable")
+    assert(getmetatable(gl5) == "Titan const array metatable" and getmetatable(glfx) == "Titan const array metatable")
+    local rm, rw, rf = m.gen_replay(mut, cst)
+    assert(rawequal(rm, mut) and rawequal(rf, mut) and rawequal(rw, cst))
+
+    -- @2195 boxed and strict Array tag predicates
+    local function chk_box(xs, v, o, c)
+      local a, b, d = m.pred_boxed(xs)
+      assert(a == v and b == o and d == c)
+    end
+    chk_box(mut, true, true, true); chk_box(cst, true, true, false)
+    chk_box(nil, false, true, false); chk_box({}, false, false, false); chk_box(42, false, false, false)
+    assert(m.pred_strict(mut) and m.pred_strict(cst) and m.pred_strict(nil))
+    local im1, if1, nc1 = m.pred_native(mut)
+    assert(im1 and not if1 and nc1 == 2)
+    local im2, if2, nc2 = m.pred_native(cst)
+    assert(not im2 and if2 and nc2 == 2)
+
+    -- @2256 maybe-const Array guards through callable and Interface adapters
+    for _, item in ipairs({ mut, cst }) do
+      assert(m.mc_adapt_args({ item = item }) == item[1])
+      assert(m.mc_adapt_opt_arg(item) == #item)
+      assert(rawequal(m.mc_adapt_results(item), item))
+      local rd, gv = m.mc_adapt_methods(item)
+      assert(rawequal(rd, item) and rawequal(gv, item))
+    end
+    assert(m.mc_adapt_opt_arg(nil) == 64 and m.mc_adapt_method_res(nil) == nil)
+    assert(not pcall(m.mc_adapt_args, { item = { 41 } }))
+    assert(not pcall(m.mc_adapt_results, { 41 }))
+    assert(not pcall(m.mc_adapt_methods, { 41 }))
+    assert(not pcall(m.mc_adapt_method_res, { 41 }))
+
+    -- @2334 sibling evidence for generic literal with dependent call
+    local dep_res = m.dep_sibling_replay()
+    assert(getmetatable(dep_res) == "Titan const array metatable" and #dep_res == 1 and dep_res[1] == 51)
+  ]])
+end

@@ -1,0 +1,159 @@
+-- Portable ABI 3 execution module for spec/coder/map_metamethods_spec.lua.
+
+order: integer = 0
+
+function mark(digit: integer): nil
+  order = order * 10 + digit
+  return nil
+end
+
+function read_string(map: {string: integer}, key: string): integer return map[key] end
+function read_integer(map: {integer: integer}, key: integer): integer return map[key] end
+function read_float(map: {float: integer}, key: float): integer return map[key] end
+function read_value(map: {value: integer}, key: value): integer return map[key] end
+function read_any(map: {string: value}, key: string): value return map[key] end
+
+function write_string(map: {string: integer}, key: string, item: integer): nil
+  map[key] = item
+  return nil
+end
+
+function write_integer(map: {integer: integer}, key: integer, item: integer): nil
+  map[key] = item
+  return nil
+end
+
+function write_float(map: {float: integer}, key: float, item: integer): nil
+  map[key] = item
+  return nil
+end
+
+function write_value(map: {value: integer}, key: value, item: integer): nil
+  map[key] = item
+  return nil
+end
+
+function write_any(map: {string: value}, key: string, item: value): nil
+  map[key] = item
+  return nil
+end
+
+function construct(): {string: integer} return { ["one"] = 1 } end
+function map_length(map: {integer: value}): integer return #map end
+
+function maps_equal(left: {string: integer}, right: {string: integer}): boolean
+  return left == right
+end
+
+function maps_unequal(left: {string: integer}, right: {string: integer}): boolean
+  return left ~= right
+end
+
+function map_value_equal(left: {string: integer}, right: value): boolean
+  return left == right
+end
+
+function map_value_unequal(left: {string: integer}, right: value): boolean
+  return left ~= right
+end
+
+function value_map_equal(left: value, right: {string: integer}): boolean
+  return left == right
+end
+
+function value_map_unequal(left: value, right: {string: integer}): boolean
+  return left ~= right
+end
+
+function values_equal(left: value, right: value): boolean return left == right end
+function values_unequal(left: value, right: value): boolean return left ~= right end
+function arrays_equal(left: {integer}, right: {integer}): boolean return left == right end
+function make_array(): {integer} return { 1 } end
+
+local function read_map_operand(map: {string: integer}): {string: integer}
+  mark(1)
+  return map
+end
+
+local function read_key_operand(key: string): string
+  mark(2)
+  return key
+end
+
+function ordered_read(map: {string: integer}, key: string): integer
+  order = 0
+  const item = read_map_operand(map)[read_key_operand(key)]
+  return order + item - item
+end
+
+local function write_map_operand(map: {string: integer}): {string: integer}
+  mark(1)
+  return map
+end
+
+local function write_key_operand(key: string): string
+  mark(2)
+  return key
+end
+
+local function write_item_operand(item: integer): integer
+  mark(3)
+  return item
+end
+
+function ordered_write(map: {string: integer}, key: string, item: integer): integer
+  order = 0
+  write_map_operand(map)[write_key_operand(key)] = write_item_operand(item)
+  return order
+end
+
+local function eq_left(map: {string: integer}): {string: integer}
+  mark(1)
+  return map
+end
+
+local function eq_right(map: {string: integer}): {string: integer}
+  mark(2)
+  return map
+end
+
+function ordered_equal(left: {string: integer}, right: {string: integer}): (boolean, integer)
+  order = 0
+  const same = eq_left(left) == eq_right(right)
+  return same, order
+end
+
+local function len_operand(map: {integer: value}): {integer: value}
+  mark(1)
+  return map
+end
+
+function ordered_length(map: {integer: value}): integer
+  order = 0
+  const n = #len_operand(map)
+  return order + n - n
+end
+
+function relocate_read(map: {string: integer}, key: string): (integer, string)
+  const keep = "kept-" .. key
+  const item = map[key]
+  return item, keep
+end
+
+function relocate_write(map: {string: integer}, key: string, item: integer): string
+  const keep = "kept-" .. key
+  map[key] = item
+  return keep
+end
+
+function relocate_equal(left: {string: integer}, right: {string: integer}, tag: string): (boolean, string)
+  const keep = "kept-" .. tag
+  const same = left == right
+  return same, keep
+end
+
+function relocate_length(map: {integer: value}, tag: string): (integer, string)
+  const keep = "kept-" .. tag
+  const n = #map
+  return n, keep
+end

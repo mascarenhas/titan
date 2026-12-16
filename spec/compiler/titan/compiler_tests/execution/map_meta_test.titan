@@ -1,0 +1,167 @@
+-- Portable ABI 3 execution suite for spec/coder/map_metamethods_spec.lua.
+
+local test = import "test"
+local lua = import "lua"
+local _m = import "compiler_tests.execution.map_meta_mod"
+local _fresh = import "compiler_tests.execution.map_meta_fresh"
+
+local function run_lua(chunk: string)
+  const fn = lua.load(chunk, "=map_meta_test", nil)
+  const _ = fn()
+end
+
+function test_map_metamethods_index_newindex_eq_len_order_and_init(_: test.Context)
+  -- @1113 fresh callable-bearing Map ops in native initialization
+  test.assert(_fresh.run())
+  test.assert(_m.construct()["one"] == 1)
+
+  run_lua([[
+    local m = require "compiler_tests.execution.map_meta_mod"
+
+    -- @371 __index functions, tables, recursive values, key paths, errors
+    local calls = 0
+    local direct = setmetatable({ hit = 10 }, {
+      __index = function (_, key) calls = calls + 1; assert(key == "missing"); return 20 end,
+    })
+    assert(m.read_string(direct, "hit") == 10 and calls == 0)
+    assert(m.read_string(direct, "missing") == 20 and calls == 1)
+    assert(m.read_string(setmetatable({}, { __index = { answer = 30 } }), "answer") == 30)
+
+    local tail = setmetatable({}, { __index = function (_, k) assert(k == "deep"); return 40 end })
+    local head = setmetatable({}, { __index = setmetatable({}, { __index = tail }) })
+    assert(m.read_string(head, "deep") == 40)
+
+    local proxy = m.make_array()
+    local oldmeta = debug.getmetatable(proxy)
+    debug.setmetatable(proxy, { __index = function (_, k) assert(k == "userdata"); return 50 end })
+    assert(m.read_string(setmetatable({}, { __index = proxy }), "userdata") == 50)
+    debug.setmetatable(proxy, oldmeta)
+
+    local long_key = string.rep("long-key-", 20)
+    assert(m.read_string(setmetatable({}, { __index = function (_, k) assert(k == long_key); return 61 end }), long_key) == 61)
+    assert(m.read_integer(setmetatable({}, { __index = function (_, k) assert(math.type(k) == "integer" and k == 7); return 62 end }), 7) == 62)
+
+    local fkeys = {}
+    local by_flt = setmetatable({}, { __index = function (_, k) fkeys[#fkeys + 1] = k; return #fkeys == 1 and 63 or 64 end })
+    assert(m.read_float(by_flt, 8.0) == 63 and m.read_float(by_flt, 2.5) == 64)
+    assert(fkeys[1] == 8.0 and fkeys[2] == 2.5 and math.type(fkeys[1]) == "float" and math.type(fkeys[2]) == "float")
+
+    local sentinel = {}
+    assert(m.read_value(setmetatable({}, { __index = function (_, k) assert(rawequal(k, sentinel)); return 65 end }), sentinel) == 65)
+    assert(m.read_any({}, "absent") == nil)
+
+    local ok, err = pcall(m.read_string, setmetatable({}, { __index = function () error("read metamethod exploded") end }), "x")
+    assert(not ok and tostring(err):find("read metamethod exploded", 1, true))
+    local l1, l2 = {}, {}
+    setmetatable(l1, { __index = l2 }); setmetatable(l2, { __index = l1 })
+    ok, err = pcall(m.read_string, l1, "loop")
+    assert(not ok and tostring(err):find("chain too long", 1, true))
+    ok, err = pcall(m.read_string, setmetatable({}, { __index = function () return 7.0 end }), "w")
+    assert(not ok and tostring(err):find("expected integer", 1, true), tostring(err))
+    ok, err = pcall(m.read_string, setmetatable({}, { __index = function () return "seven" end }), "w")
+    assert(not ok and tostring(err):find("expected integer", 1, true), tostring(err))
+
+    -- @488 __newindex functions, tables, key paths, nil writes, errors
+    local wcalls, wsink = 0, {}
+    local wdir = setmetatable({ hit = 10 }, {
+      __newindex = function (_, k, v) wcalls = wcalls + 1; wsink[k] = v end,
+    })
+    m.write_string(wdir, "hit", 11)
+    assert(wdir.hit == 11 and wcalls == 0)
+    m.write_string(wdir, "miss", 12)
+    assert(wsink.miss == 12 and wcalls == 1 and rawget(wdir, "miss") == nil)
+
+    local wtgt = {}
+    m.write_string(setmetatable({}, { __newindex = wtgt }), "fwd", 13)
+    assert(wtgt.fwd == 13)
+
+    local wic = 0
+    m.write_integer(setmetatable({}, { __newindex = function (_, k, v) wic = wic + 1; assert(k == 7 and v == 70) end }), 7, 70)
+    assert(wic == 1)
+    local wfc = 0
+    m.write_float(setmetatable({}, { __newindex = function (_, k, v) wfc = wfc + 1; assert(math.type(k) == "float" and v == 80) end }), 2.5, 80)
+    assert(wfc == 1)
+    local wvc = 0
+    local wv_exist = setmetatable({ [sentinel] = 1 }, { __newindex = function () wvc = wvc + 1 end })
+    m.write_value(wv_exist, sentinel, 66)
+    assert(wv_exist[sentinel] == 66 and wvc == 0)
+
+    local nc, nv = 0, "not called"
+    local nm = setmetatable({ existing = 1 }, { __newindex = function (_, k, v) nc = nc + 1; assert(k == "missing"); nv = v end })
+    m.write_any(nm, "existing", nil)
+    assert(rawget(nm, "existing") == nil and nc == 0)
+    m.write_any(nm, "missing", nil)
+    assert(nc == 1 and nv == nil)
+
+    ok, err = pcall(m.write_string, setmetatable({}, { __newindex = function () error("write metamethod exploded") end }), "x", 1)
+    assert(not ok and tostring(err):find("write metamethod exploded", 1, true))
+    local wl1, wl2 = {}, {}
+    setmetatable(wl1, { __newindex = wl2 }); setmetatable(wl2, { __newindex = wl1 })
+    ok, err = pcall(m.write_string, wl1, "loop", 1)
+    assert(not ok and tostring(err):find("chain too long", 1, true))
+
+    -- @637 __eq limited to comparisons with a statically typed Map operand
+    local eq_calls = 0
+    local same = setmetatable({}, { __eq = function () eq_calls = eq_calls + 1; return false end })
+    assert(m.maps_equal(same, same) and not m.maps_unequal(same, same) and eq_calls == 0)
+
+    local chosen = nil
+    local eql = setmetatable({}, { __eq = function () chosen = "left"; return "truthy" end })
+    local eqr = setmetatable({}, { __eq = function () chosen = "right"; return false end })
+    assert(m.maps_equal(eql, eqr) and chosen == "left")
+    assert(not m.maps_unequal(eql, eqr))
+    chosen = nil
+    assert(not m.maps_equal({}, eqr) and chosen == "right")
+    assert(m.map_value_equal(eql, eqr) and m.value_map_equal(eql, eqr))
+    assert(not m.map_value_equal(eql, 42) and m.map_value_unequal(eql, 42))
+    assert(not m.value_map_equal(42, eqr) and m.value_map_unequal(42, eqr))
+    -- value == value stays raw (never invokes __eq)
+    chosen = nil
+    assert(not m.values_equal(eql, eqr) and m.values_unequal(eql, eqr) and chosen == nil)
+    assert(not m.arrays_equal(m.make_array(), m.make_array()))
+    local eq_bad = setmetatable({}, { __eq = function () error("equality metamethod exploded") end })
+    ok, err = pcall(m.maps_equal, eq_bad, {})
+    assert(not ok and tostring(err):find("equality metamethod exploded", 1, true))
+
+    -- @817 __len for integer-keyed Maps with strict integer check
+    assert(m.map_length({ 10, 20, 30 }) == 3)
+    local lcalls = 0
+    local with_len
+    with_len = setmetatable({ 10, 20 }, {
+      __len = function (obj) lcalls = lcalls + 1; assert(rawequal(obj, with_len)); return 999, "ignored" end,
+    })
+    assert(m.map_length(with_len) == 999 and lcalls == 1)
+    local no_len = setmetatable({ 10, 20 }, {})
+    assert(m.map_length(no_len) == 2 and m.map_length(no_len) == 2)
+    local cc, cmap = 0, nil
+    local clbl = setmetatable({}, { __call = function (_, obj) cc = cc + 1; assert(rawequal(obj, cmap)); return 77 end })
+    cmap = setmetatable({ 10 }, { __len = clbl })
+    assert(m.map_length(cmap) == 77 and cc == 1)
+    ok, err = pcall(m.map_length, setmetatable({}, { __len = function () return 7.0 end }))
+    assert(not ok and tostring(err):find("expected integer", 1, true), tostring(err))
+    ok, err = pcall(m.map_length, setmetatable({}, { __len = function () return "seven" end }))
+    assert(not ok and tostring(err):find("expected integer", 1, true), tostring(err))
+    ok, err = pcall(m.map_length, setmetatable({}, { __len = function () error("length metamethod exploded") end }))
+    assert(not ok and tostring(err):find("length metamethod exploded", 1, true))
+
+    -- @876 operand order once and stack relocation root restoration
+    assert(m.ordered_read(setmetatable({}, { __index = function () m.mark(3); return 7 end }), "missing") == 123)
+    assert(m.ordered_write(setmetatable({}, { __newindex = function (_, k, v) m.mark(4); assert(k == "missing" and v == 7) end }), "missing", 7) == 1234)
+    local eq_ok, eq_ord = m.ordered_equal(setmetatable({}, { __eq = function () m.mark(3); return true end }), {})
+    assert(eq_ok and eq_ord == 123)
+    assert(m.ordered_length(setmetatable({}, { __len = function () m.mark(2); return 7 end })) == 12)
+
+    local names, vals = {}, {}
+    for i = 1, 190 do names[i] = "s" .. i; vals[i] = tostring(i) end
+    local grow = assert(load("return function() local " .. table.concat(names, ",") .. " = " .. table.concat(vals, ",") .. "; return s190 end"))()
+    local ri, rk = m.relocate_read(setmetatable({}, { __index = function () assert(grow() == 190); return 77 end }), "x")
+    assert(ri == 77 and rk == "kept-x")
+    local ws = {}
+    assert(m.relocate_write(setmetatable({}, { __newindex = function (_, k, v) assert(grow() == 190); ws[k] = v end }), "y", 88) == "kept-y" and ws.y == 88)
+    local es, ek = m.relocate_equal(setmetatable({}, { __eq = function () assert(grow() == 190); return true end }), {}, "z")
+    assert(es and ek == "kept-z")
+    local ln, lk = m.relocate_length(setmetatable({}, { __len = function () assert(grow() == 190); return 17 end }), "w")
+    assert(ln == 17 and lk == "kept-w")
+  ]])
+
+end

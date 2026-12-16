@@ -1,0 +1,354 @@
+-- Portable ABI 3 execution module for spec/coder/for_in_spec.lua (23/23).
+
+foreign import "for_in_ffi_runtime.h"
+
+-- @28 one-argument iterator with omitted tuple slots
+local one_i: integer = 0
+local function one_step(_: nil): integer?
+  if one_i >= 3 then return nil end
+  one_i = one_i + 1
+  return one_i
+end
+
+function run_one_arg(): integer
+  one_i = 0
+  local sum = 0
+  for x: integer in one_step do sum = sum + x end
+  return sum
+end
+
+-- @49 two-argument iterator with state and previous control
+local function two_step(limit: integer, n: integer): integer?
+  if n >= limit then return nil end
+  return n + 1
+end
+
+function run_two_arg(): integer
+  local sum = 0
+  for x: integer in two_step, 4, 0 do sum = sum + x end
+  return sum
+end
+
+-- @67 stops only on nil for boolean? controls
+local bool_i: integer = 0
+local function bool_step(_: nil): boolean?
+  bool_i = bool_i + 1
+  if bool_i == 1 then return false
+  elseif bool_i == 2 then return true
+  else return nil end
+end
+
+function run_bool_opt(): integer
+  bool_i = 0
+  local score = 0
+  for b: boolean in bool_step do
+    if b == false then score = score + 1 else score = score + 10 end
+  end
+  return score
+end
+
+-- @94 stops only on nil for value controls
+local val_i: integer = 0
+local function val_step(_: nil): value
+  val_i = val_i + 1
+  if val_i == 1 then return false
+  elseif val_i == 2 then return "x"
+  else return nil end
+end
+
+function run_val_ctrl(): integer
+  val_i = 0
+  local score = 0
+  for v: value in val_step do
+    if v == false then score = score + 1 else score = score + 10 end
+  end
+  return score
+end
+
+-- @121 close on normal exhaustion and break
+local closed_121: integer = 0
+local function close_121(limit: integer): nil
+  closed_121 = closed_121 + limit
+  return nil
+end
+
+function run_close_exhaust_and_break(): integer
+  closed_121 = 0
+  local sum = 0
+  for x: integer in two_step, 3, 0, close_121 do sum = sum + x end
+  for x: integer in two_step, 4, 0, close_121 do
+    if x == 2 then break end
+    sum = sum + x
+  end
+  return sum + closed_121
+end
+
+-- @150 computed record-field iterators and close functions
+record Holder
+  iter: function (value, value): integer?
+  close: function (value): nil
+end
+
+local built_150: integer = 0
+local calls_150: integer = 0
+local closed_150: integer = 0
+
+local function step_150(_: value, control: value): integer?
+  calls_150 = calls_150 + 1
+  const n = control as integer
+  if n >= 2 then return nil end
+  return n + 1
+end
+
+local function finish_150(state: value): nil
+  closed_150 = closed_150 + (state as integer)
+  return nil
+end
+
+local function hs_150(): {Holder}
+  built_150 = built_150 + 1
+  return { Holder(step_150, finish_150) }
+end
+
+function run_computed_fields(): (integer, integer, integer, integer)
+  built_150, calls_150, closed_150 = 0, 0, 0
+  local sum = 0
+  for n: integer in hs_150()[1].iter, 3, 0, hs_150()[1].close do sum = sum + n end
+  return sum, built_150, calls_150, closed_150
+end
+
+-- @190 zero-parameter close function
+local closed_190: integer = 0
+local function step_nil_2(_: nil, n: integer): integer?
+  if n >= 2 then return nil end
+  return n + 1
+end
+local function close_zero(): nil closed_190 = closed_190 + 20; return nil end
+
+function run_zero_param_close(): integer
+  closed_190 = 0
+  local sum = 0
+  for x: integer in step_nil_2, nil, 0, close_zero do sum = sum + x end
+  return sum + closed_190
+end
+
+-- @215, @238, @265 close on initial raise, update raise, body raise
+local closed_raise: integer = 0
+local function step_init_raise(_: nil): integer? raise "boom" end
+local function step_update_raise(_: nil, n: integer): integer?
+  if n == 0 then return 1 end
+  raise "boom"
+end
+local function step_one(_: nil): integer? return 1 end
+local function close_add7(_: nil): nil closed_raise = closed_raise + 7; return nil end
+local function close_add9(_: nil): nil closed_raise = closed_raise + 9; return nil end
+local function close_add5(_: nil): nil closed_raise = closed_raise + 5; return nil end
+
+function run_close_on_raises(): (integer, integer, integer)
+  closed_raise = 0
+  local r1, r2, r3 = 0, 0, 0
+  -- titan-lint: allow(extra-do-block-around-try)
+  do for _: integer in step_init_raise, nil, nil, close_add7 do end catch r1 = closed_raise end
+  closed_raise = 0
+  -- titan-lint: allow(extra-do-block-around-try)
+  do for _: integer in step_update_raise, nil, 0, close_add9 do end catch r2 = closed_raise end
+  closed_raise = 0
+  -- titan-lint: allow(extra-do-block-around-try)
+  do for _: integer in step_one, nil, nil, close_add5 do raise "body" end catch r3 = closed_raise end
+  return r1, r2, r3
+end
+
+-- @289, @310 close raise overrides pending return and pending break
+local function close_boom(_: nil): nil raise "closed" end
+
+function run_close_overrides_return(): integer
+  for _: integer in step_one, nil, nil, close_boom do return 3 end
+  return 0
+end
+
+function run_close_overrides_break(): integer
+  for _: integer in step_one, nil, nil, close_boom do break end
+  return 0
+end
+
+-- @331 captures fresh visible variable on each iteration
+local function step_nil_3(_: nil, n: integer): integer?
+  if n >= 3 then return nil end
+  return n + 1
+end
+
+function make_captured_closures(): {function (): integer}
+  const fns: {function (): integer} = {}
+  local i = 1
+  for x: integer in step_nil_3, nil, 0 do
+    fns[i] = function (): integer return x end
+    i = i + 1
+  end
+  return fns
+end
+
+-- @360 calls Lua iterator through generic value path
+function sum_lua_iter(step: function (nil): integer?): integer
+  local total = 0
+  for x: integer in step do total = total + x end
+  return total
+end
+
+-- @379 coerces value iterator and close slots to zero-parameter callables
+function run_val_zero_close(step: value, closev: value): integer
+  local total = 0
+  for x: integer in step, nil, nil, closev do total = total + x end
+  return total
+end
+
+-- @403 treats nil close from contextual value factory as absent
+function factory_sum(factory: value): integer
+  local total = 0
+  for x: integer in factory() do total = total + x end
+  return total
+end
+
+function factory_first(factory: value): integer
+  for x: integer in factory() do return x end
+  return 0
+end
+
+function factory_break(factory: value): integer
+  local first = 0
+  for x: integer in factory() do first = x; break end
+  return first + 100
+end
+
+function factory_body_raise(factory: value): nil
+  for _: integer in factory() do raise "body" end
+  return nil
+end
+
+function factory_strict_close(step: value, closev: value): nil
+  const typed: function () = closev
+  for _: integer in step, nil, nil, typed do end
+  return nil
+end
+
+-- @539 coerces value iterators using state and initial control
+function sum_val_state_ctrl(step: value): integer
+  local total = 0
+  for x: integer in step, 4, 0 do total = total + x end
+  return total
+end
+
+-- @556 foreign functions as iterator and close callables
+function ffi_sum(): integer
+  ffi.for_in_ffi_reset()
+  local total = 0
+  for p: foreign for_in_ffi_int_ptr in ffi.for_in_ffi_next, nil, nil, ffi.for_in_ffi_close do
+    total = total + (p[0] as integer)
+  end
+  return total + (ffi.for_in_ffi_closed as integer)
+end
+
+function ffi_pointer_sum(): integer
+  ffi.for_in_ffi_reset()
+  local total = 0
+  for p: foreign for_in_ffi_int_ptr in ffi.for_in_ffi_next_pointer, nil, nil, ffi.for_in_ffi_close_pointer do
+    total = total + (p[0] as integer)
+  end
+  return total + (ffi.for_in_ffi_closed as integer)
+end
+
+-- @609 fills state and initial control from trailing variadic spread
+local function spread_step(limitv: value, nv: value): value
+  const limit, n = limitv as integer, nv as integer
+  if n >= limit then return nil end
+  return n + 1
+end
+
+function sum_spread_ctrl(...: value): integer
+  local total = 0
+  for x: value in spread_step, ... do total = total + (x as integer) end
+  return total
+end
+
+-- @633 takes close function from trailing variadic spread
+local closed_633: integer = 0
+local function close_633(_: nil): nil closed_633 = closed_633 + 10; return nil end
+local function go_spread_close(...: function (nil): nil): integer
+  local total = 0
+  for x: integer in step_nil_3, nil, 0, ... do total = total + x end
+  return total + closed_633
+end
+
+function run_spread_close(): integer
+  closed_633 = 0
+  return go_spread_close(close_633)
+end
+
+-- @666 flex-only iterator and discards flexible close results
+local calls_666: integer = 0
+local closed_666: integer = 0
+local surplus_666: integer = 0
+
+local function flex_step_666(): (...: integer)
+  calls_666 = calls_666 + 1
+  if calls_666 == 1 then return 1, 10, 100
+  elseif calls_666 == 2 then return 2
+  else return end
+end
+
+local function flex_close_666(): (...: integer)
+  closed_666 = closed_666 + 1
+  return 70, 80
+end
+
+local function surplus_666_fn(): integer
+  surplus_666 = surplus_666 + 1
+  return 999
+end
+
+function run_flex_only(): (integer, integer, integer, integer)
+  calls_666, closed_666, surplus_666 = 0, 0, 0
+  local total = 0
+  for n: integer, extra: integer? in flex_step_666, 111, 222, flex_close_666, surplus_666_fn() do
+    total = total * 1000 + n * 100
+    if extra then total = total + (extra as integer) end
+  end
+  return total, calls_666, closed_666, surplus_666
+end
+
+-- @714 fixed iterator control with projected flexible results
+local calls_714: integer = 0
+local function fixed_flex_step(): (integer?, ...: string)
+  calls_714 = calls_714 + 1
+  if calls_714 == 1 then return 1, "a", "bb", "surplus"
+  elseif calls_714 == 2 then return 2, "c"
+  else return nil, "after", "exhaustion" end
+end
+
+function run_fixed_plus_flex(): (integer, integer, integer)
+  calls_714 = 0
+  local total, iterations = 0, 0
+  for n: integer, first: string?, second: string? in fixed_flex_step do
+    iterations = iterations + 1
+    total = total * 1000 + n * 100
+    if first then total = total + #(first as string) * 10 end
+    if second then total = total + #(second as string) end
+  end
+  return total, iterations, calls_714
+end
+
+-- @752 keeps GC iterator results alive across loop churn
+local function gc_step(_: nil, n: integer): (integer?, string)
+  if n >= 30 then return nil, "" end
+  const next_n = n + 1
+  return next_n, "s" .. next_n
+end
+
+function run_gc_churn(): integer
+  local acc = 0
+  for n: integer, label: string in gc_step, nil, 0 do
+    const junk: {integer} = {}
+    for i = 1, 100 do junk[i] = i end
+    acc = acc + n + #label + #junk - #junk
+  end
+  return acc
+end

@@ -1,0 +1,33 @@
+-- Consumer for generics_spec.lua@1693.
+
+local provider = import "compiler_tests.execution.generics_layout_provider"
+
+function run(): boolean
+  const crate = provider.Crate<|integer|>(41)
+  const fixed = provider.IntBox(42)
+  if crate.item ~= 41 or fixed.item ~= 42 then return false end
+
+  const box = provider.make<|integer|>(7, 10, 20, 30)
+  box.first = 11
+  box.second = 22
+  box.third = 33
+  if box.first ~= 11 or box.second ~= 22 or box.third ~= 33 or provider.reveal<|integer|>(box) ~= 7 then
+    return false
+  end
+
+  const maybe = provider.Maybe<|integer|>.second(42)
+  case maybe
+  when first(_) then return false
+  when second(item) then
+    if item ~= 42 then return false end
+  else
+    return false
+  end
+
+  case provider.make_hidden<|integer|>(9)
+  when first(_) then return false
+  when second(_) then return false
+  when absent() then return false
+  else return true
+  end
+end

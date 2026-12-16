@@ -1,0 +1,15 @@
+-- Cross-module Interface implementer fixture for interfaces_spec.lua@2037.
+
+offset: integer = 2
+
+record Box
+  item: integer
+end
+
+function Box:add(x: integer): integer
+  return self.item + x + offset
+end
+
+function Box:adjust(x: integer): integer
+  return self.item + x + offset
+end

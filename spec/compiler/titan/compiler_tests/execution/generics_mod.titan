@@ -1,0 +1,704 @@
+-- Portable ABI 3 execution module for spec/coder/generics_spec.lua.
+
+-- @28 omitted named arguments through generic erasure
+union Packet<|T|>
+  pair(item: T, last: T?)
+end
+
+record NamedBox<|T|>
+  item: T
+  last: T?
+end
+
+function missing_named<|T|>(item: T, last: T?): boolean
+  const _: value = item
+  return last == nil
+end
+
+function run_omitted_named(): boolean
+  const explicit = Packet<|integer|>.pair { item = 42 }
+  const inferred = Packet.pair { item = 43 }
+  const box = NamedBox<|integer|> { item = 44 }
+  if box.last ~= nil then return false end
+  if not missing_named<|integer|> { item = 45 } then return false end
+  if not missing_named { item = 46 } then return false end
+  case explicit
+  when pair { item, last } then
+    if item ~= 42 or last ~= nil then return false end
+  end
+  case inferred
+  when pair { last, item } then
+    return item == 43 and last == nil
+  end
+end
+
+-- @64 declared generic nominal metadata (verified via titan.reflect)
+interface MetaReader<|T|>
+  function get(): T
+end
+
+record MetaBox<|T|>
+  local hidden: T
+  item: T
+  optional: T?
+end
+
+union MetaChoice<|T|>
+  local hidden(T)
+  item(T)
+end
+
+record MetaHolder<|T: MetaReader<|integer|>|>
+  item: T
+end
+
+record MetaImpl
+  n: integer
+end
+
+function MetaImpl:get(): integer return self.n end
+
+function make_meta_samples(): (MetaBox<|integer|>, MetaChoice<|integer|>, MetaHolder<|MetaImpl|>)
+  return MetaBox<|integer|>(1, 2, 3), MetaChoice<|integer|>.item(4), MetaHolder<|MetaImpl|>(MetaImpl(5))
+end
+
+-- @117 declared schemes vs erased identity
+record Token end
+
+function identity<|T|>(item: T): T return item end
+function accepts<|T|>(item: T): boolean return item is T end
+
+function id_number(): integer return identity(42) end
+function id_text(): string return identity("ok") end
+
+function id_defaulted(): integer
+  const generic = identity
+  const boxed: value = identity
+  const from_box = boxed as function (value): value
+  return (generic(40) as integer) + (from_box(2) as integer)
+end
+
+function id_same(): boolean
+  const token = Token()
+  return identity(token) == token and accepts(token)
+end
+
+-- @183 outer ambient inference context
+interface AmbI
+  function marker(): integer
+end
+
+record AmbWitness
+  number: integer
+end
+
+function AmbWitness:marker(): integer return self.number end
+
+function make_identity<|T|>(): function (T): T
+  return function (item: T): T return item end
+end
+
+function amb_constrained<|T: AmbI|>(item: T): T return item end
+function amb_take<|U: AmbI|>(left: function (U): U, right: function (U): U): function (U): U
+  if right == left then return left end
+  return left
+end
+
+interface AmbView<|T|>
+  function get(): T
+end
+
+record AmbBox<|T|>
+  item: T
+end
+
+function AmbBox:get(): T return self.item end
+function AmbBox:integer_identity(item: T): T return item end
+
+function amb_pair<|U|>(left: function (U): U, right: function (U): U): function (U): U
+  if left == right then return right end
+  return right
+end
+
+union AmbMaybe<|T|>
+  none()
+  some(T)
+end
+
+function amb_consume<|T|>(left: T, _: T): T
+  return left
+end
+
+function amb_make<|T|>(): T return (40 as value) as T end
+function amb_pass<|T|>(item: T): T return item end
+function amb_make_view<|T|>(): AmbView<|T|>
+  return AmbBox<|T|>((40 as value) as T) as AmbView<|T|>
+end
+
+function amb_constrained_orders(): integer
+  const w = AmbWitness(7)
+  const left = amb_take(identity, amb_constrained)
+  const right = amb_take(amb_constrained, identity)
+  const nl = amb_take { left = identity, right = amb_constrained }
+  const nr = amb_take { right = amb_constrained, left = identity }
+  return left(w):marker() + right(w):marker() + nl(w):marker() + nr(w):marker()
+end
+
+function amb_bound_orders(): integer
+  const box = AmbBox(0)
+  const left = amb_pair(identity, box:integer_identity)
+  const right = amb_pair(box:integer_identity, identity)
+  return left(20) + right(22)
+end
+
+function amb_nested_maybe(): integer
+  const first = amb_consume(AmbMaybe.none(), AmbMaybe.some(42))
+  const second = amb_consume(AmbMaybe.some(42), AmbMaybe.none())
+  local total = 0
+  case first
+  when none() then total = total + 1
+  else total = -100
+  end
+  case second
+  when some(item) then total = total + item
+  else total = -100
+  end
+  return total
+end
+
+function amb_nested_calls(): integer
+  const direct = amb_consume(amb_make(), 42)
+  const deep = amb_consume(amb_pass(amb_make()), 42)
+  return direct + deep
+end
+
+function amb_dependent_calls(): integer
+  const generic_callee = amb_consume(identity(identity)(41), 41)
+  const ordinary_callee = amb_consume(make_identity()(42), 42)
+  const iface_recv = amb_consume(amb_make_view():get(), 40)
+  return generic_callee + ordinary_callee + iface_recv
+end
+
+-- @281, @453, @537, @622 left-to-right dependent constructors & deferred option records
+record OrdPlain<|T|>
+  item: T
+end
+
+record OrdFnBox<|T|>
+  callback: function (): T
+end
+
+record OrdBox<|T|>
+  item: T
+  callback_step: integer
+end
+
+local ord_steps: integer = 0
+local ord_ok: boolean = true
+
+local function ord_reset()
+  ord_steps = 0
+  ord_ok = true
+end
+
+local function ord_mark(expected: integer): integer
+  ord_steps = ord_steps + 1
+  if ord_steps ~= expected then ord_ok = false end
+  return 42
+end
+
+function ord_count(): integer return ord_steps end
+function ord_ok_flag(): boolean return ord_ok end
+
+function OrdBox:get(): T
+  const _ = ord_mark(self.callback_step)
+  return self.item
+end
+
+record OrdHolder<|T|>
+  box: OrdBox<|T|>
+end
+
+record PlainInt
+  item: integer
+end
+
+local function ord_agree<|T|>(left: T, _: T): T
+  return left
+end
+
+local function ord_make_arr<|T|>(expected: integer): T
+  const _ = ord_mark(expected)
+  return (40 as value) as T
+end
+
+local function ord_take_arr_l<|T|>(left: {T}, right: T): (T, T) return left[1], right end
+local function ord_take_arr_r<|T|>(left: T, right: {T}): (T, T) return left, right[1] end
+local function ord_take_map_l<|T|>(left: {string: T}, right: T): (T, T) return left["item"], right end
+local function ord_take_plain_l<|T|>(left: OrdPlain<|T|>, right: T): (T, T) return left.item, right end
+
+function run_dependent_ctors_order(): integer
+  ord_reset()
+  const a1, a2 = ord_take_arr_l({ ord_make_arr(1) }, ord_mark(2))
+  const b1, b2 = ord_take_arr_r(ord_mark(3), { ord_make_arr(4) })
+  const c1, c2 = ord_take_map_l({ ["item"] = ord_make_arr(5) }, ord_mark(6))
+  const d1, d2 = ord_take_plain_l({ item = ord_make_arr(7) }, ord_mark(8))
+  return a1 + a2 + b1 + b2 + c1 + c2 + d1 + d2
+end
+
+local function ord_make_fnbox<|T|>(expected: integer): OrdFnBox<|T|>
+  const _ = ord_mark(expected)
+  return OrdFnBox<|T|>(function (): T return (ord_mark(expected + 1) as value) as T end)
+end
+
+local function ord_make_cbs<|T|>(expected: integer): {function (): T}
+  const _ = ord_mark(expected)
+  return { function (): T return (ord_mark(expected + 1) as value) as T end }
+end
+
+local function ord_make_boxes<|T|>(expected: integer): {OrdBox<|T|>}
+  const _ = ord_mark(expected)
+  return { OrdBox<|T|>((42 as value) as T, expected + 1) }
+end
+
+local function ord_make_holder<|T|>(expected: integer): OrdHolder<|T|>
+  const _ = ord_mark(expected)
+  return OrdHolder<|T|>(OrdBox<|T|>((42 as value) as T, expected + 1))
+end
+
+local function ord_maybe_plain(expected: integer): PlainInt?
+  return PlainInt(ord_mark(expected))
+end
+
+function run_computed_calls_order(): integer
+  ord_reset()
+  const f1 = ord_agree(ord_make_fnbox(1).callback(), ord_mark(3))
+  const f2 = ord_agree(ord_make_cbs(4)[1](), ord_mark(6))
+  const f3 = ord_agree(ord_make_holder(7).box:get(), ord_mark(9))
+  const f4 = ord_agree(ord_make_boxes(10)[1]:get(), ord_mark(12))
+  return f1 + f2 + f3 + f4
+end
+
+function run_deferred_option_record(mode: integer): PlainInt?
+  ord_reset()
+  if mode == 1 then
+    const got = ord_agree({ item = ord_mark(1) }, ord_maybe_plain(2))
+    return got
+  elseif mode == 2 then
+    const got = ord_agree(ord_maybe_plain(1), { item = ord_mark(2) })
+    return got
+  elseif mode == 3 then
+    return ord_agree({ item = ord_mark(1) }, ord_maybe_plain(2))
+  else
+    return ord_agree(ord_maybe_plain(1), { item = ord_mark(2) })
+  end
+end
+
+-- @679 first-evidence later adjustments
+function second_of<|T|>(_: T, right: T): T
+  return right
+end
+
+function ev_value_first(item: value): value return second_of(item, 42) end
+function ev_integer_first(item: value): integer return second_of(42, item) end
+function ev_numeric_bad(): integer return second_of(1, 2.5) end
+function ev_numeric_float(): float return second_of(1.0, 2) end
+
+interface EvMarker
+  function marker(): integer
+end
+
+record EvMark
+  number: integer
+end
+
+function EvMark:marker(): integer return self.number end
+
+local function ev_same<|T|>(left: T, _: T): T
+  return left
+end
+
+function ev_interface_first(): integer
+  const m: EvMarker = EvMark(41)
+  const got = ev_same(m, EvMark(99))
+  return got:marker()
+end
+
+function ev_option_first(present: boolean): PlainInt?
+  local p: PlainInt?
+  if present then p = PlainInt(42) end
+  const got? = ev_same(p, PlainInt(42))
+  return got
+end
+
+function ev_base_first(present: boolean): PlainInt
+  local p: PlainInt?
+  if present then p = PlainInt(42) end
+  return ev_same(PlainInt(42), p)
+end
+
+record EvCbBox
+  callback: function (integer): integer
+end
+
+function ev_contextual_record(): integer
+  const got = ev_same({ callback = function (x) return x + 2 end },
+                      EvCbBox(function (x: integer): integer return x + 1 end))
+  return got.callback(40)
+end
+
+function ev_contextual_open(cb: value): {string}
+  const witness: {string} = { "witness" }
+  return ev_same({ cb() }, witness)
+end
+
+-- @772, @817, @841, @885, @917, @968, @1010, @1075, @1122, @1151, @1200
+local force_evals: integer = 0
+
+local function opt_arr<|T|>(items: {T}?): {T}?
+  force_evals = force_evals + 1
+  return items
+end
+
+function force_consume(present: boolean): (integer, integer)
+  local input: {integer}?
+  if present then input = { 5 } end
+  const arr = opt_arr<|integer|>(input)
+  const first = arr[1]
+  arr[1] = 7
+  return first, (input as {integer})[1]
+end
+
+function force_preserved(): {integer}?
+  const arr? = opt_arr<|integer|>(nil)
+  return arr
+end
+
+function force_parenthesized(): integer
+  return ((opt_arr<|integer|>({ 11 })))[1]
+end
+
+function force_calls(): integer return force_evals end
+
+local polluted_len: integer = 0
+
+local function make_polluted_opt<|T|>(): {T}?
+  const raw: value = "wrong"
+  return { raw as T }
+end
+
+function read_polluted_element(): integer
+  const arr = make_polluted_opt<|integer|>()
+  polluted_len = #arr
+  return arr[1]
+end
+
+function observed_polluted_len(): integer return polluted_len end
+
+local record GenCell<|T|>
+  items: {T}?
+end
+
+local function gen_arr<|T|>(items: {T}): {T} return items end
+local function gen_map<|T|>(items: {string: T}): {string: T} return items end
+local function gen_maybe_map<|T|>(items: {string: T}?): {string: T}? return items end
+local function gen_req_arr<|T|>(items: {T}): T return items[1] end
+local function gen_opt_map<|T|>(items: {string: T}?): T return items["item"] end
+
+function container_fields_and_maps(): (integer, integer, integer, integer)
+  const initial: {integer} = { 13 }
+  const replacement: {integer} = { 17 }
+  const cell = GenCell<|integer|>(gen_arr<|integer|>(initial))
+  const first = gen_req_arr<|integer|>(cell.items)
+  cell.items = gen_arr<|integer|>(replacement)
+  cell.items[1] = 19
+  const items: {string: integer} = { ["item"] = 23 }
+  const mfirst = gen_opt_map<|integer|>(gen_map<|integer|>(items))
+  const present = gen_maybe_map<|integer|>(items)
+  present["item"] = 29
+  return first, replacement[1], mfirst, items["item"]
+end
+
+local function gen_pair_arr<|T|>(items: {{T}}?): (integer, {{T}}?) return 12, items end
+
+function container_extra(): integer
+  const rows: {{integer}}? = { { 5 } }
+  const head, tail = gen_pair_arr<|integer|>(rows)
+  return head + tail[1][1]
+end
+
+-- @1122 generic container result in generic-for setup tuple
+local function for_supply<|T|>(items: {T}?): ({T}?, integer) return items, 0 end
+local function for_step(items: {integer}, ctrl: integer): integer?
+  if ctrl == 0 then return items[1] end
+  return nil
+end
+
+function run_for_supply(items: {integer}?): integer
+  local total = 0
+  for item in for_step, for_supply<|integer|>(items) do total = total + item end
+  return total
+end
+
+function for_input(): {integer} return { 42 } end
+
+-- @1151 optional Map inference before presence check
+local map_entries: integer = 0
+
+local function map_id<|K, V|>(items: {K: V}): {K: V}
+  map_entries = map_entries + 1
+  return items
+end
+
+function map_lookup<|K, V|>(items: {K: V}?, key: K): V?
+  const present = map_id(items)
+  return present[key]
+end
+
+local function map_next<|V|>(items: {string: V}, key: string?): (string?, V?)
+  if key ~= nil then return nil, nil end
+  return "item", items["item"]
+end
+
+local function map_pairs<|V|>(items: {string: V}): (function ({string: V}, string?): (string?, V?), {string: V}, nil, nil)
+  map_entries = map_entries + 1
+  return map_next, items, nil, nil
+end
+
+function map_copy<|T|>(items: {string: T}?): {string: T}
+  const result: {string: T} = {}
+  for k, v in map_pairs(items) do result[k] = v end
+  return result
+end
+
+function map_entry_count(): integer return map_entries end
+
+-- @1200 optional Array constructors once & strict projection
+local opt_arr_log: integer = 0
+local function opt_mark(x: integer): integer opt_arr_log = opt_arr_log * 10 + x; return x end
+
+local function first_opt<|T|>(items: {T}?): T?
+  if items == nil then return nil end
+  const present: {T} = items
+  return present[1]
+end
+
+local function ord_opt_len(items: {integer}?): integer
+  if items == nil then return -1 end
+  return #(items as {integer})
+end
+
+function opt_arr_ctors(): (integer?, integer?, integer?, integer)
+  opt_arr_log = 0
+  const inferred? = first_opt({ opt_mark(1), opt_mark(2) })
+  const explicit? = first_opt<|integer|>({ opt_mark(3) })
+  const typed: {integer} = { opt_mark(4) }
+  const from_typed? = first_opt(typed)
+  return inferred, explicit, from_typed, opt_arr_log
+end
+
+function opt_arr_missing(): (integer?, integer?, integer?, value, integer, integer, integer)
+  return first_opt({}), first_opt<|integer|>({}), first_opt<|integer|>(nil),
+         first_opt(nil), ord_opt_len({ 1 }), ord_opt_len({}), ord_opt_len(nil)
+end
+
+function opt_arr_project(items: {value}?): integer? return first_opt<|integer|>(items) end
+function opt_arr_gradual(item: value): integer? return first_opt<|integer|>({ item }) end
+function opt_arr_wrong_vals(): {value} return { "wrong" } end
+
+-- @1260, @1283, @1316, @1337, @1390 generic iterators
+local function gi_step<|T|>(state: {T}, ctrl: integer): (integer?, T?)
+  const nxt = ctrl + 1
+  if nxt > #state then return nil, nil end
+  return nxt, state[nxt]
+end
+
+local function gi_supply<|U|>(state: {U}, ctrl: integer): ({U}, integer) return state, ctrl end
+
+function gi_trailing_tuple(): integer
+  local total = 0
+  for idx: integer, _ in gi_step, gi_supply({ "one", "two" }, 0) do total = total + idx end
+  return total
+end
+
+function gi_copy<|T|>(items: {T}): {T}
+  const result: {T} = {}
+  for idx, item in gi_step, items, 0 do result[idx] = item end
+  return result
+end
+
+function gi_booleans(): {boolean} return gi_copy({ false, true }) end
+function gi_strings(): {string} return gi_copy({ "first", "second" }) end
+
+local function gi_opt_step<|T|>(state: T, ctrl: T?): T?
+  if ctrl == nil then return state end
+  return nil
+end
+
+function gi_opt_init<|T|>(state: T): integer
+  local count = 0
+  for item in gi_opt_step, state, nil do
+    if item ~= state then raise "wrong item" end
+    count = count + 1
+  end
+  return count
+end
+
+local gi_calls: integer = 0
+local gi_closes: integer = 0
+local gi_closed_state: value = nil
+
+local function gi_close_step<|T|>(state: T, ctrl: T): T?
+  if state ~= ctrl then raise "wrong control" end
+  gi_calls = gi_calls + 1
+  if gi_calls > 2 then return nil end
+  return state
+end
+
+local function gi_close_fn<|T|>(state: T?)
+  gi_closes = gi_closes + 1
+  gi_closed_state = state
+end
+
+function gi_close_iterate<|T|>(state: T, mode: integer): integer
+  gi_calls = 0; gi_closes = 0; gi_closed_state = nil
+  const finish: function (T?): () = gi_close_fn
+  local count = 0
+  for item in gi_close_step, state, state, finish do
+    if item ~= state then raise "wrong item" end
+    count = count + 1
+    if mode == 1 then break end
+    if mode == 2 then return count end
+    if mode == 3 then raise "iteration body failed" end
+  end
+  return count
+end
+
+function gi_close_status(): (integer, integer, value) return gi_calls, gi_closes, gi_closed_state end
+
+local gi_order: string = ""
+local function gi_stop<|T|>(_: T, _: T): T? gi_order = gi_order .. "next;"; return nil end
+local function gi_stop_close<|T|>(_: T) gi_order = gi_order .. "close;" end
+local function gi_effect<|T|>(item: T): T gi_order = gi_order .. "effect;"; return item end
+
+function gi_discard_order<|T|>(state: T): string
+  gi_order = ""
+  const opt: T? = state
+  for _ in gi_stop, state, state, gi_stop_close, gi_effect<|T|>(opt) do
+    gi_order = gi_order .. "body;"
+  end
+  return gi_order
+end
+
+-- @1457, @1535, @1576, @1603, @1623, @1663
+local function proj_make<|T|>(): T return (42 as value) as T end
+local function proj_duo<|T|>(): (integer, {T}) return 1, { proj_make() } end
+local function proj_consume_fixed<|T|>(_: T, second: {T}): integer return #second end
+
+function nested_fixed_proj(): integer return proj_consume_fixed(proj_duo()) end
+
+record OwnBox<|T|>
+  item: T
+end
+
+function OwnBox:get(): T return self.item end
+function OwnBox:put(item: T) self.item = item end
+function OwnBox:project<|U|>(item: U): U return item end
+function OwnBox.map<|U|>(item: U): OwnBox<|U|> return OwnBox<|U|>(item) end
+
+local function same_own_box<|A|>(l: OwnBox<|value|>, r: OwnBox<|A|>): boolean return l == r end
+
+union OwnMaybe<|T|>
+  present(T)
+  absent()
+end
+
+type OwnIntBox = OwnBox<|integer|>
+
+function owner_number(): integer
+  const box = OwnBox(41)
+  box:put(box:get() + 1)
+  const cand = OwnMaybe.present(box.item)
+  case cand when present(x) then return x else return 0 end
+end
+
+function owner_text(): string return OwnBox<|value|>.map<|string|>("ok"):get() end
+function owner_alias_num(): integer const c = OwnIntBox.new; return c(42):get() end
+function owner_defaulted_bound(): string
+  const box = OwnBox(1)
+  const p = box:project
+  return p("ok") as string
+end
+function owner_distinct(): boolean
+  return same_own_box<|string|>(OwnBox<|value|>("same"), OwnBox<|string|>("same"))
+end
+
+function gen_apply<|T, U|>(cb: function (T): U, item: T): U return cb(item) end
+local function gen_first<|T|>(items: {T}): T return items[1] end
+local function gen_lookup<|K, V|>(items: {K: V}, key: K): V return items[key] end
+local function gen_opt<|T|>(item: T?): T? return item end
+local function twice_int(x: integer): integer return x * 2 end
+
+function cb_answer(): integer
+  const items: {integer} = { 21, 20 }
+  const mapped: {string: integer} = { ["answer"] = 42 }
+  const from_map: integer = gen_opt<|integer|>(gen_lookup<|string, integer|>(mapped, "answer"))
+  return gen_apply(twice_int, gen_first(items)) + from_map - 42
+end
+
+function cb_missing(): integer?
+  local item: integer?
+  return gen_opt<|integer|>(item)
+end
+
+local function invoke_gen<|A, B|>(cb: function (): A): A return cb() end
+function nil_cb_missing(): nil return invoke_gen<|nil, value|>(function () end) end
+function nil_cb_bare(): nil return invoke_gen<|nil, value|>(function () return end) end
+function nil_cb_zero(): nil return invoke_gen<|nil, value|>(function (): () end) end
+
+function make_polluted_box(): OwnBox<|integer|> return OwnBox(42) end
+function read_polluted_box(b: OwnBox<|integer|>): integer return b.item end
+
+interface Show<|A|>
+  function render(item: A): string
+end
+
+record ValueShow
+  prefix: string
+end
+
+function ValueShow:render(item: value): string
+  if item == nil then return "" end
+  return self.prefix
+end
+
+local function show_id<|A, S: Show<|A|>|>(s: S): S return s end
+local function show_take<|A, S: Show<|A|>|>(cb: function (S): S): function (S): S return cb end
+
+function applied_iface_constraint(): string
+  const cb = show_take(show_id)
+  const subj = cb(ValueShow("ok"))
+  return subj:render(1)
+end
+
+union TaskStatus<|A, B|>
+  succeeded(A)
+  failed(B)
+end
+
+record GenTask<|A, B|>
+  status: TaskStatus<|A, B|>
+end
+
+function GenTask:snapshot(): TaskStatus<|A, B|>
+  const loose: TaskStatus<|value, value|>? = self.status
+  return loose as TaskStatus<|A, B|>
+end
+
+function async_status_roundtrip(): integer
+  const t = GenTask(TaskStatus<|integer, value|>.succeeded(42))
+  case t:snapshot()
+  when succeeded(x) then return x
+  else return 0
+  end
+end

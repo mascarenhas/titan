@@ -1,0 +1,64 @@
+-- Portable ABI 3 execution suite for spec/coder/record_constructors_spec.lua (10/10).
+
+local test = import "test"
+local lua = import "lua"
+local _m = import "compiler_tests.execution.record_ctors_mod"
+
+local function run_lua(chunk: string)
+  const fn = lua.load(chunk, "=record_ctors_test", nil)
+  const _ = fn()
+end
+
+function test_record_constructors_all_forms(_: test.Context)
+  test.assert(_m.run_defaults() == 26)
+  test.assert(_m.run_named_order() == 1221)
+  test.assert(_m.run_positional_order() == 12312)
+  test.assert(_m.run_missing())
+  test.assert(_m.run_checked() == 36)
+  test.assert(_m.run_private() == 31)
+  test.assert(_m.run_generic_ctors() == 100)
+  test.assert(_m.run_sized() == 3)
+  test.assert(_m.run_cross_module() == 43)
+
+  run_lua([[
+    local m = require "compiler_tests.execution.record_ctors_mod"
+
+    -- @16
+    local p = m.Point(11, 12)
+    assert(p.x == 11 and p.y == 12)
+    assert((m.Label "hello").text == "hello")
+    assert(type(m.Empty()) == "userdata")
+
+    -- @45
+    assert(m.Pair(7).second == nil)
+
+    -- @77
+    assert(m.Checked(4):get() == 14 and m.Checked.new(5):get() == 15)
+    local ok, err = pcall(m.Checked, -1)
+    assert(not ok and tostring(err):find("negative input", 1, true))
+
+    -- @104
+    local values = table.pack(m.run_fixed_results())
+    assert(values.n == 3 and values[1] == 4 and values[2] == nil and values[3] == 5)
+    values = table.pack(m.Triple(9))
+    assert(values.n == 3 and values[1] == 9 and values[2] == nil and values[3] == 10)
+    assert(m.Number "hello" == 5)
+    assert(select("#", m.Effect(3)) == 0 and m.effect_count == 5)
+
+    -- @134
+    for _, invoke in ipairs({ m.run_relay, function () return m.Relay(1, nil, "tail") end }) do
+      local vs = table.pack(invoke())
+      assert(vs.n == 3 and vs[1] == 1 and vs[2] == nil and vs[3] == "tail")
+    end
+    assert(select("#", m.Relay()) == 0)
+
+    -- @151
+    for _, rec in ipairs({ m.PrivateDefault, m.PrivateOverride }) do
+      local mt = getmetatable(rec)
+      assert(rec.new == nil and (mt == nil or mt == "Titan static namespace") and not pcall(rec, 1))
+    end
+
+    -- @207
+    assert(m.Box("Lua").item == "Lua" and m.GenericFactory(42) == 42)
+  ]])
+end

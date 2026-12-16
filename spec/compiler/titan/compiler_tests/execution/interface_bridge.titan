@@ -1,0 +1,27 @@
+-- Cross-module Interface bridge fixture for interfaces_spec.lua@2037.
+
+local api = import "compiler_tests.execution.interface_api"
+local provider = import "compiler_tests.execution.interface_provider"
+local consumer = import "compiler_tests.execution.interface_consumer"
+
+function make(): api.Adder
+  return provider.Box(38)
+end
+
+function direct(): integer
+  return consumer.call(make())
+end
+
+function bound(): integer
+  const add = consumer.bind(make())
+  return add(2)
+end
+
+function adjusted(): integer
+  return consumer.call_adjust(make())
+end
+
+function adjusted_bound(): integer
+  const adjust = consumer.bind_adjust(make())
+  return adjust(2) as integer
+end

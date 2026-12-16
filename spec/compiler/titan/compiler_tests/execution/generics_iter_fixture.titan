@@ -1,0 +1,11 @@
+-- Imported generic iterator fixture for generics_spec.lua@1786.
+
+local function array_next<|T|>(array: {T}, index: integer): (integer?, T?)
+  const next_index = index + 1
+  if next_index > #array then return nil, nil end
+  return next_index, array[next_index]
+end
+
+function ipairs_gen<|T|>(array: {T}): (function ({T}, integer): (integer?, T?), {T}, integer, nil)
+  return array_next, array, 0, nil
+end

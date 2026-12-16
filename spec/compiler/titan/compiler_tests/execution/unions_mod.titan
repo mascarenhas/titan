@@ -1,0 +1,562 @@
+-- Portable ABI 3 execution module for spec/coder/unions_spec.lua and unions_stdlib_spec.lua.
+
+-- @85 empty and payload variants, dispatch without fallthrough, surplus effects
+union Message
+  quit()
+  write(string)
+  count(integer)
+end
+
+union Other
+  item()
+end
+
+surplus_effects: integer = 0
+
+local function surplus_value(): integer
+  surplus_effects = surplus_effects + 1
+  return 99
+end
+
+function describe_msg(message: Message): string
+  case message
+  when write(text) then return "write:" .. text
+  when count(n) then return "count:" .. n
+  when quit() then return "quit"
+  end
+end
+
+function unmatched_msg(message: Message): integer
+  case message
+  when count(n) then return n
+  end
+  return -1
+end
+
+function make_with_surplus(): Message return Message.quit(surplus_value()) end
+function is_message(boxed: value): boolean return boxed is Message end
+function cast_message(boxed: value): Message return boxed as Message end
+
+-- @155 named payload parts in written order and named binders
+union PackedMsg
+  packed(first: integer, second: integer, end: {integer},
+         missing: string?, enabled: boolean, dynamic: value)
+  legacy(integer)
+end
+
+packed_trace: string = ""
+
+local function observe_part(n: integer): integer
+  packed_trace = packed_trace .. n
+  return n
+end
+
+function packed_named(): (integer, boolean)
+  const message = PackedMsg.packed{
+    second = observe_part(2),
+    end = { observe_part(3) },
+    first = observe_part(1),
+  }
+  case message
+  when packed{ values = end, a = first, b = second, missing, enabled, dynamic } then
+    return a + b + values[1], missing == nil and not enabled and dynamic == nil
+  else return -1, false
+  end
+end
+
+function packed_first(message: PackedMsg): integer
+  case message
+  when packed(renamed) then return renamed
+  when legacy() then return -1
+  end
+end
+
+function packed_example(): PackedMsg return PackedMsg.packed(17, 2, { 3 }) end
+
+function packed_no_parts(message: PackedMsg): boolean
+  case message
+  when packed{} then return true
+  when legacy{} then return false
+  end
+end
+
+function packed_old_sugar(): integer
+  const message = PackedMsg.legacy{ value = 42 }
+  case message
+  when legacy{ value } then return value
+  else return -1
+  end
+end
+
+-- @237 multiple payloads and captured binders across GC and handlers
+union Bundle
+  item(text: string, values: {integer}, callback: function (integer): integer)
+end
+
+function make_bundle(text: string, n: integer, cb: function (integer): integer): Bundle
+  return Bundle.item(text, { n }, cb)
+end
+
+function capture_bundle(bundle: Bundle, collect: function ()): function (): string
+  case bundle
+  when item{ callback, numbers = values, label = text } then
+    collect()
+    return function (): string return label .. ":" .. callback(numbers[1]) end
+  end
+end
+
+function spill_bundle(bundle: Bundle): integer
+  case bundle
+  when item(label, numbers, callback) then
+    local observed = 0
+    do
+      label = label .. "!"
+      numbers = { numbers[1] + 1 }
+      raise "inspect binders"
+    catch
+      observed = #label + callback(numbers[1])
+    end
+    return observed
+  end
+end
+
+-- @293 & @353 generic union constructors and pre-catch arm projections
+union Pair<|A, B|>
+  pair(left: A, right: B)
+end
+
+function gen_inferred(): string
+  const pair = Pair.pair{ right = "answer", left = 42 }
+  case pair
+  when pair{ second = right, first = left } then return second .. ":" .. first
+  end
+end
+
+function gen_contextual(): integer
+  const pair: Pair<|integer, {integer}|> = Pair.pair(20, { 22 })
+  case pair
+  when pair(left, right) then return left + right[1]
+  end
+end
+
+function gen_recover(pair: Pair<|integer, string|>): function (): string
+  case pair
+  when pair{ label = right, number = left } then
+    number = number + 1
+    raise "recover"
+  catch
+    return function (): string return label .. ":" .. number end
+  end
+end
+
+-- @320 builtin-local spellings L and M as payload part and record field names
+union BuiltinNames
+  pair(L: integer, M: string)
+end
+
+record BuiltinFields
+  L: integer
+  M: string
+end
+
+function make_builtin_names(): BuiltinNames return BuiltinNames.pair{ M = "label", L = 42 } end
+function read_builtin_names(names: BuiltinNames): string
+  case names
+  when pair{ label = M, number = L } then return label .. ":" .. number
+  end
+end
+function read_builtin_fields(): string
+  const fields = BuiltinFields{ M = "record", L = 7 }
+  return fields.M .. ":" .. fields.L
+end
+
+-- @382 Lua constructor boundary on every payload part
+union Packet
+  data(count: integer, label: string, note: string?, enabled: boolean)
+end
+
+function Packet:read(): (integer, string, string?, boolean)
+  case self
+  when data(count, label, note, enabled) then return count, label, note, enabled
+  end
+end
+
+-- @448 optional scrutinee forced once before arm handlers
+union Maybe
+  none()
+  some(integer)
+end
+
+scrutinies: integer = 0
+arm_runs: integer = 0
+catch_runs: integer = 0
+finally_runs: integer = 0
+else_runs: integer = 0
+
+local function opt_maybe(present: boolean): Maybe?
+  scrutinies = scrutinies + 1
+  if present then return Maybe.some(42) end
+  return nil
+end
+
+function inspect_opt(present: boolean): integer
+  case opt_maybe(present)
+  when some(n) then
+    defer finally_runs = finally_runs + 1
+    arm_runs = arm_runs + 1
+    return n
+  catch
+    catch_runs = catch_runs + 1
+    return -2
+  when none() then return 0
+  else
+    else_runs = else_runs + 1
+    return -1
+  end
+end
+
+function opt_counters(): (integer, integer, integer, integer, integer)
+  return scrutinies, arm_runs, catch_runs, finally_runs, else_runs
+end
+
+-- @504 & @637 full case arm blocks with catch, defer, fallthrough, return, raise, break
+cleanup_effects: integer = 0
+function reset_cleanup() cleanup_effects = 0 end
+
+function arm_protected(message: Message): integer
+  local out = 0
+  case message
+  when write(text) then
+    defer out = out + #text + 100
+    do
+      out = #text
+      raise "boom"
+    catch
+      out = out + #text + 10
+    end
+  when quit() then
+    defer out = out + 1000
+    out = 1
+  else out = -1
+  end
+  return out
+end
+
+function arm_deferred(message: Message): integer
+  local out = 0
+  case message
+  when write(text) then
+    defer out = out + 100
+    out = #text
+  when quit() then out = 1
+  end
+  return out
+end
+
+function cleanup_fallthrough(message: Message): integer
+  case message
+  when write(text) then
+    defer cleanup_effects = cleanup_effects + 10
+    defer cleanup_effects = cleanup_effects + 1
+    cleanup_effects = cleanup_effects + #text
+  else
+    defer cleanup_effects = cleanup_effects + 100000
+    do
+      defer cleanup_effects = cleanup_effects + 100
+      cleanup_effects = cleanup_effects + 1000
+      raise "caught else"
+    catch
+      cleanup_effects = cleanup_effects + 10000
+    end
+  end
+  return cleanup_effects
+end
+
+function cleanup_return(message: Message): integer
+  case message
+  when write(text) then
+    defer cleanup_effects = cleanup_effects + 10
+    defer cleanup_effects = cleanup_effects + 1
+    return #text
+  else
+    defer cleanup_effects = cleanup_effects + 1000
+    defer cleanup_effects = cleanup_effects + 100
+    return -1
+  end
+end
+
+function cleanup_raise(message: Message)
+  case message
+  when write() then
+    defer cleanup_effects = cleanup_effects + 10
+    defer cleanup_effects = cleanup_effects + 1
+    raise "raised arm"
+  end
+end
+
+local function exploding_scrutinee(): Message
+  cleanup_effects = cleanup_effects + 1
+  raise "raised scrutinee"
+end
+
+function scrutinee_handler_isolation()
+  case exploding_scrutinee()
+  when write() then
+  catch
+    cleanup_effects = cleanup_effects + 100
+  else
+  catch
+    cleanup_effects = cleanup_effects + 10000
+  end
+end
+
+function if_vs_case_parity(mode: integer, message: Message): integer
+  local log_c = 0
+  local log_i = 0
+  const run_case = function (): integer
+    while true do
+      case message
+      when count(n) then
+        defer log_c = log_c * 10 + 2
+        log_c = log_c * 10 + 1
+        if mode == 1 then return n end
+        if mode == 2 then break end
+        if mode == 3 then raise "boom" end
+      else
+        defer log_c = log_c * 10 + 4
+        log_c = log_c * 10 + 3
+        break
+      end
+      break
+    end
+    return log_c
+  end
+  const run_if = function (): integer
+    while true do
+      local is_count = false
+      local n = 0
+      case message
+      when count(v) then is_count = true; n = v
+      end
+      if is_count then
+        defer log_i = log_i * 10 + 2
+        log_i = log_i * 10 + 1
+        if mode == 1 then return n end
+        if mode == 2 then break end
+        if mode == 3 then raise "boom" end
+      else
+        defer log_i = log_i * 10 + 4
+        log_i = log_i * 10 + 3
+        break
+      end
+      break
+    end
+    return log_i
+  end
+  if mode == 3 then
+    do const _ = run_case() catch end
+    do const _ = run_if() catch end
+    return log_c == log_i and log_c or -1
+  end
+  const rc = run_case()
+  const ri = run_if()
+  if rc == ri and log_c == log_i then return log_c end
+  return -1
+end
+
+-- @794 break enclosing loop, nested cases, terminating compounds
+function case_iterations(message: Message): integer
+  local count_n = 0
+  while true do
+    count_n = count_n + 1
+    case message
+    when quit() then break
+    when count(limit) then
+      if count_n >= limit then break end
+    else break
+    end
+  end
+  return count_n
+end
+
+function case_nested(outer: Message, inner: Message): integer
+  case outer
+  when count(a) then
+    case inner
+    when count(b) then return a * 10 + b
+    else return a
+    end
+  else return 0
+  end
+end
+
+function case_break_with_finally(message: Message): integer
+  local out = 0
+  while true do
+    defer out = out + 100
+    case message
+    when quit() then
+      defer out = out + 10
+      out = out + 1
+      break
+    else break
+    end
+  end
+  return out
+end
+
+function case_loop_inside_arm(message: Message): integer
+  case message
+  when count(limit) then
+    local n = 0
+    while true do
+      n = n + 1
+      if n >= limit then break end
+    end
+    return n
+  else return 0
+  end
+end
+
+function fallthrough_compounds(message: Message, flag: boolean): integer
+  local out = 0
+  do if flag then out = out + 1 end end
+  case message
+  when quit() then out = out + 10
+  else out = out + 20
+  end
+  -- titan-lint: allow(extra-do-block-around-try)
+  do
+    if flag then out = out + 100 end
+  catch
+    out = -10000
+  end
+  return out + 1000
+end
+
+-- @950 Array payloads in internal representation + typed nil + rebind isolation
+union Numbers
+  none()
+  nothing(nil)
+  many({integer})
+end
+
+function numbers_total(numbers: Numbers): integer
+  case numbers
+  when many(values) then return values[1] + values[2]
+  when none() then return 0
+  else return -1
+  end
+end
+
+function numbers_sample(): Numbers return Numbers.many({ 20, 22 }) end
+function numbers_typed_nil(): Numbers return Numbers.nothing(nil) end
+function numbers_is_typed_nil(numbers: Numbers): boolean
+  case numbers
+  when nothing(payload) then return payload == nil
+  else return false
+  end
+end
+
+function numbers_mutate_and_rebind(numbers: Numbers): integer
+  case numbers
+  when many(values) then
+    values[1] = 40
+    values = { 1, 2 }
+    const _ = #values
+  end
+  case numbers
+  when many(values) then return values[1] + values[2]
+  else return -1
+  end
+end
+
+-- @1414 payloads and captured binders survive GC
+union LiveMsg
+  text(string)
+  callback(function (integer): integer)
+  empty()
+end
+
+function capture_live(message: LiveMsg): function (): string
+  case message
+  when text(t) then return function (): string return t end
+  else return function (): string return "empty" end
+  end
+end
+
+function make_live_cb(delta: integer): LiveMsg
+  return LiveMsg.callback(function (input: integer): integer return input + delta end)
+end
+
+function invoke_live_cb(message: LiveMsg, input: integer): integer
+  case message
+  when callback(cb) then return cb(input)
+  else return -1
+  end
+end
+
+-- @1469 sibling-arm binder box and catch-spill isolation
+union Choice
+  left(integer)
+  right(integer)
+end
+
+function arm_closure(choice: Choice): function (): integer
+  case choice
+  when left(n) then
+    n = n + 10
+    return function (): integer n = n + 1; return n end
+  when right(n) then
+    local observed = 0
+    do
+      n = n + 20
+      raise "observe spill"
+    catch
+      observed = n
+    end
+    return function (): integer observed = observed + 2; return observed end
+  else
+    return function (): integer return -1 end
+  end
+end
+
+function protected_case_scrutinee(input: integer): integer
+  local observed = 0
+  do
+    case Choice.left(input)
+    when left(n) then observed = n
+    else observed = -1
+    end
+    raise "observe case spill"
+  catch
+    return observed
+  end
+end
+
+-- @1534 constructors & methods exposed, hidden variant omitted, representation opaque
+union OpaqueMsg
+  quit()
+  write(string)
+  local hidden(integer)
+end
+
+function OpaqueMsg:length(): integer
+  case self
+  when write(t) then return #t
+  else return 0
+  end
+end
+
+function consume_opaque(message: OpaqueMsg): integer return message:length() end
+
+-- unions_stdlib_spec.lua@19 boxed payload reader including private Array variants via titan.reflect
+union ReflectPacket
+  numbers({integer})
+  local hidden({integer})
+  empty()
+end
+
+function make_reflect_samples(): (ReflectPacket, ReflectPacket, ReflectPacket)
+  return ReflectPacket.numbers({ 41, 42 }), ReflectPacket.hidden({ 7, 8 }), ReflectPacket.empty()
+end

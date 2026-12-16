@@ -1,0 +1,34 @@
+-- Provider for generics_spec.lua@1693 (binary interface generic owner slots).
+
+record Box<|T|>
+  local hidden: integer
+  first: T
+  second: T
+  third: T
+end
+
+function make<|T|>(hidden: integer, first: T, second: T, third: T): Box<|T|>
+  return Box<|T|>(hidden, first, second, third)
+end
+
+function reveal<|T|>(box: Box<|T|>): integer
+  return box.hidden
+end
+
+union Maybe<|T|>
+  local hidden(integer)
+  first(T)
+  second(T)
+  absent()
+end
+
+record PublicBox<|T|>
+  item: T
+end
+
+type Crate = PublicBox
+type IntBox = PublicBox<|integer|>
+
+function make_hidden<|T|>(n: integer): Maybe<|T|>
+  return Maybe<|T|>.hidden(n)
+end

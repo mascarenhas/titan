@@ -1,0 +1,10 @@
+-- Cross-module union positional record-payload fixture for unions_spec.lua@416.
+
+record Delta
+  x: float
+  y: float
+end
+
+union Message
+  move(Delta)
+end

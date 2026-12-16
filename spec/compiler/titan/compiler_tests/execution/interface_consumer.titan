@@ -1,0 +1,19 @@
+-- Cross-module Interface consumer (imports only interface_api, never interface_provider).
+
+local api = import "compiler_tests.execution.interface_api"
+
+function bind(adder: api.Adder): function (integer): integer
+  return adder:add
+end
+
+function call(adder: api.Adder): integer
+  return adder:add(2)
+end
+
+function bind_adjust(adder: api.Adder): function (value): value
+  return adder:adjust
+end
+
+function call_adjust(adder: api.Adder): integer
+  return adder:adjust(2) as integer
+end

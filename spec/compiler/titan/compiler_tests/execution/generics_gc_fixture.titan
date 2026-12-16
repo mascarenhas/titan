@@ -1,0 +1,5 @@
+-- Imported generic callback fixture for generics_spec.lua@1786.
+
+function apply<|T|>(item: T, callback: function (T): ())
+  callback(item)
+end
