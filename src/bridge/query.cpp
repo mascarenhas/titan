@@ -385,8 +385,12 @@ class Facts {
             for (auto *part : path) {
                 auto *step = llvm::cast<FieldDecl>(part);
                 offset += ctx.getFieldOffset(step);
-                if (step->getType().isConstQualified()) ty.addConst();
-                if (step->getType().isVolatileQualified()) ty.addVolatile();
+                // The leaf already carries its declared qualifiers. Clang's
+                // canonical array qualifiers include those of the element.
+                if (step != field) {
+                    if (step->getType().isConstQualified()) ty.addConst();
+                    if (step->getType().isVolatileQualified()) ty.addVolatile();
+                }
                 if (!step->isBitField())
                     align = std::min<unsigned>(align, ctx.getDeclAlign(step, true).getQuantity());
             }

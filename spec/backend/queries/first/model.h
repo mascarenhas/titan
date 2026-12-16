@@ -73,4 +73,7 @@ typedef struct __attribute__((packed)) {
 #define ignored_alias stamp.missing
 #define gone_alias stamp.code
 #undef gone_alias
+struct Inner { const int arr[4]; };
+struct Outer { struct Inner stamp; };
+#define my_const_arr stamp.arr
 #endif

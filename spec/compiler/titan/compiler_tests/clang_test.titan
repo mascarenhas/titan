@@ -323,6 +323,13 @@ local function alias_fields(browser: boolean)
   const _, immutable = c.normalized(date.ty)
   test.assert(immutable and date.alias.origin.name == "mtime" and #date.alias.digest == 32)
   test.assert(not layout:lookup("ignored_alias") and not layout:lookup("gone_alias"))
+  const outer = query("Outer", c.Namespace.tag())
+  const array = get(client:resolve(p.spec, environment(), {outer}, Cancel())).declarations[1].layout:lookup("my_const_arr")
+  case array.ty
+  when array(element, count) then
+    const base, fixed = c.normalized(element)
+    test.assert(count == 4 and fixed and base:same(c.CType.integer(3, 32, true)))
+  else raise "element const was duplicated onto the outer Array" end
 end
 
 function test_dotted_field_projection(_: test.Context)
