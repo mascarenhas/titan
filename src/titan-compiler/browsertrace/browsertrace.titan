@@ -1,7 +1,7 @@
 --- Derive browser deployment assets from one final Wasm code layout.
+local iter = import "iteration"
 local strings = import "string"
 local json = import "json"
-local reflect = import "reflect"
 local diagnostic = import "titan-compiler.diagnostic"
 
 union Storage

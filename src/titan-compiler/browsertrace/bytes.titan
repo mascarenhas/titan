@@ -56,9 +56,38 @@ local function Cursor:leb(signed: boolean): integer
   raise Problem.invalid("DWARF LEB too long")
 end
 
+local function check_utf8(bytes: string, first: integer, limit: integer)
+  const raw = bytes as foreign const *unsigned char
+  local i = first
+  while i < limit do
+    const b0 = raw[i] as integer
+    if b0 < 0x80 then
+      i = i + 1
+    elseif b0 >= 0xc2 and b0 <= 0xdf then
+      if i + 1 >= limit or ((raw[i + 1] as integer) & 0xc0) ~= 0x80 then refuse("invalid UTF-8 in Wasm name") end
+      i = i + 2
+    elseif b0 >= 0xe0 and b0 <= 0xef then
+      if i + 2 >= limit then refuse("invalid UTF-8 in Wasm name") end
+      const b1, b2 = raw[i + 1] as integer, raw[i + 2] as integer
+      if (b1 & 0xc0) ~= 0x80 or (b2 & 0xc0) ~= 0x80 then refuse("invalid UTF-8 in Wasm name") end
+      if (b0 == 0xe0 and b1 < 0xa0) or (b0 == 0xed and b1 >= 0xa0) then refuse("invalid UTF-8 in Wasm name") end
+      i = i + 3
+    elseif b0 >= 0xf0 and b0 <= 0xf4 then
+      if i + 3 >= limit then refuse("invalid UTF-8 in Wasm name") end
+      const b1, b2, b3 = raw[i + 1] as integer, raw[i + 2] as integer, raw[i + 3] as integer
+      if (b1 & 0xc0) ~= 0x80 or (b2 & 0xc0) ~= 0x80 or (b3 & 0xc0) ~= 0x80 then refuse("invalid UTF-8 in Wasm name") end
+      if (b0 == 0xf0 and b1 < 0x90) or (b0 == 0xf4 and b1 >= 0x90) then refuse("invalid UTF-8 in Wasm name") end
+      i = i + 4
+    else
+      refuse("invalid UTF-8 in Wasm name")
+    end
+  end
+end
+
 local function Cursor:name(): string
   const n = self:word()
   const offset = self:step(n)
+  check_utf8(self.bytes, offset, self.pos)
   return strings.sub(self.bytes, offset + 1, self.pos)
 end
 

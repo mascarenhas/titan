@@ -141,9 +141,75 @@ local function remap(rows: Trace, map: SourceMap)
   end
 end
 
+local record NullSentinel end
+local const null_sentinel = NullSentinel()
+
+local function decode_string_list(raw: value, field: string): const {string}
+  if not (raw is {value}) then refuse("invalid source map: expected JSON array for " .. field) end
+  const items = raw as {value}
+  const out: {string} = {}
+  for i = 1, #items do
+    const entry = items[i]
+    if not (entry is string) then refuse("invalid source map: expected JSON string in " .. field) end
+    out[i] = entry as string
+  end
+  return out as const {string}
+end
+
+local function check_sources_content(raw: value, source_count: integer)
+  if not (raw is {value}) then refuse("invalid source map: expected JSON array for sourcesContent") end
+  const items = raw as {value}
+  if #items ~= 0 and #items ~= source_count then refuse("source map sourcesContent count mismatch") end
+  for i = 1, #items do
+    const entry = items[i]
+    if entry ~= null_sentinel and not (entry is string) then
+      refuse("invalid source map: expected JSON string or null in sourcesContent")
+    end
+  end
+end
+
+local function decode_source_map(data: string): SourceMap
+  const raw = json.decode(data, nil, json.DecodeOption.null_value(null_sentinel),
+                          json.DecodeOption.max_bytes(max_image))
+  if not (raw is {string: value}) then refuse("invalid source map: expected JSON object") end
+  const obj = raw as {string: value}
+  for key, _ in iter.pairs(obj) do
+    if key ~= "version" and key ~= "sources" and key ~= "names" and key ~= "mappings" and
+       key ~= "file" and key ~= "sourceRoot" and key ~= "sourcesContent" then
+      refuse("invalid source map: unknown source-map field '" .. key .. "'")
+    end
+  end
+  const ver = obj["version"]
+  if ver == nil then refuse("invalid source map: missing required field 'version'") end
+  if not (ver is integer) then refuse("invalid source-map version") end
+  const sources_raw = obj["sources"]
+  if sources_raw == nil then refuse("invalid source map: missing required field 'sources'") end
+  const sources = decode_string_list(sources_raw, "sources")
+  const names_raw = obj["names"]
+  if names_raw == nil then refuse("invalid source map: missing required field 'names'") end
+  const names = decode_string_list(names_raw, "names")
+  const mappings_raw = obj["mappings"]
+  if mappings_raw == nil then refuse("invalid source map: missing required field 'mappings'") end
+  if not (mappings_raw is string) then refuse("invalid source map: expected JSON string for mappings") end
+  local file: string? = nil
+  const file_raw = obj["file"]
+  if file_raw ~= nil then
+    if not (file_raw is string) then refuse("invalid source map: expected JSON string for file") end
+    file = file_raw as string
+  end
+  local source_root: string? = nil
+  const root_raw = obj["sourceRoot"]
+  if root_raw ~= nil then
+    if not (root_raw is string) then refuse("invalid source map: expected JSON string for sourceRoot") end
+    source_root = root_raw as string
+  end
+  const content_raw = obj["sourcesContent"]
+  if content_raw ~= nil then check_sources_content(content_raw, #sources) end
+  return SourceMap(ver as integer, sources, names, mappings_raw as string, file, source_root, nil)
+end
+
 local function checked_map(data: string, rows: Trace): string
-  const descriptor = reflect.Type.is_named(reflect.NamedType("titan-compiler.browsertrace.SourceMap"))
-  const map: SourceMap = json.decode(data, descriptor, json.DecodeOption.max_bytes(max_image))
+  const map = decode_source_map(data)
   remap(rows, map)
   local last = #data
   const bytes = data as foreign const *unsigned char

@@ -1,0 +1,401 @@
+-- Real wasi-sdk 34 toolchain object, archive, sysroot-library, ambient-isolation,
+-- and wasm32 enum-carrier verification covering all 4 rows of spec/wasm_toolchain_spec.lua.
+local fs = import "fs"
+local os = import "os"
+local path = import "path"
+local strings = import "string"
+local test = import "test"
+local proc = import "compiler_tests.process_support"
+local backend = import "titan-compiler.backend"
+local diagnostic = import "titan-compiler.diagnostic"
+local metadata = import "titan-compiler.metadata"
+local objects = import "titan-compiler.objects"
+local sha256 = import "titan-compiler.sha256"
+local targets = import "titan-compiler.target"
+local types = import "titan-compiler.types"
+
+local record Running end
+function Running:cancelled(): boolean return false end
+local const running = Running()
+
+local function issue_text(issue: diagnostic.Issue): string
+  case issue.reason
+  when external(_, _, text) then return text
+  when located(problem) then return problem:format()
+  end
+end
+
+local function ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(value) then return value
+  when failed(issues) then raise issue_text(issues[1])
+  when cancelled() then raise "cancelled"
+  end
+end
+
+local function wasi_sdk(): string
+  const explicit? = os.getenv("WASI_SDK_PATH")
+  if explicit and #explicit > 0 then return explicit end
+  raise "WASI_SDK_PATH must be set for browser_toolchain_test"
+end
+
+local function browser_spec(features: (const {string})?): targets.TargetSpec
+  const default_features: const {string} = {
+    "+bulk-memory", "+bulk-memory-opt", "+call-indirect-overlong",
+    "+exception-handling", "+multivalue", "+mutable-globals",
+    "+nontrapping-fptoint", "+reference-types", "+sign-ext",
+  }
+  const runtime = targets.RuntimeLayout("5.5.1", "", "", "c", "", "", {}, {})
+  return targets.TargetSpec(targets.SourceLabel.browser(), "wasm32-unknown-wasip1", "generic",
+                            features or default_features, "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20",
+                            targets.ObjectFormat.wasm(), 32, 32, true, 3, targets.Profile.production(),
+                            runtime, strings.rep("a", 32))
+end
+
+local function run_checked(program: string, args: {string}, env: {string: string}?, cwd: string?): proc.RunResult
+  const res = proc.spawn_capture(program, args, env, cwd)
+  if res.code ~= 0 or res.signal_number ~= 0 then
+    raise program .. " failed (" .. res.code .. "): " .. res.stdout .. res.stderr
+  end
+  return res
+end
+
+local function c_bytes(data: string): string
+  const w = strings.writer()
+  defer w:close()
+  for i = 1, #data do
+    if i > 1 then w:write(",") end
+    w:write("" .. strings.byte(data, i))
+  end
+  return w:drain()
+end
+
+local function wasm_provider_c(mod_name: string, stem: string, wire: string): string
+  const w = strings.writer()
+  defer w:close()
+  w:write('const unsigned char ' .. stem .. '_meta[] __attribute__((section(".titan.meta"), aligned(1), used)) = {\n  ')
+  w:write(c_bytes(wire))
+  w:write("\n};\n")
+  const syms: const {string} = {
+    stem .. "_abi", stem .. "_abi_value", stem .. "_types", stem .. "_layouts",
+    stem .. "_runtime", stem .. "_init", stem .. "_symbols", "luaopen_" .. stem,
+  }
+  for i = 1, #syms do
+    w:write("int " .. syms[i] .. "(void) { return " .. i .. "; }\n")
+  end
+  const _ = mod_name
+  return w:drain()
+end
+
+local function make_provider_view(mod_name: string, sp: targets.TargetSpec): (types.InterfaceSnapshot, string)
+  const owner = types.Owner(mod_name, "Counter", types.OwnerKind.record_type())
+  const field = types.Field("value", types.Type.integer(), true, 0)
+  const ctor_sig = types.Signature({types.Type.integer()}, nil, {types.Type.nominal(owner, {})}, nil)
+  const ctor = types.Callable(mod_name, owner, "new", {"value"}, nil, ctor_sig, ctor_sig)
+  const add_sig = types.Signature({types.Type.integer(), types.Type.integer()}, nil, {types.Type.integer()}, nil)
+  const add_fn = types.Callable(mod_name, nil, "add", {"a", "b"}, nil, add_sig, add_sig)
+  const layout = types.Layout(owner, 0, 8, 8, {types.Storage.native(0, 8, 8)})
+  const view = types.InterfaceSnapshot(mod_name, sp.abi_key,
+    {types.Export.record_type(owner, {field}, true, ctor), types.Export.func(add_fn)}, {}, {layout}, {}, {})
+  return view, ok(metadata.encode_public(view, sp))
+end
+
+local function abi3_browser_env(prefix: string): {string: string}
+  const cc = proc.clang_bin()
+  const wasi = wasi_sdk()
+  const node = proc.node_bin()
+  local search_path = path.join(wasi, "bin") .. ":" .. path.dirname(cc) .. ":" .. path.dirname(node) .. ":/usr/bin:/bin"
+  const wasm_opt? = os.getenv("WASM_OPT")
+  if wasm_opt and #wasm_opt > 0 then search_path = path.dirname(wasm_opt) .. ":" .. search_path end
+  const env = proc.clean_env({
+    ["PATH"] = search_path,
+    ["TITAN_ROOT"] = prefix,
+    ["TITAN_CLANG"] = cc,
+    ["WASI_SDK_PATH"] = wasi,
+    ["TITAN_NODE"] = node,
+  })
+  if wasm_opt and #wasm_opt > 0 then env["WASM_OPT"] = wasm_opt end
+  const res_dir = proc.spawn_capture(cc, {"-print-resource-dir"}, proc.clean_env())
+  if res_dir.code == 0 then
+    const trimmed? = strings.match(res_dir.stdout, "^([^\r\n]+)")
+    if trimmed then env["TITAN_CLANG_RESOURCES"] = trimmed:group(1) end
+  end
+  return env
+end
+
+-- Covers spec/wasm_toolchain_spec.lua L102:
+-- Real wasi-sdk 34 clang objects (.titan.meta, sealed .titan.source, reloc64 .s, __asm__("foo bar")).
+function test_wasi_sdk_clang_objects_reloc64_and_spaced_symbols(_: test.Context)
+  const wasi = wasi_sdk()
+  const wasi_cc = path.join(wasi, "bin", "clang")
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+  const sp = browser_spec()
+  const view, wire = make_provider_view("wasm_alpha", sp)
+
+  const c_path = path.join(dir, "wasm_alpha.c")
+  const o_path = path.join(dir, "wasm_alpha.o")
+  fs.write_file(c_path, wasm_provider_c("wasm_alpha", "wasm_alpha", wire))
+  run_checked(wasi_cc, {
+    "--target=wasm32-wasip1", "--std=c99", "-O2", "-mexception-handling",
+    "-mllvm", "-wasm-enable-sjlj", "-mllvm", "-wasm-use-legacy-eh=false",
+    "-c", c_path, "-o", o_path,
+  }, proc.clean_env())
+  const obj_bytes = fs.read_file(o_path)
+
+  -- Public .titan.meta lookup + provider check with layouts.
+  case ok(objects.lookup(obj_bytes, "wasm_alpha", sp, running, metadata.reader()))
+  when public(found_wire) then
+    const restored_view = ok(metadata.read_public(found_wire, "wasm_alpha", sp, metadata.reader(), running))
+    test.assert(restored_view.name == "wasm_alpha" and #restored_view.exports == 2 and #restored_view.layouts == 1)
+  else raise "expected public metadata from real wasi-sdk 34 object" end
+
+  -- Seal real Wasm object with .titan.source, verify public lookup refuses private record,
+  -- restore recovers full source record + layouts, and for_link strips back to public.
+  const recipe = sha256.digest("wasm-alpha-recipe")
+  const src_rec = metadata.SourceRecord("wasm_alpha", recipe,
+    {metadata.Input("wasm_alpha.titan", sha256.digest("src"))}, {}, {}, {}, {})
+  const sealed = ok(objects.seal(backend.ObjectSet(backend.ObjectFile("wasm_alpha.o", obj_bytes), {}), src_rec, sp, view))
+  case objects.lookup(sealed.primary.bytes, "wasm_alpha", sp, running, metadata.reader())
+  when failed(issues) then test.assert(strings.find(issue_text(issues[1]), "private metadata") ~= nil)
+  else raise "expected sealed Wasm object rejection on public lookup" end
+  const restored = ok(objects.restore(sealed, "wasm_alpha", sp, metadata.reader(), running))
+  test.assert(restored.source_record.recipe == recipe and #restored.view.layouts == 1)
+  const stripped = ok(objects.for_link(sealed, sp))
+  const rep = ok(objects.check_provider({stripped.primary}, sp, metadata.reader(), running))
+  test.assert(#rep.modules == 1 and rep.modules[1].name == "wasm_alpha")
+
+  -- Real wasi-sdk assembler reloc64 object (signed 64-bit addend +/- 4294967296).
+  const asm_path = path.join(dir, "reloc64.s")
+  const asm_o = path.join(dir, "reloc64.o")
+  fs.write_file(asm_path, [[
+.text
+.globl x
+.type x,@object
+.section .data.x,"",@
+x:
+.int64 foo+4294967296
+.int64 foo-4294967296
+.size x, 16
+]])
+  run_checked(wasi_cc, {"--target=wasm32-wasip1", "-x", "assembler", "-c", asm_path, "-o", asm_o}, proc.clean_env())
+  const empty_feat_sp = browser_spec({})
+  const asm_rep = ok(objects.check_provider({backend.ObjectFile("reloc64.o", fs.read_file(asm_o))},
+                                            empty_feat_sp, metadata.reader(), running, objects.ProviderPolicy.support()))
+  test.assert(#asm_rep.modules == 0)
+
+  -- Real wasi-sdk object with a space-bearing symbol (__asm__("foo bar")).
+  const spaced_c = path.join(dir, "spaced_sym.c")
+  const spaced_o = path.join(dir, "spaced_sym.o")
+  fs.write_file(spaced_c, 'extern int foo __asm__("foo bar");\nint *p = &foo;\n')
+  run_checked(wasi_cc, {
+    "--target=wasm32-wasip1", "-mexception-handling", "-x", "c", "-c", spaced_c, "-o", spaced_o,
+  }, proc.clean_env())
+  const spaced_rep = ok(objects.check_provider({backend.ObjectFile("spaced_sym.o", fs.read_file(spaced_o))},
+                                               sp, metadata.reader(), running, objects.ProviderPolicy.support()))
+  test.assert(#spaced_rep.modules == 0)
+end
+
+-- Covers spec/wasm_toolchain_spec.lua L278:
+-- Real wasi-sdk llvm-ar archives, manifest checks, and bitcode / -msimd128 / native-ELF rejections.
+function test_wasi_sdk_archives_manifests_and_bitcode_mixed_rejections(_: test.Context)
+  const wasi = wasi_sdk()
+  const wasi_cc = path.join(wasi, "bin", "clang")
+  const wasi_ar = path.join(wasi, "bin", "llvm-ar")
+  const wasi_ranlib = path.join(wasi, "bin", "llvm-ranlib")
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+  const sp = browser_spec()
+
+  const _, wire_a = make_provider_view("pkg.alpha", sp)
+  const _, wire_b = make_provider_view("pkg.beta", sp)
+  const alpha_c, beta_c, helper_c = path.join(dir, "pkg_alpha.c"), path.join(dir, "pkg_beta.c"), path.join(dir, "helper.c")
+  const alpha_o, beta_o, helper_o = path.join(dir, "pkg_alpha.o"), path.join(dir, "pkg_beta.o"), path.join(dir, "helper.o")
+  fs.write_file(alpha_c, wasm_provider_c("pkg.alpha", "pkg_alpha", wire_a))
+  fs.write_file(beta_c, wasm_provider_c("pkg.beta", "pkg_beta", wire_b))
+  fs.write_file(helper_c, "int wasm_helper_value(void) { return 42; }\n")
+
+  const srcs: const {string} = {alpha_c, beta_c, helper_c}
+  const objs: const {string} = {alpha_o, beta_o, helper_o}
+  for i = 1, #srcs do
+    run_checked(wasi_cc, {
+      "--target=wasm32-wasip1", "--std=c99", "-O2", "-mexception-handling",
+      "-mllvm", "-wasm-enable-sjlj", "-mllvm", "-wasm-use-legacy-eh=false",
+      "-c", srcs[i], "-o", objs[i],
+    }, proc.clean_env())
+  end
+
+  const prov_a = path.join(dir, "pkg.a")
+  run_checked(wasi_ar, {"rcu", prov_a, alpha_o, beta_o, helper_o}, proc.clean_env())
+  run_checked(wasi_ranlib, {prov_a}, proc.clean_env())
+  const prov_bytes = fs.read_file(prov_a)
+  const planned: const {backend.ObjectFile} = {
+    backend.ObjectFile("pkg_alpha.o", fs.read_file(alpha_o)),
+    backend.ObjectFile("pkg_beta.o", fs.read_file(beta_o)),
+    backend.ObjectFile("helper.o", fs.read_file(helper_o)),
+  }
+  const rep = ok(objects.check_provider({backend.ObjectFile(prov_a, prov_bytes)}, sp,
+                                        metadata.reader(), running, objects.ProviderPolicy.modules(dir), planned))
+  test.assert(#rep.modules == 2 and rep.modules[1].name == "pkg.alpha" and rep.modules[2].name == "pkg.beta")
+
+  -- 1. Rejects real LLVM bitcode (-flto) archive member.
+  const lto_o = path.join(dir, "lto.o")
+  const lto_a = path.join(dir, "liblto.a")
+  run_checked(wasi_cc, {"--target=wasm32-wasip1", "--std=c99", "-O2", "-flto", "-c", helper_c, "-o", lto_o}, proc.clean_env())
+  run_checked(wasi_ar, {"rcu", lto_a, alpha_o, lto_o}, proc.clean_env())
+  case objects.lookup(fs.read_file(lto_a), "pkg.alpha", sp, running, metadata.reader(), true)
+  when failed(issues) then
+    const txt = issue_text(issues[1])
+    test.assert(strings.find(txt, "bitcode") ~= nil or strings.find(txt, "Wasm") ~= nil, txt)
+  else raise "expected LTO bitcode archive rejection" end
+
+  -- 2. Rejects real -msimd128 mismatched-feature Wasm member.
+  const simd_o = path.join(dir, "simd.o")
+  const simd_a = path.join(dir, "libsimd.a")
+  run_checked(wasi_cc, {"--target=wasm32-wasip1", "--std=c99", "-O2", "-msimd128", "-c", helper_c, "-o", simd_o}, proc.clean_env())
+  run_checked(wasi_ar, {"rcu", simd_a, alpha_o, simd_o}, proc.clean_env())
+  case objects.lookup(fs.read_file(simd_a), "pkg.alpha", sp, running, metadata.reader(), true)
+  when failed(issues) then
+    test.assert(strings.find(issue_text(issues[1]), "feature") ~= nil, issue_text(issues[1]))
+  else raise "expected -msimd128 feature mismatch archive rejection" end
+
+  -- 3. Rejects mixed native ELF + Wasm archive.
+  const elf_o = path.join(dir, "native_helper.o")
+  const mix_a = path.join(dir, "libmixed.a")
+  run_checked(proc.clang_bin(), {"-target", "x86_64-unknown-linux-gnu", "-std=c99", "-O2", "-ffreestanding", "-c", helper_c, "-o", elf_o},
+              proc.clean_env())
+  run_checked(wasi_ar, {"rcu", mix_a, alpha_o, elf_o}, proc.clean_env())
+  case objects.lookup(fs.read_file(mix_a), "pkg.alpha", sp, running, metadata.reader(), true)
+  when failed(issues) then
+    test.assert(strings.find(issue_text(issues[1]), "Wasm") ~= nil, issue_text(issues[1]))
+  else raise "expected mixed ELF+Wasm archive rejection" end
+end
+
+-- Covers spec/wasm_toolchain_spec.lua L369:
+-- Installed ABI 3 browser SDK target.tpk declares the required WASI link libraries
+-- backed by sysroot files, and ABI 3 browser compile (-c / TCQ5 query) ignores
+-- hostile CCC_OVERRIDE_OPTIONS and C_INCLUDE_PATH.
+function test_browser_sdk_sysroot_libraries_and_ambient_env_isolation(_: test.Context)
+  const ap = proc.abi3_prefix()
+  const bsdk = path.join(ap, "lib", "titan-browser", "0.7")
+  const pack = ok(targets.load(fs.read_file(path.join(bsdk, "target.tpk")), bsdk))
+  const want_flags: const {string} = {
+    "-lsetjmp",
+    "-lc-printscan-long-double",
+    "-lwasi-emulated-process-clocks",
+  }
+  for i = 1, #want_flags do
+    local found = false
+    for j = 1, #pack.link_inputs do
+      if pack.link_inputs[j] == want_flags[i] then found = true; break end
+    end
+    test.assert(found, "browser target.tpk missing link_input " .. want_flags[i])
+  end
+  const libs: const {string} = {
+    "libsetjmp.a",
+    "libc-printscan-long-double.a",
+    "libwasi-emulated-process-clocks.a",
+  }
+  const sysroot_lib = path.join(bsdk, "sysroot", "lib", "wasm32-wasip1")
+  for i = 1, #libs do
+    const st? = fs.lstat(path.join(sysroot_lib, libs[i]))
+    test.assert(st ~= nil and st.kind == "file", "missing browser sysroot library: " .. libs[i])
+  end
+
+  -- ABI 3 browser compile (-c) with a C header asserting TITAN_AMBIENT is NOT defined
+  -- succeeds even when hostile CCC_OVERRIDE_OPTIONS and C_INCLUDE_PATH are set.
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+  const src_dir = path.join(dir, "src")
+  const out_dir = path.join(dir, "out")
+  proc.mkdir_p(src_dir)
+  fs.write_file(path.join(src_dir, "iso_probe.h"), [[
+#ifdef TITAN_AMBIENT
+#error hostile CCC_OVERRIDE_OPTIONS leaked into ABI 3 browser query
+#endif
+enum { ISO_OK = 37 };
+]])
+  fs.write_file(path.join(src_dir, "iso_mod.titan"), [[
+foreign import "iso_probe.h"
+function answer(): integer return ffi.ISO_OK as integer end
+]])
+  const hostile = abi3_browser_env(ap)
+  hostile["CCC_OVERRIDE_OPTIONS"] = "# +-DTITAN_AMBIENT=1"
+  hostile["C_INCLUDE_PATH"] = "/nonexistent-include"
+  hostile["CPATH"] = "/nonexistent-cpath"
+  run_checked(path.join(ap, "bin", "titanc"), {
+    "-q", "-T", "browser", "-c", "-t", src_dir, "-o", out_dir, "iso_mod",
+  }, hostile, dir)
+  test.assert(fs.lstat(path.join(out_dir, "iso_mod.o")) ~= nil)
+end
+
+-- Covers spec/wasm_toolchain_spec.lua L425:
+-- ABI 3 libclang AST query (via bin/titanc -T browser) extracts exact wasm32 signed,
+-- u32, and u64 enum carriers without target execution, verified live on Node 26 JSPI.
+function test_browser_wasm32_enum_carriers_via_abi3_clang_query(_: test.Context)
+  const ap = proc.abi3_prefix()
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+  const src_dir = path.join(dir, "src")
+  const out_dir = path.join(dir, "out")
+  proc.mkdir_p(src_dir)
+  fs.write_file(path.join(src_dir, "wasm_enums.h"), [[
+#include <stddef.h>
+enum wasm_signed_enum { WASM_NEG = -1, WASM_POS = 1 };
+enum wasm_u32_enum { WASM_U32 = 4294967295U };
+enum wasm_u64_enum { WASM_U64 = 18446744073709551615ULL };
+size_t wasm_u64_enum_size(void);
+int wasm_u64_enum_is_max(enum wasm_u64_enum v);
+enum wasm_u64_enum wasm_u64_enum_max(void);
+]])
+  fs.write_file(path.join(src_dir, "wasm_enums.c"), [[
+#include "wasm_enums.h"
+size_t wasm_u64_enum_size(void) { return sizeof(enum wasm_u64_enum); }
+int wasm_u64_enum_is_max(enum wasm_u64_enum v) { return (unsigned long long)v == 18446744073709551615ULL ? 1 : 0; }
+enum wasm_u64_enum wasm_u64_enum_max(void) { return WASM_U64; }
+]])
+  fs.write_file(path.join(src_dir, "probe.titan"), [[
+foreign import "wasm_enums.h"
+
+function main(_: {string}): integer
+  const s = ffi.WASM_NEG as integer
+  const p = ffi.WASM_POS as integer
+  const u32 = ffi.WASM_U32 as integer
+  const sz = ffi.wasm_u64_enum_size() as integer
+  const raw_max = ffi.wasm_u64_enum_max()
+  const is_max = ffi.wasm_u64_enum_is_max(raw_max) as integer
+  if s ~= -1 then return 11 end
+  if p ~= 1 then return 12 end
+  if u32 ~= 4294967295 then return 13 end
+  if sz ~= 8 then return 14 end
+  if is_max ~= 1 then return 15 end
+  return 37
+end
+]])
+  const env = abi3_browser_env(ap)
+  const mjs = path.join(out_dir, "probe.mjs")
+  run_checked(path.join(ap, "bin", "titanc"), {
+    "-q", "-T", "browser", "--no-source-records", "-t", src_dir, "-o", out_dir,
+    "--c-source", path.join(src_dir, "wasm_enums.c"), "--exe", mjs, "probe",
+  }, env, dir)
+  const runner = path.join(ap, "lib", "titan-browser", "0.7", "titan-browser-run")
+  const run_res = proc.spawn_capture(runner, {"--engine", "node", mjs}, env, dir)
+  test.assert(run_res.code == 37, "expected 37 got " .. run_res.code .. ": " .. run_res.stdout .. run_res.stderr)
+
+  -- Also verify wasm32 rejects out-of-range u64 enumerator conversion cleanly at runtime
+  -- (proving WASM_U64 materialized 18446744073709551615ULL rather than truncating to 32-bit -1).
+  fs.write_file(path.join(src_dir, "bad_enum.titan"), [[
+foreign import "wasm_enums.h"
+function main(_: {string}): integer
+  return ffi.WASM_U64 as integer
+end
+]])
+  const bad_mjs = path.join(dir, "out_bad", "bad.mjs")
+  run_checked(path.join(ap, "bin", "titanc"), {
+    "-q", "-T", "browser", "--no-source-records", "-t", src_dir, "-o", path.join(dir, "out_bad"),
+    "--exe", bad_mjs, "bad_enum",
+  }, env, dir)
+  const bad_run = proc.spawn_capture(runner, {"--engine", "node", bad_mjs}, env, dir)
+  const bad_msg = bad_run.stdout .. bad_run.stderr
+  test.assert(bad_run.code ~= 0 and strings.find(bad_msg, "outside the range of integer") ~= nil, bad_msg)
+end
