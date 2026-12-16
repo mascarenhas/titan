@@ -45,15 +45,18 @@ local function State:union_signature(decl: syntax.Decl, order: integer, name: sy
   const seen: {string: boolean}, members: {types.Variant} = {}, {}
   local public_tag, private_tag = 0, 0
   for i = 1, #variants do if not variants[i].is_local then private_tag = private_tag + 1 end end
-  const before = #self.issues
+  local duplicate = false
   for i = 1, #variants do
     const item = variants[i]
     local tag: integer
     if item.is_local then tag, private_tag = private_tag, private_tag + 1
     else tag, public_tag = public_tag, public_tag + 1 end
     if seen[item.name.text] then
+      duplicate = true
       self:problem(item.span, "DuplicateVariant", "redeclaration of variant '" .. item.name.text ..
                    "' in union '" .. name.text .. "'")
+      self:problem(item.span, "DuplicateMember", "redeclaration of union function '" .. name.text .. "." ..
+                   item.name.text .. "'")
     end
     const member? = self.defs.members[member_key(owner, item.name.text)]
     if member then
@@ -68,7 +71,9 @@ local function State:union_signature(decl: syntax.Decl, order: integer, name: sy
     const variant? = self:variant(owner, result, item, tag, scheme, not decl.is_local and not item.is_local)
     if variant then members[#members + 1] = variant end
   end
-  if #self.issues ~= before or #members ~= #variants then return end
+  -- A conflicting member is reported against its own declaration; only a
+  -- duplicate or invalid variant withholds the union's constructors.
+  if duplicate or #members ~= #variants then return end
   const item = types.Export.union_type(owner, members as const {types.Variant}, #members, scheme)
   self.owners[owner_key(owner)] = item
   const symbol = Symbol(name.text, SymbolKind.declaration(owner.module, item), name.span, nil, order)

@@ -225,6 +225,17 @@ local function Frame:constructor(span: source.Span, fields: const {syntax.Initia
           const updated: {types.Field} = {}
           for i = 1, #members do updated[i] = applied_field(members[i], ctx) end
           return self:record_literal(span, fields, ty, declared, updated as const {types.Field}, use)
+        when union_type() then
+          self.state:problem(span, "ConstructorContext", "union type '" .. ty:display() ..
+                             "' cannot be constructed with a record initializer")
+          for i = 1, #fields do
+            case fields[i]
+            when named(_, item) then self:expression(item, 1)
+            when keyed(key, item) then self:expression(key, 1); self:expression(item, 1)
+            when positional(item) then self:expression(item, 1)
+            end
+          end
+          return nil
         end
       end
     when map(key, item) then return self:map_literal(span, fields, key, item, use)

@@ -1,0 +1,142 @@
+function test_record_snapshots(_: test.Context)
+  const module = program([[interface Inner amount: float end
+interface Outer inner: Inner label: string? function reset() end
+record InnerRecord const amount: integer end
+record OuterRecord const label: string const inner: InnerRecord end
+function OuterRecord:reset() end
+function wrap(item: OuterRecord): Outer return item end
+function read(view: Outer): (float, string?) return view.inner.amount, view.label end
+function implements(item: OuterRecord): boolean return item is Outer end]])
+  const outer = witness(module, "test.OuterRecord", "test.Outer")
+  test.assert(#outer.fields == 2 and #outer.methods == 1 and outer.methods[1].direct)
+  -- Snapshots follow the Interface's field order, taking each record slot.
+  const inner, label = outer.fields[1], outer.fields[2]
+  test.assert(inner.target.name == "inner" and inner.source.logical_index == 1 and inner.target.logical_index == 0)
+  test.assert(wraps(inner.adjustment, "test.InnerRecord", "test.Inner"))
+  test.assert(label.target.name == "label" and label.source.logical_index == 0 and label.target.logical_index == 1)
+  case step(label.adjustment) when wrap(ty) then test.assert(ty:display() == "string?") else raise "label not wrapped" end
+  const nested = witness(module, "test.InnerRecord", "test.Inner")
+  case step(nested.fields[1].adjustment) when int_to_float() then else raise "amount not converted" end
+  test.assert(wraps(boundary(returned(module, "wrap")), "test.OuterRecord", "test.Outer"))
+  const reads = returns(module, "read")
+  const base, amount = field_read(reads[1])
+  const _, outer_field = field_read(base)
+  const _, label_field = field_read(reads[2])
+  test.assert(outer_field.name == "inner" and outer_field.logical_index == 0 and amount.logical_index == 0)
+  test.assert(label_field.name == "label" and label_field.logical_index == 1)
+  case returned(module, "implements").kind when type_test(_, target, plan) then
+    test.assert(target:display() == "test.Outer" and wraps(plan, "test.OuterRecord", "test.Outer"))
+  else raise "implementation test lost its witness" end
+end
+
+function test_field_requirements(_: test.Context)
+  const view = "interface View item: integer end "
+  const wrap = " function wrap(record_: R): View return record_ end"
+  const prefix = "type error: record 'test.R' does not implement interface 'test.View': "
+  rejects_with(view .. "record R end" .. wrap, prefix .. "const field 'item' is missing")
+  rejects_with(view .. "record R item: integer end" .. wrap, prefix .. "field 'item' is mutable; a const field is required")
+  rejects_with(view .. "record R const item: string end" .. wrap,
+               prefix .. "field 'item' has incompatible type 'string'; expected 'integer'")
+  rejects_with(view .. "record R end function R:item(): integer return 1 end" .. wrap, prefix .. "member 'item' is not a field")
+  rejects_with(view .. "union R none() end" .. wrap, "type error: union 'test.R' does not implement interface 'test.View': " ..
+               "interface fields require a record implementation; field 'item' cannot be supplied by a union")
+  const owner = program("interface View item: integer end record Record local const item: integer end", "owner")
+  const consumer = "local owner = import 'owner' function wrap(record_: owner.Record): owner.View return record_ end"
+  const external = "type error: record 'owner.Record' does not implement interface 'owner.View': "
+  -- A public import grants no private field; the label only names why.
+  rejects_with(consumer, external .. "const field 'item' is missing", "consumer", {public(owner)})
+  rejects_with(consumer, external .. "field 'item' is local to module 'owner'", "consumer", {public(owner)}, Labels(owner))
+end
+
+function test_generic_field_snapshots(_: test.Context)
+  const module = program([[interface Box<|T|> contents: T end
+record IntegerBox const contents: integer end
+function wrap(box: IntegerBox): Box<|integer|> return box end
+function read(box: Box<|integer|>): integer return box.contents end
+function constrained<|T: Box<|integer|>|>(box: T): integer return box.contents end
+function apply(box: IntegerBox): integer return constrained(box) end]])
+  const box = witness(module, "test.IntegerBox", "test.Box<|integer|>")
+  test.assert(#box.fields == 1 and box.fields[1].source.logical_index == 0 and box.fields[1].target.logical_index == 0)
+  case step(box.fields[1].adjustment) when identity() then else raise "applied snapshot was converted" end
+  const names = {"read", "constrained"}
+  for i = 1, #names do
+    const name = names[i]
+    const value = returned(module, name)
+    const receiver, field = field_read(value)
+    test.assert(value.ty:display() == "integer" and field.name == "contents" and field.logical_index == 0)
+    if name == "constrained" then
+      case receiver.kind when adjust(_, plan) then
+        case plan when view(bound) then test.assert(bound:display() == "test.Box<|integer|>") else raise "missing bound view" end
+      else raise "rigid receiver was not viewed through its bound" end
+    end
+  end
+end
+
+function test_callable_field_snapshots(_: test.Context)
+  const module = program([[interface CallbackView callback: function (integer): integer end
+record CallbackRecord const callback: function (value): value end
+function wrap(record_: CallbackRecord): CallbackView return record_ end]])
+  case witness(module, "test.CallbackRecord", "test.CallbackView").fields[1].adjustment when callable(adapter) then
+    test.assert(#adapter.inputs == 1 and #adapter.outputs == 1)
+    case adapter.inputs[1] when slot(position, plan) then
+      case step(plan) when wrap(ty) then test.assert(position == 1 and ty:display() == "value") else raise "input not injected" end
+    else raise "input is not a slot" end
+    case adapter.outputs[1] when slot(position, plan) then
+      case step(plan) when strict(ty) then test.assert(position == 1 and ty:display() == "integer") else raise "output not guarded" end
+    else raise "output is not a slot" end
+  else raise "callable snapshot has no adapter" end
+end
+
+local function needs(name: string): string
+  return "type error: record 'test." .. name .. "' does not implement interface 'test.Needs': "
+end
+
+function test_method_failures(_: test.Context)
+  rejects_with([[interface Needs function first(): integer function second(): string end
+record Missing end function convert(item: Missing): Needs return item end]],
+               needs("Missing") .. "method 'first' is missing")
+  rejects_with([[interface Needs function first(): integer end
+record Collision first: integer end function convert(item: Collision): Needs return item end]],
+               needs("Collision") .. "member 'first' is not a method")
+  rejects_with([[interface Needs function first(input: integer): integer end
+record Wrong end function Wrong:first(input: string): integer return 0 end function convert(item: Wrong): Needs return item end]],
+               needs("Wrong") .. "method 'first' has incompatible type 'function (string): integer'; " ..
+               "expected 'function (integer): integer'")
+end
+
+function test_cast_site_visibility(_: test.Context)
+  const owner_text = "interface Item function get(): integer end record Concrete end local function Concrete:get(): integer return 1 end"
+  const owner = program(owner_text .. " function owner_cast(concrete: Concrete): Item return concrete end", "owner")
+  test.assert(witness(owner, "owner.Concrete", "owner.Item").methods[1].source.name == "get")
+  const consumer = "local owner = import 'owner' function external_cast(concrete: owner.Concrete): owner.Item return concrete end"
+  const prefix = "type error: record 'owner.Concrete' does not implement interface 'owner.Item': "
+  rejects_with(consumer, prefix .. "method 'get' is missing", "consumer", {public(owner)})
+  rejects_with(consumer, prefix .. "method 'get' is local to module 'owner'", "consumer", {public(owner)}, Labels(owner))
+end
+
+function test_union_methods(_: test.Context)
+  const module = program([[interface Pair function put(x: integer, y: string) end
+union Either empty() number(integer) end
+function Either:put(y: integer, x: string) end
+function wrap(either: Either): Pair return either end]])
+  const put = method(witness(module, "test.Either", "test.Pair"), "put")
+  -- Structural satisfaction ignores parameter names; calls use the Interface's.
+  test.assert(put.direct and not put.adapter)
+  test.assert(put.source.names[1] == "y" and put.source.names[2] == "x")
+  test.assert(put.target.names[1] == "x" and put.target.names[2] == "y")
+end
+
+function test_coercion_only_components(_: test.Context)
+  const wrap = " function wrap(value_: Concrete): Required return value_ end"
+  const prefix = "type error: record 'test.Concrete' does not implement interface 'test.Required': "
+  rejects_with("interface Required function use(input: integer) end record Concrete end function Concrete:use(input: float) end" .. wrap,
+               prefix .. "method 'use' has incompatible type 'function (float): ()'; expected 'function (integer): ()'")
+  rejects_with("interface Required function use(input: integer) end record Concrete end function Concrete:use(input: integer?) end" .. wrap,
+               prefix .. "method 'use' has incompatible type 'function (integer?): ()'; expected 'function (integer): ()'")
+  rejects_with([[interface Item function get(): integer end
+interface Required function clone(): Item end
+record Concrete end
+function Concrete:get(): integer return 1 end
+function Concrete:clone(): Concrete return self end]] .. wrap,
+               prefix .. "method 'clone' has incompatible type 'function (): test.Concrete'; expected 'function (): test.Item'")
+end

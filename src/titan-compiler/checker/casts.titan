@@ -40,6 +40,13 @@ local function State:written(from: types.Type, to: types.Type, span: source.Span
     self:require_entry(concrete.module, shape)
     return types.Adjustment.unwrap(to)
   end
+  -- Only the direct scalar pair may wrap a concrete value as an Interface;
+  -- a written cast never lifts that wrapper through an Option.
+  if from ~= from:required() or to ~= to:required() then
+    const source? = nominal_owner(from:required())
+    const goal? = nominal_owner(to:required())
+    if source and goal and not is_interface(source) and is_interface(goal) then return nil end
+  end
   case from
   when value() then
     if guardable(to) or pointer_item(as_foreign(to)) then

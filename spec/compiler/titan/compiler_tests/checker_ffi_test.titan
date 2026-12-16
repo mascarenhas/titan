@@ -167,6 +167,49 @@ function contextual_named():integer return keep { callback = ffi.ffi_identity, i
 function direct():integer return ffi.ffi_add1(41) as integer end]]), {}))
 end
 
+local function foreign_type(ty: types.Type): boolean
+  case ty when foreign() then return true else return false end
+end
+
+function test_interface_c_signatures(_: test.Context)
+  -- A public Interface signature may name a C typedef.
+  const exported = checked(inspect(parse("test", [[foreign import "generic.h"
+interface Foreign function use(input: foreign ffi_int): foreign ffi_int end]]), {}))
+  const exports = exported:declared_interface().exports
+  case exports[#exports] when interface_type(_, _, methods) then
+    const use = methods[1].declared
+    test.assert(foreign_type(use.inputs[1]) and foreign_type(use.results[1]))
+  else raise "missing Interface export" end
+  -- A visible local method adapts its C scalars through checked dynamic
+  -- slots; a raw pointer has no such view.
+  const adapter_text = [[foreign import "generic.h"
+interface DynamicC function adapt(input: value): value end
+record Concrete end
+local function Concrete:adapt(input: foreign ffi_int): foreign ffi_int return input end
+function wrap(value_: Concrete): DynamicC return value_ end]]
+  const module = checked(inspect(parse("test", adapter_text), {}))
+  const adapter? = module.witnesses[1].methods[1].adapter
+  if not adapter then raise "missing C scalar adapter" end
+  test.assert(#adapter.inputs == 1 and #adapter.outputs == 1)
+  case adapter.inputs[1] when slot(_, plan) then
+    case plan when scalar(step) then
+      case step when strict(ty) then test.assert(foreign_type(ty)) else raise "input is not guarded" end
+    else raise "input is not a scalar view" end
+  else raise "input is not a slot" end
+  case adapter.outputs[1] when slot(_, plan) then
+    case plan when scalar(step) then
+      case step when wrap(ty) then test.assert(ty:display() == "value") else raise "result is not injected" end
+    else raise "result is not a scalar view" end
+  else raise "result is not a slot" end
+  const pointer = [[foreign import "generic.h"
+interface DynamicC function adapt(input: value) end
+record Concrete end
+local function Concrete:adapt(input: foreign *ffi_int) end
+function wrap(value_: Concrete): DynamicC return value_ end]]
+  const issue = rejection(inspect(parse("test", pointer), {}), "InterfaceMismatch")
+  test.assert(strings.find(issue.message, "method 'adapt' has incompatible type", 1, true) ~= nil, issue.message)
+end
+
 local function raw_owner(): checker.CheckedModule
   return checked(inspect(parse("dep", [[foreign import "./counter.h"
 local foreign function increment(): int

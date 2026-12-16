@@ -230,17 +230,18 @@ local function State:variable(decl: syntax.Decl, order: integer, is_const: boole
                               init: syntax.Expr?, stores: {Statement})
   const name = binding.name
   local ty: types.Type?, value_expr: Expression?
+  self.frontier = order
   if binding.annotation then ty = self:resolve(binding.annotation) end
   if init then
     const frame = Frame(self, self.top, {}, false, {}, false, order, is_const, false, false)
-    self.frontier = order
     const expr? = frame:expression(init, 1, ty)
     if expr then
       if ty == nil then ty = expr.ty:required() end
       value_expr = self:adjust(expr, ty, "declaration of module variable " .. name.text)
     end
-    self.frontier = nil
-  elseif ty then
+  end
+  self.frontier = nil
+  if not init and ty then
     if not ty:accepts_nil() then
       self:problem(name.span, "ModuleInitializer", (is_const and "const " or "") .. "module variable '" .. name.text ..
                    "' cannot be initialized with nil because type '" .. ty:display() .. "' does not accept nil")

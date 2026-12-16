@@ -109,9 +109,21 @@ local function State:declare_member(decl: syntax.Decl, order: integer, class: sy
       return
     end
   end
-  if self.defs.members[key] then
-    self:problem(decl.span, "DuplicateMember", "redeclaration of " .. owner_kind(owner) ..
-                 (method and " method '" or " function '") .. owner.name .. "." .. id.text .. "'")
+  const previous? = self.defs.members[key]
+  if previous then
+    const kind = owner_kind(owner)
+    const static_name = "'" .. owner.name .. "." .. id.text .. "'"
+    const method_name = "'" .. owner.name .. ":" .. id.text .. "'"
+    if method and not previous.receiver then
+      self:problem(decl.span, "MemberConflict", "cannot declare method " .. method_name .. " as " .. kind .. " function " ..
+                   static_name .. " exists in " .. kind .. " '" .. owner.name .. "'")
+    elseif not method and previous.receiver then
+      self:problem(decl.span, "MemberConflict", "cannot declare " .. kind .. " function " .. static_name .. " as method " ..
+                   method_name .. " exists in " .. kind .. " '" .. owner.name .. "'")
+    else
+      self:problem(decl.span, "DuplicateMember", "redeclaration of " .. kind ..
+                   (method and " method " or " function ") .. static_name)
+    end
     return
   end
   const exported = not decl.is_local and not self.first[class.text].is_local

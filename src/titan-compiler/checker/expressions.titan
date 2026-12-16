@@ -71,6 +71,9 @@ local function Frame:use(symbol: Symbol, occurrence: source.Span, write: boolean
       state:problem(occurrence, "TypeAsValue", "trying to access union type '" .. owner.module .. "." ..
                     owner.name .. "' as a first-class value")
       return nil
+    when interface_type(owner) then
+      state:problem(occurrence, "TypeAsValue", "interface '" .. owner.name .. "' is a type and has no runtime value")
+      return nil
     else
       state:problem(occurrence, "TypeAsValue", "type '" .. symbol.name .. "' cannot be used as a value")
       return nil
@@ -97,6 +100,13 @@ local function Frame:name(name: syntax.Identifier, write: boolean): Access?
   elseif name.text == "ffi" or (builtin and name.text == "M") then
     self.state:module_access(name.span, name.text, write)
   else
+    const decl? = self.state.defs.type_decls[name.text]
+    if decl then
+      case decl.kind when interface_type() then
+        self.state:problem(name.span, "TypeAsValue", "interface '" .. name.text .. "' is a type and has no runtime value")
+        return nil
+      end
+    end
     self.state:problem(name.span, "UndeclaredVariable", "variable '" .. name.text .. "' not declared")
   end
   return nil
@@ -161,6 +171,11 @@ local function Frame:member_of(value: Expression, name: syntax.Identifier, write
     if item then
       const fields? = fields_of(item)
       if fields then return self:field_access(base, owner, args, item, fields, name, write) end
+      case item when union_type() then
+        self.state:problem(name.span, "InvalidMember", "union value of type '" .. base.ty:display() ..
+                           "' has no fields; use a case statement")
+        return nil
+      end
     elseif self.state:hidden_owner(owner, value.span, "InvalidMember") then return nil end
   end
   self.state:problem(name.span, "InvalidMember", "trying to access a member of value of type '" .. base.ty:display() .. "'")

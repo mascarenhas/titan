@@ -1,0 +1,174 @@
+local test = import "test"
+local strings = import "string"
+local diagnostic = import "titan-compiler.diagnostic"
+local source = import "titan-compiler.source"
+local parser = import "titan-compiler.parser"
+local target = import "titan-compiler.target"
+local types = import "titan-compiler.types"
+local checker = import "titan-compiler.checker"
+
+-- Serves one reachable public owner and counts the requests for it.
+local record Catalog
+  const owner: types.InterfaceSnapshot?
+  reads: integer
+end
+
+function Catalog:cancelled(): boolean return false end
+function Catalog:public_view(name: string): types.InterfaceSnapshot?
+  const owner? = self.owner
+  if not owner or name ~= owner.name then return nil end
+  self.reads = self.reads + 1
+  return owner
+end
+
+local function destination(): target.TargetSpec
+  const runtime = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf",
+      {target.Scalar("int", 32, 4, 3, true)}, {})
+  return target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), runtime, strings.rep("a", 32))
+end
+
+local function located(issue: diagnostic.Issue): diagnostic.Diagnostic
+  case issue.reason
+  when located(problem) then return problem
+  when external(_, _, message) then raise message
+  end
+end
+
+local function ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(item) then return item
+  when cancelled() then raise "unexpected cancellation"
+  when failed(issues) then raise located(issues[1]):format()
+  end
+end
+
+-- What a resolver which already checked the owner from source may say
+-- about a failed lookup, without granting access.
+local record Labels
+  const owner: checker.CheckedModule
+end
+
+function Labels:private_label(module: string, owner: string?, name: string): string?
+  if module ~= self.owner.name then return nil end
+  return self.owner:private_label(owner, name)
+end
+
+local function check(text: string, name: string?, imports: (const {checker.Imported})?, labels: Labels?,
+                     lookup: Catalog?): checker.Check
+  const module = name or "test"
+  const file = source.SourceFile(module .. ".titan", "/src/" .. module .. ".titan", text, 1)
+  const catalog = lookup or Catalog(nil, 0)
+  const tree = ok(checker.assemble(module, {ok(parser.parse_request(file, catalog))}))
+  return ok(checker.check(tree, imports or {}, destination(), nil, catalog, nil, catalog, labels))
+end
+
+local function program(text: string, name: string?, imports: (const {checker.Imported})?): checker.CheckedModule
+  const result = check(text, name, imports)
+  if #result.issues > 0 then raise located(result.issues[1]):format() .. " in " .. text end
+  return result.checked
+end
+
+-- The complete first diagnostic, so a test pins its exact wording.
+local function rejects(text: string, name: string?, imports: (const {checker.Imported})?, labels: Labels?): string
+  const result = check(text, name, imports, labels)
+  test.assert(not result.checked and #result.issues > 0, "unexpectedly accepted " .. text)
+  return located(result.issues[1]).message
+end
+
+local function rejects_with(text: string, message: string, name: string?, imports: (const {checker.Imported})?,
+                            labels: Labels?)
+  const got = rejects(text, name, imports, labels)
+  test.assert(got == message, "expected '" .. message .. "', got '" .. got .. "'")
+end
+
+local function public(module: checker.CheckedModule): checker.Imported
+  return checker.Imported.public(module:declared_interface())
+end
+
+local function entry(module: checker.CheckedModule, name: string): types.Export
+  const exports = module:declared_interface().exports
+  for i = 1, #exports do if exports[i]:name() == name then return exports[i] end end
+  raise "missing export " .. name
+end
+
+local function find_fn(module: checker.CheckedModule, name: string): checker.Function
+  for i = 1, #module.functions do
+    const fn = module.functions[i]
+    if fn.symbol:qualified_name() == name then return fn end
+  end
+  raise "missing function " .. name
+end
+
+local function statement(module: checker.CheckedModule, name: string, index: integer): checker.Statement
+  return find_fn(module, name).body.statements[index]
+end
+
+local function returns(module: checker.CheckedModule, name: string): const {checker.Expression}
+  const body = find_fn(module, name).body.statements
+  case body[#body].kind when return_values(values) then return values
+  else raise "missing return in " .. name end
+end
+
+local function returned(module: checker.CheckedModule, name: string): checker.Expression
+  return returns(module, name)[1]
+end
+
+local function shown(ty: types.Type?): string
+  if not ty then return "none" end
+  return ty:display()
+end
+
+local function interface_entry(module: checker.CheckedModule, name: string): (const {types.Field}, const {types.Callable})
+  const exports = module:declared_interface().exports
+  for i = 1, #exports do
+    case exports[i] when interface_type(owner, fields, methods) then
+      if owner.name == name then return fields, methods end
+    end
+  end
+  raise "missing Interface " .. name
+end
+
+-- The field slot a read selects.
+local function field_read(expr: checker.Expression): (checker.Expression, types.Field)
+  case expr.kind when read(place) then
+    case place when field(receiver, item) then return receiver, item end
+  end
+  raise "missing field read at " .. expr.span:text()
+end
+
+local function initialized(stmt: checker.Statement): checker.Expression
+  case stmt.kind when bind(_, values) then return values[1]
+  else raise "missing binding: " .. stmt.span:text() end
+end
+
+local function witness(module: checker.CheckedModule, concrete: string, interface_type: string): types.Witness
+  for i = 1, #module.witnesses do
+    const item = module.witnesses[i]
+    if item.concrete:display() == concrete and item.interface_type:display() == interface_type then return item end
+  end
+  raise "missing witness " .. concrete .. " -> " .. interface_type
+end
+
+local function method(item: types.Witness, name: string): types.MethodMapping
+  for i = 1, #item.methods do if item.methods[i].target.name == name then return item.methods[i] end end
+  raise "missing method mapping " .. name
+end
+
+-- The plan of an implicit or written Interface boundary at a sink, and the
+-- type of the value it adjusts.
+local function boundary(expr: checker.Expression): (types.Adjustment, types.Type)
+  case expr.kind when adjust(input, plan) then return plan, input.ty
+  else raise "missing adjustment at " .. expr.span:text() end
+end
+
+local function wraps(plan: types.Adjustment?, concrete: string, interface_type: string): boolean
+  if not plan then return false end
+  case plan when wrapper(from, to) then return from:display() == concrete and to:display() == interface_type
+  else return false end
+end
+
+local function step(plan: types.Adjustment): types.Conversion
+  case plan when scalar(conversion) then return conversion
+  else raise "expected a scalar step" end
+end
