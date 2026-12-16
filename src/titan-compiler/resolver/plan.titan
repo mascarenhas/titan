@@ -72,6 +72,9 @@ local function Job:plan_demands(initial: const {Demand}, explicit: {string: bool
   end
   const demands: {string: Demand}, queue: {Demand} = {}, {}
   const request = function(name: string, required: boolean, origin: Provider?)
+    if self.reserved and name == self.reserved then
+      raise Stop.failed({issue(nil, "ReservedTestModule", "logical module '" .. self.reserved .. "' is reserved by --test")})
+    end
     if self.selected[name] then return end
     const prior? = demands[name]
     if prior then

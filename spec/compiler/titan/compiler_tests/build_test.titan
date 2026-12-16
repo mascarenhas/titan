@@ -2,10 +2,12 @@ local async = import "async"
 local test = import "test"
 local strings = import "string"
 local timer = import "timer"
+local analysis = import "titan-compiler.analysis"
 local backend = import "titan-compiler.backend"
 local build = import "titan-compiler.build"
 local diagnostic = import "titan-compiler.diagnostic"
 local resolver = import "titan-compiler.resolver"
+local source = import "titan-compiler.source"
 local target = import "titan-compiler.target"
 local types = import "titan-compiler.types"
 local verifier = import "titan-compiler.verifier"
@@ -304,4 +306,33 @@ function test_build_test_mode_enforces_reserved_modules_and_conflicts(_: test.Co
   failed(build.run(files, {"src"}, {}, nil, services,
          build.Request({"app_test"}, "out", build.Product.infer(false), false, false, nil, "app.tps", false, nil, 1, true),
          active), "ProviderSupport")
+
+  -- Transitive demand for titan.test.runner discovered only while extending the
+  -- graph for an empty test root must fail instead of shadowing the runner.
+  const shadow = resolver.memory({
+    ["src/empty.titan"] = "function plain(): integer return 1 end\n",
+    ["src/titan/test.titan"] = "local _ = import \"titan.test.runner\"\n",
+    ["src/titan/test/runner.titan"] = "function main(_: {string}): integer return 42 end\n",
+  })
+  failed(build.run(shadow, {"src"}, {}, nil, services,
+         build.Request({"empty"}, "out", build.Product.infer(false), false, false, nil, nil, false, nil, 1, true),
+         active), "ReservedTestModule")
+
+  const shadow_two_hop = resolver.memory({
+    ["src/empty.titan"] = "function plain(): integer return 1 end\n",
+    ["src/titan/test.titan"] = "local _ = import \"bridge\"\n",
+    ["src/bridge.titan"] = "local _ = import \"titan.test.runner\"\n",
+    ["src/titan/test/runner.titan"] = "function main(_: {string}): integer return 42 end\n",
+  })
+  failed(build.run(shadow_two_hop, {"src"}, {}, nil, services,
+         build.Request({"empty"}, "out", build.Product.infer(false), false, false, nil, nil, false, nil, 1, true),
+         active), "ReservedTestModule")
+
+  -- Also verify Graph:extend_synthetic without binary providers refuses transitive demand.
+  const base_graph = resolver.resolve(shadow, {"src"}, spec(false), analysis.Request({"empty"}, {}), nil, active, nil, nil)
+  case base_graph
+  when ok(graph) then
+    const synthetic = source.SourceFile("<test-runner>", "<test-runner>", "local _ = import \"titan.test\"\n", 0)
+    failed(graph:extend_synthetic(shadow, "titan.test.runner", synthetic, nil, active, nil), "ReservedTestModule")
+  else raise "expected empty base graph" end
 end

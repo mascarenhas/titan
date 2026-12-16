@@ -108,7 +108,7 @@ local _ = import "bin_tests"
 function test_helper(c: test.Context): integer c.hits = c.hits + 1 return 7 end
 local function test_private(c: test.Context) c.hits = c.hits + 50 end
 function test_wrong_arity() end
-function test_generic<|T|>(_: test.Context) end
+function test_generic<|T|>(c: test.Context) c.hits = c.hits + 1 end
 record Box end
 function Box:test_method(c: test.Context) c.hits = c.hits + 50 end
 `);
@@ -162,14 +162,14 @@ for (const [label, pack, binTag, isBrowser] of [
   const staticFlags = isBrowser ? [] : ['--static'];
   const ext = isBrowser ? '.mjs' : '';
 
-  // 1. Multi-root + folder + helper + non-void + ignored user mains + binary provider non-discovery.
-  // Cases: helper.test_helper, other_main_test.test_m, suite.folder_test.test_a, suite.folder_test.test_z -> 4 cases, 4 hits = 8.
+  // 1. Multi-root + folder + helper + non-void + generic test + ignored user mains + binary provider non-discovery.
+  // Cases: helper.test_generic, helper.test_helper, other_main_test.test_m, suite.folder_test.test_a, suite.folder_test.test_z -> 5 cases, 5 hits = 10.
   const multiDir = join(root, `multi-${label}`);
   const multiExe = join(multiDir, `runner${ext}`);
   runCli(['-t', src, '--binary-root', binDir, '--test', ...staticFlags, '-o', multiDir, '--exe', multiExe,
     'suite.folder_test', 'other_main_test'], 0, pack);
   assert(!existsSync(join(multiDir, 'titan/test/runner.o')), 'synthetic runner leaked loose .o');
-  await execProduct(multiExe, isBrowser, 8);
+  await execProduct(multiExe, isBrowser, 10);
 
   // 2. >64 cases (70 cases + 70 hits = 140) + incremental reuse + -j1 vs -j4 byte parity.
   const manyJ1 = join(root, `many-j1-${label}`);
@@ -281,7 +281,7 @@ const prodTestOpt = readFileSync(optLog, 'utf8');
 assert(prodTestOpt.includes('-O2'), prodTestOpt);
 assert(prodTestOpt.includes('--skip-pass=inlining-optimizing'), prodTestOpt);
 assert(prodTestOpt.includes('--skip-pass=duplicate-function-elimination'), prodTestOpt);
-await execProduct(join(prodTestDir, 'suite/folder_test/folder_test.mjs'), true, 8);
+await execProduct(join(prodTestDir, 'suite/folder_test/folder_test.mjs'), true, 10);
 
 writeFileSync(optLog, '');
 const valTestDir = join(root, 'val-test-check');
@@ -290,9 +290,24 @@ const valTestOpt = readFileSync(optLog, 'utf8');
 assert(!valTestOpt.includes('-O2'), valTestOpt);
 assert(!valTestOpt.includes('--skip-pass='), valTestOpt);
 
+// 7b. Authored titan.test as a positional test root stays valid (matching S0),
+//     while transitive demand for titan.test.runner via titan.test is refused.
+const selfApiDir = join(root, 'self-api');
+runCli(['-t', provSrc, '--test', '--static', '-o', selfApiDir, 'titan.test'], 0, linuxVal);
+await execProduct(join(selfApiDir, 'titan/test'), false, 0);
+
+const shadowSrc = join(root, 'shadow-src');
+mkdirSync(join(shadowSrc, 'titan/test'), { recursive: true });
+writeFileSync(join(shadowSrc, 'empty.titan'), 'function plain(): integer return 1 end\n');
+writeFileSync(join(shadowSrc, 'titan/test.titan'), 'local _ = import "titan.test.runner"\n');
+writeFileSync(join(shadowSrc, 'titan/test/runner.titan'), 'function main(_: {string}): integer return 42 end\n');
+const shadowOut = join(root, 'shadow-out');
+
 // 8. Refusals.
 for (const [args, status, pattern, pack = linuxVal] of [
   [['-t', src, '--test', '-o', 'neg', 'titan.test.runner'], 1, /reserved by --test/],
+  [['-t', shadowSrc, '--test', '-o', shadowOut, 'empty'], 1, /reserved by --test/],
+  [['-t', shadowSrc, '--test', '-o', join(root, 'shadow-browser'), 'empty'], 1, /reserved by --test/, browserVal],
   [['-t', src, '--binary-root', join(root, 'bin/linux-val'), '--test', '-o', 'neg', 'math'], 1, /reserved by standard-library import shorthand/],
   [['-t', src, '--test', '--export-lib', 'm', '-o', 'neg', 'empty_suite'], 2, /cannot be combined with --test/],
   [['-t', src, '--test', '--export-framework', 'CoreFoundation', '-o', 'neg', 'empty_suite'], 2, /cannot be combined with --test/],
@@ -306,6 +321,7 @@ for (const [args, status, pattern, pack = linuxVal] of [
   const res = runCli(args, status, pack);
   assert.match(res.stderr, pattern);
 }
+assert(!existsSync(join(shadowOut, 'empty')), 'shadowed test build published executable');
 
 // 9. Browser compiler host: validation --test works (zero TLK2 churn), production browser --test refused.
 const ordinary = await openCompiler(bundle, manifest, lock, resolve(worker));

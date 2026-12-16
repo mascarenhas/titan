@@ -104,6 +104,7 @@ local record Job
   const other_issues: {diagnostic.Issue}
   const catalog: Catalog
   const probe: Probe?
+  const reserved: string?
 end
 
 -- Source-only jobs and disposable completions need no binary planning pass.
@@ -125,6 +126,9 @@ local function Job:open(name: string, edge: Import?)
 end
 
 local function Job:dependency(frame: Frame, edge: Import)
+  if self.reserved and edge.name == self.reserved then
+    raise Stop.failed({issue(nil, "ReservedTestModule", "logical module '" .. self.reserved .. "' is reserved by --test")})
+  end
   const state? = self.selected[edge.name]
   if not state then
     self:open(edge.name, edge)
@@ -274,11 +278,12 @@ local function Job:visit(root: string)
   end
 end
 
-local function job(inputs: Sources, catalog: Catalog, cancel: diagnostic.Cancel, queries: cmodel.Queries?, probe: Probe?): Job
+local function job(inputs: Sources, catalog: Catalog, cancel: diagnostic.Cancel, queries: cmodel.Queries?,
+                   probe: Probe?, reserved: string?): Job
   return {
     sources = inputs, target = catalog.target, queries = queries, cancel = cancel,
     selected = {}, stack = {}, ordered = {}, bindings = {}, plan = {}, previous = {},
-    modules = {}, other_issues = {}, catalog = catalog, probe = probe,
+    modules = {}, other_issues = {}, catalog = catalog, probe = probe, reserved = reserved,
   }
 end
 
@@ -324,7 +329,7 @@ function Graph:extend_synthetic(files: Files, name: string, file: source.SourceF
   const catalog = Catalog(base.roots, base.target, base.overlays, owners, captured, base.options)
   const inputs = take(sources(Recording(files, catalog.files), base.roots, base.target.source_label,
                               base.overlays, base.options.installed_source), cancel)
-  const current = job(inputs, catalog, cancel, queries, nil)
+  const current = job(inputs, catalog, cancel, queries, nil, name)
   for i = 1, #self.ordered do
     const item = self.ordered[i]
     current.ordered[i] = item
