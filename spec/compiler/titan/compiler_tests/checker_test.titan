@@ -1498,6 +1498,32 @@ function SourceNames:private_label(module: string, owner: string?, name: string)
   return self.checked:private_label(owner, name)
 end
 
+function test_public_binder_constraints(_: test.Context)
+  const header = [[interface Show function render():string end
+record Printer text:string end
+interface Bound<|T:Show|> function fetch():T end
+]]
+  const render = "function Printer:render():string return self.text end\n"
+  const private = header .. "local " .. render
+  const public = header .. render
+  const declarations = {
+    "function use<|U:Bound<|Printer|>|>(u:U) end",
+    "function Printer:use<|U:Bound<|Printer|>|>(u:U) end",
+    "function Printer.create<|U:Bound<|Printer|>|>() end",
+    "record Holder<|U:Bound<|Printer|>|> item:U end",
+    "union Choice<|U:Bound<|Printer|>|> some(U) end",
+    "interface Fetch<|U:Bound<|Printer|>|> function get():U end",
+    "interface Factory function make<|U:Bound<|Printer|>|>():U end",
+  }
+  for i = 1, #declarations do
+    const issue = reject(private .. declarations[i], "PrivateConstraint")
+    test.assert(strings.find(issue.message, "does not satisfy constraint 'app.Show'", 1, true) ~= nil, issue.message)
+    program(public .. declarations[i])
+    if i <= 5 then program(private .. "local " .. declarations[i]) end
+  end
+  program(private .. "local record Hidden end function Hidden:use<|U:Bound<|Printer|>|>(u:U) end")
+end
+
 function test_public_constraint_visibility(_: test.Context)
   const owner = library([[interface Show function render():string end
 record Printer text:string local const hidden:integer end

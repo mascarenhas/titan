@@ -59,19 +59,21 @@ local function State:c_address(expr: Expression, target: cmodel.CType): Expressi
       local declared = raw
       case place
       when binding(binding) then
-        if binding.is_const and not target_const then return nil end
+        if binding.is_const and not target_const then
+          case base
+          when tag(_, kind) then
+            case kind when c_enum() then return nil end
+            self:check_c_storage(expr, expr.span, true)
+          else return nil end
+        end
         declared = as_foreign(binding.ty)
       when c_field(receiver, field) then
-        if not target_const then
-          const pointed? = pointer_item(as_foreign(receiver.ty))
-          if pointed then
-            const _, immutable = cmodel.normalized(pointed)
-            if immutable then return nil end
-          else self:check_c_storage(receiver, expr.span) end
-        end
-        declared = field.ty
         if field.bit_width then return nil end
-      when c_index(_, _, element) then declared = element
+        if not target_const then self:check_c_receiver(receiver, expr.span, true) end
+        declared = field.ty
+      when c_index(receiver, _, element, bounds) then
+        if not target_const then case bounds when fixed() then self:check_c_storage(receiver, expr.span, true) end end
+        declared = element
       when c_value(decl) then
         case decl.category when lvalue(readonly) then if readonly and not target_const then return nil end
         else return nil end

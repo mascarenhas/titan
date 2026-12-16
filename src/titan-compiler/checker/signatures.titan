@@ -39,7 +39,7 @@ local function State:callable(span: source.Span, id: syntax.Identifier, owner: t
   const context? = self:parameter_scope(owner, kind, id.text, binders, outer)
   self.defs.current = context
   local scheme: types.Scheme?
-  if context and context ~= outer then self:finish_scope(context); scheme = context.scheme end
+  if context and context ~= outer then self:finish_scope(context, exported); scheme = context.scheme end
   const inputs: {types.Type}, names: {string}, seen: {string: boolean} = {}, {}, {}
   local valid = true
   for i = 1, #params do

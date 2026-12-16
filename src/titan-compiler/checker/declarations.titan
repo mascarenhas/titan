@@ -186,7 +186,7 @@ local function State:reject_cycles(scope: TypeScope, params: {types.Parameter})
   end
 end
 
-local function State:finish_scope(context: TypeScope)
+local function State:finish_scope(context: TypeScope, exported: boolean)
   if context.scheme then return end
   const saved? = self.defs.current
   self.defs.current = context
@@ -207,7 +207,11 @@ local function State:finish_scope(context: TypeScope)
         end
       end
     end
-    if bound then constrained = true end
+    if bound then
+      constrained = true
+      -- A bound is public even when the parameter is absent from the signature.
+      if exported then self:public_type(item.constraint.span, bound) end
+    end
     params[i] = types.Parameter(item.name.text, bound)
   end
   if constrained then self:reject_cycles(context, params) end
@@ -269,7 +273,7 @@ local function State:prepare_types()
   for i = 1, #declarations do
     const decl = declarations[i]
     const scope? = self.defs.scopes[decl]
-    if scope then self:finish_scope(scope) end
+    if scope then self:finish_scope(scope, not decl.is_local) end
     case decl.kind
     when alias(name) then
       if self.defs.type_decls[name.text] == decl then

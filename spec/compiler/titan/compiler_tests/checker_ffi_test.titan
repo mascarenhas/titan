@@ -658,8 +658,64 @@ end]]), {}))
   end
 end
 
+local function inline_qualifiers(header: string)
+  const invalid = {
+    "p.inner.x=1",
+    "p.data[0]=1",
+    "ffi.modify(p.inner.x)",
+    "ffi.modify(p.data[0])",
+    "ffi.modify(p.data)",
+    "ffi.modify(ffi.frozen_box.data[0])",
+    "ffi.modify(ffi.frozen_box.data)",
+    "ffi.modify(box.data[0])",
+    "ffi.modify(box.data)",
+    "local view=box.data as foreign *int",
+    "ffi.update_box(box)",
+    "ffi.modify(items[0])",
+    "ffi.modify(items)",
+  }
+  const prefix = header .. [[local function bad(p:foreign const *InlineBox)
+  const box=foreign InlineBox {}
+  const items=foreign int.new_array(2)
+]]
+  for i = 1, #invalid do
+    const result = inspect(parse("app", prefix .. invalid[i] .. " end"), {})
+    const issue = rejection(result, "ConstCField")
+    test.assert(#result.issues == 1, invalid[i])
+    if i >= 8 then
+      const name = i >= 12 and "items" or "box"
+      test.assert(issue.message == "type error: cannot take a mutable C address of inline storage from const local '" ..
+                  name .. "'", issue.message)
+    end
+  end
+  const accepted = checked(inspect(parse("app", header .. [[local function good(p:foreign const *InlineBox,q:foreign *InlineBox)
+  const box=foreign InlineBox {}
+  const items=foreign int.new_array(2)
+  ffi.inspect_box(box)
+  ffi.inspect_int(items)
+  ffi.inspect_int(p.inner.x)
+  ffi.inspect_int(p.data)
+  ffi.inspect_int(ffi.frozen_box.data[0])
+  box.pointer[0]=1
+  p.pointer[0]=2
+  const heap:owned *InlineBox=foreign InlineBox.new()
+  heap.inner.x=9
+  ffi.modify(heap.data)
+  const alias=q
+  alias.inner.x=3
+  ffi.modify(alias.data[0])
+  ffi.modify(alias.data)
+end]]), {}))
+  const body = accepted.functions[1].body.statements
+  case body[#body].kind when evaluate(expr) then
+    case call(expr).actuals[1].expr.kind when borrow() then return end
+  end
+  raise "mutable pointee array lost its writable borrow"
+end
+
 function test_qualified_storage(_: test.Context)
   const header = 'foreign import "invoke.h"\n'
+  inline_qualifiers(header)
   const invalid = {
     "function f() const a=foreign int.new_array(4) a[0]=3 end",
     "function f() const a=foreign Element.new_array(4) a[0].x=3 end",
@@ -828,6 +884,18 @@ end
 
 function test_foreign_diagnostics(_: test.Context)
   const header = 'foreign import "titan/ffi.h"\n'
+  const predicate = "local function check(v:value):boolean return v is foreign TValue end"
+  const incomplete = inspect(parse("app", 'foreign import "lua_forward.h"\n' .. predicate), {})
+  const invalid_type = rejection(incomplete, "IncompleteType")
+  test.assert(invalid_type.message == "type error: incomplete C type 'TValue'")
+  const authorized = checked(inspect(parse("app", header .. predicate), {}))
+  case returned(authorized.functions[1].body).kind
+  when type_test(_, _, plan) then case plan
+    when scalar(step) then case step
+      when to_tvalue() then
+      else raise "expected the authenticated Lua value bridge" end
+    else raise "expected TValue conversion" end
+  else raise "missing TValue predicate" end
   const explicit = parse("app", header .. "local function f():foreign *Udata return M as foreign *Udata end")
   case returned(checked(inspect(explicit, {})).functions[1].body).kind
   when module_ref() then

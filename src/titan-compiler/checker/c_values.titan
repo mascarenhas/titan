@@ -51,9 +51,20 @@ local function State:c_field(layout: cmodel.CRecordLayout, ty: cmodel.CType,
   return nil
 end
 
--- A by-value member read drops its top-level qualifiers. For a write, walk
--- the actual places back to the storage declaration, not the read types.
-local function State:check_c_storage(expr: Expression, at: source.Span)
+-- A pointer starts a new storage chain: the pointed qualifiers matter,
+-- but constness of the pointer's own binding or containing field does not.
+local function State:check_c_receiver(base: Expression, at: source.Span, address: boolean?)
+  local raw? = as_foreign(base.ty)
+  case base.ty when owned(storage) then raw = storage end
+  const pointed? = pointer_item(raw)
+  if not pointed then self:check_c_storage(base, at, address); return end
+  const _, readonly = cmodel.normalized(pointed)
+  if readonly then self:problem(at, "ConstCField", "cannot modify a const C object") end
+end
+
+-- A by-value member read drops its top-level qualifiers. For a write or a
+-- writable borrow, walk the actual places back to the storage declaration.
+local function State:check_c_storage(expr: Expression, at: source.Span, address: boolean?)
   case expr.kind
   when read(place) then
     case place
@@ -61,7 +72,10 @@ local function State:check_c_storage(expr: Expression, at: source.Span)
       case binding.ty
       when foreign(ty) then
         const _, immutable = cmodel.normalized(ty)
-        if immutable or binding.is_const then
+        if address and binding.is_const then
+          self:problem(at, "ConstCField", "cannot take a mutable C address of inline storage from const local '" ..
+                       binding.name .. "'")
+        elseif immutable or binding.is_const then
           self:problem(at, "ConstCField", "cannot mutate inline C storage of const local '" .. binding.name .. "'")
         end
         return
@@ -69,7 +83,7 @@ local function State:check_c_storage(expr: Expression, at: source.Span)
     when c_index(base, _, element, bounds) then
       const _, immutable = cmodel.normalized(element)
       if immutable then self:problem(at, "ConstCElement", "cannot assign to a const C element")
-      else case bounds when fixed() then self:check_c_storage(base, at) end end
+      else case bounds when fixed() then self:check_c_storage(base, at, address) end end
       return
     when c_value(declaration) then
       case declaration.category when lvalue(readonly) then
@@ -79,7 +93,7 @@ local function State:check_c_storage(expr: Expression, at: source.Span)
     when c_field(base, field) then
       const _, immutable = cmodel.normalized(field.ty)
       if immutable then self:problem(at, "ConstCField", "cannot assign to const C field '" .. field.name .. "'")
-      elseif not pointer_item(as_foreign(base.ty)) then self:check_c_storage(base, at) end
+      else self:check_c_receiver(base, at, address) end
       return
     end
   when c_literal() then
@@ -112,10 +126,7 @@ local function Frame:c_member(base: Expression, ty: cmodel.CType, name: syntax.I
     const _, immutable = cmodel.normalized(field.ty)
     if immutable then
       self.state:problem(name.span, "ConstCField", "cannot assign to const C field '" .. name.text .. "'")
-    elseif pointee then
-      const _, readonly = cmodel.normalized(pointee)
-      if readonly then self.state:problem(name.span, "ConstCField", "cannot modify a const C object") end
-    else self.state:check_c_storage(base, name.span) end
+    else self.state:check_c_receiver(base, name.span) end
   end
   return Access(PlacePlan.c_field(base, field), types.Type.foreign(unqualified(field.ty)), nil)
 end

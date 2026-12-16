@@ -59,8 +59,15 @@ local function State:borrow(input: Expression, target: types.Type, explicit: boo
   const owner_type = input.ty:required()
   if not raw or owner_type:same(target:required()) or not borrowable(owner_type, raw, explicit) then return nil end
   case owner_type
-  when foreign() then
+  when foreign(storage) then
     if not self:check_temporary(input, raw, temporary_ok and not explicit) then return nil end
+    const _, readonly = cmodel.normalized(c_element(raw))
+    if not readonly then
+      case cmodel.normalized(storage)
+      when array(_, count) then
+        if count then self:check_c_storage(input, input.span, true) end
+      end
+    end
   when owned() then
     if not temporary_ok and temporary_owner(input) then
       self:problem(input.span, "TemporaryOwner", "temporary owned C value of type '" .. input.ty:display() ..
