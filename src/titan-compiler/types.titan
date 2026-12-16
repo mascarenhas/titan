@@ -219,6 +219,23 @@ end
 
 --- Frozen use-site plans shared with lowering. These are not declarations
 -- and are never serialized as part of a provider's public interface.
+union Comparison
+  numeric()
+  bytes()
+  raw()
+  identity()
+  map()
+  foreign()
+end
+
+--- Numeric-for evaluates all three controls once, ahead of the first body.
+-- Integer trips use an unsigned remaining count (never a wrapping bound
+-- comparison); floating trips retest the directional bound. Zero raises.
+union Step
+  integer()
+  floating()
+end
+
 union Absence
   keep_nil()
   require_present()

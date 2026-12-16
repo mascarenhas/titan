@@ -307,6 +307,177 @@ function test_result_demand(_: test.Context)
   reject("function side() end function run() local x = side() end", "NoResults")
 end
 
+function test_array_constructor_and_mutation(_: test.Context)
+  const module = program([[function f(xs:{integer}?,i:integer):integer
+  local target = xs or {}
+  target[i]=nil
+  target[i+1]=3
+  return #target
+end
+function fresh():const {string} return {"a","b"} end
+function empty() local a={} return #a end
+function map_len(x:{integer:string}):integer return #x end]])
+  const body = module.functions[1].body
+  case body.statements[1].kind
+  when bind(bindings, items) then
+    case items[1].kind
+    when logical(_, fallback, is_and, short_nil) then
+      test.assert(not is_and and not short_nil and fallback.ty:same(bindings[1].ty))
+      case fallback.kind when array(values) then test.assert(#values == 0) else raise "missing array fallback" end
+    else raise "lost short circuit" end
+  else raise "missing local" end
+  case body.statements[2].kind
+  when assign(places, values) then
+    case places[1] when index(_, index) then test.assert(read_binding(index).name == "i") else raise "not an index" end
+    test.assert(values[1].ty:same(types.Type.integer():optional()))
+  else raise "missing nil deletion" end
+  case returned(module.functions[2].body).kind
+  when array(items) then test.assert(#items == 2 and items[2].span:text() == "\"b\"")
+  else raise "literal was not built in the requested qualifier" end
+  case returned(module.functions[4].body).kind when length() then else raise "not an integer map length" end
+  reject("function f(xs:const? {integer}) xs[2]=1 end", "ConstArray")
+  reject("function f(xs:const {integer}) xs[2]=nil end", "ConstArray")
+  reject("function f() local xs:{integer}={1,nil} end", "TypeMismatch")
+  reject("function f() local xs:{integer}={a=1} end", "NamedArrayField")
+  reject("function f() local xs:{integer}={[1]=1} end", "ComputedArrayField")
+  reject("function f(x:{string:integer}) local y=#x end", "LengthType")
+end
+
+function test_operator_boundaries(_: test.Context)
+  const module = program([[function exact(i:integer, f:float):boolean return i >= f end
+function mix(i:integer?, f:float):float return (i + f) / 3 end
+function shift(n:float):integer return ~n & (1 << -3) end
+function boolean_context(x:value, y:string): boolean return x and y end
+function fallback(x:boolean, n:integer):integer return x and n or 2 end
+function tables(m:{string:integer},v:value):boolean return m==v end
+function raw(a:value,b:value):boolean return a~=b end
+function floor(a:integer,b:integer):integer return a // b % 7 end
+function compare(s:string,t:string):boolean return s<t end]])
+  case returned(module.functions[1].body).kind
+  when compare(_, i, f, mode) then
+    test.assert(i.ty:same(types.Type.integer()) and f.ty:same(types.Type.float()))
+    case mode when numeric() then else raise "mixed comparison rounded the integer" end
+  else raise "missing comparison" end
+  const mixed = returned(module.functions[2].body)
+  test.assert(mixed.operator_span:text() == "/" and mixed.ty:same(types.Type.float()))
+  case mixed.kind when binary(_, left, right) then
+    test.assert(left.operator_span:text() == "+" and right.ty:same(types.Type.float()))
+  else raise "missing real division" end
+  case returned(module.functions[3].body).kind
+  when binary(_, a, b) then
+    test.assert(a.ty:same(types.Type.integer()) and b.operator_span:text() == "<<")
+    case a.kind when unary(_, input) then
+      case input.kind when convert(_, plan) then case plan when strict() then else raise "missing integer guard" end
+      else raise "float bitwise unchecked" end
+    else raise "missing bitwise negation" end
+  else raise "missing shift" end
+  case returned(module.functions[4].body).kind
+  when logical(left, right, conjunction, short_nil) then
+    test.assert(conjunction and not short_nil and left.ty:same(types.Type.boolean()) and right.ty:same(types.Type.boolean()))
+  else raise "not a boolean conjunction" end
+  case returned(module.functions[5].body).kind
+  when logical(left, _, conjunction) then
+    test.assert(not conjunction)
+    case left.kind when logical(_, _, _, short_nil) then test.assert(short_nil) else raise "missing nil-shortening" end
+  else raise "not a fallback" end
+  case returned(module.functions[6].body).kind
+  when compare(_, _, _, mode) then case mode when map() then else raise "map comparison lost metamethods" end
+  else raise "not a map comparison" end
+  case returned(module.functions[7].body).kind
+  when compare(_, _, _, mode) then case mode when raw() then else raise "dynamic comparison gained metamethods" end
+  else raise "not dynamic equality" end
+  test.assert(returned(module.functions[8].body).operator_span:text() == "%")
+  case returned(module.functions[9].body).kind
+  when compare(_, _, _, mode) then case mode when bytes() then else raise "string order is not numeric" end
+  else raise "not string order" end
+  reject("function f(x:integer):boolean return x==nil end", "Incomparable")
+  reject("function f(x:integer?):string return x or 'bad' end", "LogicalType")
+  reject("function f(x:value):integer return x+1 end", "OperandType")
+  reject("function f<|T|>(x:T):T return x+1 end", "RigidOperator")
+end
+
+function test_loop_exits_and_controls(_: test.Context)
+  const module = program([[function loop(flag:boolean):integer
+  local x:integer
+  while true do if flag then x=1 break end x=2 break end
+  return x
+end
+function inner():integer while true do while true do break end end end
+function repeated():integer local n:integer repeat n=4 local ready=true until ready return n end
+function count(i:integer)
+  for i=1,i do local x=i end
+  for a=3.0,1.0,-0.25 do break end
+  for j=1,2,0 do break end
+end
+function deferred() repeat defer do end local done=true until done end]])
+  const repeat_body = module.functions[3].body
+  case repeat_body.statements[2].kind
+  when repeat_loop(body, test_expr) then
+    case body.statements[2].kind when bind(bindings) then test.assert(read_binding(test_expr) == bindings[1])
+    else raise "lost repeat-local condition scope" end
+  else raise "missing repeat" end
+  const count = module.functions[4]
+  case count.body.statements[1].kind
+  when numeric_for(index, _, limit, step, body, mode) then
+    test.assert(index.is_const and index ~= count.parameters[1] and read_binding(limit) == count.parameters[1])
+    test.assert(step.ty:same(types.Type.integer()) and #body.statements == 1)
+    case mode when integer() then else raise "lost integer stepping plan" end
+  else raise "missing numeric loop" end
+  case count.body.statements[2].kind
+  when numeric_for(_, _, _, step, _, mode) then
+    test.assert(step.ty:same(types.Type.float()))
+    case mode when floating() then else raise "lost floating step" end
+  else raise "missing floating loop" end
+  case module.functions[5].body.statements[1].kind
+  when repeat_loop(body, condition) then
+    case body.statements[1].kind when protected(tail) then
+      case tail.statements[2].kind when bind(saved) then test.assert(saved[1] == read_binding(condition))
+      else raise "condition not saved before cleanup" end
+    else raise "lost pending cleanup" end
+  else raise "lost deferred repeat" end
+  reject("function f() break end", "OutsideLoop")
+  reject("function f() while true do defer do break end end end", "CleanupBreak")
+  reject("function f() for i=1,2 do i=3 end end", "ForAssignment")
+  reject("function f() for i=1,2.0 do end end", "ForBound")
+  reject("function f() for i=1,2,1.0 do end end", "ForBound")
+  reject("function f():integer repeat break until false end", "MissingReturn")
+  reject("function f() repeat local a=true catch raise until a end", "UndeclaredVariable")
+  reject("function f(x:boolean):integer local n:integer while x do n=3 break end return n end", "UninitializedLocal")
+  reject("function f(x:boolean):integer local n:integer while true do if x then break end n=3 break end return n end", "UninitializedLocal")
+end
+
+function test_iterator_tuple_and_close(_: test.Context)
+  const module = program([[function step(limit:integer, control:integer):(integer?,string?) return nil,nil end
+function close(limit:integer) end
+function factory():(function(integer,integer):(integer?,string?),integer,integer,function(integer))
+  return step,4,0,close
+end
+function consume()
+  for i, item? in factory() do if item then break end end
+end
+function dynamic(it:value,close:value)
+  for x:integer in it,nil,nil,close do break end
+end]])
+  case module.functions[4].body.statements[1].kind
+  when iterate(plan, body) then
+    test.assert(#plan.values == 1 and #plan.slots == 4 and #body.statements == 1)
+    test.assert(call(plan.values[1]).results.lua_request == 4 and plan.close ~= nil)
+    test.assert(plan.state ~= nil and plan.initial ~= nil and plan.next_control ~= nil)
+    test.assert(not plan.close.optional and plan.close.argument ~= nil and #plan.signature.results == 2)
+    test.assert(plan.bindings[1].binding.ty:same(types.Type.integer()) and plan.bindings[1].binding.is_const)
+    test.assert(plan.bindings[2].binding.ty:same(types.Type.string():optional()))
+  else raise "missing close protocol" end
+  case module.functions[5].body.statements[1].kind
+  when iterate(plan) then test.assert(plan.close.optional and plan.signature.results[1]:accepts_nil())
+  else raise "lost optional dynamic close" end
+  reject("function f() for x in 42 do end end", "IteratorType")
+  reject("function f(it:function():integer) for i in it do end end", "IteratorControl")
+  reject("function f(it:function():integer?) for i in it do i=2 end end", "ForAssignment")
+  reject("function f(it:function():integer?) for i,v in it do end end", "IteratorResult")
+  reject("function f(it:function():integer?) for i in it,nil,nil,3 do end end", "CloseType")
+  reject("function f(it:function():integer?, c:function(integer, integer)) for i in it,nil,nil,c do end end", "CloseArity")
+end
+
 function test_scalar_conversions(_: test.Context)
   const fn = program("function f(x: integer?): float local y? = x local z = y return z end").functions[1]
   case fn.body.statements[2].kind

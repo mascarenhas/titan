@@ -1,0 +1,248 @@
+local function numeric(ty: types.Type): boolean
+  return ty:same(integer_type) or ty:same(float_type)
+end
+
+local function c_number(ty: types.Type): boolean
+  case ty when foreign(raw) then return c_numeric(raw) else return false end
+end
+
+local function map_type(ty: types.Type): boolean
+  case ty when map() then return true else return false end
+end
+
+local function comparable(a: types.Type, b: types.Type): types.Comparison?
+  const x, y = a:required(), b:required()
+  if (c_number(x) and (c_number(y) or numeric(y))) or (c_number(y) and numeric(x)) then return types.Comparison.foreign() end
+  if numeric(x) and numeric(y) then return types.Comparison.numeric() end
+  if x:same(string_type) and y:same(string_type) then return types.Comparison.bytes() end
+  if x:same(nil_type) or y:same(nil_type) then
+    const other = x:same(nil_type) and b or a
+    if other:accepts_nil() then return types.Comparison.raw() end
+    case other when parameter() then return types.Comparison.raw() end
+    return nil
+  end
+  if x:same(value_type) or y:same(value_type) then
+    if not guardable(x) or not guardable(y) then return nil end
+    if map_type(x) or map_type(y) then return types.Comparison.map() end
+    return types.Comparison.raw()
+  end
+  case x
+  when nominal(owner) then
+    case y when nominal(other) then if owner:same(other) then return types.Comparison.identity() end end
+  when array(_, item) then
+    case y when array(_, element) then if consistent(item, element) then return types.Comparison.identity() end end
+  when map() then if consistent(x, y) then return types.Comparison.map() end
+  when callable() then if consistent(x, y) then return types.Comparison.identity() end
+  when foreign() then if x:same(y) then return types.Comparison.foreign() end
+  else if x:same(y) then return types.Comparison.raw() end
+  end
+  return nil
+end
+
+local function State:compare(span: source.Span, op: syntax.BinaryOp, a: Expression, b: Expression,
+                              equality: boolean, token: source.Span): Expression?
+  const mode? = comparable(a.ty, b.ty)
+  if equality then
+    if not mode then
+      self:problem(span, "Incomparable", "trying to compare values of incomparable types: " .. a.ty:display() ..
+                   " and " .. b.ty:display())
+      return nil
+    end
+  else
+    const x, y = a.ty:required(), b.ty:required()
+    if not ((numeric(x) and numeric(y)) or (x:same(string_type) and y:same(string_type)) or
+            (c_number(x) and c_number(y)) or (c_number(x) and numeric(y)) or (numeric(x) and c_number(y))) then
+      const valid = numeric(x) or x:same(string_type) or c_number(x)
+      const side, found = valid and "right" or "left", valid and y or x
+      self:problem(span, "OperandType", side .. " hand side of relational expression is a " .. found:display() ..
+                   " instead of a number or string")
+      return nil
+    end
+    a = self:adjust(a, x, "comparison")
+    b = self:adjust(b, y, "comparison")
+    -- Mixed comparison is exact. In particular, do not first round the
+    -- integer (which could be 2^53+1) through the floating representation.
+    case op when lt() then
+      if x:same(integer_type) and y:same(integer_type) then return Expression(boolean_type, span, ExpressionKind.less(a, b), token) end
+    end
+  end
+  return Expression(boolean_type, span, ExpressionKind.compare(op, a, b, mode), token)
+end
+
+local function truthy(ty: types.Type): boolean
+  case ty
+  when boolean() then return false
+  when option() then return false
+  when nil_type() then return false
+  when value() then return false
+  when foreign(raw) then
+    case cmodel.normalized(raw) when pointer() then return false when c_bool() then return false end
+  end
+  return true
+end
+
+local function State:logical(span: source.Span, a: Expression, b: Expression, is_and: boolean,
+                             expected: types.Type?, token: source.Span): Expression?
+  const lhs, rhs = a.ty, b.ty
+  const left_bool, right_bool = lhs:same(boolean_type), rhs:same(boolean_type)
+  local result: types.Type
+  local short_nil = false
+  if (expected and expected:same(boolean_type)) or
+     (not is_and and (left_bool or right_bool) and not lhs:same(value_type) and not rhs:same(value_type)) then
+    const left?, right? = self:condition(a), self:condition(b)
+    if not left or not right then return nil end
+    a, b, result = left, right, boolean_type
+  elseif truthy(lhs) then result = is_and and rhs or lhs
+  elseif lhs:same(nil_type) then result = is_and and lhs or rhs
+  elseif is_and then
+    if left_bool and right_bool then result = boolean_type
+    else
+      result = rhs:optional()
+      short_nil = true
+      const adjusted? = self:adjust(b, result, "right hand side of 'and'")
+      if not adjusted then return nil end
+      b = adjusted
+    end
+  elseif lhs:required():same(rhs) or lhs:same(rhs) then result = rhs
+  elseif lhs:same(value_type) or rhs:same(value_type) then
+    const left?, right? = self:adjust(a, value_type, "left hand side of 'or'"), self:adjust(b, value_type, "right hand side of 'or'")
+    if not left or not right then return nil end
+    a, b, result = left, right, value_type
+  else
+    self:problem(span, "LogicalType", "left hand side of 'or' is a " .. lhs:display() .. " but right hand side is a " .. rhs:display())
+    return nil
+  end
+  return Expression(result, span, ExpressionKind.logical(a, b, is_and, short_nil), token)
+end
+
+local function bitwise(op: syntax.BinaryOp): boolean
+  case op
+  when bit_or() then return true
+  when bit_and() then return true
+  when bit_xor() then return true
+  when shl() then return true
+  when shr() then return true
+  else return false
+  end
+end
+
+local function State:arithmetic(span: source.Span, op: syntax.BinaryOp, a: Expression, b: Expression,
+                                 token: source.Span): Expression?
+  const x, y = a.ty:required(), b.ty:required()
+  if not numeric(x) or not numeric(y) then
+    const side = numeric(x) and "right" or "left"
+    const found = numeric(x) and y or x
+    self:problem(span, "OperandType", side .. " hand side of arithmetic expression is a " .. found:display() .. " instead of a number")
+    return nil
+  end
+  local result = integer_type
+  if not bitwise(op) then
+    if x:same(float_type) or y:same(float_type) then result = float_type end
+    case op when div() then result = float_type when pow() then result = float_type end
+  end
+  const left? = self:adjust(a, result, "left operand")
+  const right? = self:adjust(b, result, "right operand")
+  if not left or not right then return nil end
+  case op
+  when add() then return Expression(result, span, ExpressionKind.add(left, right), token)
+  when sub() then return Expression(result, span, ExpressionKind.sub(left, right), token)
+  when mul() then return Expression(result, span, ExpressionKind.mul(left, right), token)
+  else return Expression(result, span, ExpressionKind.binary(op, left, right), token)
+  end
+end
+
+local function Frame:binary(span: source.Span, left: syntax.Expr, op: syntax.BinaryOp, right: syntax.Expr,
+                            token: source.Span, expected: types.Type?): Expression?
+  case op when concat() then return self:concatenate(span, left, right) end
+  const a? = self:expression(left, 1)
+  local context: types.Type?
+  case op when logical_or() then
+    if a and (not expected or not expected:same(boolean_type)) then
+      case right.kind when constructor(fields) then
+        if #fields == 0 then
+          case a.ty when option(base) then
+            case base when array() then context = base when map() then context = base end
+          end
+        end
+      end
+    end
+  end
+  const b? = self:expression(right, 1, context)
+  if not a or not b then return nil end
+  case op
+  when eq() then return self.state:compare(span, op, a, b, true, token)
+  when ne() then return self.state:compare(span, op, a, b, true, token)
+  end
+  if self.state:rigid_operator(a.ty, token) or self.state:rigid_operator(b.ty, token) then return nil end
+  case op
+  when logical_and() then return self.state:logical(span, a, b, true, expected, token)
+  when logical_or() then return self.state:logical(span, a, b, false, expected, token)
+  when lt() then return self.state:compare(span, op, a, b, false, token)
+  when le() then return self.state:compare(span, op, a, b, false, token)
+  when gt() then return self.state:compare(span, op, a, b, false, token)
+  when ge() then return self.state:compare(span, op, a, b, false, token)
+  else return self.state:arithmetic(span, op, a, b, token)
+  end
+end
+
+local function State:rigid_operator(ty: types.Type, token: source.Span): boolean
+  case ty when parameter() then
+    self:problem(token, "RigidOperator", "operator '" .. token:text() .. "' is not available for rigid type parameter '" .. ty:display() .. "'")
+    return true
+  end
+  return false
+end
+
+local function collection_length(ty: types.Type): boolean
+  case ty
+  when array() then return true
+  when map(key) then return key:same(integer_type)
+  when owned(raw) then case cmodel.normalized(raw) when array() then return true end
+  when foreign(raw) then case cmodel.normalized(raw) when array() then return true end
+  end
+  return false
+end
+
+local function State:unary(span: source.Span, op: syntax.UnaryOp, input: Expression, token: source.Span): Expression?
+  if self:rigid_operator(input.ty, token) then return nil end
+  const ty = input.ty:required()
+  case op
+  when logical_not() then
+    const test? = self:condition(input)
+    if test then return Expression(boolean_type, span, ExpressionKind.unary(op, test), token) end
+    return nil
+  when negate() then
+    case input.kind
+    when constant(item) then
+      case item
+      when integer(n) then return Expression(input.ty, span, ExpressionKind.constant(types.Constant.integer(-n)))
+      when float(n) then return Expression(input.ty, span, ExpressionKind.constant(types.Constant.float(-n)))
+      end
+    end
+    if numeric(ty) then
+      const arg = self:adjust(input, ty, "negation")
+      if ty:same(float_type) then return Expression(ty, span, ExpressionKind.unary(op, arg), token) end
+      const zero = Expression(integer_type, token, ExpressionKind.constant(types.Constant.integer(0)))
+      return Expression(integer_type, span, ExpressionKind.sub(zero, arg), token)
+    end
+  when bit_not() then
+    if numeric(ty) then
+      const arg = self:adjust(input, integer_type, "bitwise negation")
+      return Expression(integer_type, span, ExpressionKind.unary(op, arg), token)
+    end
+  when length() then
+    if ty:same(string_type) then
+      const text = self:adjust(input, string_type, "length")
+      return Expression(integer_type, span, ExpressionKind.string_length(text), token)
+    end
+    if collection_length(ty) then
+      const collection = self:adjust(input, ty, "length")
+      return Expression(integer_type, span, ExpressionKind.length(collection), token)
+    end
+    self:problem(span, "LengthType", "trying to take the length of a " .. input.ty:display() ..
+                 " instead of an array, integer-keyed map, string, C array, or counted owned C array")
+    return nil
+  end
+  self:problem(span, "OperandType", "operator '" .. token:text() .. "' requires a number instead of " .. ty:display())
+  return nil
+end

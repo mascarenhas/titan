@@ -97,6 +97,32 @@ local function Frame:map_literal(span: source.Span, fields: const {syntax.Initia
   return Expression(types.Type.map(key_type, item_type), span, ExpressionKind.map(entries as const {MapEntry}))
 end
 
+local function Frame:array_literal(span: source.Span, fields: const {syntax.Initializer}, qualifier: types.Qualifier,
+                                   expected: types.Type?): Expression?
+  const values: {Expression} = {}
+  for i = 1, #fields do
+    case fields[i]
+    when named(name) then
+      self.state:problem(name.span, "NamedArrayField", "initializing field '" .. name.text .. "' when expecting array")
+      return nil
+    when keyed(key) then
+      self.state:problem(key.span, "ComputedArrayField", "initializing a computed field when expecting array")
+      return nil
+    when positional(item) then
+      const input? = self:expression(item, 1, expected)
+      if not input then return nil end
+      if not expected then expected = input.ty:required() end
+      const value? = self.state:adjust(input, expected, "array initializer at position " .. i)
+      if not value then return nil end
+      values[i] = value
+    end
+  end
+  local selected = qualifier
+  case qualifier when view() then selected = types.Qualifier.mutable() end
+  const ty = types.Type.array(selected, expected or integer_type)
+  return Expression(ty, span, ExpressionKind.array(values as const {Expression}))
+end
+
 local function Frame:constructor(span: source.Span, fields: const {syntax.Initializer}, expected: types.Type?): Expression?
   if expected then
     const ty = expected:required()
@@ -120,6 +146,7 @@ local function Frame:constructor(span: source.Span, fields: const {syntax.Initia
         end
       end
     when map(key, item) then return self:map_literal(span, fields, key, item)
+    when array(qualifier, item) then return self:array_literal(span, fields, qualifier, item)
     end
   end
   if #fields > 0 then
@@ -130,6 +157,5 @@ local function Frame:constructor(span: source.Span, fields: const {syntax.Initia
       return nil
     end
   end
-  self.state:problem(span, "ConstructorContext", "expected a Map or record constructor context")
-  return nil
+  return self:array_literal(span, fields, types.Qualifier.mutable(), nil)
 end

@@ -115,7 +115,7 @@ end
 local function Frame:branch(arms: const {syntax.Branch}, index: integer, otherwise: syntax.Block?,
                             span: source.Span): StatementKind?
   const arm = arms[index]
-  const condition? = self:expression(arm.condition, 1)
+  const condition? = self:expression(arm.condition, 1, boolean_type)
   const yes = self:fork()
   const on_true = yes:block(arm.body)
   local no: Frame?, on_false: Block?
@@ -165,11 +165,11 @@ end
 
 -- A defer protects the suffix, including its final return. Descend iteratively
 -- so a long sequence of defers does not consume one stack frame per cleanup.
-local function Frame:statements(block: syntax.Block, items: {Statement})
+local function Frame:statements(block: syntax.Block, items: {Statement}, until_expr: syntax.Expr?): Expression?
   local defers: {Deferred}?
   local current = self
   for i = 1, #block.statements do
-    if self.state:cancelled() then return end
+    if self.state:cancelled() then return nil end
     const stmt = block.statements[i]
     local kind: StatementKind?
     case stmt.kind
@@ -179,6 +179,11 @@ local function Frame:statements(block: syntax.Block, items: {Statement})
     when assign(targets, expressions) then kind = current:assign(targets, expressions)
     when branch(arms, otherwise) then kind = current:branch(arms, 1, otherwise, stmt.span)
     when case_of(subject, arms, otherwise) then kind = current:case_of(subject, arms, otherwise)
+    when while_loop(condition, body) then kind = current:while_loop(condition, body)
+    when repeat_loop(body, condition) then kind = current:repeat_loop(body, condition)
+    when numeric_for(index, first, last, step, body) then kind = current:numeric_for(index, first, last, step, body)
+    when iterate(bindings, values, body) then kind = current:iterate(stmt.span, bindings, values, body)
+    when break_loop() then kind = current:break_loop(stmt.span)
     when return_values(expressions) then kind = current:return_values(stmt.span, expressions)
     when call(expr) then kind = current:call_statement(expr)
     when deferred(cleanup) then
@@ -192,7 +197,16 @@ local function Frame:statements(block: syntax.Block, items: {Statement})
     end
     if kind then items[#items + 1] = Statement(stmt.span, kind) end
   end
-  if not defers then return end
+  local condition: Expression?
+  if until_expr then condition = current:check_condition(until_expr) end
+  if not defers then return condition end
+  if condition then
+    -- A deferred repeat must evaluate `until` while tail locals are still
+    -- in scope, before cleanup. Only the saved boolean crosses that boundary.
+    const saved = Binding("", boolean_type, true, StorageClass.stable(), condition.span)
+    items[#items + 1] = Statement(condition.span, StatementKind.bind({saved}, {condition}))
+    condition = Expression(boolean_type, condition.span, ExpressionKind.read(PlacePlan.binding(saved)))
+  end
   for i = #defers, 1, -1 do
     const saved = defers[i]
     const final = saved.parent:fork { enter_cleanup = true }
@@ -204,6 +218,7 @@ local function Frame:statements(block: syntax.Block, items: {Statement})
     current, items = saved.parent, saved.previous
     items[#items + 1] = Statement(saved.span, StatementKind.protected(body, nil, cleanup))
   end
+  return condition
 end
 
 local function Frame:block(block: syntax.Block): Block

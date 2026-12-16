@@ -14,6 +14,7 @@ union StorageClass
   captured_cell()
   stable()
   recovery()
+  loop_control()
   foreign_auto()
 end
 
@@ -73,6 +74,31 @@ record Handler
   const body: Block
 end
 
+record IteratorBinding
+  const binding: Binding
+  const source_type: types.Type
+  const adjustment: types.Adjustment
+end
+
+record ClosePlan
+  const signature: types.Signature
+  const argument: types.Adjustment?
+  const optional: boolean
+end
+
+--- Values are evaluated in written order before the close region. Slots
+-- hold iterator, invariant state, initial control and optional close value.
+record IteratorPlan
+  const values: const {Expression}
+  const slots: const {types.Type}
+  const signature: types.Signature
+  const state: types.Adjustment?
+  const initial: types.Adjustment?
+  const next_control: types.Adjustment?
+  const bindings: const {IteratorBinding}
+  const close: ClosePlan?
+end
+
 record Statement
   const span: source.Span
   const kind: StatementKind
@@ -83,6 +109,11 @@ union StatementKind
   assign(places: const {PlacePlan}, values: const {Expression})
   branch(condition: Expression, yes: Block, no: Block?)
   case_of(subject: Expression, arms: const {CaseArm}, otherwise: Block?, exhaustive: boolean)
+  while_loop(condition: Expression, body: Block)
+  repeat_loop(body: Block, condition: Expression)
+  numeric_for(index: Binding, first: Expression, last: Expression, step: Expression, body: Block, mode: types.Step)
+  iterate(plan: IteratorPlan, body: Block)
+  break_loop()
   evaluate(Expression)
   return_values(values: const {Expression})
   raise_error(payload: Expression?, trace: Expression?)
@@ -101,6 +132,7 @@ record Expression
   const ty: types.Type
   const span: source.Span
   const kind: ExpressionKind
+  const operator_span: source.Span?
 end
 
 record MapEntry
@@ -120,6 +152,14 @@ union ExpressionKind
   sub(left: Expression, right: Expression)
   mul(left: Expression, right: Expression)
   less(left: Expression, right: Expression)
+  binary(op: syntax.BinaryOp, left: Expression, right: Expression)
+  compare(op: syntax.BinaryOp, left: Expression, right: Expression, mode: types.Comparison)
+  -- Only evaluate right if selected. A skipped right in a value-producing
+  -- `and` returns nil rather than the falsy left operand when short_nil.
+  logical(left: Expression, right: Expression, is_and: boolean, short_nil: boolean)
+  unary(op: syntax.UnaryOp, input: Expression)
+  length(input: Expression)
+  array(items: const {Expression})
   number_text(input: Expression)
   concat(parts: const {Expression})
   string_length(input: Expression)

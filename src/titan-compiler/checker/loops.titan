@@ -1,0 +1,198 @@
+local function literal_boolean(expr: syntax.Expr, expected: boolean): boolean
+  case expr.kind
+  when literal(item) then case item when boolean(b) then return b == expected end
+  when group(inner) then return literal_boolean(inner, expected)
+  end
+  return false
+end
+
+local function Frame:check_condition(expr: syntax.Expr): Expression?
+  const condition? = self:expression(expr, 1, boolean_type)
+  if not condition then return nil end
+  return self.state:condition(condition)
+end
+
+local function Frame:break_loop(span: source.Span): StatementKind
+  if self.loop then self.loop:add(self)
+  elseif self.break_barrier == true then self.state:problem(span, "CleanupBreak", "'break' cannot escape a finally block")
+  else self.state:problem(span, "OutsideLoop", "'break' outside a loop") end
+  self.dead = true
+  return StatementKind.break_loop()
+end
+
+local function Frame:while_loop(test: syntax.Expr, body: syntax.Block): StatementKind?
+  const condition? = self:check_condition(test)
+  const exits = ExitSet(self.pending, {}, false)
+  const child = self:fork {loop = exits}
+  const checked = child:block(body)
+  -- Nonconstant tests may leave before the first iteration. The only
+  -- reachable exits from a literal-true loop are its own live breaks.
+  if literal_boolean(test, true) then exits:apply(self) end
+  if not condition then return nil end
+  return StatementKind.while_loop(condition, checked)
+end
+
+local function Frame:repeat_loop(body: syntax.Block, test: syntax.Expr): StatementKind?
+  const exits = ExitSet(self.pending, {}, false)
+  const child = self:fork {loop = exits}
+  const items: {Statement} = {}
+  const condition? = child:statements(body, items, test)
+  if not literal_boolean(test, false) then exits:add(child) end
+  exits:apply(self)
+  if not condition then return nil end
+  return StatementKind.repeat_loop(Block(items as const {Statement}, body.span), condition)
+end
+
+local function Frame:bound(expr: syntax.Expr, ty: types.Type?, bound: string): Expression?
+  const input? = self:expression(expr, 1)
+  if not input then return nil end
+  const actual = input.ty:required()
+  if ty and not ty:same(actual) then
+    self.state:problem(expr.span, "ForBound", "types in 'for' " .. bound .. " expression do not match, expected " ..
+                       ty:display() .. " but found " .. actual:display())
+    return nil
+  end
+  return self.state:adjust(input, actual, "'for' " .. bound .. " expression")
+end
+
+local function Frame:numeric_for(index: syntax.Binding, first: syntax.Expr, last: syntax.Expr,
+                                  step: syntax.Expr?, body: syntax.Block): StatementKind?
+  const declared? = index.annotation and self.state:resolve(index.annotation)
+  const start? = self:bound(first, declared, "start")
+  if not start then return nil end
+  const ty = start.ty
+  if not numeric(ty) then
+    self.state:problem(index.name.span, "ForType", "type of for control variable " .. index.name.text .. " must be integer or float")
+    return nil
+  end
+  const finish? = self:bound(last, ty, "finish")
+  const integer = ty:same(integer_type)
+  const mode = integer and types.Step.integer() or types.Step.floating()
+  local increment: Expression?
+  if step then increment = self:bound(step, ty, "step")
+  else
+    const one = integer and types.Constant.integer(1) or types.Constant.float(1.0)
+    increment = Expression(ty, last.span, ExpressionKind.constant(one))
+  end
+  if not finish or not increment then return nil end
+  const child = self:fork {loop = ExitSet(self.pending, {}, false)}
+  const visible = child:declare(index.name, ty, true, false, false, true)
+  return StatementKind.numeric_for(visible, start, finish, increment, child:block(body), mode)
+end
+
+local function iterator_signature(ty: types.Type): types.Signature?
+  case ty
+  when callable(sig) then return sig
+  when foreign(raw) then
+    const proto? = c_prototype(raw)
+    if not proto or proto.variadic then return nil end
+    const inputs: {types.Type}, results: {types.Type} = {}, {}
+    for i = 1, #proto.inputs do inputs[i] = types.Type.foreign(proto.inputs[i]) end
+    if not c_void(proto.result) then results[1] = types.Type.foreign(proto.result) end
+    return types.Signature(inputs as const {types.Type}, nil, results as const {types.Type}, nil)
+  end
+  return nil
+end
+
+local function dynamic_iterator(annotations: {types.Type}, count: integer, slots: {types.Type}): types.Signature
+  const inputs: {types.Type}, outputs: {types.Type} = {}, {}
+  if not slots[3]:same(nil_type) then inputs[1], inputs[2] = slots[2], slots[3]
+  elseif not slots[2]:same(nil_type) then inputs[1] = slots[2] end
+  for i = 1, count do
+    const ty = annotations[i] or value_type
+    outputs[i] = i == 1 and ty:optional() or ty
+  end
+  return types.Signature(inputs as const {types.Type}, nil, outputs as const {types.Type}, nil)
+end
+
+local function State:close_plan(close: types.Type, state: types.Type, at: source.Span): ClosePlan?
+  if close:same(nil_type) then return nil end
+  if close:same(value_type) then
+    const sig = types.Signature({state}, nil, {}, nil)
+    return ClosePlan(sig, types.Adjustment.scalar(types.Conversion.identity()), true)
+  end
+  const sig? = iterator_signature(close)
+  if not sig then
+    self:problem(at, "CloseType", "generic for close value must be nil, a function, value, or C function pointer but found " .. close:display())
+    return nil
+  end
+  if #sig.inputs > 1 or sig.vararg then
+    self:problem(at, "CloseArity", "generic for close function must accept zero or one state argument")
+    return nil
+  end
+  local argument: types.Adjustment?
+  if sig.inputs[1] then argument = self:match(at, state, sig.inputs[1], "generic for close argument") end
+  return ClosePlan(sig, argument, close:accepts_nil())
+end
+
+local function iteration_type(sig: types.Signature, index: integer): types.Type?
+  const fixed? = sig.results[index]
+  if fixed then return fixed end
+  return sig.flex and sig.flex:optional()
+end
+
+local function Frame:iteration_binding(written: syntax.Binding, annotation: types.Type?, offered: types.Type?): IteratorBinding?
+  const key = written.name.text
+  if not offered and not annotation then
+    self.state:problem(written.name.span, "IteratorResult", "cannot infer type of generic for variable '" .. key ..
+                       "' from a missing iterator result")
+    return nil
+  end
+  const source_type = offered or nil_type
+  local ty = annotation or source_type:required()
+  if written.preserve_option then ty = ty:optional() end
+  const plan? = self.state:match(written.name.span, source_type, ty, "generic for variable " .. key)
+  if not plan then return nil end
+  const binding = self:declare(written.name, ty, true, false, false, true)
+  return IteratorBinding(binding, source_type, plan)
+end
+
+local function Frame:iterate(span: source.Span, written: const {syntax.Binding}, expressions: const {syntax.Expr},
+                              body: syntax.Block): StatementKind?
+  const tuple? = self:values(expressions, 4, {})
+  if not tuple then return nil end
+  const slots: {types.Type} = {}
+  for i = 1, 4 do slots[i] = tuple.types[i] or nil_type end
+  const annotations: {types.Type} = {}
+  for i = 1, #written do
+    const t? = written[i].annotation
+    if t then annotations[i] = self.state:resolve(t) end
+  end
+  const first = expressions[1].span
+  const iterator = slots[1]:required()
+  local sig? = iterator_signature(iterator)
+  if iterator:same(value_type) then sig = dynamic_iterator(annotations, #written, slots) end
+  if not sig then
+    self.state:problem(first, "IteratorType", "generic for iterator must be a function, value, or C function pointer but found " .. iterator:display())
+    return nil
+  end
+  if sig.vararg then self.state:problem(first, "IteratorVariadic", "generic for iterator cannot be variadic"); return nil end
+  if #sig.inputs > 2 then
+    self.state:problem(first, "IteratorArity", "generic for iterator expects at most 2 parameter(s) but found " .. #sig.inputs)
+    return nil
+  end
+  const control? = iteration_type(sig, 1)
+  if not control then self.state:problem(first, "IteratorArity", "generic for iterator must return at least one value"); return nil end
+  if control:same(nil_type) then self.state:problem(first, "IteratorControl", "generic for iterator control result cannot be nil-only"); return nil end
+  if not control:accepts_nil() then
+    self.state:problem(first, "IteratorControl", "generic for iterator control result must be optional, value, or a nullable C pointer but found " .. control:display())
+    return nil
+  end
+  local state: types.Adjustment?, initial: types.Adjustment?, next_control: types.Adjustment?
+  if sig.inputs[1] then state = self.state:match(first, slots[2], sig.inputs[1], "generic for iterator state") end
+  if sig.inputs[2] then
+    initial = self.state:match(first, slots[3], sig.inputs[2], "generic for iterator initial control")
+    next_control = self.state:match(span, control:required(), sig.inputs[2], "generic for iterator control argument")
+  end
+  const close? = self.state:close_plan(slots[4], sig.inputs[1] or slots[2], expressions[#expressions].span)
+  const child = self:fork {loop = ExitSet(self.pending, {}, false)}
+  const bindings: {IteratorBinding} = {}
+  for i = 1, #written do
+    local offered? = iteration_type(sig, i)
+    if i == 1 then offered = control:required() end
+    bindings[i] = child:iteration_binding(written[i], annotations[i], offered)
+  end
+  const plan = IteratorPlan(tuple.expressions as const {Expression}, slots as const {types.Type}, sig,
+                            state, initial, next_control, bindings as const {IteratorBinding}, close)
+  return StatementKind.iterate(plan, child:block(body))
+end
