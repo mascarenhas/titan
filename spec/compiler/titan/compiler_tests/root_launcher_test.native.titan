@@ -85,7 +85,7 @@ function test_normalizes_non_empty_titan_root(_: test.Context)
   test.assert(rel.code == 0, rel.stderr)
   test.assert(rel.stdout == path.join(cwd, "spec") .. "\n", rel.stdout)
 
-  const parent_dot = proc.spawn_capture(titanc, {"--print-root"}, proc.clean_env({["TITAN_ROOT"] = path.join(dir, "sub", "..")}))
+  const parent_dot = proc.spawn_capture(titanc, {"--print-root"}, proc.clean_env({["TITAN_ROOT"] = dir .. "/sub/.."}))
   test.assert(parent_dot.code == 0, parent_dot.stderr)
   test.assert(parent_dot.stdout == dir .. "\n", parent_dot.stdout)
 end
