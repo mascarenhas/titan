@@ -108,9 +108,9 @@ function libuv(ctx, src) {
   const {base, bin, cc, jobs, run, work, ld} = ctx;
   patchSpawn(src);
   const out = join(work, 'uv-build');
-  // uv.h explicitly defaults UV_EXTERN to public visibility, even in a
-  // static archive. These objects are private to the standard provider.
-  const flags = [...ctx.nativeFlags, '-fno-strict-aliasing', '-fvisibility=hidden', '-DUV_EXTERN='];
+  // Keep internal uv__* symbols hidden while preserving uv.h's UV_EXTERN
+  // default visibility so titan.so exports public uv_* APIs (installation.md).
+  const flags = [...ctx.nativeFlags, '-fno-strict-aliasing', '-fvisibility=hidden'];
   run('cmake', ['-S', src, '-B', out, `-DCMAKE_C_COMPILER=${cc}`, `-DCMAKE_AR=${bin}/llvm-ar`,
     `-DCMAKE_RANLIB=${bin}/llvm-ranlib`, `-DCMAKE_EXE_LINKER_FLAGS=${ld}`, '-DLIBUV_BUILD_SHARED=OFF',
     '-DBUILD_TESTING=OFF', '-DCMAKE_POSITION_INDEPENDENT_CODE=ON', `-DCMAKE_C_FLAGS=${flags.join(' ')}`,
@@ -254,8 +254,8 @@ export function createAbi3Base(root, label, profile, distfiles, probe) {
       '-ffunction-sections', '-fdata-sections', profile === 'validation' ? '-O0' : '-O2'] : [...nativeFlags];
     flags.push(`-ffile-prefix-map=${resolve('.')}=.`, `-ffile-prefix-map=${base}=.`);
     const ctx = {base, work, run, jobs, profile, bin, cc, ld, wasi, flags, nativeFlags, distfiles: resolve(distfiles)};
-    const dirs = sources(ctx, wasi ? ['sqlite3'] : ['libbacktrace', 'libuv', 'llhttp', 'sqlite3']);
     const lua = stageLua(work);
+    const dirs = sources(ctx, wasi ? ['sqlite3'] : ['libbacktrace', 'libuv', 'llhttp', 'sqlite3']);
     const headers = wasi ? browserLua(ctx, lua) : nativeLua(ctx, lua);
     if (wasi) sqliteService(ctx, dirs.sqlite3);
     else {

@@ -505,7 +505,12 @@ function installer.uninstall(package_dir, program)
         return nil, "LuaRocks removal failed (" .. tostring(why) .. " " ..
             tostring(status) .. "); Titan SDK files were preserved"
     end
-    remove_packs(destination, packs)
+    local packs_ok, packs_err = pcall(remove_packs, destination, packs)
+    if not packs_ok then
+        return nil, "LuaRocks removed Titan, but cleanup could not remove " ..
+            tostring(packs_err) .. ". Close programs using Titan, reinstall " ..
+            "the rock to restore its cleanup command, then run titan-uninstall again."
+    end
     local paths = {}
     for relative in pairs(inventory) do
         paths[#paths + 1] = relative
@@ -818,7 +823,8 @@ local function sdk_transaction(destination, apply)
         if existing then
             assert(regular(existing), "not an ordinary SDK file: " .. file)
             local old = tmp .. ".previous"
-            assert(uv.fs_rename(file, old))
+            local moved, move_err = uv.fs_rename(file, old)
+            assert(moved, file .. ": " .. tostring(move_err))
             change.saved = old
         end
         if source or data then

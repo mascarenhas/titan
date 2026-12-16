@@ -127,6 +127,19 @@ const native = inspect(linux, false);
 const program = join(work, 'base');
 const module = join(native.base, 'lib/lua/5.5');
 assert.equal(run('llvm-nm', ['-D', '-j', '--defined-only', join(module, 'titan.so')]).trim(), 'luaopen_titan');
+// Documented RTLD_GLOBAL contract (installation.md): libuv exports public UV_EXTERN
+// uv_* symbols from titan.so while uv__*, llhttp, sqlite3, and lpeglabel stay hidden.
+const uvObjs = native.objects.filter(f => f.includes('support.titan.uv.'));
+const uvDefault = new Set(run('llvm-readelf', ['-sW', ...uvObjs]).split('\n')
+  .map(line => line.trim().split(/\s+/)).filter(c => c.length >= 8 && c[6] !== 'UND' && c[4] === 'GLOBAL' && c[5] === 'DEFAULT')
+  .map(c => c[7]));
+assert(uvDefault.has('uv_random') && uvDefault.has('uv_version'), 'missing public UV_EXTERN exports');
+assert(![...uvDefault].some(name => name.startsWith('uv__')), 'leaked private uv__* symbol');
+const privObjs = native.objects.filter(f => !f.includes('support.titan.uv.'));
+const privDefault = run('llvm-readelf', ['-sW', ...privObjs]).split('\n')
+  .map(line => line.trim().split(/\s+/)).filter(c => c.length >= 8 && c[6] !== 'UND' && c[4] === 'GLOBAL' && c[5] === 'DEFAULT')
+  .map(c => c[7]);
+assert.equal(privDefault.length, 0, `leaked private support exports: ${privDefault.slice(0, 5).join(', ')}`);
 run('clang', ['-std=c99', '-D_GNU_SOURCE', '-DLUA_USE_LINUX', '-DTITAN_BUILD_ABI3', '-gdwarf-4', '-rdynamic',
   process.env.LD_LLD ? `--ld-path=${process.env.LD_LLD}` : '-fuse-ld=lld',
   ...['runtime', 'lua', 'deps'].map(dir => `-I${native.pack}/include/${dir}`), source, ...native.objects,

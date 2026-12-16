@@ -1,0 +1,141 @@
+-- Shared native process and filesystem harness for runtime/packaging tests.
+-- Drains child stdout and stderr concurrently via titan.async so large stderr
+-- writes never deadlock on pipe capacity.
+local async = import "async"
+local fs = import "fs"
+local iter = import "iteration"
+local os = import "os"
+local path = import "path"
+local strings = import "string"
+local test = import "test"
+
+record RunResult
+  const code: integer
+  const signal_number: integer
+  const stdout: string
+  const stderr: string
+end
+
+local function drain_stream(stream: os.InputStream): string
+  const out = strings.writer()
+  defer out:close()
+  for chunk in stream:read do out:write(chunk) end
+  stream:close()
+  return out:drain()
+end
+
+local function unwrap_stream(status: async.TaskStatus<|string, string|>): string
+  case status
+  when succeeded(text) then return text
+  when failed(err) then raise err.error
+  else raise "subprocess stream drain cancelled"
+  end
+end
+
+function spawn_capture(program: string, args: {string},
+                       env: {string: string}?, cwd: string?): RunResult
+  local cmd, argv = program, args
+  if cwd then
+    cmd = "/bin/sh"
+    const wrapped: {string} = {"-c", "cd \"$1\" && shift && exec \"$@\"", "sh", cwd}
+    if env then
+      wrapped[#wrapped + 1] = "/usr/bin/env"
+      wrapped[#wrapped + 1] = "-i"
+      for k, v in iter.pairs(env) do wrapped[#wrapped + 1] = k .. "=" .. v end
+    end
+    wrapped[#wrapped + 1] = program
+    for i = 1, #args do wrapped[#wrapped + 1] = args[i] end
+    argv = wrapped
+  elseif env then
+    cmd = "/usr/bin/env"
+    const wrapped: {string} = {"-i"}
+    for k, v in iter.pairs(env) do wrapped[#wrapped + 1] = k .. "=" .. v end
+    wrapped[#wrapped + 1] = program
+    for i = 1, #args do wrapped[#wrapped + 1] = args[i] end
+    argv = wrapped
+  end
+  const child = os.spawn(cmd, argv)
+  child.stdin:close()
+  const out_task = async.run<|string, string|>(function (): string
+    return drain_stream(child.stdout)
+  end)
+  const err_task = async.run<|string, string|>(function (): string
+    return drain_stream(child.stderr)
+  end)
+  const out_status, err_status = async.join_two(out_task, err_task)
+  const status = child:wait()
+  return RunResult(status.code, status.signal_number,
+                   unwrap_stream(out_status), unwrap_stream(err_status))
+end
+
+function remove_tree(target: string)
+  const st? = fs.lstat(target)
+  if not st then return end
+  if st.kind == "directory" then
+    const entries = fs.list(target)
+    for i = 1, #entries do remove_tree(path.join(target, entries[i])) end
+    fs.rmdir(target)
+  else
+    fs.unlink(target)
+  end
+end
+
+function mkdir_p(dir: string)
+  if fs.lstat(dir) then return end
+  const parent = path.dirname(dir)
+  if parent ~= dir and #parent > 0 then mkdir_p(parent) end
+  fs.mkdir(dir)
+end
+
+function temp_dir(): string
+  const dir = fs.tmpname()
+  fs.unlink(dir)
+  fs.mkdir(dir)
+  return fs.realpath(dir)
+end
+
+function copy_exec(src: string, dst: string)
+  mkdir_p(path.dirname(dst))
+  fs.write_file(dst, fs.read_file(src))
+  const res = spawn_capture("/bin/chmod", {"0755", dst})
+  test.assert(res.code == 0, "chmod failed: " .. res.stderr)
+end
+
+function clean_env(extra: {string: string}?): {string: string}
+  const env: {string: string} = {
+    ["PATH"] = "/usr/bin:/bin",
+    ["HOME"] = os.getenv("HOME") or "/tmp",
+  }
+  if extra then
+    for k, v in iter.pairs(extra) do env[k] = v end
+  end
+  return env
+end
+
+function abi3_prefix(): string
+  const explicit? = os.getenv("TITAN_ABI3_PREFIX")
+  if explicit and #explicit > 0 then return fs.realpath(explicit) end
+  const root? = os.getenv("TITAN_ROOT")
+  if root and #root > 0 then return fs.realpath(root) end
+  raise "set TITAN_ABI3_PREFIX to an installed ABI 3 Titan prefix"
+end
+
+function lua_prefix(): string
+  const explicit? = os.getenv("TITAN_LUA_PREFIX")
+  if explicit and #explicit > 0 then return fs.realpath(explicit) end
+  return abi3_prefix()
+end
+
+function clang_bin(): string
+  const explicit? = os.getenv("TITAN_CLANG")
+  if explicit and #explicit > 0 then return explicit end
+  const llvm_prefix? = os.getenv("LLVM_PREFIX")
+  if llvm_prefix and #llvm_prefix > 0 then return path.join(llvm_prefix, "bin", "clang") end
+  return "clang"
+end
+
+function node_bin(): string
+  const explicit? = os.getenv("TITAN_NODE")
+  if explicit and #explicit > 0 then return explicit end
+  return "node"
+end

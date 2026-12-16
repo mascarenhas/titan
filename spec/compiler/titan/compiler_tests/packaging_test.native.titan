@@ -1,164 +1,75 @@
 -- ABI 3 packaging, Lua prefix discovery, relocatable Lua, Windows OpenSSL tools,
--- and installed-SDK verification covering every retained contract of spec/rockspec_spec.lua.
+-- installed SDK layout, out-of-checkout dynamic client, and direct-libuv DSO tests
+-- covering the retained Linux contracts of spec/rockspec_spec.lua.
 local fs = import "fs"
-local iter = import "iteration"
 local os = import "os"
 local path = import "path"
 local strings = import "string"
 local test = import "test"
+local proc = import "compiler_tests.process_support"
 
-local record RunResult
-  const code: integer
-  const stdout: string
-  const stderr: string
-end
-
-local function spawn_capture(program: string, args: {string}, env: {string: string}?, cwd: string?): RunResult
-  local cmd, argv = program, args
-  if cwd then
-    cmd = "/bin/sh"
-    const wrapped: {string} = {"-c", "cd \"$1\" && shift && exec \"$@\"", "sh", cwd}
-    if env then
-      wrapped[#wrapped + 1] = "/usr/bin/env"
-      wrapped[#wrapped + 1] = "-i"
-      for k, v in iter.pairs(env) do wrapped[#wrapped + 1] = k .. "=" .. v end
-    end
-    wrapped[#wrapped + 1] = program
-    for i = 1, #args do wrapped[#wrapped + 1] = args[i] end
-    argv = wrapped
-  elseif env then
-    cmd = "/usr/bin/env"
-    const wrapped: {string} = {"-i"}
-    for k, v in iter.pairs(env) do wrapped[#wrapped + 1] = k .. "=" .. v end
-    wrapped[#wrapped + 1] = program
-    for i = 1, #args do wrapped[#wrapped + 1] = args[i] end
-    argv = wrapped
-  end
-  const child = os.spawn(cmd, argv)
-  child.stdin:close()
-  const out = strings.writer()
-  defer out:close()
-  const err = strings.writer()
-  defer err:close()
-  for chunk in child.stdout:read do out:write(chunk) end
-  for chunk in child.stderr:read do err:write(chunk) end
-  child.stdout:close()
-  child.stderr:close()
-  const status = child:wait()
-  return RunResult(status.code, out:drain(), err:drain())
-end
-
-local function remove_tree(target: string)
-  const st? = fs.lstat(target)
-  if not st then return end
-  if st.kind == "directory" then
-    const entries = fs.list(target)
-    for i = 1, #entries do remove_tree(path.join(target, entries[i])) end
-    fs.rmdir(target)
-  else
-    fs.unlink(target)
-  end
-end
-
-local function mkdir_p(dir: string)
-  if fs.lstat(dir) then return end
-  const parent = path.dirname(dir)
-  if parent ~= dir and #parent > 0 then mkdir_p(parent) end
-  fs.mkdir(dir)
-end
-
-local function temp_dir(): string
-  const dir = fs.tmpname()
-  fs.unlink(dir)
-  fs.mkdir(dir)
-  return fs.realpath(dir)
-end
-
-local function copy_exec(src: string, dst: string)
-  mkdir_p(path.dirname(dst))
-  fs.write_file(dst, fs.read_file(src))
-  const r = spawn_capture("/bin/chmod", {"0755", dst})
-  test.assert(r.code == 0, r.stderr)
-end
-
-local function abi3_prefix(): string
-  const explicit? = os.getenv("TITAN_ABI3_PREFIX")
-  if explicit and #explicit > 0 then return fs.realpath(explicit) end
-  const root? = os.getenv("TITAN_ROOT")
-  if root and #root > 0 then return fs.realpath(root) end
-  raise "set TITAN_ABI3_PREFIX to an installed ABI 3 Titan prefix"
-end
-
-local function lua_prefix(): string
-  const explicit? = os.getenv("TITAN_LUA_PREFIX")
-  if explicit and #explicit > 0 then return fs.realpath(explicit) end
-  return abi3_prefix()
-end
-
-local function clang_bin(): string
-  const explicit? = os.getenv("TITAN_CLANG")
-  if explicit and #explicit > 0 then return explicit end
-  const llvm_prefix? = os.getenv("LLVM_PREFIX")
-  if llvm_prefix and #llvm_prefix > 0 then return path.join(llvm_prefix, "bin", "clang") end
-  return "clang"
-end
-
-local function node_bin(): string
-  const explicit? = os.getenv("TITAN_NODE")
-  if explicit and #explicit > 0 then return explicit end
-  return "node"
-end
-
-local function clean_env(extra: {string: string}?): {string: string}
-  const env: {string: string} = {
-    ["PATH"] = "/usr/bin:/bin",
-    ["HOME"] = os.getenv("HOME") or "/tmp",
-  }
-  if extra then
-    for k, v in iter.pairs(extra) do env[k] = v end
+local function abi3_compile_env(prefix: string): {string: string}
+  const cc = proc.clang_bin()
+  local search_path = path.dirname(cc) .. ":/usr/bin:/bin"
+  const lld_env? = os.getenv("TITAN_LD_LLD")
+  if lld_env and #lld_env > 0 then search_path = path.dirname(lld_env) .. ":" .. search_path end
+  const env = proc.clean_env({
+    ["PATH"] = search_path,
+    ["TITAN_ROOT"] = prefix,
+    ["TITAN_CLANG"] = cc,
+    ["TITAN_SYSTEM_INCLUDES"] = "/usr/local/include;/usr/include",
+  })
+  if lld_env and #lld_env > 0 then env["TITAN_LLD"] = lld_env end
+  const ar_env? = os.getenv("TITAN_LLVM_AR")
+  if ar_env and #ar_env > 0 then env["TITAN_LLVM_AR"] = ar_env end
+  const res_dir = proc.spawn_capture(cc, {"-print-resource-dir"}, proc.clean_env())
+  if res_dir.code == 0 then
+    const trimmed? = strings.match(res_dir.stdout, "^([^\r\n]+)")
+    if trimmed then env["TITAN_CLANG_RESOURCES"] = trimmed:group(1) end
   end
   return env
 end
 
 -- =========================================================================
 -- 1. Automatic Lua prefix detection (scripts/detect_lua_prefix.sh)
+--    Covers L2259, L2285, L2305, L2333, L2351, L2363.
 -- =========================================================================
 
 function test_detect_lua_prefix_selects_path_aliases_spaces_and_filters(_: test.Context)
-  const lp = lua_prefix()
+  const lp = proc.lua_prefix()
   const lua_src = path.join(lp, "bin", "lua")
   const detector = path.join(os.cwd(), "scripts", "detect_lua_prefix.sh")
-  const dir = temp_dir()
-  defer remove_tree(dir)
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
 
-  -- a) Selects PATH Lua before LuaRocks or Titan exist in the prefix.
+  -- a) Selects PATH Lua before LuaRocks or Titan exist in the prefix (L2259).
   const p1 = path.join(dir, "prefix")
-  copy_exec(lua_src, path.join(p1, "bin", "lua"))
-  const r1 = spawn_capture("/bin/sh", {detector}, clean_env({["PATH"] = path.join(p1, "bin") .. ":/usr/bin:/bin"}))
+  proc.copy_exec(lua_src, path.join(p1, "bin", "lua"))
+  const r1 = proc.spawn_capture("/bin/sh", {detector}, proc.clean_env({["PATH"] = path.join(p1, "bin") .. ":/usr/bin:/bin"}))
   test.assert(r1.code == 0 and r1.stdout == p1 .. "\n", "r1: " .. r1.stdout .. r1.stderr)
   test.assert(fs.lstat(path.join(p1, "bin", "luarocks")) == nil)
 
-  -- b) Preserves directory symlink aliases and resolves external launcher symlinks.
+  -- b) Preserves directory symlink aliases and resolves external launcher symlinks (L2285).
   const alias = path.join(dir, "alias")
-  test.assert(spawn_capture("/bin/ln", {"-s", p1, alias}).code == 0)
-  const r_alias = spawn_capture("/bin/sh", {detector}, clean_env({["PATH"] = path.join(alias, "bin") .. ":/usr/bin:/bin"}))
+  test.assert(proc.spawn_capture("/bin/ln", {"-s", p1, alias}).code == 0)
+  const r_alias = proc.spawn_capture("/bin/sh", {detector}, proc.clean_env({["PATH"] = path.join(alias, "bin") .. ":/usr/bin:/bin"}))
   test.assert(r_alias.code == 0 and r_alias.stdout == alias .. "\n", "alias: " .. r_alias.stdout)
   const launcher_bin = path.join(dir, "launcher", "bin")
-  mkdir_p(launcher_bin)
-  test.assert(spawn_capture("/bin/ln", {"-s", path.join(p1, "bin", "lua"), path.join(launcher_bin, "lua")}).code == 0)
-  const r_launch = spawn_capture("/bin/sh", {detector}, clean_env({["PATH"] = launcher_bin .. ":/usr/bin:/bin"}))
+  proc.mkdir_p(launcher_bin)
+  test.assert(proc.spawn_capture("/bin/ln", {"-s", path.join(p1, "bin", "lua"), path.join(launcher_bin, "lua")}).code == 0)
+  const r_launch = proc.spawn_capture("/bin/sh", {detector}, proc.clean_env({["PATH"] = launcher_bin .. ":/usr/bin:/bin"}))
   test.assert(r_launch.code == 0 and r_launch.stdout == p1 .. "\n", "launcher: " .. r_launch.stdout)
 
-  -- c) Detects a Lua prefix containing spaces.
+  -- c) Detects a Lua prefix containing spaces (L2305).
   const spaced = path.join(dir, "prefix with spaces")
-  copy_exec(lua_src, path.join(spaced, "bin", "lua"))
-  const r_space = spawn_capture("/bin/sh", {detector}, clean_env({["PATH"] = path.join(spaced, "bin") .. ":/usr/bin:/bin"}))
+  proc.copy_exec(lua_src, path.join(spaced, "bin", "lua"))
+  const r_space = proc.spawn_capture("/bin/sh", {detector}, proc.clean_env({["PATH"] = path.join(spaced, "bin") .. ":/usr/bin:/bin"}))
   test.assert(r_space.code == 0 and r_space.stdout == spaced .. "\n", "space: " .. r_space.stdout)
 
-  -- d) Ignores ambient LUA_INIT / LUA_PATH / LUA_CPATH startup code.
+  -- d) Ignores ambient LUA_INIT / LUA_PATH / LUA_CPATH startup code (L2333).
   const marker = path.join(dir, "lua-init-was-run")
   const init = "assert(io.open('" .. marker .. "', 'w')):close(); error('unexpected startup')"
-  const r_init = spawn_capture("/bin/sh", {detector}, clean_env({
+  const r_init = proc.spawn_capture("/bin/sh", {detector}, proc.clean_env({
     ["PATH"] = path.join(p1, "bin") .. ":/usr/bin:/bin",
     ["LUA_INIT"] = init,
     ["LUA_INIT_5_5"] = init,
@@ -170,45 +81,44 @@ function test_detect_lua_prefix_selects_path_aliases_spaces_and_filters(_: test.
   test.assert(r_init.code == 0 and r_init.stdout == p1 .. "\n", "init: " .. r_init.stdout)
   test.assert(fs.lstat(marker) == nil)
 
-  -- e) Falls back (empty stdout) when PATH has no Lua or an interpreter that fails.
+  -- e) Falls back (empty stdout) when PATH has ONLY empty_tools (no lua at all) or a failing lua (L2351).
   const empty_tools = path.join(dir, "empty-tools")
-  mkdir_p(empty_tools)
-  const r_none = spawn_capture("/bin/sh", {detector}, clean_env({["PATH"] = empty_tools .. ":/usr/bin:/bin"}))
-  test.assert(r_none.code == 0)
+  proc.mkdir_p(empty_tools)
+  const r_none = proc.spawn_capture("/bin/sh", {detector}, proc.clean_env({["PATH"] = empty_tools}))
+  test.assert(r_none.code == 0 and r_none.stdout == "", "missing lua: " .. r_none.stdout .. r_none.stderr)
   fs.write_file(path.join(empty_tools, "lua"), "#!/bin/sh\nexit 1\n")
-  test.assert(spawn_capture("/bin/chmod", {"0755", path.join(empty_tools, "lua")}).code == 0)
-  const r_fail = spawn_capture("/bin/sh", {detector}, clean_env({["PATH"] = empty_tools .. ":/usr/bin:/bin"}))
+  test.assert(proc.spawn_capture("/bin/chmod", {"0755", path.join(empty_tools, "lua")}).code == 0)
+  const r_fail = proc.spawn_capture("/bin/sh", {detector}, proc.clean_env({["PATH"] = empty_tools}))
   test.assert(r_fail.code == 0 and r_fail.stdout == "", "failing lua: " .. r_fail.stdout)
 
-  -- f) Rejects incompatible interpreter versions (Lua 5.4).
+  -- f) Rejects incompatible interpreter versions (Lua 5.4) (L2363).
   fs.write_file(path.join(empty_tools, "lua"),
                 "#!/bin/sh\nexec \"" .. lua_src .. "\" -E -e '_VERSION = \"Lua 5.4\"' \"$@\"\n")
-  test.assert(spawn_capture("/bin/chmod", {"0755", path.join(empty_tools, "lua")}).code == 0)
-  const r_v54 = spawn_capture("/bin/sh", {detector}, clean_env({["PATH"] = empty_tools .. ":/usr/bin:/bin"}))
+  test.assert(proc.spawn_capture("/bin/chmod", {"0755", path.join(empty_tools, "lua")}).code == 0)
+  const r_v54 = proc.spawn_capture("/bin/sh", {detector}, proc.clean_env({["PATH"] = empty_tools .. ":/usr/bin:/bin"}))
   test.assert(r_v54.code == 0 and r_v54.stdout == "", "v54: " .. r_v54.stdout)
 end
 
 -- =========================================================================
--- 2. Relocatable installed Lua 5.5.1 (moved prefix, symlink, and ! expansion)
+-- 2. Relocatable installed Lua 5.5.1 (L3730, L3747 x 2)
 -- =========================================================================
 
 function test_relocatable_lua_after_move_symlink_and_bang_expansion(_: test.Context)
-  const lp = lua_prefix()
-  const ap = abi3_prefix()
-  const cc = clang_bin()
-  const dir = temp_dir()
-  defer remove_tree(dir)
+  const lp = proc.lua_prefix()
+  const ap = proc.abi3_prefix()
+  const cc = proc.clang_bin()
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
   const orig = path.join(dir, "orig prefix")
   const moved = path.join(dir, "moved prefix")
-  copy_exec(path.join(lp, "bin", "lua"), path.join(orig, "bin", "lua"))
-  mkdir_p(path.join(orig, "share", "lua", "5.5"))
-  mkdir_p(path.join(orig, "lib", "lua", "5.5"))
-  mkdir_p(path.join(orig, "custom", "lua"))
-  mkdir_p(path.join(orig, "custom", "native"))
+  proc.copy_exec(path.join(lp, "bin", "lua"), path.join(orig, "bin", "lua"))
+  proc.mkdir_p(path.join(orig, "share", "lua", "5.5"))
+  proc.mkdir_p(path.join(orig, "lib", "lua", "5.5"))
+  proc.mkdir_p(path.join(orig, "custom", "lua"))
+  proc.mkdir_p(path.join(orig, "custom", "native"))
   fs.write_file(path.join(orig, "share", "lua", "5.5", "relocation_lua.lua"), "return 'relocated Lua module'\n")
   fs.write_file(path.join(orig, "custom", "lua", "relocation_lua.lua"), "return 'custom Lua module'\n")
 
-  -- Build a tiny real Lua C module against the ABI 3 Lua headers.
   const c_path = path.join(dir, "reloc_native.c")
   fs.write_file(c_path, [[
 #include "lua.h"
@@ -221,7 +131,7 @@ int luaopen_relocation_native(lua_State *L) {
   const lua_inc = path.join(ap, "lib", "titan", "0.7", "include", "lua")
   const so_default = path.join(orig, "lib", "lua", "5.5", "relocation_native.so")
   const so_custom = path.join(orig, "custom", "native", "relocation_native.so")
-  const cc_res = spawn_capture(cc, {"-shared", "-fPIC", "-I" .. lua_inc, c_path, "-o", so_default})
+  const cc_res = proc.spawn_capture(cc, {"-shared", "-fPIC", "-I" .. lua_inc, c_path, "-o", so_default})
   test.assert(cc_res.code == 0, cc_res.stderr)
   fs.write_file(so_custom, fs.read_file(so_default))
 
@@ -230,21 +140,18 @@ assert(require "relocation_lua" == "relocated Lua module")
 assert(require "relocation_native" == "relocated native module")
 assert(not package.cpath:find("/lib/titan/", 1, true), package.cpath)
 ]]
-  -- Before move.
-  const r0 = spawn_capture(path.join(orig, "bin", "lua"), {"-E", "-e", probe}, clean_env())
+  const r0 = proc.spawn_capture(path.join(orig, "bin", "lua"), {"-E", "-e", probe}, proc.clean_env())
   test.assert(r0.code == 0, r0.stderr)
 
-  -- After move + through a symlinked executable alias.
   fs.rename(orig, moved)
   test.assert(fs.lstat(orig) == nil)
-  const r1 = spawn_capture(path.join(moved, "bin", "lua"), {"-E", "-e", probe}, clean_env())
+  const r1 = proc.spawn_capture(path.join(moved, "bin", "lua"), {"-E", "-e", probe}, proc.clean_env())
   test.assert(r1.code == 0, r1.stderr)
   const alias = path.join(dir, "lua alias")
-  test.assert(spawn_capture("/bin/ln", {"-s", path.join(moved, "bin", "lua"), alias}).code == 0)
-  const r2 = spawn_capture(alias, {"-E", "-e", probe}, clean_env())
+  test.assert(proc.spawn_capture("/bin/ln", {"-s", path.join(moved, "bin", "lua"), alias}).code == 0)
+  const r2 = proc.spawn_capture(alias, {"-E", "-e", probe}, proc.clean_env())
   test.assert(r2.code == 0, r2.stderr)
 
-  -- ! expansion in both LUA_PATH/LUA_CPATH and LUA_PATH_5_5/LUA_CPATH_5_5.
   const bang_probe = [[
 assert(not package.path:find("!", 1, true), package.path)
 assert(not package.cpath:find("!", 1, true), package.cpath)
@@ -256,32 +163,32 @@ assert(package.cpath:sub(-#"./unchanged/?.so") == "./unchanged/?.so", package.cp
   const suffixes: const {string} = {"", "_5_5"}
   for i = 1, #suffixes do
     const suf = suffixes[i]
-    const env = clean_env()
+    const env = proc.clean_env()
     env["LUA_PATH" .. suf] = "!/../custom/lua/?.lua;;./unchanged/?.lua"
     env["LUA_CPATH" .. suf] = "!/../custom/native/?.so;;./unchanged/?.so"
-    const rb = spawn_capture(path.join(moved, "bin", "lua"), {"-e", bang_probe}, env)
+    const rb = proc.spawn_capture(path.join(moved, "bin", "lua"), {"-e", bang_probe}, env)
     test.assert(rb.code == 0, "suffix " .. suf .. ": " .. rb.stderr)
   end
 end
 
 -- =========================================================================
--- 3. ABI 3 Make install pass copy-only & initialized Lua source requirement
+-- 3. ABI 3 Make install pass copy-only (L2670) & real stageLua refusal (L3513)
 -- =========================================================================
 
 function test_abi3_mk_install_copy_only_and_base_requires_lua_source(_: test.Context)
-  const dir = temp_dir()
-  defer remove_tree(dir)
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
   const repo = os.cwd()
   const stage = path.join(dir, "abi3-stage")
   const inst = path.join(dir, "inst")
-  mkdir_p(path.join(stage, "linux", "prefix", "lib", "lua", "5.5"))
-  mkdir_p(path.join(stage, "browser", "prefix"))
+  proc.mkdir_p(path.join(stage, "linux", "prefix", "lib", "lua", "5.5"))
+  proc.mkdir_p(path.join(stage, "browser", "prefix"))
   fs.write_file(path.join(stage, "linux", "receipt.json"), "{}\n")
   fs.write_file(path.join(stage, "browser", "receipt.json"), "{}\n")
 
   const targets_to_check: const {string} = {"install", "install-browser-sdk"}
   for i = 1, #targets_to_check do
-    const res = spawn_capture("/usr/bin/make", {
+    const res = proc.spawn_capture("/usr/bin/make", {
       "--no-print-directory", "-n", "-f", path.join(repo, "scripts", "abi3.mk"),
       "ABI3_OUTPUT=" .. stage,
       "INST_PREFIX=" .. inst,
@@ -289,48 +196,70 @@ function test_abi3_mk_install_copy_only_and_base_requires_lua_source(_: test.Con
       "INST_LIBDIR=" .. path.join(inst, "lib"),
       "INST_LUADIR=" .. path.join(inst, "lua"),
       targets_to_check[i],
-    }, clean_env())
+    }, proc.clean_env())
     test.assert(res.code == 0, res.stderr)
     test.assert(strings.find(res.stdout, "bootstrap_sdk.mjs") == nil, res.stdout)
     test.assert(strings.find(res.stdout, "abi3_base.mjs") == nil, res.stdout)
     test.assert(strings.find(res.stdout, "titan_install.lua") ~= nil, res.stdout)
   end
 
-  -- abi3_base.mjs refuses uninitialized / missing lua-5.5.1 sources before touching output.
-  const empty_checkout = path.join(dir, "uninit")
-  mkdir_p(path.join(empty_checkout, "scripts"))
-  fs.write_file(path.join(empty_checkout, "scripts", "abi3_base.mjs"),
-                fs.read_file(path.join(repo, "scripts", "abi3_base.mjs")))
+  -- L3513: stageLua runs BEFORE vendor/distfiles, so an uninitialized lua-5.5.1
+  -- checkout fails specifically on lua-5.5.1 (not vendor/libbacktrace or llvm-config),
+  -- and a tampered lua-5.5.1 fails with "Lua source does not match fork", leaving
+  -- both the output path and an existing build-dir sentinel untouched.
+  const llvm_dir = path.dirname(proc.clang_bin())
+  const node = proc.node_bin()
+  const base_env = proc.clean_env({
+    ["PATH"] = path.dirname(node) .. ":" .. llvm_dir .. ":/usr/bin:/bin",
+  })
+
+  const uninit = path.join(dir, "uninit")
+  proc.mkdir_p(path.join(uninit, "lua-5.5.1"))
   const out_dest = path.join(dir, "never-created")
-  const node_res = spawn_capture(node_bin(), {
+  const r_uninit = proc.spawn_capture(node, {
     path.join(repo, "scripts", "abi3_base.mjs"), out_dest, "linux", "validation", path.join(dir, "no-dist"),
-  }, clean_env({["PATH"] = path.dirname(node_bin()) .. ":/usr/bin:/bin"}), empty_checkout)
-  test.assert(node_res.code ~= 0)
+  }, base_env, uninit)
+  test.assert(r_uninit.code ~= 0)
+  test.assert(strings.find(r_uninit.stderr, "lua-5.5.1/src") ~= nil, "expected lua-5.5.1/src failure, got: " .. r_uninit.stderr)
   test.assert(fs.lstat(out_dest) == nil)
+
+  -- Also test a populated lua-5.5.1 tree with a tampered header against the fork pin.
+  const tampered = path.join(dir, "tampered")
+  const cp_lua = proc.spawn_capture("/bin/cp", {"-R", path.join(repo, "lua-5.5.1"), path.join(tampered, "lua-5.5.1")})
+  if cp_lua.code == 0 and fs.lstat(path.join(tampered, "lua-5.5.1", "src", "lua.h")) ~= nil then
+    const orig_h = fs.read_file(path.join(tampered, "lua-5.5.1", "src", "lua.h"))
+    fs.write_file(path.join(tampered, "lua-5.5.1", "src", "lua.h"), orig_h .. "\n/* tampered */\n")
+    const r_tamper = proc.spawn_capture(node, {
+      path.join(repo, "scripts", "abi3_base.mjs"), out_dest, "linux", "validation", path.join(dir, "no-dist"),
+    }, base_env, tampered)
+    test.assert(r_tamper.code ~= 0)
+    test.assert(strings.find(r_tamper.stderr, "Lua source does not match fork") ~= nil,
+                "expected fork mismatch, got: " .. r_tamper.stderr)
+    test.assert(fs.lstat(out_dest) == nil)
+  end
 end
 
 -- =========================================================================
--- 4. Windows OpenSSL COFF import identification & CNG import audit scripts
+-- 4. Windows OpenSSL COFF import identification & CNG audit (L2725, L2773)
 -- =========================================================================
 
 function test_windows_openssl_coff_import_and_cng_audit(_: test.Context)
-  const dir = temp_dir()
-  defer remove_tree(dir)
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
   const repo = os.cwd()
-  const llvm_bin = path.dirname(clang_bin())
+  const llvm_bin = path.dirname(proc.clang_bin())
   const dlltool = path.join(llvm_bin, "llvm-dlltool")
-  const env = clean_env({["PATH"] = llvm_bin .. ":/usr/bin:/bin"})
+  const env = proc.clean_env({["PATH"] = llvm_bin .. ":/usr/bin:/bin"})
 
-  -- Real COFF import archives via llvm-dlltool + scripts/windows_openssl.sh identify.
   const sdk = path.join(dir, "private SDK")
   const bin_d = path.join(sdk, "bin")
   const lib_d = path.join(sdk, "lib")
-  mkdir_p(bin_d)
-  mkdir_p(lib_d)
+  proc.mkdir_p(bin_d)
+  proc.mkdir_p(lib_d)
   const make_imp = function(family: string, dll: string)
     const def_p = path.join(lib_d, family .. ".def")
     fs.write_file(def_p, "LIBRARY " .. dll .. "\nEXPORTS\n    fixture\n")
-    const r = spawn_capture(dlltool, {"-m", "i386:x86-64", "-d", def_p, "-l", path.join(lib_d, family .. ".dll.a")}, env)
+    const r = proc.spawn_capture(dlltool, {"-m", "i386:x86-64", "-d", def_p, "-l", path.join(lib_d, family .. ".dll.a")}, env)
     test.assert(r.code == 0, r.stderr)
   end
   const majors: const {integer} = {3, 4}
@@ -345,26 +274,25 @@ function test_windows_openssl_coff_import_and_cng_audit(_: test.Context)
     const ssl = "libssl-" .. m .. "-x64.dll"
     make_imp("libcrypto", crypto)
     make_imp("libssl", ssl)
-    const id = spawn_capture("/bin/bash", {path.join(repo, "scripts", "windows_openssl.sh"), "identify", lib_d, bin_d}, env)
+    const id = proc.spawn_capture("/bin/bash", {path.join(repo, "scripts", "windows_openssl.sh"), "identify", lib_d, bin_d}, env)
     test.assert(id.code == 0, id.stderr)
     test.assert(strings.find(id.stdout, crypto) ~= nil and strings.find(id.stdout, ssl) ~= nil, id.stdout)
   end
   fs.unlink(path.join(bin_d, "libssl-4-x64.dll"))
-  const miss = spawn_capture("/bin/bash", {path.join(repo, "scripts", "windows_openssl.sh"), "identify", lib_d, bin_d}, env)
+  const miss = proc.spawn_capture("/bin/bash", {path.join(repo, "scripts", "windows_openssl.sh"), "identify", lib_d, bin_d}, env)
   test.assert(miss.code ~= 0 and strings.find(miss.stderr .. miss.stdout, "missing selected runtime") ~= nil)
   make_imp("libssl", "unrelated.dll")
   fs.write_file(path.join(bin_d, "unrelated.dll"), "fixture\n")
-  const bad_name = spawn_capture("/bin/bash", {path.join(repo, "scripts", "windows_openssl.sh"), "identify", lib_d, bin_d}, env)
+  const bad_name = proc.spawn_capture("/bin/bash", {path.join(repo, "scripts", "windows_openssl.sh"), "identify", lib_d, bin_d}, env)
   test.assert(bad_name.code ~= 0 and strings.find(bad_name.stderr .. bad_name.stdout, "expected a single libssl DLL basename") ~= nil)
   fs.write_file(path.join(lib_d, "libssl.dll.a"), "invalid archive\n")
-  const bad_ar = spawn_capture("/bin/bash", {path.join(repo, "scripts", "windows_openssl.sh"), "identify", lib_d, bin_d}, env)
+  const bad_ar = proc.spawn_capture("/bin/bash", {path.join(repo, "scripts", "windows_openssl.sh"), "identify", lib_d, bin_d}, env)
   test.assert(bad_ar.code ~= 0 and strings.find(bad_ar.stderr .. bad_ar.stdout, "cannot identify the import target") ~= nil)
 
-  -- Windows CNG import allowlist vs stale OpenSSL DLL rejection.
   const rep = path.join(dir, "provider.imports")
-  const audit = function(name: string): RunResult
+  const audit = function(name: string): proc.RunResult
     fs.write_file(rep, "Format: COFF-x86-64\nImport {\n  Name: " .. name .. "\n}\n")
-    return spawn_capture("/usr/bin/perl", {
+    return proc.spawn_capture("/usr/bin/perl", {
       path.join(repo, "spec", "support", "check_windows_native_imports.pl"),
       "libcrypto-4-x64.dll", "libssl-4-x64.dll", rep,
     }, env)
@@ -376,15 +304,11 @@ function test_windows_openssl_coff_import_and_cng_audit(_: test.Context)
 end
 
 -- =========================================================================
--- 5. Installed ABI 3 SDK layout, closed source inventory, out-of-checkout
---    compile/run, direct libuv C interop, and titan-install/uninstall lifecycle
+-- 5. Installed ABI 3 SDK regular-file inventory & target packs (L318)
 -- =========================================================================
 
-function test_installed_abi3_sdk_layout_and_closed_source_inventory(_: test.Context)
-  const ap = abi3_prefix()
-  const repo = os.cwd()
-  -- Installed ABI 3 SDK has matching headers, archives, single combined provider pairs,
-  -- no obsolete titan_longjmp.h, and no compiler test sources.
+function test_installed_abi3_sdk_regular_file_inventory(_: test.Context)
+  const ap = proc.abi3_prefix()
   const required_files: const {string} = {
     "bin/titanc", "bin/titanc-driver",
     "libexec/titan/0.7/llvm-worker", "libexec/titan/0.7/query",
@@ -396,167 +320,271 @@ function test_installed_abi3_sdk_layout_and_closed_source_inventory(_: test.Cont
     "lib/titan/0.7/include/runtime/titan.h", "lib/titan/0.7/include/runtime/minicoro.h",
     "lib/titan/0.7/include/runtime/titan/ffi.h", "lib/titan/0.7/include/deps/uv.h",
     "lib/titan/0.7/include/deps/llhttp.h", "lib/titan/0.7/include/deps/sqlite3.h",
-    "lib/titan-browser/0.7/target.tpk", "lib/titan-browser/0.7/titan.a",
-    "lib/titan-browser/0.7/titan-compiler.a", "lib/titan-browser/0.7/titan-browser-run",
+    "lib/titan-browser/0.7/target.tpk", "lib/titan-browser/0.7/sdk-files",
+    "lib/titan-browser/0.7/titan.a", "lib/titan-browser/0.7/titan-compiler.a",
+    "lib/titan-browser/0.7/titan-browser-run",
   }
   for i = 1, #required_files do
-    test.assert(fs.lstat(path.join(ap, required_files[i])) ~= nil, "missing SDK file: " .. required_files[i])
+    const st? = fs.lstat(path.join(ap, required_files[i]))
+    test.assert(st ~= nil and st.kind == "file", "expected regular SDK file: " .. required_files[i])
   end
+  -- Every recorded path in native and browser sdk-files must exist as an ordinary file.
+  const receipts: const {string} = {
+    path.join(ap, "lib", "titan", "0.7", "sdk-files"),
+    path.join(ap, "lib", "titan-browser", "0.7", "sdk-files"),
+  }
+  for r = 1, #receipts do
+    const text = fs.read_file(receipts[r])
+    local pos = 1
+    local count = 0
+    while pos <= #text do
+      const nl? = strings.find(text, "\n", pos)
+      const line = nl and strings.sub(text, pos, nl - 1) or strings.sub(text, pos)
+      pos = nl and (nl + 1) or (#text + 1)
+      if #line > 0 then
+        count = count + 1
+        const st? = fs.lstat(path.join(ap, line))
+        test.assert(st ~= nil and st.kind == "file", "sdk-files entry not a regular file: " .. line)
+      end
+    end
+    test.assert(count > 0, "empty sdk-files: " .. receipts[r])
+  end
+  test.assert(strings.sub(fs.read_file(path.join(ap, "lib", "titan", "0.7", "target.tpk")), 1, 4) == "TPK\1")
+  test.assert(strings.sub(fs.read_file(path.join(ap, "lib", "titan-browser", "0.7", "target.tpk")), 1, 4) == "TPK\1")
+  test.assert(fs.lstat(path.join(ap, "lib", "libtitan.a")) == nil)
   test.assert(fs.lstat(path.join(ap, "include", "titan_longjmp.h")) == nil)
   test.assert(fs.lstat(path.join(ap, "lib", "titan", "0.7", "include", "runtime", "titan_longjmp.h")) == nil)
   test.assert(fs.lstat(path.join(ap, "lib", "titan", "0.7", "compiler_tests")) == nil)
-
-  -- Closed source inventory (scripts/bootstrap_sdk.mjs:sourceFiles) includes vendored
-  -- C sources, runtime, stdlib, compiler, notices, and excludes spec/.
-  const inv = spawn_capture(node_bin(), {
-    "--input-type=module", "-e",
-    "import {sourceFiles} from './scripts/bootstrap_sdk.mjs'; const f = sourceFiles(); " ..
-    "if (!f.includes('THIRD_PARTY_NOTICES.md') || !f.includes('vendor/lpeglabel/lplvm.c') || " ..
-    "!f.includes('titan/string/string.titan') || !f.includes('src/titan-compiler/driver.titan')) process.exit(2); " ..
-    "if (f.some(p => p.startsWith('spec/'))) process.exit(3); console.log(f.length);",
-  }, clean_env({["PATH"] = path.dirname(node_bin()) .. ":/usr/bin:/bin"}), repo)
-  test.assert(inv.code == 0, inv.stdout .. inv.stderr)
 end
 
-function test_out_of_checkout_compile_run_direct_libuv_and_module_lifecycle(_: test.Context)
-  const ap = abi3_prefix()
-  const lp = lua_prefix()
-  const cc = clang_bin()
-  const dir = temp_dir()
-  defer remove_tree(dir)
-  const repo = os.cwd()
+-- =========================================================================
+-- 6. Out-of-checkout dynamic async/timer/ssl/url/http client + --lua refusal (L1590)
+-- =========================================================================
 
-  -- Compile & run an out-of-checkout Titan app calling direct libuv (uv_random) via C source.
-  const app_dir = path.join(dir, "app")
-  mkdir_p(app_dir)
-  fs.write_file(path.join(app_dir, "provider_probe.h"), "int titan_uv_provider_probe(void);\n")
-  fs.write_file(path.join(app_dir, "provider_probe.c"), [[
-#include <stddef.h>
-#include <uv.h>
-int titan_uv_provider_probe(void) {
-  unsigned char byte = 0;
-  return uv_random(NULL, NULL, &byte, sizeof(byte), 0, NULL);
-}
-]])
-  fs.write_file(path.join(app_dir, "direct_uv.titan"), [[
-foreign import "provider_probe.h"
-local uv = import "uv"
-function main(_: {string}): integer
-  local marker = uv.timer_t.new()
-  if (ffi.titan_uv_provider_probe() as integer) == 0 and not marker:as_handle_t():is_initialized() then
-    return 37
+function test_out_of_checkout_dynamic_stdlib_client_and_lua_flag_rejection(_: test.Context)
+  const ap = proc.abi3_prefix()
+  const repo = os.cwd()
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+  const app_dir = path.join(dir, "installed-compiler")
+  proc.mkdir_p(app_dir)
+  fs.write_file(path.join(app_dir, "installed.titan"), [[
+local async = import "async"
+local timer = import "timer"
+local ssl = import "ssl"
+local url = import "url"
+local http = import "http"
+
+local function accepts_tls(_connection: ssl.Connection): boolean
+  return true
+end
+
+function main(_args: {string}): integer
+  local _ = accepts_tls
+  case async.await<|integer, string|>(function (resolve, _reject, _fatal)
+    resolve(42)
+  end)
+  when success(answer) then
+    if answer ~= 42 then return 1 end
+  when error(_message) then
+    return 1
+  end
+  timer.sleep(0)
+  local parsed?, parse_error? = url.parse("https://example.com/short-import")
+  if parse_error then return 1 end
+  local actual = parsed as url.Url
+  if actual.scheme == "https" and actual.path == "/short-import" then
+    return 0
   end
   return 1
 end
 ]])
+  const env = abi3_compile_env(ap)
+  const titanc = path.join(ap, "bin", "titanc")
+
+  -- Installed compiler rejects legacy --lua both inside the repo checkout and outside.
+  const rej_repo = proc.spawn_capture(titanc, {"--lua", path.join(ap, "src", "lua-5.5.1"), "installed"}, env, repo)
+  test.assert(rej_repo.code ~= 0 and strings.find(rej_repo.stderr, "--lua") ~= nil, rej_repo.stderr)
+  const rej_out = proc.spawn_capture(titanc, {"--lua", path.join(ap, "src", "lua-5.5.1"), "installed"}, env, app_dir)
+  test.assert(rej_out.code ~= 0 and strings.find(rej_out.stderr, "--lua") ~= nil, rej_out.stderr)
+
+  -- Dynamic compile & run outside the checkout using only the installed combined titan.so.
   const out_dir = path.join(dir, "out")
-  const exe = path.join(out_dir, "direct_uv")
-  local search_path = path.dirname(cc) .. ":/usr/bin:/bin"
-  const lld_env? = os.getenv("TITAN_LD_LLD")
-  if lld_env and #lld_env > 0 then search_path = path.dirname(lld_env) .. ":" .. search_path end
-  const env = clean_env({
-    ["PATH"] = search_path,
-    ["TITAN_ROOT"] = ap,
-    ["TITAN_CLANG"] = cc,
-  })
-  if lld_env and #lld_env > 0 then env["TITAN_LLD"] = lld_env end
-  const ar_env? = os.getenv("TITAN_LLVM_AR")
-  if ar_env and #ar_env > 0 then env["TITAN_LLVM_AR"] = ar_env end
-  const build = spawn_capture(path.join(ap, "bin", "titanc"), {
-    "-q", "--no-source-records", "--static", "-t", app_dir, "-I", app_dir,
-    "--c-source", path.join(app_dir, "provider_probe.c"),
-    "-o", out_dir, "--exe", exe, "direct_uv",
-  }, env, dir)
+  const exe = path.join(out_dir, "installed")
+  const build = proc.spawn_capture(titanc, {
+    "-q", "--no-source-records", "-t", app_dir, "-o", out_dir, "--exe", exe, "installed",
+  }, env, app_dir)
   test.assert(build.code == 0, build.stdout .. build.stderr)
+  const run_app = proc.spawn_capture(exe, {}, proc.clean_env({
+    ["TITAN_PATH_0_7"] = path.join(ap, "lib", "titan", "0.7"),
+  }), app_dir)
+  test.assert(run_app.code == 0, "expected 0 got " .. run_app.code .. ": " .. run_app.stderr)
+  test.assert(run_app.stdout == "", "unexpected stdout: " .. run_app.stdout)
+end
 
-  const run_app = spawn_capture(exe, {}, clean_env({["TITAN_PATH_0_7"] = path.join(ap, "lib", "titan", "0.7")}), dir)
-  test.assert(run_app.code == 37, "expected 37 got " .. run_app.code .. ": " .. run_app.stderr)
+-- =========================================================================
+-- 7. Direct libuv dynamic Titan + Lua extensions (L1682, installation.md)
+-- =========================================================================
 
-  -- Source + compiled module rock publication via scripts/titan_install.lua in an isolated tree,
-  -- preserving published files when LuaRocks refuses removal and cleaning once LuaRocks agrees.
-  const mod_src = path.join(dir, "mod-src")
-  const mod_out = path.join(dir, "mod-out")
-  mkdir_p(mod_src)
-  fs.write_file(path.join(mod_src, "addon.titan"), "function value(): integer return 12 end\n")
-  const build_mod = spawn_capture(path.join(ap, "bin", "titanc"), {
-    "-q", "--no-source-records", "-t", mod_src, "-o", mod_out, "addon",
-  }, env, dir)
-  test.assert(build_mod.code == 0, build_mod.stdout .. build_mod.stderr)
+function test_direct_libuv_dynamic_titan_and_lua_extensions(_: test.Context)
+  const ap = proc.abi3_prefix()
+  const lp = proc.lua_prefix()
+  const cc = proc.clang_bin()
+  const nm = path.join(path.dirname(cc), "llvm-nm")
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
 
-  const lua_script = path.join(dir, "lifecycle.lua")
-  fs.write_file(lua_script, [[
-local lfs = require "lfs"
-local uv = require "luv"
-local repo, work, ap, mod_out = arg[1], arg[2], arg[3], arg[4]
-local function mkdir(p)
-  if lfs.attributes(p, "mode") == "directory" then return end
-  mkdir(assert(p:match("^(.*)/[^/]+$")))
-  assert(lfs.mkdir(p))
-end
-local function write(p, b)
-  mkdir(assert(p:match("^(.*)/[^/]+$")))
-  local f <close> = assert(io.open(p, "wb"))
-  assert(f:write(b))
-end
-local function read(p)
-  local f <close> = assert(io.open(p, "rb"))
-  return f:read("a")
-end
-local function cp(src, dst, mode)
-  write(dst, read(src))
-  if mode then assert(uv.fs_chmod(dst, mode)) end
-end
-local installer = assert(loadfile(repo .. "/scripts/titan_install.lua"))()
-local prefix = work .. "/tree"
-local rocks = prefix .. "/lib/luarocks/rocks-5.5"
-local sdk = rocks .. "/titan/0.7.0-1"
-write(sdk .. "/installer/location.lua", string.format(
-  "return { tree = %q, lua_dir = %q, luarocks = %q }\n", prefix, prefix, prefix .. "/bin/luarocks"))
-cp(ap .. "/bin/titanc", prefix .. "/bin/titanc", 493)
-cp(ap .. "/bin/titanc-driver", prefix .. "/bin/titanc-driver", 493)
-cp(ap .. "/lib/titan/0.7/target.tpk", prefix .. "/lib/titan/0.7/target.tpk", 420)
-local rock = rocks .. "/addon/1.0-1"
-write(rock .. "/rock_manifest", "rock_manifest = {}\n")
-write(rock .. "/dist/modules/addon.a", read(mod_out .. "/addon.a"))
-write(rock .. "/dist/modules/addon.so", read(mod_out .. "/addon.so"))
-assert(installer.publish_module(sdk, rock))
-assert(read(prefix .. "/lib/titan/0.7/addon.a") == read(mod_out .. "/addon.a"))
-assert(read(prefix .. "/lib/titan/0.7/addon.so") == read(mod_out .. "/addon.so"))
+  -- First verify titan.so itself exports public uv_random while keeping uv__* and private libs hidden.
+  const so_path = path.join(ap, "lib", "titan", "0.7", "titan.so")
+  const sym = proc.spawn_capture(nm, {"-D", "--defined-only", so_path}, proc.clean_env())
+  test.assert(sym.code == 0, sym.stderr)
+  test.assert(strings.find(sym.stdout, " T uv_random\n") ~= nil, "titan.so missing dynamic export uv_random")
+  test.assert(strings.find(sym.stdout, " T uv__") == nil, "titan.so leaked private uv__* symbol")
+  test.assert(strings.find(sym.stdout, " T llhttp_") == nil, "titan.so leaked private llhttp_* symbol")
+  test.assert(strings.find(sym.stdout, " T sqlite3_") == nil, "titan.so leaked private sqlite3_* symbol")
 
--- Mock LuaRocks refusing removal: published module files must be preserved.
-local orig_exec = os.execute
-os.execute = function(cmd)
-  if cmd:find("list", 1, true) then
-    local out = cmd:match("> '([^']+)'$")
-    write(out, "addon\t1.0-1\tinstalled\t" .. rocks .. "\n")
-    return true, "exit", 0
-  end
-  return nil, "exit", 1
-end
-local ok, msg = installer.uninstall_module(sdk, "addon", "1.0-1")
-assert(ok == nil and msg:find("preserved", 1, true), tostring(msg))
-assert(lfs.symlinkattributes(prefix .. "/lib/titan/0.7/addon.a") ~= nil)
+  -- Build a compiled Titan extension that imports "uv" and calls ffi.uv_random directly
+  -- without linking -luv or embedding libuv.a (doc/language/installation.md:404-427).
+  const ext_src = path.join(dir, "ext")
+  const ext_out = path.join(dir, "ext-out")
+  proc.mkdir_p(ext_src)
+  fs.write_file(path.join(ext_src, "direct_uv.titan"), [[
+local uv = import "uv"
+foreign import "uv.h"
 
--- Now LuaRocks agrees: published module files and ownership record are cleaned.
-os.execute = function(cmd)
-  if cmd:find("list", 1, true) then
-    local out = cmd:match("> '([^']+)'$")
-    write(out, "addon\t1.0-1\tinstalled\t" .. rocks .. "\n")
-    return true, "exit", 0
-  end
-  return true, "exit", 0
+function check(): boolean
+  local marker = uv.timer_t.new()
+  local byte = foreign unsigned char.new()
+  const status = ffi.uv_random(nil, nil, byte, 1 as foreign size_t, 0 as foreign unsigned int, nil) as integer
+  return status == 0 and not marker:as_handle_t():is_initialized()
 end
-ok, msg = installer.uninstall_module(sdk, "addon", "1.0-1")
-os.execute = orig_exec
-assert(ok == true, tostring(msg))
-assert(lfs.symlinkattributes(prefix .. "/lib/titan/0.7/addon.a") == nil)
-assert(lfs.symlinkattributes(prefix .. "/lib/titan/0.7/addon.so") == nil)
-assert(lfs.symlinkattributes(prefix .. "/lib/titan/.module-rocks") == nil)
 ]])
-  const lua_res = spawn_capture(path.join(lp, "bin", "lua"), {"-E", lua_script, repo, dir, ap, mod_out}, clean_env({
+  const env = abi3_compile_env(ap)
+  const titanc = path.join(ap, "bin", "titanc")
+  const build_ext = proc.spawn_capture(titanc, {
+    "-q", "--no-source-records", "-D_GNU_SOURCE", "-t", ext_src, "-o", ext_out, "direct_uv",
+  }, env, dir)
+  test.assert(build_ext.code == 0, build_ext.stdout .. build_ext.stderr)
+
+  -- Confirm direct_uv.so genuinely leaves uv_random undefined (resolved lazily via RTLD_GLOBAL titan.so).
+  const ext_undef = proc.spawn_capture(nm, {"-D", "--undefined-only", path.join(ext_out, "direct_uv.so")}, proc.clean_env())
+  test.assert(ext_undef.code == 0 and strings.find(ext_undef.stdout, " U uv_random\n") ~= nil, ext_undef.stdout)
+
+  -- 1) Dynamic Titan executable importing direct_uv resolves uv_random through titan.so lazily -> exit 37.
+  const app_src = path.join(dir, "app")
+  const app_out = path.join(dir, "app-out")
+  proc.mkdir_p(app_src)
+  fs.write_file(path.join(app_src, "consumer.titan"), [[
+local direct_uv = import "direct_uv"
+function main(_: {string}): integer
+  return direct_uv.check() and 37 or 1
+end
+]])
+  const exe = path.join(app_out, "consumer")
+  const build_app = proc.spawn_capture(titanc, {
+    "-q", "--no-source-records", "-t", app_src, "--binary-root", ext_out,
+    "-o", app_out, "--exe", exe, "consumer",
+  }, env, dir)
+  test.assert(build_app.code == 0, build_app.stdout .. build_app.stderr)
+  const provider_path = ext_out .. ";" .. path.join(ap, "lib", "titan", "0.7")
+  const run_titan = proc.spawn_capture(exe, {}, proc.clean_env({["TITAN_PATH_0_7"] = provider_path}), dir)
+  test.assert(run_titan.code == 37, "expected 37 got " .. run_titan.code .. ": " .. run_titan.stderr)
+
+  -- 2) Plain Lua loading titan -> titan.uv -> direct_uv directly -> exit 0.
+  const lua_run = proc.spawn_capture(path.join(lp, "bin", "lua"), {
+    "-E", "-e", [[
+package.path = ""
+package.cpath = assert(os.getenv("TEST_CPATH"))
+require "titan"
+require "titan.uv"
+local ext = require "direct_uv"
+assert(ext.check() == true)
+]],
+  }, proc.clean_env({
+    ["TITAN_PATH_0_7"] = provider_path,
+    ["TEST_CPATH"] = path.join(ap, "lib", "lua", "5.5", "?.so"),
+  }), dir)
+  test.assert(lua_run.code == 0, "lua direct_uv failed (" .. lua_run.code .. "): " .. lua_run.stderr)
+end
+
+-- =========================================================================
+-- 8. ABI 3 Make install stages & publishes provider pair without test source (L1254)
+--    and LuaRocks prefix tree + single combined image check (L1332)
+-- =========================================================================
+
+function test_abi3_mk_publishes_provider_pair_and_prefix_uses_combined_image(_: test.Context)
+  const ap = proc.abi3_prefix()
+  const lp = proc.lua_prefix()
+  const repo = os.cwd()
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+
+  -- L1254: Stage a prepared provider pair into ABI3_OUTPUT/linux/prefix, run actual
+  -- `make -f scripts/abi3.mk install` + `scripts/titan_install.lua publish`, and compare
+  -- bytes against staged providers with zero compiler test source or split providers.
+  const stage = path.join(dir, "abi3-stage")
+  const staged_prefix = path.join(stage, "linux", "prefix")
+  const staged_a = path.join(staged_prefix, "lib", "titan", "0.7", "titan.a")
+  const staged_so = path.join(staged_prefix, "lib", "titan", "0.7", "titan.so")
+  const staged_tpk = path.join(staged_prefix, "lib", "titan", "0.7", "target.tpk")
+  const staged_sup = path.join(staged_prefix, "lib", "lua", "5.5", "titan.so")
+  proc.mkdir_p(path.dirname(staged_a))
+  proc.mkdir_p(path.dirname(staged_sup))
+  fs.write_file(staged_a, "prepared static provider archive\n")
+  fs.write_file(staged_so, "prepared dynamic provider image\n")
+  fs.write_file(staged_tpk, "TPK\1staged-pack")
+  fs.write_file(staged_sup, "prepared support module\n")
+  fs.write_file(path.join(stage, "linux", "receipt.json"), "{}\n")
+
+  const tree = path.join(dir, "tree")
+  proc.mkdir_p(path.join(tree, "lib", "titan", "0.7"))
+  fs.write_file(path.join(tree, "lib", "titan", "0.7", "titan.so"), "prior combined image\n")
+  const priv = path.join(tree, "lib", "luarocks", "rocks-5.5", "titan", "0.7.0-1")
+  const mk = proc.spawn_capture("/usr/bin/make", {
+    "--no-print-directory", "-f", path.join(repo, "scripts", "abi3.mk"),
+    "ABI3_OUTPUT=" .. stage,
+    "INST_PREFIX=" .. priv,
+    "INST_BINDIR=" .. path.join(tree, "bin"),
+    "INST_LIBDIR=" .. path.join(tree, "lib", "lua", "5.5"),
+    "install",
+  }, proc.clean_env(), repo)
+  test.assert(mk.code == 0, mk.stdout .. mk.stderr)
+  test.assert(fs.read_file(path.join(tree, "lib", "lua", "5.5", "titan.so")) == "prepared support module\n")
+  test.assert(fs.lstat(path.join(priv, "titan-sdk", "lib", "lua", "5.5", "titan.so")) == nil)
+
+  const pub = proc.spawn_capture(path.join(lp, "bin", "lua"), {
+    "-E", path.join(priv, "installer", "titan_install.lua"),
+    "publish", priv, tree, lp, path.join(lp, "bin", "luarocks"),
+  }, proc.clean_env({
     ["LUA_PATH_5_5"] = path.join(lp, "share", "lua", "5.5", "?.lua") .. ";" ..
                        path.join(lp, "share", "lua", "5.5", "?", "init.lua"),
     ["LUA_CPATH_5_5"] = path.join(lp, "lib", "lua", "5.5", "?.so"),
-  }))
-  test.assert(lua_res.code == 0, lua_res.stdout .. lua_res.stderr)
+  }), dir)
+  test.assert(pub.code == 0, pub.stdout .. pub.stderr)
+  test.assert(fs.read_file(path.join(tree, "lib", "titan", "0.7", "titan.a")) == fs.read_file(staged_a))
+  test.assert(fs.read_file(path.join(tree, "lib", "titan", "0.7", "titan.so")) == fs.read_file(staged_so))
+  test.assert(fs.lstat(path.join(tree, "lib", "titan", "0.7", "titan")) == nil)
+  test.assert(fs.lstat(path.join(tree, "share", "titan", "0.7", "src", "titan", "test.titan")) == nil)
+
+  -- L1332: Installed prefix LuaRocks config points at the prefix LUA_DIR/rocks_trees
+  -- and ships one combined lib/titan/0.7/titan.{a,so} image with no split stdlib DSOs.
+  const luarocks = path.join(lp, "bin", "luarocks")
+  const lr_env = proc.clean_env({["PATH"] = path.join(lp, "bin") .. ":/usr/bin:/bin"})
+  const cfg_dir = proc.spawn_capture(luarocks, {"config", "variables.LUA_DIR"}, lr_env, dir)
+  test.assert(cfg_dir.code == 0, cfg_dir.stderr)
+  const trimmed_dir? = strings.match(cfg_dir.stdout, "^\\s*([^\\r\\n]+)")
+  test.assert(trimmed_dir ~= nil and fs.realpath(trimmed_dir:group(1)) == lp, cfg_dir.stdout)
+  const cfg_trees = proc.spawn_capture(luarocks, {"config", "rocks_trees"}, lr_env, dir)
+  test.assert(cfg_trees.code == 0 and strings.find(cfg_trees.stdout, lp) ~= nil, cfg_trees.stdout)
+  const lr_path = proc.spawn_capture(luarocks, {"--tree", lp, "path", "--lr-path"}, lr_env, dir)
+  test.assert(lr_path.code == 0 and strings.find(lr_path.stdout, path.join(lp, "share", "lua", "5.5")) ~= nil, lr_path.stdout)
+  const lr_cpath = proc.spawn_capture(luarocks, {"--tree", lp, "path", "--lr-cpath"}, lr_env, dir)
+  test.assert(lr_cpath.code == 0 and strings.find(lr_cpath.stdout, path.join(lp, "lib", "lua", "5.5")) ~= nil, lr_cpath.stdout)
+  const lr_bin = proc.spawn_capture(luarocks, {"--tree", lp, "path", "--lr-bin"}, lr_env, dir)
+  test.assert(lr_bin.code == 0 and strings.find(lr_bin.stdout, path.join(lp, "bin")) ~= nil, lr_bin.stdout)
+  const lr_list = proc.spawn_capture(luarocks, {"--tree", lp, "list", "--porcelain"}, lr_env, dir)
+  test.assert(lr_list.code == 0, lr_list.stderr)
+  test.assert(strings.find(lr_list.stdout, "titan\t0.7.0-1\t") ~= nil, lr_list.stdout)
+  test.assert(strings.find(lr_list.stdout, "titan-browser\t0.7.0-1\t") ~= nil, lr_list.stdout)
+  test.assert(fs.lstat(path.join(ap, "lib", "titan", "0.7", "titan")) == nil)
 end
