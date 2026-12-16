@@ -1,0 +1,195 @@
+function test_header_positions(_: test.Context)
+  const tree = parse([[foreign import "one.h"
+foreign import("two.h")
+local function answer(): integer return ffi.VALUE end]], "ffi.titan")
+  const names = {"one.h", "two.h"}
+  for i = 1, 2 do
+    case tree.declarations[i].kind when import_header(path, literal_span) then
+      test.assert(path == names[i] and literal_span:text() == '"' .. names[i] .. '"')
+      position(literal_span, "ffi.titan", i, 16)
+    else raise "lost foreign import" end
+  end
+end
+
+function test_bound_import(_: test.Context)
+  reject('local c = foreign import "one.h"', "BoundForeignImport", "ffi.titan")
+end
+
+function test_ffi_shadowing(_: test.Context)
+  const programs = {"local ffi = 1", 'local ffi = import "math"', "function ffi() end", "type ffi = integer",
+                    "record ffi n: integer end", "union ffi A() end", "interface ffi n: integer end", "function f(ffi: integer) end",
+                    "function f<|ffi|>() end", "function f() local ffi = 1 end"}
+  for i = 1, #programs do test.assert(#parse(programs[i]).declarations == 1) end
+end
+
+function test_ffi_selectors(_: test.Context)
+  const decls = parse([[record R ffi: integer end
+function R.ffi(): integer return ffi.VALUE end
+local function use(obj: R): integer return obj.ffi end]], "ffi.titan").declarations
+  field(fields_of(decls[1], "R")[1], "ffi", "integer")
+  case decls[2].kind when static(_, _, name, _, body) then
+    test.assert(name.text == "ffi" and expressions(returns(body.statements[1])) == "ffi.VALUE")
+  else raise "missing static" end
+  test.assert(expressions(returns(function_body(decls[3]).statements[1])) == "obj.ffi")
+end
+
+function test_function_map_colon(_: test.Context)
+  expect_type("{function(): T}", "array(fn()->(@T))")
+  expect_type("{(function()): T}", "map(fn(),@T)")
+end
+
+function test_modifier_lookahead(_: test.Context)
+  const tree = parse([[local: integer = 1
+const: integer = 2
+local const: integer = 3
+local const local: integer = 4
+do: integer = 5
+do end]])
+  const decls = tree.declarations
+  test.assert(#decls == 5 and tree.initializer ~= nil and #tree.initializer.statements == 0)
+  const names = {"local", "const", "const", "local", "do"}
+  for i = 1, 5 do
+    const id, init, fixed = variable(decls[i])
+    test.assert(id.name.text == names[i] and integer_value(init) == i and fixed == (i == 4))
+    test.assert(decls[i].is_local == (i == 3 or i == 4))
+  end
+end
+
+function test_generic_application_sites(_: test.Context)
+  expect_shape("Box<|T|>.new(1)", "Box<@T>.new(1)")
+  expect_shape("module.f<|T|>(1)", "module.f<@T>(1)")
+  expect_shape("x:m<|T|>", "x:m<@T>")
+  expect_shape('f<|T|>"text"', "f<@T>('text')")
+end
+
+function test_greedy_spreads(_: test.Context)
+  expect_shape("#... - 1", "-(#...,1)")
+  expect_shape("#... ^ 2", "^(#...,2)")
+  expect_shape("#...[1]", "#(...[1])")
+  expect_shape("...items + tail", "spread(+(items,tail))")
+  expect_shape("... - 1", "spread(-(1))")
+  expect_shape("(...[1,2])", "(...[1:2])")
+end
+
+function test_removed_annotations(_: test.Context)
+  reject("record R field?: integer end", nil, "old.titan")
+  const extents, counts = {"3", "3", "0"}, {"count", "2", "0"}
+  for i = 1, 3 do
+    reject_statement("local a: foreign Item[" .. extents[i] .. "] = foreign Item.new_array(" .. counts[i] .. ")", "RBracketCArray")
+  end
+  reject_type("owned *(owned *Item)", "RParenTypelist")
+end
+
+function test_explicit_and_trailing_failures(_: test.Context)
+  reject_expression("f<|T,|>()", "TypeArgument")
+  reject_expression("f<|T", "RAngleTypeArgs")
+  reject("function f() end @", "fail")
+  reject("do end x = 1", "fail")
+end
+
+local function positional(item: syntax.Initializer): syntax.Expr
+  case item when positional(expr) then return expr else raise "unexpected keyed field" end
+end
+
+local function constructor_width(count: integer)
+  case expression("{" .. strings.rep("x,", count - 1) .. "x}").kind when constructor(fields) then
+    test.assert(#fields == count)
+    for i = 1, count do test.assert(name_of(positional(fields[i])) == "x") end
+  else raise "missing flat constructor" end
+end
+
+function test_constructor_width(_: test.Context)
+  constructor_width(300); constructor_width(600)
+end
+
+local function defer_depth(count: integer)
+  const text = "function f() " .. strings.rep("defer release(); ", count) .. "end"
+  const written = function_body(parse(text).declarations[1]).statements
+  test.assert(#written == count)
+  for i = 1, count do test.assert(shape(called(deferred(written[i]).statements[1])) == "release()") end
+  -- Add a real declaration so the original body can enter checker lowering.
+  local block = checked(parse(text .. " local function release() end")).functions[1].body
+  for _ = 1, count do
+    test.assert(#block.statements == 1)
+    const protected_body, cleanup = cleanup_region(block.statements[1])
+    test.assert(#cleanup.statements == 1)
+    direct_call(cleanup.statements[1], "release")
+    block = protected_body
+  end
+  test.assert(#block.statements == 0)
+end
+
+function test_defer_depth(_: test.Context)
+  defer_depth(200); defer_depth(400)
+end
+
+function test_type_list_capacity(_: test.Context)
+  const names = strings.rep("integer,", 250) .. "integer"
+  case parse("function f(): (" .. names .. ") end").declarations[1].kind when func(_, _, outputs) then
+    test.assert(#outputs == 251 and type_shape(outputs[251]) == "integer")
+  else raise "missing result list" end
+  case annotation("function(" .. names .. ")").kind when callable(params) then
+    test.assert(#params.fixed == 251 and type_shape(params.fixed[251]) == "integer")
+  else raise "missing input types" end
+end
+
+function test_foreign_result_category(_: test.Context)
+  reject("foreign function bad(): (int,int) return 1,2 end", "RParenTypelist")
+  reject("foreign function bad(): (...: int) end", "LParenType")
+  reject("foreign function bad(input: owned *Item): void end", "RParPList")
+end
+
+function test_union_width(_: test.Context)
+  const text = "union Wide " .. numbered("variant", "()", 20000, " ") .. " end"
+  const tree = parse(text)
+  const variants = variants_of(tree.declarations[1], "Wide")
+  test.assert(#variants == 20000 and variants[20000].name.text == "variant20000")
+  const functions = checked(tree).functions
+  test.assert(#functions == 20000 and functions[20000].symbol:qualified_name() == "Wide.variant20000")
+  test.assert(functions[20000].span == variants[20000].span)
+end
+
+function test_payload_width(_: test.Context)
+  const out = strings.writer()
+  defer out:close()
+  out:write("union Wide item(" .. numbered("part", ": integer", 1500, ",") .. ") end\nfunction f(x: Wide) case x when item{")
+  for i = 1, 1500 do
+    if i > 1 then out:write(",") end
+    out:write("alias" .. i .. " = part" .. (1501 - i))
+  end
+  const tree = parse(out:drain() .. "} then end end")
+  const parts = variants_of(tree.declarations[1], "Wide")[1].parts
+  const arm = case_arms(function_body(tree.declarations[2]).statements[1])[1]
+  test.assert(#parts == 1500 and #arm.bindings == 1500 and arm.bindings[1500].part.text == "part1")
+  const ctor = checked(tree).functions[1]
+  test.assert(#ctor.parameters == 1500 and ctor.parameters[1500].name == "part1500")
+  case result_of(ctor).kind when construct_variant(_, _, inputs) then test.assert(#inputs == 1500)
+  else raise "missing wide constructor" end
+end
+
+function test_lexical_width(_: test.Context)
+  const tree = parse("local values = {" .. strings.rep("item,1,", 19999) .. "item,1}")
+  const _, value = variable(tree.declarations[1])
+  case value.kind when constructor(fields) then
+    test.assert(#fields == 40000 and name_of(positional(fields[1])) == "item" and integer_value(positional(fields[40000])) == 1)
+  else raise "missing wide literal" end
+end
+
+function test_capture_recovery(_: test.Context)
+  const text = "function f(" .. numbered("x", ": integer", 101, ",") .. ") end"
+  const limit = reject(text, "ListTooLong", "wide.titan")
+  test.assert(limit.span.file.display_path == "wide.titan")
+  reject("local f: function(): (T,U)? = nil", "OptionTypeList", "shape.titan")
+  const tree = parse("local x = 1", "recovered.titan")
+  position(tree.declarations[1].span, "recovered.titan", 1, 1)
+end
+
+function test_nested_local_diagnostics(_: test.Context)
+  reject("function outer(): integer local function inner(): integer return 1 end return inner() end", "LocalFunctionInBlock")
+  reject('foreign import "stdint.h"\nforeign function f(): int32_t local function helper(): int32_t return 1 end return 0 end',
+         "ForeignLocalFunctionInBlock")
+  const problem = reject("function outer() local function helper() end end", "LocalFunctionInBlock", "nested.titan")
+  const text = problem:format()
+  test.assert(strings.find(text, "only allowed at module scope", 1, true) ~= nil)
+  test.assert(strings.find(text, "const name = function", 1, true) ~= nil)
+end

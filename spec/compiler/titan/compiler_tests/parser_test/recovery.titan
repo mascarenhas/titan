@@ -1,0 +1,9 @@
+function test_diagnostic_recovery(_: test.Context)
+  -- A duplicate named payload raises from an ordinary capture rather than
+  -- returning a PEG match failure. The next parse owns fresh source sites.
+  const problem = reject("function f() case x when item{a,b=a} then end end", "DuplicateCasePart", "broken.titan")
+  test.assert(problem.span.file.display_path == "broken.titan")
+  const recovered = assignment_value("recovered.titan")
+  test.assert(name_of(recovered) == "y" and recovered.span.file ~= problem.span.file)
+  position(recovered.span, "recovered.titan", 2, 9)
+end

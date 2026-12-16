@@ -1,0 +1,177 @@
+-- Exercise the original stress depths on both compiled hosts. Inspect the
+-- resulting structure iteratively; Lua VM hook counts do not measure Titan.
+local function nested(outer: string, seed: string, closer: string, depth: integer): string
+  return strings.rep(outer, depth) .. seed .. strings.rep(closer, depth)
+end
+
+function test_nested_call_depth(_: test.Context)
+  local item = expression(nested("f(", "x", ")", 5))
+  for _ = 1, 5 do item = arguments(item)[1] end
+  test.assert(name_of(item) == "x")
+end
+
+function test_nested_index_depth(_: test.Context)
+  local item = expression(nested("x[", "x", "]", 17))
+  for _ = 1, 17 do
+    case item.kind when index(receiver, key) then test.assert(name_of(receiver) == "x"); item = key
+    else raise "missing nested index" end
+  end
+  test.assert(name_of(item) == "x")
+end
+
+function test_nested_vararg_indexes(_: test.Context)
+  const text = nested("f(0, ...[", "1", "], 1)", 7)
+  const tree = parse("function f(...: integer): nil\n    x = " .. text .. "\nend")
+  const _, values = assignment(function_body(tree.declarations[1]).statements[1])
+  local item = values[1]
+  for _ = 1, 7 do
+    const args = arguments(item)
+    test.assert(#args == 3 and integer_value(args[1]) == 0 and integer_value(args[3]) == 1)
+    case args[2].kind when index(base, key) then
+      case base.kind when dots() then item = key else raise "not a vararg index" end
+    else raise "index became a range" end
+  end
+  test.assert(integer_value(item) == 1)
+end
+
+function test_parenthesis_depth(_: test.Context)
+  const grouped = expression(nested("(", "x", ")", 3))
+  test.assert(name_of(ungroup(ungroup(ungroup(grouped)))) == "x")
+end
+
+function test_generic_depth(_: test.Context)
+  expect_type(nested("Node<|", "T", "|>", 8), nested("@Node<", "@T", ">", 8))
+end
+
+function test_failed_generic_probes(_: test.Context)
+  local item = expression("f" .. strings.rep(" < Box", 100))
+  for _ = 1, 100 do
+    case item.kind when binary(left, op, right) then
+      test.assert(binary(op) == "<" and name_of(right) == "Box")
+      item = left
+    else raise "missing comparison" end
+  end
+  test.assert(name_of(item) == "f")
+end
+
+function test_nested_return_types(_: test.Context)
+  const text = nested("function(integer): (", "integer", ")", 24)
+  local ty = annotation(text)
+  for _ = 1, 24 do
+    case ty.kind when callable(inputs, result) then
+      test.assert(type_list(inputs.fixed, inputs.tail) == "integer" and #result.fixed == 1 and not result.tail)
+      ty = result.fixed[1]
+    else raise "lost nested return" end
+  end
+  test.assert(type_shape(ty) == "integer")
+end
+
+function test_grouped_optional_depth(_: test.Context)
+  const text = nested("({(", "T", ")})?", 16)
+  const expected = nested("?(array(", "@T", "))", 16)
+  expect_type(text, expected)
+  case parse("function f(): " .. text .. " end").declarations[1].kind when func(_, _, outputs) then
+    test.assert(#outputs == 1 and type_shape(outputs[1]) == expected)
+  else raise "not a function" end
+  reject_type("(" .. text, "RParenTypelist")
+  reject_type("(" .. text .. ", U)", "RParenTypelist")
+end
+
+function test_grouped_input_width(_: test.Context)
+  const text = "function(" .. strings.rep("((T))?,", 99) .. "((T))?): ()"
+  case annotation(text).kind when callable(inputs, outputs) then
+    test.assert(#inputs.fixed == 100 and #outputs.fixed == 0)
+    for i = 1, 100 do test.assert(type_shape(inputs.fixed[i]) == "?(@T)") end
+  else raise "missing grouped function type" end
+  reject_type(text .. "?", "OptionTypeList")
+end
+
+function test_nested_array_depth(_: test.Context)
+  expect_type(nested("{", "T", "}", 4), nested("array(", "@T", ")", 4))
+end
+
+function test_nested_raw_pointer_depth(_: test.Context)
+  expect_type("owned " .. nested("*(", "Item", ")", 12), "owned(" .. nested("ptr(", "C:Item", ")", 12) .. ")")
+end
+
+local function power_chain(count: integer)
+  local item = expression("x" .. strings.rep(" ^ x ^ -x", count // 2))
+  for i = 1, count do
+    case item.kind when binary(left, op, right) then
+      test.assert(binary(op) == "^" and name_of(left) == "x")
+      if i % 2 == 0 then
+        case right.kind when unary(sign, inner) then test.assert(unary(sign) == "-"); item = inner
+        else raise "lost prefix in power chain" end
+      else item = right end
+    else raise "lost power" end
+  end
+  test.assert(name_of(item) == "x")
+end
+
+function test_power_depth(_: test.Context)
+  power_chain(100); power_chain(200)
+end
+
+function test_concat_depth(_: test.Context)
+  local item = expression("x" .. strings.rep(" .. x", 200))
+  for _ = 1, 200 do
+    case item.kind when binary(left, op, right) then
+      test.assert(binary(op) == ".." and name_of(left) == "x")
+      item = right
+    else raise "lost concatenation" end
+  end
+  test.assert(name_of(item) == "x")
+end
+
+function test_callback_depth(_: test.Context)
+  const out = strings.writer()
+  defer out:close()
+  out:write("local function probe()\n")
+  for i = 1, 4 do out:write(strings.rep("    ", i) .. 'context:run("case' .. i .. '", function()\n') end
+  out:write(strings.rep("    ", 5) .. "sink(x)\n")
+  for i = 4, 1, -1 do out:write(strings.rep("    ", i) .. "end)\n") end
+  local body = function_body(parse(out:drain() .. "end").declarations[1])
+  for i = 1, 4 do
+    const call = called(body.statements[1])
+    const args = arguments(call)
+    test.assert(#args == 2 and shape(args[1]) == "'case" .. i .. "'")
+    const _, _?, _?, callback = lambda(args[2])
+    body = callback
+  end
+  test.assert(shape(called(body.statements[1])) == "sink(x)")
+end
+
+local function assignment_value(path: string, text: string?): syntax.Expr
+  const tree = parse(in_function(text or "x = y"), path)
+  const _, values = assignment(function_body(tree.declarations[1]).statements[1])
+  return values[1]
+end
+
+function test_shared_name_origin(_: test.Context)
+  const value = assignment_value("interned-locations.titan")
+  case value.kind when name(id) then
+    test.assert(value.span == id.span and id.text == "y")
+    position(id.span, "interned-locations.titan", 2, 9)
+  else raise "expected reference" end
+end
+
+function test_distinct_revisions(_: test.Context)
+  const first = assignment_value("first.titan")
+  const second = assignment_value("second.titan")
+  test.assert(first.span ~= second.span and first.span.file ~= second.span.file)
+  position(first.span, "first.titan", 2, 9)
+  position(second.span, "second.titan", 2, 9)
+end
+
+function test_comparison_chain(_: test.Context)
+  const value = assignment_value("comparisons.titan", "x = a < b < c")
+  test.assert(shape(value) == "<(<(a,b),c)")
+end
+
+function test_utf8_columns(_: test.Context)
+  const value = assignment_value("utf8.titan", 'x = "é" .. y')
+  case value.kind when binary(_, op, right) then
+    test.assert(binary(op) == ".." and name_of(right) == "y")
+    position(right.span, "utf8.titan", 2, 17)
+  else raise "missing UTF-8 concatenation" end
+end
