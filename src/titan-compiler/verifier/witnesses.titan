@@ -1,0 +1,94 @@
+-- A witness points into two declarations, not a new namespace with its own
+-- fields. Authorize both projections and the implementation entry before
+-- trusting any supplied adapter. Recursive field plans stop at a pair lookup.
+local function Module:witness_type(ty: types.Type, interface_only: boolean): (types.Owner, types.Substitution?)
+  case ty
+  when nominal(owner, args) then
+    const key = qualify(owner.module, owner.name)
+    if interface_only then
+      if self.interfaces[key] then return owner, instantiate(self.schemes[key], args, nil) end
+    elseif not self.interfaces[key] and (self.records[key] ~= nil or self.unions[key] ~= nil) then
+      return owner, instantiate(self.schemes[key], args, nil)
+    end
+  end
+  raise problem(nil, "WitnessOwner", "wrong or unrecorded witness owner " .. ty:display())
+end
+
+local function matches_field(item: types.Field, original: types.Field, ctx: types.Substitution?): boolean
+  if item.name ~= original.name or item.logical_index ~= original.logical_index or not item.is_const or not original.is_const then
+    return false
+  end
+  const ty = ctx and ctx:rewrite(original.ty) or original.ty
+  return ty:same(item.ty)
+end
+
+local function matches_method(item: types.Callable, original: types.Callable, ctx: types.Substitution?): boolean
+  if not item.receiver or not original.receiver then return false end
+  if not ctx then return same_callable(item, original) end
+  return item.module == original.module and item.name == original.name and item.owner:same(original.owner) and
+         item.receiver:same(ctx:rewrite(original.receiver)) and item.declared:same(ctx:signature(original.declared)) and
+         item.erased:same(original.erased)
+end
+
+local function Module:check_witnesses()
+  dense(self.ir.witnesses, nil)
+  for i = 1, #self.ir.witnesses do
+    const pair = self.ir.witnesses[i]
+    const concrete, src? = self:witness_type(pair.concrete, false)
+    const iface, dst? = self:witness_type(pair.interface_type, true)
+    const key = qualify(iface.module, iface.name)
+    const source_fields? = self.records[qualify(concrete.module, concrete.name)]
+    const fields, methods = self.records[key], self.interfaces[key]
+    if #fields ~= #pair.fields or #methods ~= #pair.methods then
+      raise problem(nil, "WitnessArity", "snapshot or method count does not match " .. key)
+    end
+    dense(pair.fields, nil)
+    dense(pair.methods, nil)
+    for j = 1, #fields do
+      const field = pair.fields[j]
+      if not source_fields or field.source.name ~= field.target.name or not matches_field(field.target, fields[j], dst) then
+        raise problem(nil, "WitnessField", "wrong Interface snapshot member " .. fields[j].name)
+      end
+      local found = false
+      for k = 1, #source_fields do
+        if matches_field(field.source, source_fields[k], src) then found = true; break end
+      end
+      if not found then raise problem(nil, "WitnessField", "missing or mutable implementation field " .. field.source.name) end
+      self:adjustment(field.source.ty, field.target.ty, field.adjustment, false, nil)
+    end
+    for j = 1, #methods do
+      const slot = pair.methods[j]
+      const name = methods[j].name
+      const actual? = self.calls[qualify(concrete.module, concrete.name) .. "." .. name]
+      if not actual or not matches_method(slot.source, actual, src) or not matches_method(slot.target, methods[j], dst) then
+        raise problem(nil, "WitnessMethod", "no matching method for " .. name)
+      end
+      local signature = slot.source.declared
+      const a?, b? = slot.source.scheme, slot.target.scheme
+      if a or b then
+        if not a or not b or a.binder.arity ~= b.binder.arity then
+          raise problem(nil, "WitnessMethod", "mismatched method binders for " .. name)
+        end
+        const alpha = types.instantiate(a, types.rigid_arguments(b))
+        for k = 1, #a.parameters do
+          const bound?, expected? = a.parameters[k].constraint, b.parameters[k].constraint
+          if bound ~= expected and (not bound or not expected or not alpha:rewrite(bound):same(expected)) then
+            raise problem(nil, "WitnessMethod", "incompatible method constraint for " .. name)
+          end
+        end
+        signature = alpha:signature(signature)
+      end
+      const adapter? = slot.adapter
+      if slot.direct then
+        if adapter or actual.module ~= self.ir.name or not signature:same(slot.target.declared) then
+          raise problem(nil, "WitnessMethod", "direct method requires an exact local declaration")
+        end
+      else
+        if not adapter or not signature:same(adapter.source) or not slot.target.declared:same(adapter.target) then
+          raise problem(nil, "WitnessMethod", "wrong method adapter for " .. name)
+        end
+        self:adapter(adapter, false, nil)
+      end
+    end
+  end
+end

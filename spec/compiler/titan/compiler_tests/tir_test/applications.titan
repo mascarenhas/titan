@@ -1,0 +1,153 @@
+local const generic = [[record Box<|T|> const item:T end
+function Box:get(): T return self.item end
+union Maybe<|T|> none() some(item:T) end
+function id<|X|>(x:X): X return x end
+]]
+
+local function applied_call(block: tir.Block, name: string): (types.Application, tir.Block)
+  const op, next = invoke(block)
+  case op
+  when direct(symbol, _, _, app) then
+    test.assert(symbol.name == name and app ~= nil and app.declaration == symbol)
+    test.assert(app.erased == symbol.erased and #next:body().parameters == #app.applied.results)
+    for i = 1, #app.applied.results do test.assert(next:body().parameters[i].ty:same(app.applied.results[i])) end
+    return app, next
+  else raise "missing application to " .. name end
+end
+
+function test_deferred_result_keeps_rigid_binding(_: test.Context)
+  const module = compile([[function id<|T|>(x:T):T
+    defer do end
+    return x
+  end]])
+  const fn = module.functions[1]
+  local saves = 0
+  for i = 1, #fn.blocks do
+    const code = fn.blocks[i]:body().instructions
+    for j = 1, #code do
+      case code[j].op
+      when save_exit(_, action) then
+        case action
+        when return_saved(homes) then
+          saves = saves + 1
+          test.assert(#homes == 1 and homes[1].ty:same(fn.symbol.declared.results[1]))
+          test.assert(not homes[1].ty:same(fn.symbol.erased.results[1]))
+        end
+      end
+    end
+  end
+  test.assert(saves == 1)
+end
+
+function test_declared_erased_and_applied_results(_: test.Context)
+  const module = compile(generic .. [[function f():integer return id<|integer|>(Box<|integer|>(9):get()) end
+    function g():string return id(Box("x"):get()) end
+    function read(v: Maybe<|integer|>): integer case v when some(n) then return n when none() then return 0 end end]])
+  const symbols = module.functions
+  const ctor, get, id = symbols[1], symbols[2], symbols[5]
+  test.assert(ctor.entry:body().parameters[1].ty:display() == "T" and get.symbol.erased.results[1]:same(value_type))
+  test.assert(returned(id.entry)[1].ty:display() == "X" and id.symbol.erased.inputs[1]:same(value_type))
+  const targets = {int, string_type}
+  for i = 1, 2 do
+    const target = targets[i]
+    const create, second = applied_call(symbols[i + 5].entry, "new")
+    test.assert(create.owner_args[1]:same(target) and #create.function_args == 0)
+    test.assert(create.erased.inputs[1]:same(value_type) and create.applied.inputs[1]:same(target))
+    const access, last = applied_call(second, "get")
+    test.assert(access.owner_args[1]:same(target) and access.erased.results[1]:same(value_type))
+    const identity, result = applied_call(last, "id")
+    test.assert(identity.function_args[1]:same(target) and #identity.owner_args == 0)
+    test.assert(returned(result)[1].ty:same(target))
+  end
+  const _, choices = selected(symbols[8].entry)
+  const projection = choices[1].target.target:body().instructions[1]
+  case projection.op
+  when case_part(_, variant, field) then
+    test.assert(variant.name == "some" and field.ty:display() == "T" and projection.outputs[1].ty:same(int))
+  else raise "missing generic payload" end
+end
+
+function test_applied_member_from_public_projection(_: test.Context)
+  const source_module = imported_source(generic)
+  const binary = checker.Imported.public(source_module:declared_interface())
+  const text = [[local p = import 'lib'
+    function read():integer return p.Box<|integer|>(3).item end
+    function call():string return p.Box<|string|>("ok"):get() end]]
+  const module = client_ir(text, binary)
+  const _, at = applied_call(module.functions[1].entry, "new")
+  const field = at:body().instructions[1]
+  case field.op
+  when field_read(input, original) then
+    test.assert(input.ty:display() == "lib.Box<|integer|>" and original.ty:display() == "T")
+    test.assert(returned(at)[1] == field.outputs[1] and field.outputs[1].ty:same(int))
+  else raise "missing typed field projection" end
+  const _, next = applied_call(module.functions[2].entry, "new")
+  const app = applied_call(next, "get")
+  test.assert(app.declaration.module == "lib" and app.applied.results[1]:same(string_type))
+  test.assert(#module.source_shapes == 0 and #module.local_entries == 0)
+end
+
+function test_first_class_application_is_per_occurrence(_: test.Context)
+  const module = compile([[function id<|X|>(x:X):X return x end
+    function f():integer local g: function(integer):integer = id return g(9) end
+    function g():string local copy: function(string):string = id return copy("ok") end]])
+  const targets = {int, string_type}
+  for i = 1, 2 do
+    const entry = module.functions[i + 1].entry
+    const op, next = invoke(entry)
+    case op
+    when instantiate(input, app) then
+      test.assert(input == entry:body().instructions[1].outputs[1] and app.declaration == module.functions[1].symbol)
+      test.assert(app.applied.inputs[1]:same(targets[i]) and app.erased.inputs[1]:same(value_type))
+      const indirect = invoke(next)
+      case indirect
+      when indirect(callee, sig, args) then
+        test.assert(callee == next:body().parameters[1] and sig:same(app.applied) and args[1].ty:same(targets[i]))
+      else raise "specialized callable lost its indirect call" end
+    else raise "missing first-class specialization" end
+  end
+end
+
+function test_snapshot_dispatch_and_predicate_separation(_: test.Context)
+  const declarations = [[interface View n:float function read(i:integer):integer end
+    record Row const name:string const n:integer end
+    function Row:read(input:value):value return input end ]]
+  const checked = compile(declarations .. [[function project(r:Row):View return r end
+    function call(v:View):integer return v:read{i=3} end
+    function maybe(r:Row?):View? return r end]])
+  test.assert(#checked.witnesses == 1)
+  const witness = checked.witnesses[1]
+  test.assert(witness.fields[1].source.logical_index == 1 and witness.fields[1].target.logical_index == 0)
+  test.assert(not witness.methods[1].direct and witness.methods[1].adapter ~= nil)
+  const wrapper = invoke(checked.functions[3].entry)
+  case wrapper
+  when adjust(_, target, plan) then
+    test.assert(target:same(witness.interface_type))
+    case plan when wrapper(src) then test.assert(src:same(witness.concrete)) else raise "wrong wrapper plan" end
+  else raise "missing wrapper allocation" end
+  const method = invoke(checked.functions[4].entry)
+  case method
+  when direct(symbol, receiver) then test.assert(symbol == witness.methods[1].target and receiver.ty:same(witness.interface_type))
+  else raise "lost interface dispatch" end
+  const missing = tir.TirModule(checked.name, checked.target, checked.phase, checked.declared, {}, checked.functions,
+                                nil, {}, checked.local_entries, {}, {})
+  rejected(verifier.semantic(missing, After(nil)), "MissingWitness")
+  const only = compile(declarations .. "function f(r:Row):boolean return r is View end")
+  test.assert(#only.witnesses == 0)
+  const op = only.functions[3].entry:body().instructions[1].op
+  case op when type_test() then test.assert(not tir.effects(op).allocates) else raise "is allocated a wrapper" end
+end
+
+function test_constraint_uses_declared_witness(_: test.Context)
+  const module = compile([[interface Read<|T|> function get():T end
+    record Box<|T|> const item:T end
+    function Box:get():T return self.item end
+    function read<|T, C:Read<|T|>|>(item:C):T return item:get() end
+    function f():integer return read(Box(7)) end]])
+  const _, call = applied_call(module.functions[4].entry, "new")
+  const app = applied_call(call, "read")
+  test.assert(app.applied.inputs[1]:display() == "app.Box<|integer|>" and app.erased.inputs[1]:display() == "app.Read")
+  const witness = module.witnesses[1]
+  test.assert(witness.concrete:same(app.applied.inputs[1]) and witness.interface_type:display() == "app.Read<|integer|>")
+  test.assert(witness.methods[1].direct and witness.methods[1].source.declared.results[1]:same(int))
+end

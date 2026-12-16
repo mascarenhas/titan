@@ -30,19 +30,23 @@ local function to_c(from: types.Type, to: cmodel.CType): boolean
   else return false end
 end
 
-local function Graph:from_c(input: tir.Def, target: types.Type, span: source.Span)
-  if self.module.physical then ordinary_carrier(input) end
-  case input.ty
+local function from_c(input: types.Type, target: types.Type): boolean
+  case input
   when foreign(ty) then
     case cmodel.normalized(ty)
-    when integer() then if target:same(integer_type) then return end
-    when plain_char() then if target:same(integer_type) then return end
-    when floating() then if target:same(float_type) then return end
-    when c_bool() then if target:same(boolean_type) or target:same(integer_type) then return end
-    when pointer() then if target:same(boolean_type) then return end
+    when integer() then return target:same(integer_type)
+    when plain_char() then return target:same(integer_type)
+    when floating() then return target:same(float_type)
+    when c_bool() then return target:same(boolean_type) or target:same(integer_type)
+    when pointer() then return target:same(boolean_type)
     end
   end
-  raise problem(span, "Conversion", "invalid projection from a C value")
+  return false
+end
+
+local function Graph:from_c(input: tir.Def, target: types.Type, span: source.Span)
+  if self.module.physical then ordinary_carrier(input) end
+  if not from_c(input.ty, target) then raise problem(span, "Conversion", "invalid projection from a C value") end
 end
 
 local function Graph:c_constant(item: types.Constant, output: tir.Def, span: source.Span)

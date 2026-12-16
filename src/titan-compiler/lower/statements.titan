@@ -72,7 +72,7 @@ local function Builder:branch(condition: checker.Expression, yes: checker.Block,
   const b = self.current
   if not a.exit then
     if b.exit then self.current = a
-    else self.current = self:block(span, Incoming.join(a, b, {}, {})) end
+    else self.current = self:block(span, Incoming.join({a, b}, {})) end
   end
 end
 
@@ -101,6 +101,7 @@ local function Builder:statement(stmt: checker.Statement)
     const values = self:values(expressions, #plans)
     for i = 1, #places do self:write(places[i], values[i], span) end
   when branch(condition, yes, no) then self:branch(condition, yes, no, span)
+  when case_of(subject, arms, otherwise, exhaustive) then self:select_variant(subject, arms, otherwise, exhaustive, span)
   when evaluate(expr) then self:expression(expr)
   when return_values(expressions) then
     const values = self:values(expressions, #self.results)

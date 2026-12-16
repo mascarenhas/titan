@@ -1,0 +1,185 @@
+local function same_field(a: types.Field, b: types.Field): boolean
+  return a == b or (a.name == b.name and a.logical_index == b.logical_index and
+                   a.is_const == b.is_const and a.ty:same(b.ty))
+end
+
+local function same_variant(a: types.Variant, b: types.Variant): boolean
+  if a == b then return true end
+  if a.name ~= b.name or a.tag ~= b.tag or #a.parts ~= #b.parts or
+     not same_callable(a.constructor, b.constructor) then return false end
+  for i = 1, #a.parts do if not same_field(a.parts[i], b.parts[i]) then return false end end
+  return true
+end
+
+-- The public requirement may omit private variants. A separate, direct
+-- source proof provides their actual tags; no numeric range grants access.
+local function private_owner(item: types.Export): types.Owner
+  case item
+  when record_type(owner) then return owner
+  when union_type(owner) then return owner
+  else raise problem(nil, "SourceShape", "expected a private nominal projection") end
+end
+
+local function Module:source_overlays()
+  const entries = self.ir.source_shapes
+  if #entries == 0 then return end
+  dense(entries, nil)
+  const trusted: {string: boolean}, owners: {string: boolean} = {}, {}
+  for i = 1, #self.ir.declared.imports do
+    const edge = self.ir.declared.imports[i]
+    if edge.source_required then trusted[edge.name] = true end
+  end
+  for i = 1, #entries do
+    const item = entries[i]
+    const id = private_owner(item)
+    const key = qualify(id.module, id.name)
+    if owners[key] or not trusted[id.module] then
+      raise problem(nil, "SourceShape", "missing or duplicate direct source evidence for " .. key)
+    end
+    owners[key] = true
+    case item
+    when record_type(_, fields, literal, _, scheme) then
+      const public? = self.records[key]
+      if public then
+        for j = 1, #public do
+          const field = public[j]
+          const actual? = fields[field.logical_index + 1]
+          if not actual or not same_field(field, actual) then
+            raise problem(nil, "SourceShape", "private record conflicts with public field " .. field.name)
+          end
+        end
+        self.prefixes[key] = public
+      end
+      self.records[key], self.literals[key], self.schemes[key] = fields, literal, scheme
+    when union_type(_, variants, total, scheme) then
+      const public? = self.unions[key]
+      if public then
+        if public.closed_count and public.closed_count ~= total then
+          raise problem(nil, "SourceShape", "contradictory variant count for " .. key)
+        end
+        local j = 1
+        for k = 1, #variants do
+          if variants[k].tag < #public.variants then
+            if not public.variants[j] or not same_variant(public.variants[j], variants[k]) then
+              raise problem(nil, "SourceShape", "contradictory public variant of " .. key)
+            end
+            j = j + 1
+          end
+        end
+        if j <= #public.variants then raise problem(nil, "SourceShape", "incomplete union projection for " .. key) end
+      end
+      local count: integer? = total
+      if public then count = public.closed_count end
+      self.unions[key] = UnionShape(id, variants, count, scheme)
+      self.schemes[key] = scheme
+    end
+  end
+end
+
+local function Module:union_of(ty: types.Type, span: source.Span): UnionShape
+  case ty
+  when nominal(owner) then
+    const shape? = self.unions[qualify(owner.module, owner.name)]
+    if shape and owner:same(shape.owner) then return shape end
+  end
+  raise problem(span, "UnionShape", "unknown union owner: " .. ty:display())
+end
+
+local function Module:variant(shape: UnionShape, variant: types.Variant, span: source.Span)
+  const tag = variant.tag
+  local tags? = self.tags[shape]
+  if not tags then
+    tags = {}
+    self.tags[shape] = tags
+    for i = 1, #shape.variants do
+      const item = shape.variants[i]
+      if item.tag < 0 or tags[item.tag] or (shape.closed_count and item.tag >= shape.closed_count) or
+         not item.constructor.owner or not item.constructor.owner:same(shape.owner) or
+         item.name ~= item.constructor.name then
+        raise problem(span, "VariantShape", "invalid tag or constructor for " .. item.name)
+      end
+      tags[item.tag] = item
+    end
+  end
+  const expected? = tags[tag]
+  if not expected or not same_variant(variant, expected) then
+    raise problem(span, "VariantShape", "no matching declared variant for " .. variant.name)
+  end
+  if self.physical and not self.checked_variants[expected] then
+    local physical = expected
+    if shape.scheme then
+      physical = types.Variant(expected.name, tag, abi.storage_fields(expected.parts, shape.scheme), expected.constructor)
+    end
+    abi.variant_layout(shape.owner, physical, self.ir.target, self.ir.c_declarations)
+    self.checked_variants[expected] = true
+  end
+catch
+  if not (error is abi.LayoutError) then raise end
+  raise problem(span, "InvalidLayout", (error as abi.LayoutError).message)
+end
+
+local function Graph:selection(subject: tir.Def, choices: const {tir.Choice}, otherwise: tir.Edge, span: source.Span)
+  dense(choices, span)
+  const shape = self.module:union_of(subject.ty, span)
+  if self.module.physical then carrier(subject, collectable_rep) end
+  const seen: {integer: boolean} = {}
+  for i = 1, #choices do
+    const variant = choices[i].variant
+    self.module:variant(shape, variant, span)
+    if seen[variant.tag] then raise problem(span, "DuplicateTag", "duplicate case tag for " .. variant.name) end
+    seen[variant.tag] = true
+  end
+  case self.nodes[otherwise.target].body.terminator
+  when unreachable() then
+    if #choices ~= shape.closed_count then raise problem(span, "OpenCase", "case has no closed count proof") end
+  end
+end
+
+-- An edge dominates the read when the walk to the function entry passes
+-- through that arm's unique predecessor. Merely testing the same nominal type,
+-- or seeing the same tag on a different SSA subject, is insufficient.
+local function Graph:active_part(at: Node, subject: tir.Def, variant: types.Variant, span: source.Span)
+  local current = at
+  while current.order > 1 do
+    if #current.incoming == 1 then
+      const arrival = current.incoming[1]
+      case arrival.origin.body.terminator
+      when select_variant(input, choices) then
+        if input == subject then
+          for i = 1, #choices do
+            if choices[i].target == arrival.edge and same_variant(variant, choices[i].variant) then return end
+          end
+        end
+      end
+    end
+    current = current.parent
+  end
+  raise problem(span, "InactiveVariant", "payload read without the matching case edge")
+end
+
+local function Graph:allocate_variant(owner: types.Owner, variant: types.Variant, args: const {tir.Def},
+                                       output: tir.Def, span: source.Span)
+  const shape = self.module:union_of(output.ty, span)
+  self.module:variant(shape, variant, span)
+  if not owner:same(shape.owner) or owner.module ~= self.module.ir.name or
+     not same_callable(self.fn.symbol, variant.constructor) then
+    raise problem(span, "VariantConstructor", "variant allocation outside its declaring constructor")
+  end
+  const sig = self.module.physical and variant.constructor.erased or variant.constructor.declared
+  arguments(args, sig.inputs, span)
+  expect(output, sig.results[1])
+end
+
+local function Graph:case_part(subject: tir.Def, variant: types.Variant, part: types.Field,
+                                outputs: const {tir.Def}, span: source.Span)
+  const shape = self.module:union_of(subject.ty, span)
+  self.module:variant(shape, variant, span)
+  const actual? = variant.parts[part.logical_index + 1]
+  if not actual or not same_field(actual, part) then raise problem(span, "CasePart", "unknown part " .. part.name) end
+  const result = single(outputs, span)
+  self:active_part(self.sites[result].node, subject, variant, span)
+  case subject.ty
+  when nominal(_, args) then
+    self:result(outputs, self.module:member_type(part.ty, shape.scheme, args, span), span)
+  end
+end

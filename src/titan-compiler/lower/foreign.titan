@@ -6,6 +6,8 @@ local record Unit
   const mapped: {cmodel.Adapter: cmodel.Adapter}
   const entries: {checker.RawSymbol: tir.Raw}
   forwards: integer
+  const requirements: const {types.Requirement}
+  const source_shapes: const {types.Export}
 end
 
 local function Unit:forward(adapter: cmodel.Adapter): cmodel.Adapter

@@ -75,7 +75,7 @@ local function Builder:call_operation(plan: checker.CallPlan, span: source.Span)
   when direct(symbol) then
     local receiver: tir.Def?
     if plan.receiver then receiver = self:expression(plan.receiver) end
-    return tir.Op.direct(symbol, receiver, self:arguments(plan, span))
+    return tir.Op.direct(symbol, receiver, self:arguments(plan, span), plan.application)
   when indirect(expr, signature) then
     const callee = self:expression(expr)
     return tir.Op.indirect(callee, signature, self:arguments(plan, span), plan.results.lua_request)
@@ -116,6 +116,23 @@ local function Builder:expression(expr: checker.Expression): (tir.Def?, (const {
   when mul(left, right) then
     const a, b = self:expression(left), (self:expression(right))
     return self:define(tir.Op.mul_wrap(a, b), ty, span), nil
+  when adjust(inner, plan) then
+    const input, run? = self:expression(inner)
+    return self:define(tir.Op.adjust(input, ty, plan), ty, span), run
+  when type_test(inner, target, plan) then
+    return self:define(tir.Op.type_test(self:expression(inner), target, plan), boolean_type, span), nil
+  when c_bytes(inner, count, test_only) then
+    const input = self:expression(inner)
+    local length: tir.Def?
+    if count then length = self:expression(count) end
+    return self:define(tir.Op.c_bytes(input, length, test_only), ty, span), nil
+  when construct_variant(owner, variant, parts) then
+    const args = self:values(parts, #parts)
+    return self:define(tir.Op.alloc_variant(owner, variant, args), ty, span), nil
+  when instantiate(input, app) then
+    return self:define(tir.Op.instantiate(self:expression(input), app), ty, span), nil
+  when bound_method(receiver, method) then
+    return self:define(tir.Op.bound_method(self:expression(receiver), method), ty, span), nil
   when from_foreign(input, result) then
     return self:define(tir.Op.from_foreign(self:expression(input), result), ty, span), nil
   when address(binding) then

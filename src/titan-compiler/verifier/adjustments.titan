@@ -1,0 +1,218 @@
+-- Validate the endpoints of the checker's selected plan, without doing
+-- overload resolution or inferring a second set of type arguments here.
+local function instantiate(scheme: types.Scheme?, args: const {types.Type}, span: source.Span?): types.Substitution?
+  dense(args, span)
+  if not scheme then
+    if #args ~= 0 then raise problem(span, "ApplicationArity", "type arguments supplied for a nongeneric declaration") end
+    return nil
+  end
+  if #args ~= #scheme.parameters then raise problem(span, "ApplicationArity", "wrong type argument count") end
+  return types.instantiate(scheme, args)
+end
+
+local function Module:application(app: types.Application, symbol: types.Callable,
+                                  span: source.Span): (types.Signature, types.Type?)
+  if not same_callable(symbol, app.declaration) or not app.erased:same(symbol.erased) then
+    raise problem(span, "Application", "call target differs from its erased declaration")
+  end
+  local sig, receiver? = symbol.declared, symbol.receiver
+  const owner? = symbol.owner
+  const scheme? = owner and self.schemes[qualify(owner.module, owner.name)]
+  const outer? = instantiate(scheme, app.owner_args, span)
+  if outer then
+    sig = outer:signature(sig)
+    if receiver then receiver = outer:rewrite(receiver) end
+  end
+  const inner? = instantiate(symbol.scheme, app.function_args, span)
+  if inner then sig = inner:signature(sig) end
+  if not sig:same(app.applied) then raise problem(span, "Application", "instantiated call signature does not match its arguments") end
+  return sig, receiver
+end
+
+local function character_buffer(raw: cmodel.CType): boolean
+  case cmodel.normalized(raw)
+  when void_type() then return true
+  when plain_char() then return true
+  when integer(rank) then return rank == 1
+  else return false end
+end
+
+local function byte_source(ty: types.Type): boolean
+  case ty
+  when foreign(raw) then case cmodel.normalized(raw) when pointer(base) then return character_buffer(base) end
+  when owned(raw) then case cmodel.normalized(raw) when array(base) then return character_buffer(base) end
+  end
+  return false
+end
+
+local function scalar_shape(from: types.Type, to: types.Type, plan: types.Conversion): boolean
+  case plan
+  when identity() then return from:same(to)
+  when present() then return from ~= from:required() and from:required():same(to)
+  when strict(target) then
+    return to:same(target) and (from:same(value_type) or (from:same(float_type) and to:same(integer_type)))
+  when dynamic(target) then return from:same(value_type) and to:same(target)
+  when test(target) then return target:same(boolean_type) and to:same(target)
+  when int_to_float() then return from:same(integer_type) and to:same(float_type)
+  when wrap(target) then
+    return to:same(target) and (to:same(value_type) or to:same(from:optional()) or
+                               (from:same(nil_type) and to:accepts_nil()))
+  when foreign(raw) then return to_c(from, raw) and to:same(types.Type.foreign(raw))
+  end
+end
+
+local function same_qualifier(a: types.Qualifier, b: types.Qualifier): boolean
+  case a
+  when mutable() then case b when mutable() then return true end
+  when immutable() then case b when immutable() then return true end
+  when view() then case b when view() then return true end
+  end
+  return false
+end
+
+-- Scalar coercions do not lift through ordinary callable components. Only
+-- gradual projection/injection, structural views or nested callable plans
+-- are eligible. A tail projection can additionally preserve missing nil.
+local function Module:component(from: types.Type, to: types.Type, plan: types.Adjustment,
+                                 test_only: boolean, span: source.Span?, tail: boolean?)
+  local valid = false
+  case plan
+  when scalar(step) then
+    case step
+    when identity() then valid = true
+    when strict() then valid = from:same(value_type)
+    when wrap() then valid = to:same(value_type)
+    end
+  when view() then valid = true
+  when callable() then valid = true
+  when optional(absent, wrap, inner) then
+    if tail and wrap and to ~= to:required() then
+      case absent
+      when keep_nil() then self:component(from, to:required(), inner, test_only, span); return
+      end
+    end
+  end
+  if not valid then raise problem(span, "AdapterComponent", "scalar coercion inside a callable adjustment") end
+  self:adjustment(from, to, plan, test_only, span)
+end
+
+local function Module:adapter_slots(source_types: const {types.Type}, source_tail: types.Type?,
+                                    targets: const {types.Type}, target_tail: types.Type?,
+                                    actions: const {types.AdapterAction}, test_only: boolean, span: source.Span?)
+  dense(actions, span)
+  local count = #targets
+  if #source_types > count then count = #source_types end
+  if #actions ~= count + (source_tail and 1 or 0) then
+    raise problem(span, "AdapterArity", "incomplete callable adapter schedule")
+  end
+  for i = 1, #actions do
+    const from?, to? = source_types[i], targets[i]
+    local valid = false
+    case actions[i]
+    when slot(index, plan) then
+      if index == i and from and to then self:component(from, to, plan, test_only, span); valid = true end
+    when fill_nil(index, target) then
+      valid = index == i and from == nil and to ~= nil and to:same(target) and to:accepts_nil()
+    when ignore(index) then valid = index == i and from ~= nil and to == nil and target_tail == nil
+    when into_tail(index, plan) then
+      if index == i and from and not to and target_tail then
+        self:component(from, target_tail, plan, test_only, span)
+        valid = true
+      end
+    when from_tail(index, plan, absent) then
+      if index == i and not from and to and source_tail then
+        self:component(source_tail, to, plan, test_only, span, true)
+        case absent
+        when keep_nil() then valid = to:accepts_nil()
+        when require_present() then valid = true
+        when map_absent(step) then valid = scalar_shape(nil_type, to, step)
+        end
+      end
+    when tail(plan) then
+      if i > count and source_tail and target_tail then
+        self:component(source_tail, target_tail, plan, test_only, span)
+        valid = true
+      end
+    when discard_tail() then valid = i > count and source_tail ~= nil and target_tail == nil
+    end
+    if not valid then raise problem(span, "AdapterSlot", "invalid callable adjustment at position " .. i) end
+  end
+end
+
+local function Module:adapter(plan: types.CallableAdapter, test_only: boolean, span: source.Span?)
+  const source_sig, target = plan.source, plan.target
+  self:adapter_slots(target.inputs, target.vararg, source_sig.inputs, source_sig.vararg, plan.inputs, test_only, span)
+  self:adapter_slots(source_sig.results, source_sig.flex, target.results, target.flex, plan.outputs, test_only, span)
+end
+
+local function Module:adjustment(from: types.Type, to: types.Type, plan: types.Adjustment, test_only: boolean, span: source.Span?)
+  case plan
+  when scalar(step) then if scalar_shape(from, to, step) then return end
+  when from_foreign(target) then
+    if target:same(to) and from_c(from, to) then return end
+  when view(target) then
+    if target:same(to) then
+      case from
+      when array() then case to when array() then return end
+      when map() then case to when map() then return end
+      when option() then case to when option() then return end
+      when parameter() then case to when nominal() then return end
+      end
+    end
+  when callable(adapter) then
+    if from:same(types.Type.callable(adapter.source)) and to:same(types.Type.callable(adapter.target)) then
+      self:adapter(adapter, test_only, span)
+      return
+    end
+  when wrapper(concrete, interface_type) then
+    -- The executable Def sees a single nominal carrier. Its checked plan
+    -- still chooses the exact applied pair, not any pair with those owners.
+    local matches = from:same(concrete) and to:same(interface_type)
+    if not matches and self.physical then
+      case concrete
+      when nominal(src) then
+        case interface_type
+        when nominal(dst) then
+          matches = from:same(types.Type.nominal(src, {})) and to:same(types.Type.nominal(dst, {}))
+        end
+      end
+    end
+    if matches then
+      case interface_type
+      when nominal(owner) then
+        case owner.kind
+        when interface_type() then
+          if test_only then return end
+          for i = 1, #self.ir.witnesses do
+            const witness = self.ir.witnesses[i]
+            if witness.concrete:same(concrete) and witness.interface_type:same(interface_type) then return end
+          end
+          raise problem(span, "MissingWitness", "wrapper creation requires a checked implementation")
+        end
+      end
+    end
+  when optional(absent, wrap, inner) then
+    const a, b = from:required(), to:required()
+    if (a ~= from or b ~= to) and wrap == (b ~= to) then
+      case absent
+      when keep_nil() then if not to:accepts_nil() then raise problem(span, "Absence", "target cannot keep an absent value") end
+      when require_present() then
+      when map_absent(step) then
+        if not scalar_shape(nil_type, to, step) then raise problem(span, "Absence", "invalid nil adjustment") end
+      end
+      self:adjustment(a, b, inner, test_only, span)
+      return
+    end
+  when array_freeze() then
+    case from when array(q, item) then
+      case q when mutable() then if to:same(types.Type.array(types.Qualifier.immutable(), item)) then return end end
+    end
+  when array_check(qualifier) then
+    case from when array(q, item) then
+      case q when view() then
+        if not same_qualifier(q, qualifier) and to:same(types.Type.array(qualifier, item)) then return end
+      end
+    end
+  end
+  raise problem(span, "Adjustment", "plan cannot adjust " .. from:display() .. " to " .. to:display())
+end

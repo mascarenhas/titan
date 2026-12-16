@@ -1,7 +1,9 @@
-local function multi_call(ordinal: integer, result_type: types.Type, borrowed: boolean): diagnostic.Result<|verifier.VerifiedModule|>
+local function multi_call(ordinal: integer, result_type: types.Type, borrowed: boolean,
+                          boxed_first: boolean?): diagnostic.Result<|verifier.VerifiedModule|>
   const span = location()
   const entry, done, failure, unwind = tir.Block(span), tir.Block(span), tir.Block(span), tir.Block(span)
-  const fn = scalar_symbol({}, {int, string_type})
+  const shape = boxed_first and {value_type} or {int, string_type}
+  const fn = scalar_symbol({}, shape as const {types.Type})
   const spec = destination()
   const parameters = hidden(span)
   const pointer = parameters[1].ty
@@ -12,14 +14,19 @@ local function multi_call(ordinal: integer, result_type: types.Type, borrowed: b
   if not borrowed then instructions[2] = tir.Inst({destination}, tir.Op.result_address(ordinal, result_type), span) end
   const args: const {tir.Def} = {parameters[1], parameters[2], closure, borrowed and parameters[4] or destination}
   const op = tir.Op.native_call(fn, abi.signature(fn, spec), args)
-  const n, s = tir.Def(int, abi.Rep.i64(), span), tir.Def(string_type, abi.Rep.collectable(), span)
+  const n = tir.Def(shape[1], abi.parameter(shape[1]), span)
   const a, b = tir.Def(value_type, abi.Rep.boxed(), span), tir.Def(string_type, abi.Rep.collectable(), span)
   const payload = tir.Def(value_type, abi.Rep.boxed(), span)
   const text = tir.Def(string_type, abi.Rep.collectable(), span)
   failure:seal(tir.Body({a, b}, {}, tir.Term.propagate(a, b)))
   unwind:seal(tir.Body({}, {}, tir.Term.unwind()))
-  done:seal(tir.Body({n, s}, {}, tir.Term.ret({n, s})))
-  const produced = {tir.Def(int, abi.Rep.i64(), span), tir.Def(string_type, abi.Rep.collectable(), span)}
+  const outputs, produced = {n}, {tir.Def(n.ty, n.rep, span)}
+  if not boxed_first then
+    outputs[2] = tir.Def(string_type, abi.Rep.collectable(), span)
+    produced[2] = tir.Def(string_type, abi.Rep.collectable(), span)
+  end
+  const values = outputs as const {tir.Def}
+  done:seal(tir.Body(values, {}, tir.Term.ret(values)))
   const term = tir.Term.invoke(op, result_edge(done, produced as const {tir.Def}), result_edge(failure, {payload, text}),
                                tir.Edge(unwind, {}), span)
   entry:seal(tir.Body(parameters as const {tir.Def}, instructions as const {tir.Inst}, term))
@@ -30,6 +37,13 @@ function test_result_destinations_are_fresh_and_ordinal(_: test.Context)
   rejected(multi_call(1, string_type, false), "ResultAddress")
   rejected(multi_call(2, int, false), "ResultAddress")
   rejected(multi_call(2, string_type, true), "ResultAddress")
+  rejected(multi_call(1, int, false, true), "ResultAddress")
+  const boxed = ok(multi_call(1, value_type, false, true))
+  const call, next = invoke(boxed.ir.functions[1].entry)
+  case call
+  when native_call(_, signature, args) then
+    test.assert(not signature.result and #args == 4 and returned(next)[1].rep:same(abi.Rep.boxed()))
+  else raise "missing first indirect result" end
   const proof = ok(multi_call(2, string_type, false))
   const fn = proof.ir.functions[1]
   const op, result = invoke(fn.entry)

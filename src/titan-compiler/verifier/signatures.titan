@@ -42,18 +42,14 @@ local function physical_result(values: const {tir.Def}, expected: abi.Rep?, span
   if expected then carrier(values[1], expected) end
 end
 
--- Fixed tuples stay typed in the graph. The ABI returns the first value
--- directly and immediately transfers the rest through fresh out pointers.
-local function fixed_results(shape: types.Signature, span: source.Span)
+-- Fixed tuples stay typed in the graph. The ABI determines which members
+-- transfer through a fresh caller-owned out pointer.
+local function fixed_results(shape: types.Signature, signature: abi.Signature, span: source.Span): integer
   if shape.vararg or shape.flex then raise problem(span, "AbiTail", "unlowered variadic or flexible result boundary") end
-  for i = 1, #shape.results do
-    case abi.parameter(shape.results[i])
-    when i32() then
-    when i64() then
-    when f64() then
-    when collectable() then
-    else raise problem(span, "AbiResult", "result requires an indirect storage plan") end
-  end
+  -- The first physical result may need a destination too (boxed TValue,
+  -- large scalar or C aggregate). A void function has no destinations.
+  if #shape.results > 0 and not signature.result then return 1 end
+  return 2
 end
 
 local function result_tuple(values: const {tir.Def}, shape: types.Signature, span: source.Span)
@@ -65,7 +61,7 @@ local function Graph:entry()
   const fn = self.fn
   const span, symbol = fn.entry.span, fn.symbol
   const params = self.nodes[fn.entry].body.parameters
-  const sig = symbol.erased
+  const sig = self.module.physical and symbol.erased or symbol.declared
   local start = 1
   case fn.role
   when raw(raw) then
@@ -83,8 +79,8 @@ local function Graph:entry()
       raise problem(span, "AbiSignature", "entry does not implement the erased ABI")
     end
     carriers(params, expected.parameters, span)
-    fixed_results(sig, span)
-    for i = 2, #sig.results do expect(params[#params - #sig.results + i], opaque_pointer) end
+    const first = fixed_results(sig, expected, span)
+    for i = first, #sig.results do expect(params[#params - #sig.results + i], opaque_pointer) end
     case params[1].ty
     when foreign(ct) then
       case ct
@@ -103,7 +99,11 @@ local function Graph:entry()
       raise problem(span, "EntryArity", "entry parameters do not match the function declaration")
     end
   end
-  if symbol.receiver then expect(params[start], symbol.receiver); start = start + 1 end
+  if symbol.receiver then
+    const receiver = self.module.physical and types.erase(symbol.receiver, nil, nil) or symbol.receiver
+    expect(params[start], receiver)
+    start = start + 1
+  end
   for i = 1, #sig.inputs do expect(params[start + i - 1], sig.inputs[i]) end
 end
 
@@ -133,6 +133,7 @@ local function Graph:terminator(node: Node)
       raise problem(span, "CleanupDispatch", "invalid cleanup dispatch")
     end
     dense(arms, span)
+  when select_variant(subject, choices, otherwise) then self:selection(subject, choices, otherwise, span)
   when branch(condition) then
     expect(condition, boolean_type)
     if self.module.physical and (not condition.rep or not condition.rep:same(flag_rep)) then carrier(condition, bool_rep) end
@@ -163,7 +164,7 @@ local function Graph:terminator(node: Node)
     const shape = self.fn.symbol.erased
     if self.module.physical then
       result_tuple(results, shape, span)
-    else arguments(results, shape.results, span) end
+    else arguments(results, self.fn.symbol.declared.results, span) end
   when raise_error(_, mode, exit, origin) then
     case mode
     when capture() then
@@ -187,11 +188,32 @@ local function Module:check_callable(symbol: types.Callable, span: source.Span)
   end
 end
 
+local function Module:check_method(receiver: tir.Def, symbol: types.Callable, span: source.Span)
+  self:check_callable(symbol, span)
+  const owner? = symbol.owner
+  if not owner or not symbol.receiver then raise problem(span, "Receiver", "expected an instance method") end
+  const key = qualify(owner.module, owner.name)
+  if not self.records[key] and not self.unions[key] then raise problem(span, "MissingShape", "missing method owner " .. key) end
+  case receiver.ty
+  when nominal(id) then
+    if id:same(owner) then
+      if self.physical then expect(receiver, types.Type.nominal(owner, {})) end
+      return
+    end
+  end
+  raise problem(span, "Receiver", "method owner differs from its receiver")
+end
+
 local function Graph:call(symbol: types.Callable, receiver: tir.Def?, args: const {tir.Def},
-                          results: const {tir.Def}, span: source.Span)
-  self.module:check_callable(symbol, span)
+                          results: const {tir.Def}, span: source.Span, application: types.Application?)
   if (receiver == nil) ~= (symbol.receiver == nil) then raise problem(span, "Receiver", "wrong receiver for direct call") end
-  if receiver then expect(receiver, symbol.receiver) end
-  arguments(args, symbol.erased.inputs, span)
-  arguments(results, symbol.erased.results, span)
+  if receiver then self.module:check_method(receiver, symbol, span) else self.module:check_callable(symbol, span) end
+  local signature = symbol.declared
+  local expected? = symbol.receiver
+  if application then
+    signature, expected = self.module:application(application, symbol, span)
+  end
+  if receiver then expect(receiver, expected) end
+  arguments(args, signature.inputs, span)
+  arguments(results, signature.results, span)
 end

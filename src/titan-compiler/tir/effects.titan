@@ -93,6 +93,19 @@ function effects(op: Op): abi.Effects
   when c_read() then return read
   when c_write() then return write
   when alloc_record() then return construction
+  when alloc_variant() then return construction
+  when case_part() then return read
+  when bound_method() then return construction
+  when instantiate(_, application) then
+    -- No relay is needed when both signatures use the same erasure.
+    return application.erased:same(application.applied) and pure or construction
+  when adjust(_, _, plan) then
+    case plan
+    when view() then return pure
+    when array_check() then return guard
+    else return construction end
+  when type_test() then return read
+  when c_bytes(_, _, test_only) then return test_only and read or poll:effects()
   when field_read() then return read
   when field_write() then return write
   when array_get() then return guard

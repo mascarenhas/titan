@@ -23,11 +23,16 @@ local function Module:layout(id: types.Owner, span: source.Span): types.Layout
         end
       end
     else chosen = lookup_layout(self.ir.declared.layouts, id) end
-  else chosen = lookup_layout(self.ir.imported_layouts, id) end
+  else
+    chosen = lookup_layout(self.ir.imported_layouts, id)
+    prefix = self.prefixes[key]
+  end
   if not chosen then raise problem(span, "MissingLayout", "no physical layout for " .. key) end
-  const expected = abi.layout(id, fields, self.ir.target, prefix, self.ir.c_declarations)
+  const scheme? = self.schemes[key]
+  if prefix then prefix = abi.storage_fields(prefix, scheme) end
+  const expected = abi.layout(id, abi.storage_fields(fields, scheme), self.ir.target, prefix, self.ir.c_declarations)
   if not abi.same_layout(expected, chosen) then raise problem(span, "InvalidLayout", "wrong physical layout for " .. key) end
-  if prefix then
+  if prefix and id.module == self.ir.name then
     const public? = lookup_layout(self.ir.declared.layouts, id)
     if not public or not abi.same_layout(abi.layout(id, prefix, self.ir.target, nil, self.ir.c_declarations), public) then
       raise problem(span, "InvalidLayout", "missing or incompatible public prefix for " .. key)
@@ -59,12 +64,13 @@ local function Graph:check_sequence(node: Node, inst: tir.Inst, index: integer)
     case node.body.terminator
     when invoke(op) then
       case op
-      when native_call(symbol, _, args) then
+      when native_call(symbol, signature, args) then
         const count = #symbol.erased.results
-        if ordinal <= count and index == #code - count + ordinal and args[#args - count + ordinal] == inst.outputs[1] then return end
+        if ordinal >= fixed_results(symbol.erased, signature, inst.span) and ordinal <= count and
+           index == #code - count + ordinal and args[#args - count + ordinal] == inst.outputs[1] then return end
       end
     end
-    raise problem(inst.span, "ResultAddress", "secondary result slots must immediately precede their native call")
+    raise problem(inst.span, "ResultAddress", "result slots must immediately precede their native call")
   when runtime(helper) then
     case helper
     when unwind() then
@@ -99,7 +105,8 @@ local function Graph:action(action: tir.Action, span: source.Span)
   when break_to(edge) then
     if not self.nodes[edge.target] then raise problem(span, "ForeignBlock", "unknown break target") end
   when return_saved(values) then
-    const results = self.fn.symbol.erased.results
+    const fn = self.fn.symbol
+    const results = self.module.physical and fn.erased.results or fn.declared.results
     if #values ~= #results then raise problem(span, "SavedReturn", "wrong count of saved results") end
     dense(values, span)
     for i = 1, #values do
@@ -141,6 +148,10 @@ local function Graph:replaces_all(cleanup: tir.Block): boolean
     case current.body.terminator
     when jump(edge) then add(edge)
     when branch(_, yes, no) then add(yes); add(no)
+    when select_variant(_, choices, otherwise) then
+      for j = 1, #choices do add(choices[j].target) end
+      add(otherwise)
+    when unreachable() then
     when invoke(op, normal, failure) then
       add(normal.continuation)
       case op when protect(region) then if region.handler then add(failure.continuation) end end
@@ -166,6 +177,9 @@ local function Graph:check_outlines(outlines: {tir.Region: Outline})
     when jump(edge) then
       if not boundary or edge.target ~= boundary.abandon then ordinary(edge) end
     when branch(_, yes, no) then ordinary(yes); ordinary(no)
+    when select_variant(_, choices, otherwise) then
+      for j = 1, #choices do ordinary(choices[j].target) end
+      ordinary(otherwise)
     when invoke(op, normal, failure, abandon, span) then
       case op
       when protect() then

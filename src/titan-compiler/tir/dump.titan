@@ -107,6 +107,13 @@ local function Printer:operation(op: Op): string
   when close_protected(region) then return "close.protected r" .. self.regions[region]
   when raw_call(symbol) then return "call.raw " .. symbol.module .. "." .. symbol.name
   when raw_address(symbol) then return "address.raw " .. symbol.module .. "." .. symbol.name
+  when alloc_variant(owner, variant) then return "alloc.variant " .. owner.module .. "." .. owner.name .. "." .. variant.name
+  when case_part(_, variant, part) then return "part " .. variant.name .. "." .. part.name
+  when bound_method(_, method) then return "bind " .. callable_name(method)
+  when instantiate(_, app) then return "instantiate " .. callable_name(app.declaration)
+  when adjust(_, target) then return "adjust " .. target:display()
+  when type_test(_, target) then return "is " .. target:display()
+  when c_bytes(_, _, test_only) then return test_only and "test.c.bytes" or "copy.c.bytes"
   when from_foreign(_, target) then return "from.foreign " .. target:display()
   when c_constant(item) then return "constant.c " .. literal(item)
   when c_cast() then return "cast.c"
@@ -157,6 +164,13 @@ local function Printer:terminator(term: Term, use: function(Def))
     end
   when branch(condition, yes, no) then
     out:write("branch"); self:input(condition); out:write(" "); self:edge(yes); out:write(" "); self:edge(no)
+  when select_variant(subject, choices, otherwise) then
+    out:write("select.variant"); self:input(subject)
+    for i = 1, #choices do
+      const choice = choices[i]
+      out:write(" " .. choice.variant.tag .. ":" .. choice.variant.name .. " "); self:edge(choice.target)
+    end
+    out:write(" else "); self:edge(otherwise)
   when invoke(op, normal, failure, abandon) then
     out:write("invoke " .. self:operation(op)); op:each_input(use)
     out:write(" normal "); self:exit(normal)

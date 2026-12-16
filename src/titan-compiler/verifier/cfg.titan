@@ -32,6 +32,26 @@ local record Graph
   const order: {Node}
 end
 
+-- Declared types still live in static instruction evidence. No rigid
+-- parameter or nominal application may survive on an executable value.
+local function Module:carrier_type(ty: types.Type, span: source.Span)
+  if self.erased[ty] then return end
+  case ty
+  when parameter() then raise problem(span, "Erasure", "rigid parameter remains in physical TIR")
+  when nominal(_, args) then
+    if #args ~= 0 then raise problem(span, "Erasure", "physical nominal retains type arguments") end
+  when array(_, element) then self:carrier_type(element, span)
+  when map(key, element) then self:carrier_type(key, span); self:carrier_type(element, span)
+  when option(inner) then self:carrier_type(inner, span)
+  when callable(sig) then
+    for i = 1, #sig.inputs do self:carrier_type(sig.inputs[i], span) end
+    for i = 1, #sig.results do self:carrier_type(sig.results[i], span) end
+    if sig.vararg then self:carrier_type(sig.vararg, span) end
+    if sig.flex then self:carrier_type(sig.flex, span) end
+  else return end
+  self.erased[ty] = true
+end
+
 local function Graph:define(node: Node, defs: const {tir.Def}, position: integer, exit: tir.ExitEdge?)
   if #defs == 0 then return end
   dense(defs, node.block.span)
@@ -42,6 +62,7 @@ local function Graph:define(node: Node, defs: const {tir.Def}, position: integer
     if self.module.physical ~= (def.rep ~= nil) then
       raise problem(def.span, "DefinitionPhase", "representation does not match the TIR phase")
     end
+    if self.module.physical then self.module:carrier_type(def.ty, def.span) end
     self.sites[def] = site
   end
 end
@@ -78,6 +99,7 @@ local function graph_for(module: Module, fn: tir.Func): Graph
   for i = 1, #fn.homes do
     const home = fn.homes[i]
     if graph.homes[home] then raise problem(home.span, "DuplicateHome", "storage home listed twice") end
+    if module.physical then module:carrier_type(home.ty, home.span) end
     graph.homes[home] = true
   end
   dense(fn.regions, fn.entry.span)

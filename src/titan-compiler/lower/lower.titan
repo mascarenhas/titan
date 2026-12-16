@@ -13,13 +13,12 @@ local const string_type = types.Type.string()
 local const float_type = types.Type.float()
 local const boolean_type = types.Type.boolean()
 
--- Scalar checked control flow has only forward branches. A merge therefore
--- knows both predecessors before its first read. Keep the incoming vectors
--- open until every downstream read has requested its block parameter.
+-- A forward merge knows all predecessors before its first read. Keep each
+-- incoming vector open until the last downstream read requests a parameter.
 local union Incoming
   entry()
   path(parent: Draft)
-  join(yes: Draft, no: Draft, left: {tir.Def}, right: {tir.Def})
+  join(parents: const {Draft}, arguments: {{tir.Def}})
 end
 
 local record Draft
@@ -47,13 +46,19 @@ local function Draft:read(binding: checker.Binding): tir.Def
     case node.incoming
     when entry() then raise "unassigned binding reached lowering: " .. binding.name
     when path(parent) then node = parent
-    when join(yes, no, left, right) then
-      const a, b = yes:read(binding), no:read(binding)
-      local result = a
-      if a ~= b then
-        result = tir.Def(binding.ty, nil, node.block.span)
-        const index = #node.parameters + 1
-        node.parameters[index], left[index], right[index] = result, a, b
+    when join(parents, arguments) then
+      const first = parents[1]:read(binding)
+      local result = first
+      for i = 2, #parents do
+        const value = parents[i]:read(binding)
+        if result == first and value ~= first then
+          result = tir.Def(binding.ty, nil, node.block.span)
+          const index = #node.parameters + 1
+          node.parameters[index] = result
+          if index == 1 then for j = 1, #parents do arguments[j] = {} end end
+          for j = 1, i - 1 do arguments[j][index] = first end
+        end
+        if result ~= first then arguments[i][#node.parameters] = value end
       end
       node.definitions[binding] = result
       if node ~= self then self.definitions[binding] = result end
@@ -87,14 +92,20 @@ local function Builder:block(span: source.Span, incoming: Incoming): Draft
 end
 
 local function Builder:freeze(): const {tir.Block}
-  -- A join owns the two jumps that feed its parameter list. Fill both before
-  -- publishing bodies, regardless of the order in which the blocks print.
+  -- Finish every merge before publishing bodies, regardless of block order.
   for i = 1, #self.blocks do
     const node = self.blocks[i]
     case node.incoming
-    when join(yes, no, left, right) then
-      yes.exit = tir.Term.jump(tir.Edge(node.block, left as const {tir.Def}))
-      no.exit = tir.Term.jump(tir.Edge(node.block, right as const {tir.Def}))
+    when join(parents, vectors) then
+      for j = 1, #parents do
+        local args: const {tir.Def}
+        if #vectors == 0 then args = {}
+        else
+          const vector = vectors[j]
+          args = vector as const {tir.Def}
+        end
+        parents[j].exit = tir.Term.jump(tir.Edge(node.block, args))
+      end
     end
   end
   const blocks: {tir.Block} = {}
@@ -160,13 +171,20 @@ end
 
 local function function_body(fn: checker.Function, role: tir.Role, unit: Unit, cancel: diagnostic.Cancel): tir.Func?
   const entry = draft(fn.span, Incoming.entry())
-  const results = fn.symbol.erased.results
+  const results = fn.symbol.declared.results
   const builder = Builder(cancel, {entry}, unit, role, results, {}, {}, {}, nil, nil, entry, nil, nil, false)
   builder:prepare_storage(fn)
+  local offset = 0
+  if fn.receiver then
+    const receiver = tir.Def(fn.receiver.ty, nil, fn.receiver.span)
+    entry.parameters[1] = receiver
+    builder:bind(fn.receiver, receiver)
+    offset = 1
+  end
   for i = 1, #fn.parameters do
     const binding = fn.parameters[i]
     const def = tir.Def(binding.ty, nil, binding.span)
-    entry.parameters[i] = def
+    entry.parameters[offset + i] = def
     builder:bind(binding, def)
   end
   builder:statements(fn.body)
@@ -192,7 +210,7 @@ function build(checked: checker.CheckedModule, cancel: diagnostic.Cancel,
                obligations: (const {string})?): diagnostic.Result<|tir.TirModule|>
   if cancel:cancelled() then return diagnostic.Result.cancelled() end
   const functions: {tir.Func} = {}
-  const unit = Unit(checked.name, {}, {}, {}, 0)
+  const unit = Unit(checked.name, {}, {}, {}, 0, checked.requirements, checked:source_shapes())
   for i = 1, #checked.functions do
     const fn? = function_body(checked.functions[i], tir.Role.body(), unit, cancel)
     if not fn then return diagnostic.Result.cancelled() end
@@ -226,7 +244,8 @@ function build(checked: checker.CheckedModule, cancel: diagnostic.Cancel,
   end
   return diagnostic.Result.ok(tir.TirModule(checked.name, checked.target, tir.Phase.semantic(),
       declared, checked.requirements, functions as const {tir.Func}, environment,
-      unit.adapters as const {cmodel.Adapter}, local_entries(checked), checked:imported_layouts(), {}, checked.c_declarations))
+      unit.adapters as const {cmodel.Adapter}, local_entries(checked), checked:imported_layouts(), {}, checked.c_declarations,
+      unit.source_shapes, checked.witnesses))
 catch
   if error is diagnostic.Issue then return diagnostic.Result.failed({error as diagnostic.Issue}) end
   raise

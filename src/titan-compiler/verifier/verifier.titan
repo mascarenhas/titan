@@ -28,12 +28,26 @@ local function dense<|T|>(items: const {T}, span: source.Span?)
   end
 end
 
+local record UnionShape
+  const owner: types.Owner
+  const variants: const {types.Variant}
+  const closed_count: integer?
+  const scheme: types.Scheme?
+end
+
 local record Module
   const ir: tir.TirModule
   const physical: boolean
   const calls: {string: types.Callable}
   const globals: {string: types.Type}
   const records: {string: const {types.Field}}
+  const unions: {string: UnionShape}
+  const interfaces: {string: const {types.Callable}}
+  const schemes: {string: types.Scheme}
+  const prefixes: {string: const {types.Field}}
+  const tags: {UnionShape: {integer: types.Variant}}
+  const checked_variants: {types.Variant: boolean}
+  const erased: {types.Type: boolean}
   const literals: {string: boolean}
   const layouts: {string: types.Layout}
   const raw: {string: tir.Raw}
@@ -52,21 +66,38 @@ end
 local function same_callable(a: types.Callable, b: types.Callable): boolean
   if a == b then return true end
   if (a.owner == nil) ~= (b.owner == nil) or (a.receiver == nil) ~= (b.receiver == nil) then return false end
+  if #a.names ~= #b.names then return false end
+  for i = 1, #a.names do if a.names[i] ~= b.names[i] then return false end end
   if a.owner and not a.owner:same(b.owner) then return false end
   if a.receiver and not a.receiver:same(b.receiver) then return false end
-  return a.erased:same(b.erased) and a.declared:same(b.declared)
+  if a.scheme ~= b.scheme and (not a.scheme or not b.scheme or not a.scheme:same(b.scheme)) then return false end
+  return a.name == b.name and a.module == b.module and a.erased:same(b.erased) and a.declared:same(b.declared)
 end
 
 local function Module:collect_requirement(item: types.Requirement): string
   case item
   when callable(symbol) then self.calls[symbol_key(symbol)] = symbol; return symbol.module
   when variable(module, name, ty) then self.globals[qualify(module, name)] = ty; return module
-  when record_shape(id, fields, literal) then
+  when record_shape(id, fields, literal, scheme) then
     const key = qualify(id.module, id.name)
-    self.records[key], self.literals[key] = fields, literal
+    self.records[key], self.literals[key], self.schemes[key] = fields, literal, scheme
+    return id.module
+  when union_shape(id, variants, closed_count, scheme) then
+    const key = qualify(id.module, id.name)
+    self.unions[key], self.schemes[key] = UnionShape(id, variants, closed_count, scheme), scheme
+    return id.module
+  when interface_shape(id, fields, methods, scheme) then
+    self:interface_members(id, fields, methods, scheme)
     return id.module
   when alias(module) then return module
   end
+end
+
+local function Module:interface_members(id: types.Owner, fields: const {types.Field},
+                                        methods: const {types.Callable}, scheme: types.Scheme?)
+  const key = qualify(id.module, id.name)
+  self.records[key], self.interfaces[key], self.schemes[key] = fields, methods, scheme
+  for i = 1, #methods do self.calls[symbol_key(methods[i])] = methods[i] end
 end
 
 local function Module:collect_declarations(entries: const {types.Export})
@@ -74,10 +105,17 @@ local function Module:collect_declarations(entries: const {types.Export})
   for i = 1, #entries do
     case entries[i]
     when variable(name, ty) then self.globals[qualify(self.ir.name, name)] = ty
-    when record_type(owner, fields) then
+    when record_type(owner, fields, _, _, scheme) then
       if owner.module ~= self.ir.name then raise problem(nil, "RecordOwner", "record declared by another module") end
       const key = qualify(owner.module, owner.name)
-      self.records[key], self.literals[key] = fields, true
+      self.records[key], self.literals[key], self.schemes[key] = fields, true, scheme
+    when union_type(owner, variants, total, scheme) then
+      if owner.module ~= self.ir.name then raise problem(nil, "UnionOwner", "union declared by another module") end
+      const key = qualify(owner.module, owner.name)
+      self.unions[key], self.schemes[key] = UnionShape(owner, variants, total, scheme), scheme
+    when interface_type(owner, fields, methods, scheme) then
+      if owner.module ~= self.ir.name then raise problem(nil, "InterfaceOwner", "interface declared by another module") end
+      self:interface_members(owner, fields, methods, scheme)
     end
   end
 end
@@ -114,6 +152,7 @@ local function Module:collect()
       if not imports[owner] then raise problem(nil, "UnknownImport", "no import edge for requirement from " .. owner) end
     end
   end
+  self:source_overlays()
   local have_init = false
   for i = 1, #ir.functions do
     const fn = ir.functions[i]
@@ -144,10 +183,13 @@ local function Module:collect()
       end
     end
   end
+  self:check_witnesses()
   for i = 1, #ir.declared.exports do
     case ir.declared.exports[i]
     when func(symbol) then self:exported(symbol)
     when record_type(_, _, _, constructor) then if constructor then self:exported(constructor) end
+    when union_type(_, variants) then
+      for j = 1, #variants do self:exported(variants[j].constructor) end
     end
   end
 end
@@ -158,7 +200,11 @@ local function verify(ir: tir.TirModule, physical: boolean, cancel: diagnostic.C
   when semantic() then if physical then raise problem(nil, "Phase", "expected physical TIR") end
   when physical() then if not physical then raise problem(nil, "Phase", "expected semantic TIR") end
   end
-  const module = Module(ir, physical, {}, {}, {}, {}, {}, {}, {})
+  const module: Module = {
+    ir = ir, physical = physical, calls = {}, globals = {}, records = {}, literals = {},
+    unions = {}, interfaces = {}, schemes = {}, prefixes = {}, tags = {}, checked_variants = {}, erased = {},
+    layouts = {}, raw = {}, bridges = {},
+  }
   module:collect()
   for i = 1, #ir.functions do
     if cancel:cancelled() then return diagnostic.Result.cancelled() end

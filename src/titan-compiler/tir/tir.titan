@@ -25,16 +25,20 @@ record TirModule
   const imported_layouts: const {types.Layout}
   const local_layouts: const {types.Layout}
   const c_declarations: const {cmodel.Declaration}
+  const source_shapes: const {types.Export}
+  const witnesses: const {types.Witness}
 end
 
 function TirModule.new(name: string, target: target.TargetSpec, phase: Phase, declared: types.InterfaceSnapshot,
                        requirements: const {types.Requirement}, functions: const {Func}, environment: cmodel.Environment?,
                        adapters: const {cmodel.Adapter}, local_entries: const {types.Export},
                        imported_layouts: const {types.Layout}, local_layouts: const {types.Layout},
-                       c_declarations: (const {cmodel.Declaration})?): TirModule
+                       c_declarations: (const {cmodel.Declaration})?, source_shapes: (const {types.Export})?,
+                       witnesses: (const {types.Witness})?): TirModule
   return { name = name, target = target, phase = phase, declared = declared, requirements = requirements,
            functions = functions, environment = environment, adapters = adapters, local_entries = local_entries,
-           imported_layouts = imported_layouts, local_layouts = local_layouts, c_declarations = c_declarations or {} }
+           imported_layouts = imported_layouts, local_layouts = local_layouts, c_declarations = c_declarations or {},
+           source_shapes = source_shapes or {}, witnesses = witnesses or {} }
 end
 
 --- Same declaration, different choices for a body copy and a canonical address.
@@ -128,9 +132,16 @@ union TraceMode
   pin(trace: Def)
 end
 
+--- A typed variant, never the ordinal of its arm in source order.
+record Choice
+  const variant: types.Variant
+  const target: Edge
+end
+
 union Term
   jump(Edge)
   branch(condition: Def, yes: Edge, no: Edge)
+  select_variant(subject: Def, choices: const {Choice}, otherwise: Edge)
   invoke(op: Op, normal: ExitEdge, error: ExitEdge?, abandon: Edge?, span: source.Span)
   ret(results: const {Def})
   raise_error(payload: Def, mode: TraceMode, exit: ExitEdge?, span: source.Span)
@@ -209,7 +220,7 @@ union Op
   load(home: Home)
   store(home: Home, input: Def)
   address(home: Home)
-  direct(callee: types.Callable, receiver: Def?, arguments: const {Def})
+  direct(callee: types.Callable, receiver: Def?, arguments: const {Def}, application: types.Application?)
   indirect(callee: Def, signature: types.Signature, arguments: const {Def}, lua_request: integer)
   foreign(adapter: cmodel.Adapter, pointer: Def?, arguments: const {Def})
   raw_call(callee: Raw, arguments: const {Def})
@@ -221,6 +232,13 @@ union Op
   c_read(receiver: Def, field: cmodel.CField)
   c_write(home: Home, path: const {cmodel.CField}, input: Def)
   alloc_record(owner: types.Owner, fields: const {Def})
+  alloc_variant(owner: types.Owner, variant: types.Variant, parts: const {Def})
+  case_part(subject: Def, variant: types.Variant, part: types.Field)
+  bound_method(receiver: Def, method: types.Callable)
+  instantiate(input: Def, application: types.Application)
+  adjust(input: Def, target: types.Type, plan: types.Adjustment)
+  type_test(input: Def, target: types.Type, plan: types.Adjustment)
+  c_bytes(input: Def, count: Def?, test_only: boolean)
   field_read(owner: Def, field: types.Field)
   field_write(owner: Def, field: types.Field, input: Def)
   array_get(owner: Def, key: Def)

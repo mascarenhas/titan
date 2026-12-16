@@ -34,6 +34,13 @@ function Op:each_input(visit: function(Def))
   when c_read(receiver) then visit(receiver)
   when c_write(_, _, input) then visit(input)
   when alloc_record(_, fields) then visit_all(fields, visit)
+  when alloc_variant(_, _, parts) then visit_all(parts, visit)
+  when case_part(subject) then visit(subject)
+  when bound_method(receiver) then visit(receiver)
+  when instantiate(input) then visit(input)
+  when adjust(input) then visit(input)
+  when type_test(input) then visit(input)
+  when c_bytes(input, count) then visit(input); if count then visit(count) end
   when field_read(owner) then visit(owner)
   when field_write(owner, _, input) then visit(owner); visit(input)
   when array_get(owner, key) then visit(owner); visit(key)
@@ -74,6 +81,7 @@ function Term:each_input(visit: function(Def))
   when leave() then
   when dispatch() then
   when branch(condition) then visit(condition)
+  when select_variant(subject) then visit(subject)
   when invoke(op) then op:each_input(visit)
   when ret(results) then visit_all(results, visit)
   when raise_error(payload, mode) then
@@ -96,6 +104,9 @@ function Term:each_edge(visit: function(Edge, ExitEdge?))
   when dispatch(_, arms) then
     for i = 1, #arms do visit(arms[i].target, nil) end
   when branch(_, yes, no) then visit(yes, nil); visit(no, nil)
+  when select_variant(_, choices, otherwise) then
+    for i = 1, #choices do visit(choices[i].target, nil) end
+    visit(otherwise, nil)
   when invoke(_, normal, failure, abandon) then
     visit(normal.continuation, normal)
     if failure then visit(failure.continuation, failure) end

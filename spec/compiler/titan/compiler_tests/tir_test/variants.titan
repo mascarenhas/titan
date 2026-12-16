@@ -1,0 +1,181 @@
+local function imported_source(text: string): checker.CheckedModule
+  const input = source.SourceFile("lib.titan", "/src/lib.titan", text, 1)
+  const file = ok(parser.parse_request(input, After(nil)))
+  const module = ok(checker.assemble("lib", {file}))
+  const answer = ok(checker.check(module, {}, destination(), nil, After(nil)))
+  if #answer.issues > 0 then raise describe(answer.issues[1]) end
+  return answer.checked
+end
+
+local function client_ir(text: string, lib: checker.Imported): tir.TirModule
+  return ok(verifier.semantic(ok(lower.build(check(text, {lib}), After(nil))), After(nil)))
+end
+
+local function selected(block: tir.Block): (tir.Def, const {tir.Choice}, tir.Block)
+  case block:body().terminator
+  when select_variant(subject, choices, otherwise) then return subject, choices, otherwise.target
+  else raise "expected typed tag dispatch" end
+end
+
+function test_union_arm_binding_and_three_way_join(_: test.Context)
+  const module = compile([[union Token
+    local hidden(string) lit(integer) pair(left:integer, right:integer) end
+    function read(v: Token): integer
+      local n:integer
+      case v
+      when pair{a=right,b=left} then n=a - b
+      when hidden() then n=2
+      when lit(x) then n=x
+      end
+      return n
+    end]])
+  const tags = {2, 0, 1}
+  for i = 1, #tags do
+    const ctor = module.functions[i]
+    case ctor.entry:body().terminator
+    when invoke(op, normal, failure, abandon) then
+      test.assert(failure ~= nil and not abandon and #normal.produced == 1)
+      case op
+      when alloc_variant(owner, variant, parts) then
+        test.assert(owner.name == "Token" and variant.tag == tags[i] and ctor.symbol == variant.constructor)
+        for j = 1, #parts do test.assert(parts[j] == ctor.entry:body().parameters[j]) end
+      else raise "variant constructor fell back to record allocation" end
+    else raise "variant allocation must have an error edge" end
+  end
+  const fn = module.functions[4]
+  const subject, choices, otherwise = selected(fn.entry)
+  test.assert(subject == fn.entry:body().parameters[1] and #choices == 3)
+  test.assert(choices[1].variant.tag == 1 and choices[2].variant.tag == 2 and choices[3].variant.tag == 0)
+  case otherwise:body().terminator when unreachable() then else raise "own union should be closed" end
+  const pair = choices[1].target.target
+  const fields = pair:body().instructions
+  for i = 1, 2 do
+    case fields[i].op
+    when case_part(input, variant, part) then
+      test.assert(input == subject and variant == choices[1].variant and part.logical_index == 2 - i)
+    else raise "case part not projected at its binding" end
+  end
+  const join = jump(pair).target
+  for i = 1, #choices do
+    const entry = choices[i].target.target
+    const edge = jump(entry)
+    test.assert(edge.target == join and #edge.arguments == 1)
+    const code = entry:body().instructions
+    test.assert(edge.arguments[1] == code[#code].outputs[1])
+  end
+  test.assert(returned(join)[1] == join:body().parameters[1])
+  test.assert(strings.find(module:dump(), "1:pair") ~= nil)
+end
+
+function test_open_union_and_private_tags(_: test.Context)
+  const lib = imported_source("union T local hidden(integer) none() just(integer) end")
+  const start = "local l=import 'lib' function f(t:l.T): integer case t "
+  const arms = "when none() then return 0 when just(x) then return x "
+  const fallback = "else return 73 end end"
+  const public = client_ir(start .. arms .. fallback, checker.Imported.public(lib:declared_interface()))
+  const _, choices, other = selected(public.functions[1].entry)
+  test.assert(#choices == 2 and #public.source_shapes == 0)
+  test.assert(returned(other)[1] == other:body().instructions[1].outputs[1])
+  const all = client_ir("local l=import 'lib.titan' function f(t:l.T): integer case t " ..
+                        arms .. "when hidden(x) then return x end end", lib:source_view())
+  const _, direct, done = selected(all.functions[1].entry)
+  test.assert(#all.source_shapes == 1 and direct[3].variant.tag == 2)
+  case done:body().terminator when unreachable() then else raise "lost verified coverage" end
+  case all.requirements[1]
+  when union_shape(_, visible, total) then test.assert(#visible == 2 and total == 3)
+  else raise "expected the public shape plus independent count" end
+  const forged = tir.TirModule(all.name, all.target, all.phase, all.declared, all.requirements,
+                               all.functions, nil, {}, {}, {}, {})
+  rejected(verifier.semantic(forged, After(nil)), "VariantShape")
+  const leaked = tir.TirModule(public.name, public.target, public.phase, public.declared, public.requirements,
+                               public.functions, nil, {}, {}, {}, {}, {}, all.source_shapes)
+  rejected(verifier.semantic(leaked, After(nil)), "SourceShape")
+end
+
+function test_source_private_union_has_no_public_requirement(_: test.Context)
+  const lib = imported_source("local union Hidden value(integer) end")
+  const code = [[local l = import 'lib.titan'
+    local function get(v: l.Hidden): integer case v when value(n) then return n end end]]
+  const client = client_ir(code, lib:source_view())
+  test.assert(#client.requirements == 0 and #client.source_shapes == 1)
+  const _, cases, otherwise = selected(client.functions[1].entry)
+  test.assert(#cases == 1 and #returned(cases[1].target.target) == 1)
+  case otherwise:body().terminator when unreachable() then else raise "private inventory lost" end
+end
+
+function test_open_union_preserves_unmatched_fallthrough(_: test.Context)
+  const lib = imported_source("union T a() b() end")
+  const code = [[local l=import 'lib'
+    function f(t:l.T):integer
+      local n = 0
+      case t when a() then n=1 when b() then n=2 end
+      return n
+    end]]
+  const module = client_ir(code, checker.Imported.public(lib:declared_interface()))
+  const fn = module.functions[1]
+  const _, choices, otherwise = selected(fn.entry)
+  const no_match = jump(otherwise)
+  test.assert(no_match.target == jump(choices[1].target.target).target)
+  test.assert(no_match.arguments[1] == fn.entry:body().instructions[1].outputs[1])
+  case module.requirements[1]
+  when union_shape(_, _, total) then test.assert(total == nil)
+  else raise "no public union dependency" end
+end
+
+function test_arm_inside_recovery_keeps_payload_home(_: test.Context)
+  const module = compile([[union T a(integer) b() end
+    function f(t:T?):integer
+      case t
+      when a(n) then raise 5 catch return n
+      when b() then return 0
+      end
+    end]])
+  const fn = module.functions[3]
+  const _, dispatch = invoke(fn.entry)
+  const subject, choices = selected(dispatch)
+  test.assert(subject == dispatch:body().parameters[1])
+  const start = choices[1].target.target:body()
+  const value = start.instructions[1].outputs[1]
+  case start.instructions[2].op
+  when store(home, input) then
+    test.assert(input == value)
+    const handler = fn.regions[1].handler:body()
+    case handler.instructions[3].op
+    when load(slot) then test.assert(slot == home)
+    else raise "lost captured case binding" end
+  else raise "arm-local catch saw no recovery value" end
+end
+
+function test_method_receiver_and_bound_signature(_: test.Context)
+  const module = compile([[union Maybe none() some(integer) end
+    function Maybe:read():integer
+      case self when some(x) then return x when none() then return 0 end
+    end
+    function f():integer return Maybe.some(9):read() end
+    function g(m:Maybe):integer local read=m:read return read() end]])
+  const method = module.functions[3]
+  test.assert(method.symbol.receiver ~= nil and #method.symbol.declared.inputs == 0)
+  const subject = selected(method.entry)
+  test.assert(subject == method.entry:body().parameters[1])
+  const _, call = invoke(module.functions[4].entry)
+  const op = invoke(call)
+  case op
+  when direct(symbol, receiver, args) then
+    test.assert(symbol == method.symbol and receiver == call:body().parameters[1] and #args == 0)
+  else raise "lost direct receiver" end
+  local forwarded: tir.Block?
+  const bind = module.functions[5].entry:body()
+  case bind.terminator
+  when invoke(step, result, failure, abandon) then
+    case step
+    when bound_method(receiver, symbol) then
+      test.assert(receiver == bind.parameters[1] and symbol == method.symbol and failure ~= nil and not abandon)
+    else raise "missing typed receiver capture" end
+    forwarded = result.continuation.target
+  else raise "closure construction needs an error exit" end
+  const indirect = invoke(forwarded)
+  case indirect
+  when indirect(callee, sig, args) then
+    test.assert(callee == forwarded:body().parameters[1] and #sig.inputs == 0 and #args == 0)
+  else raise "bound method kept declaration authority" end
+end

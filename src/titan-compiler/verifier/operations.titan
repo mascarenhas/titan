@@ -31,51 +31,37 @@ local function Graph:integer_operands(left: tir.Def, right: tir.Def)
 end
 
 local function Graph:conversion(input: tir.Def, plan: types.Conversion, outputs: const {tir.Def}, span: source.Span)
-  case plan
-  when identity() then
-    self:result(outputs, input.ty, span)
-    if self.module.physical and not input.rep:same(outputs[1].rep) then
-      expect(input, boolean_type); carrier(input, flag_rep)
+  const output = single(outputs, span)
+  if not scalar_shape(input.ty, output.ty, plan) then
+    raise problem(span, "Conversion", "scalar plan cannot adjust " .. input.ty:display() .. " to " .. output.ty:display())
+  end
+  if self.module.physical then
+    carrier(output, abi.parameter(output.ty))
+    case plan
+    when identity() then
+      if not input.rep:same(output.rep) then expect(input, boolean_type); carrier(input, flag_rep) end
+    when int_to_float() then carrier(input, abi.parameter(integer_type))
     end
-  when int_to_float() then
-    expect(input, integer_type)
-    if self.module.physical then carrier(input, abi.parameter(integer_type)) end
-    self:result(outputs, float_type, span)
-  when present() then
-    case input.ty
-    when option(base) then self:result(outputs, base, span)
-    else raise problem(span, "Conversion", "presence check requires an option")
-    end
-  when strict(ty) then
-    if not input.ty:same(value_type) and not (input.ty:same(float_type) and ty:same(integer_type)) then
-      raise problem(span, "Conversion", "strict conversion has no dynamic or numeric input")
-    end
-    self:result(outputs, ty, span)
-  when dynamic(ty) then expect(input, value_type); self:result(outputs, ty, span)
-  when test(ty) then
-    if not ty:same(boolean_type) then raise problem(span, "Conversion", "truth test must produce a boolean") end
-    self:result(outputs, boolean_type, span)
-  when wrap(ty) then
-    if not ty:same(value_type) and not ty:same(input.ty:optional()) and
-       not (input.ty:same(nil_type) and ty:accepts_nil()) then
-      raise problem(span, "Conversion", "invalid injection into value or option")
-    end
-    self:result(outputs, ty, span)
-  when foreign(ct) then
-    if not to_c(input.ty, ct) then raise problem(span, "Conversion", "invalid adjustment to C carrier") end
-    self:result(outputs, types.Type.foreign(ct), span)
   end
 end
 
-local function Module:field(owner: tir.Def, field: types.Field, span: source.Span)
+local function Module:member_type(ty: types.Type, scheme: types.Scheme?, args: const {types.Type},
+                                  span: source.Span): types.Type
+  if self.physical then
+    return scheme and types.erase(ty, scheme, nil) or ty
+  end
+  const projection? = instantiate(scheme, args, span)
+  return projection and projection:rewrite(ty) or ty
+end
+
+local function Module:field(owner: tir.Def, field: types.Field, span: source.Span): types.Type
   case owner.ty
-  when nominal(id) then
-    const fields? = self.records[qualify(id.module, id.name)]
+  when nominal(id, args) then
+    const key = qualify(id.module, id.name)
+    const fields? = self.records[key]
     if fields then
       for i = 1, #fields do
-        const item = fields[i]
-        if item.name == field.name and item.logical_index == field.logical_index and
-           item.is_const == field.is_const and item.ty:same(field.ty) then return end
+        if same_field(fields[i], field) then return self:member_type(field.ty, self.schemes[key], args, span) end
       end
     end
   end
@@ -102,7 +88,8 @@ local function Module:global(module: string, name: string, ty: types.Type, span:
   const key = qualify(module, name)
   const fn? = self.calls[key]
   if fn then
-    if not ty:same(types.Type.callable(fn.declared)) then raise problem(span, "GlobalType", "incompatible function reference") end
+    const sig = self.physical and fn.erased or fn.declared
+    if not ty:same(types.Type.callable(sig)) then raise problem(span, "GlobalType", "incompatible function reference") end
     return
   end
   const expected? = self.globals[key]
@@ -192,9 +179,9 @@ local function Graph:operation(op: tir.Op, outputs: const {tir.Def}, span: sourc
     self:address(home, def, span)
     if physical_phase then carrier(def, pointer_rep) end
   when field_write(owner, field, input) then
-    self.module:field(owner, field, span)
+    const ty = self.module:field(owner, field, span)
     if field.is_const then raise problem(span, "ConstField", "cannot replace a const field") end
-    expect(input, field.ty); no_result(outputs, span)
+    expect(input, ty); no_result(outputs, span)
   when keep_alive() then no_result(outputs, span)
   when protect(region, entry) then
     self:region(region, span)
@@ -229,7 +216,28 @@ end
 
 local function Graph:semantic_op(op: tir.Op, outputs: const {tir.Def}, span: source.Span)
   case op
-  when direct(symbol, receiver, args) then self:call(symbol, receiver, args, outputs, span)
+  when direct(symbol, receiver, args, application) then self:call(symbol, receiver, args, outputs, span, application)
+  when alloc_variant(owner, variant, args) then self:allocate_variant(owner, variant, args, single(outputs, span), span)
+  when case_part(subject, variant, part) then self:case_part(subject, variant, part, outputs, span)
+  when instantiate(input, app) then
+    const fn = app.declaration
+    self.module:check_callable(fn, span)
+    expect(input, types.Type.callable(fn.declared))
+    const applied = self.module:application(app, fn, span)
+    self:result(outputs, types.Type.callable(applied), span)
+  when bound_method(receiver, method) then
+    self.module:check_method(receiver, method, span)
+    self:result(outputs, types.Type.callable(self.module.physical and method.erased or method.declared), span)
+  when adjust(input, target, plan) then
+    self.module:adjustment(input.ty, target, plan, false, span)
+    self:result(outputs, target, span)
+  when type_test(input, target, plan) then
+    self.module:adjustment(input.ty, target, plan, true, span)
+    self:result(outputs, boolean_type, span)
+  when c_bytes(input, count, test_only) then
+    if not byte_source(input.ty) then raise problem(span, "ByteSource", "expected a C character buffer") end
+    if count then expect(count, integer_type) end
+    self:result(outputs, test_only and boolean_type or string_type, span)
   when indirect(callee, sig, args, request) then
     expect(callee, types.Type.callable(sig))
     -- Lua 5.5.1: LUA_MULTRET in lua.h, MAXRESULTS in lstate.h.
@@ -252,9 +260,22 @@ local function Graph:semantic_op(op: tir.Op, outputs: const {tir.Def}, span: sou
     const fields? = self.module.records[name]
     if not fields or #args ~= #fields then raise problem(span, "RecordShape", "unknown record shape or wrong field count") end
     dense(args, span)
-    for i = 1, #args do expect(args[i], fields[i].ty) end
-    self:result(outputs, types.Type.nominal(owner, {}), span)
-  when field_read(owner, field) then self.module:field(owner, field, span); self:result(outputs, field.ty, span)
+    const output = single(outputs, span)
+    case output.ty
+    when nominal(id, parameters) then
+      if not owner:same(id) then raise problem(span, "RecordShape", "allocation has a different nominal result") end
+      const scheme? = self.module.schemes[name]
+      local applied: types.Substitution?
+      if self.module.physical then carrier(output, collectable_rep)
+      else applied = instantiate(scheme, parameters, span) end
+      for i = 1, #args do
+        local ty = fields[i].ty
+        if applied then ty = applied:rewrite(ty)
+        elseif self.module.physical and scheme then ty = types.erase(ty, scheme, nil) end
+        expect(args[i], ty)
+      end
+    else raise problem(span, "RecordShape", "expected a nominal result") end
+  when field_read(owner, field) then self:result(outputs, self.module:field(owner, field, span), span)
   when array_get(owner, key) then self:result(outputs, index_type(owner, key, true, false), span)
   when array_set(owner, key, input) then expect(input, index_type(owner, key, true, true)); no_result(outputs, span)
   when alloc_map(key, item) then
@@ -319,16 +340,34 @@ local function Graph:physical_op(op: tir.Op, outputs: const {tir.Def}, span: sou
   when number_text() then self:managed(op, outputs, span)
   when concat() then self:managed(op, outputs, span)
   when string_length() then self:managed(op, outputs, span)
+  when alloc_variant() then
+    self:managed(op, outputs, span)
+    carrier(outputs[1], collectable_rep)
+  when case_part() then self:managed(op, outputs, span)
+  when indirect() then self:managed(op, outputs, span); for i = 1, #outputs do ordinary_carrier(outputs[i]) end
+  when bound_method() then self:managed(op, outputs, span)
+  when adjust() then self:managed(op, outputs, span)
+  when type_test() then self:managed(op, outputs, span)
+  when c_bytes() then self:managed(op, outputs, span)
   when alloc_record(owner) then
     self:managed(op, outputs, span)
     self.module:layout(owner, span)
   when field_read(owner, field) then
     self:managed(op, outputs, span)
+    case owner.ty
+    when nominal(id) then case id.kind when interface_type() then return end end
     self.module:storage(owner, field, span)
   when alloc_map() then self:managed(op, outputs, span)
   when map_init() then self:managed(op, outputs, span)
   when map_get() then self:managed(op, outputs, span)
   when map_set() then self:managed(op, outputs, span)
+  when global_read(module, name) then
+    if not self.module.calls[qualify(module, name)] then
+      raise problem(span, "SemanticOperation", "module variable still lacks a physical storage plan")
+    end
+    const value = single(outputs, span)
+    self.module:global(module, name, value.ty, span)
+    ordinary_carrier(value)
   when module_ref(name) then
     local found = false
     const imports = self.module.ir.declared.imports
@@ -340,20 +379,23 @@ local function Graph:physical_op(op: tir.Op, outputs: const {tir.Def}, span: sou
     const output = single(outputs, span)
     expect(output, value_type); carrier(output, collectable_rep)
   when result_address(ordinal) then
-    if ordinal < 2 then raise problem(span, "ResultAddress", "expected a secondary result position") end
+    if ordinal < 1 then raise problem(span, "ResultAddress", "invalid result position") end
     const output = single(outputs, span)
     expect(output, opaque_pointer); carrier(output, pointer_rep)
   when native_call(symbol, signature, args) then
     self.module:check_callable(symbol, span)
     if not signature:same(abi.signature(symbol, target)) then raise problem(span, "AbiSignature", "call ABI mismatch") end
     carriers(args, signature.parameters, span)
-    fixed_results(symbol.erased, span)
+    const first = fixed_results(symbol.erased, signature, span)
     result_tuple(outputs, symbol.erased, span)
     self:hidden_arguments(symbol, args, span)
     local start = 4
-    if symbol.receiver then expect(args[start], symbol.receiver); start = start + 1 end
+    if symbol.receiver then
+      self.module:check_method(args[start], symbol, span)
+      start = start + 1
+    end
     for i = 1, #symbol.erased.inputs do expect(args[start + i - 1], symbol.erased.inputs[i]) end
-    for i = 2, #outputs do
+    for i = first, #outputs do
       const destination = args[#args - #outputs + i]
       const address? = self:producer(destination)
       local matches = false

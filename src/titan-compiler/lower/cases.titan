@@ -1,0 +1,57 @@
+-- A public inventory may grow after the client was built. Only an own
+-- declaration or a checked count requirement seals the default path. Even a
+-- written, statically unreachable else has already been typechecked.
+local function Unit:closed(ty: types.Type): boolean
+  case ty
+  when nominal(owner) then
+    if owner.module == self.name then return true end
+    for i = 1, #self.requirements do
+      case self.requirements[i]
+      when union_shape(other, _, total) then if owner:same(other) then return total ~= nil end
+      end
+    end
+    -- A local-only union has no public requirement. A trusted, direct source
+    -- import fixes that private declaration in the producing source closure.
+    for i = 1, #self.source_shapes do
+      case self.source_shapes[i]
+      when union_type(other) then if owner:same(other) then return true end
+      end
+    end
+  end
+  return false
+end
+
+local function Builder:select_variant(expr: checker.Expression, arms: const {checker.CaseArm},
+                                       otherwise: checker.Block?, exhaustive: boolean, span: source.Span)
+  const subject = self:expression(expr)
+  const parent = self.current
+  const choices: {tir.Choice}, exits: {Draft} = {}, {}
+  for i = 1, #arms do
+    const arm = arms[i]
+    const start = self:block(arm.span, Incoming.path(parent))
+    choices[i] = tir.Choice(arm.variant, tir.Edge(start.block, {}))
+    self.current = start
+    -- Project exactly the named/positional subset, before any arm-local
+    -- protection: a catch in that arm can observe its binders.
+    for j = 1, #arm.bindings do
+      const pair = arm.bindings[j]
+      const binding = pair.binding
+      const op = tir.Op.case_part(subject, arm.variant, pair.part)
+      self:bind(binding, self:define(op, binding.ty, binding.span))
+    end
+    self:statements(arm.body)
+    if self.stopped then return end
+    if not self.current.exit then exits[#exits + 1] = self.current end
+  end
+  const unmatched = self:block(otherwise and otherwise.span or span, Incoming.path(parent))
+  parent.exit = tir.Term.select_variant(subject, choices as const {tir.Choice}, tir.Edge(unmatched.block, {}))
+  self.current = unmatched
+  if otherwise then self:statements(otherwise) end
+  if self.stopped then return end
+  if not self.current.exit then
+    if exhaustive and self.unit:closed(expr.ty) then self.current.exit = tir.Term.unreachable()
+    else exits[#exits + 1] = self.current end
+  end
+  if #exits == 1 then self.current = exits[1]
+  elseif #exits > 1 then self.current = self:block(span, Incoming.join(exits as const {Draft}, {})) end
+end

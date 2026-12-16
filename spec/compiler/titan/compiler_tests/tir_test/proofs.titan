@@ -1,0 +1,117 @@
+-- Deliberately forged SSA uses a real provider's detached variant rows so
+-- field spelling, location and arity checks cannot hide a missing tag proof.
+local function bad_dispatch(issue: string)
+  const lib = imported_source("union U a(integer) b(integer) end")
+  const span = location()
+  case lib:declared_interface().exports[1]
+  when union_type(owner, variants, total) then
+    const ty = types.Type.nominal(owner, {})
+    const a, b = variants[1], variants[2]
+    const entry, first, second, other = tir.Block(span), tir.Block(span), tir.Block(span), tir.Block(span)
+    const x, y = tir.Def(ty, nil, span), tir.Def(ty, nil, span)
+    const arm = tir.Choice(a, tir.Edge(first, {}))
+    const variant = issue == "DuplicateTag" and a or b
+    const options: const {tir.Choice} = {arm, tir.Choice(variant, tir.Edge(second, {}))}
+    entry:seal(tir.Body({x, y}, {}, tir.Term.select_variant(x, options, tir.Edge(other, {}))))
+    const value = tir.Def(int, nil, span)
+    const selected_variant = issue == "InactiveVariant" and b or a
+    const input = issue == "OtherSubject" and y or x
+    local part = selected_variant.parts[1]
+    if issue == "CasePart" then part = types.Field(part.name, part.ty, part.is_const, 1) end
+    const read = tir.Op.case_part(input, selected_variant, part)
+    first:seal(tir.Body({}, {tir.Inst({value}, read, span)}, tir.Term.ret({value})))
+    const zero = tir.Def(int, nil, span)
+    second:seal(tir.Body({}, {iconst(zero, 0)}, tir.Term.ret({zero})))
+    other:seal(tir.Body({}, {}, tir.Term.unreachable()))
+    const symbol = scalar_symbol({ty, ty}, {int})
+    const fn = tir.Func(symbol, tir.Role.body(), nil, entry, {entry, first, second, other}, {}, {})
+    const snapshot = types.InterfaceSnapshot("app", destination().abi_key, {types.Export.func(symbol)},
+                                            {types.Import("lib", false)}, {}, {}, {})
+    local closed: integer?
+    if issue ~= "OpenCase" then closed = total end
+    const proof = types.Requirement.union_shape(owner, variants, closed)
+    const module = tir.TirModule("app", destination(), tir.Phase.semantic(), snapshot, {proof}, {fn}, nil, {}, {}, {}, {})
+    rejected(verifier.semantic(module, After(nil)), issue == "OtherSubject" and "InactiveVariant" or issue)
+  else raise "expected a union projection" end
+end
+
+function test_activation_belongs_to_a_particular_subject_and_case_edge(_: test.Context)
+  bad_dispatch("InactiveVariant")
+  bad_dispatch("OtherSubject")
+  bad_dispatch("CasePart")
+  bad_dispatch("DuplicateTag")
+  bad_dispatch("OpenCase")
+end
+
+function test_checked_receiver_from_an_imported_owner(_: test.Context)
+  const lib = imported_source([[record R local item:integer end
+    function R.new(n: integer): R return {item=n} end
+    function R:read(): integer return self.item end]])
+  const client = client_ir([[local p = import 'lib'
+    function f(): integer local get = p.R(9):read return get() end]], checker.Imported.public(lib:declared_interface()))
+  const _, call = invoke(client.functions[1].entry)
+  const binding = invoke(call)
+  case binding
+  when bound_method(value, fn) then
+    test.assert(fn.owner.module == "lib" and fn.owner.name == "R" and value == call:body().parameters[1])
+    const requirements: {types.Requirement} = {}
+    for i = 1, #client.requirements do
+      local keep = true
+      case client.requirements[i] when callable(symbol) then keep = symbol.name ~= "read" end
+      if keep then requirements[#requirements + 1] = client.requirements[i] end
+    end
+    const unbound = tir.TirModule(client.name, client.target, client.phase, client.declared,
+                                  requirements as const {types.Requirement}, client.functions, nil, {}, {}, {}, {})
+    rejected(verifier.semantic(unbound, After(nil)), "UnknownCallee")
+  else raise "no imported method extraction" end
+end
+
+function test_application_requires_original_erasure(_: test.Context)
+  const lib = imported_source("function id<|T|>(x:T):T return x end")
+  const client = client_ir("local p=import 'lib' function f():integer return p.id(3) end",
+                           checker.Imported.public(lib:declared_interface()))
+  const fn = client.functions[1]
+  const entry = fn.entry:body()
+  case entry.terminator
+  when invoke(op, normal, failure, abandon, span) then
+    case op
+    when direct(symbol, receiver, args, app) then
+      const forged = types.Application(symbol, app.owner_args, app.function_args, app.applied, app.applied)
+      const block = tir.Block(fn.entry.span)
+      block:seal(tir.Body(entry.parameters, entry.instructions, tir.Term.invoke(
+          tir.Op.direct(symbol, receiver, args, forged), normal, failure, abandon, span)))
+      const blocks = {block}
+      for i = 2, #fn.blocks do blocks[i] = fn.blocks[i] end
+      const body = tir.Func(fn.symbol, fn.role, nil, block, blocks as const {tir.Block}, {}, {})
+      const bad = tir.TirModule(client.name, client.target, client.phase, client.declared,
+                                 client.requirements, {body}, nil, {}, {}, {}, {})
+      rejected(verifier.semantic(bad, After(nil)), "Application")
+    else raise "expected a direct generic call" end
+  else raise "expected invoke" end
+end
+
+function test_physical_erasure_is_recursive(_: test.Context)
+  const span = location()
+  const owner = types.Owner("app", "Box", types.OwnerKind.record_type())
+  const applied = types.Type.nominal(owner, {int})
+  const item = types.Type.option(types.Type.array(types.Qualifier.view(), applied))
+  const entry = tir.Block(span)
+  const params = hidden(span)
+  params[4] = tir.Def(item, abi.parameter(item), span)
+  entry:seal(tir.Body(params as const {tir.Def}, {}, tir.Term.ret({})))
+  rejected(physical(scalar_symbol({item}, {}), {entry}, {}), "Erasure")
+end
+
+function test_adjustment_witness_cannot_redirect_a_method(_: test.Context)
+  const module = compile([[interface Reader function read(): integer end
+    record R end
+    function R:read(): integer return 1 end
+    function R:other(): integer return 2 end
+    function view(x: R): Reader return x end]])
+  const proof = module.witnesses[1]
+  const method = types.MethodMapping(module.functions[3].symbol, proof.methods[1].target, nil, true)
+  const altered = types.Witness(proof.concrete, proof.interface_type, {}, {method})
+  const forged = tir.TirModule(module.name, module.target, module.phase, module.declared, {}, module.functions,
+                               nil, {}, module.local_entries, {}, {}, {}, {}, {altered})
+  rejected(verifier.semantic(forged, After(nil)), "WitnessMethod")
+end

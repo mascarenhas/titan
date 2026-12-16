@@ -50,6 +50,15 @@ local function Builder:storage_in(block: checker.Block, pending: {checker.Block}
     when branch(_, yes, no) then
       if self:storage_in(yes, pending) then crosses = true end
       if no and self:storage_in(no, pending) then crosses = true end
+    when case_of(_, arms, otherwise) then
+      for j = 1, #arms do
+        const arm = arms[j]
+        if self:storage_in(arm.body, pending) then
+          for k = 1, #arm.bindings do self:carry(arm.bindings[k].binding) end
+          crosses = true
+        end
+      end
+      if otherwise and self:storage_in(otherwise, pending) then crosses = true end
     when bind(bindings) then
       for j = 1, #bindings do
         const binding = bindings[j]
@@ -64,6 +73,7 @@ end
 local function Builder:prepare_storage(fn: checker.Function)
   const pending: {checker.Block} = {}
   const crosses = self:storage_in(fn.body, pending)
+  if crosses and fn.receiver then self:carry(fn.receiver) end
   for i = 1, #fn.parameters do
     const binding = fn.parameters[i]
     if crosses then self:carry(binding)
@@ -198,7 +208,7 @@ local function Builder:guard(body: checker.Block, handler: checker.Handler, span
   self.caught = old
   if normal then
     if self.current.exit then self.current = normal
-    else self.current = self:block(span, Incoming.join(normal, self.current, {}, {})) end
+    else self.current = self:block(span, Incoming.join({normal, self.current}, {})) end
   end
 end
 
