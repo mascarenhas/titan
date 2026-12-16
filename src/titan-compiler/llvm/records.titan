@@ -232,7 +232,10 @@ local function Image:accessor(name: string, field: types.Field, storage: types.S
   else
     const item = self:checked(fn, state, module, field.ty, out)
     self:write_field(state, object, storage, field.ty, item)
-    case storage when traced() then self:external("titan_value_barrier", void, {ptr, ptr, ptr}, {state, object, out}) end
+    case storage
+    when traced(slot) then
+      self:external("titan_value_barrier", void, {ptr, ptr, ptr}, {state, object, self:offset(object, self:uv(slot))})
+    end
     self:ret()
   end
   return self:address(fn)
@@ -263,14 +266,18 @@ local function Image:constructor(name: string, plan: RecordPlan): integer
   const state, module, tag = self:parameter(fn, 0), self:parameter(fn, 1), self:parameter(fn, 2)
   const input, result = self:parameter(fn, 3), self:parameter(fn, 4)
   self:require(fn, self:binary(eq, tag, self:constant(i64, strings.pack("<i8", 0))), state, input, "record tag 0")
+  -- Slot zero receives the fresh record. An earlier field conversion can
+  -- allocate an Interface wrapper not held by the original input Array.
   const items: {integer} = {}
+  const base = self:helper(abi.Helper.values_open(), {state, self:int(1 + #plan.fields)})
   for i = 1, #plan.fields do
     const snapshot = self:snapshot()
     self:helper(abi.Helper.projection_load(),
                   {state, input, self:int(#plan.fields), self:int(i), snapshot})
-    items[i] = self:checked(fn, state, module, plan.fields[i].ty, snapshot)
+    const ty = plan.fields[i].ty
+    items[i] = self:checked(fn, state, module, ty, snapshot)
+    self:box(state, self:root_at(state, base, i), ty, items[i])
   end
-  const base = self:helper(abi.Helper.values_open(), {state, self:int(1)})
   const object = self:allocate(state, module, base, plan, items as const {integer})
   self:external("titan_value_userdata", void, {ptr, ptr, ptr}, {state, result, object})
   self:external("titan_values_close", void, {ptr, self.size_type}, {state, base})

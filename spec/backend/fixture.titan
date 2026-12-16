@@ -284,6 +284,13 @@ end
 
 function Row:exact(): string return self.label end
 function Row:read(key: value): value return key end
+
+interface Routing
+  function route<|T|>(x:T, y:integer?): T
+end
+function Row:route<|U|>(key:U): U return key end
+function routing(r: Row): Routing return r end
+function route(v: Routing, x: integer): integer return v:route(x,nil) end
 function view(r: Row): View return r end
 function call_view(v: View): integer return v:read{ i=3 } end
 function read_view(v: View): float return v.n end

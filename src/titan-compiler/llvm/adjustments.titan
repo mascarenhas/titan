@@ -98,11 +98,16 @@ local function Image:adapter_component(fn: Function, state: integer, module: int
 end
 
 local function Image:method_adapter(fn: Function, mapping: types.MethodMapping, span: source.Span?)
-  self:adaptation(fn, mapping.source.erased, mapping.target.erased, mapping.adapter, mapping.source, nil, span)
+  -- The checker alpha-aligns the adapter's method parameters to the
+  -- required declaration. Without a plan, the original binder still owns them.
+  local scheme? = mapping.source.scheme
+  if mapping.adapter then scheme = mapping.target.scheme end
+  self:adaptation(fn, mapping.source.erased, mapping.target.erased, mapping.adapter, mapping.source, nil, span, scheme)
 end
 
 local function Image:adaptation(fn: Function, source_sig: types.Signature, target: types.Signature,
-                               adapter: types.CallableAdapter?, method: types.Callable?, relay: Relay?, site: source.Span?)
+                               adapter: types.CallableAdapter?, method: types.Callable?, relay: Relay?, site: source.Span?,
+                               scheme: types.Scheme?)
   self:start(fn)
   const state, module = self:parameter(fn, 0), self:parameter(fn, 1)
   if relay then self:location(relay.scope, relay.span) end
@@ -111,8 +116,12 @@ local function Image:adaptation(fn: Function, source_sig: types.Signature, targe
   end
   const base = self:helper(abi.Helper.values_open(),
                           {state, self:int(#source_sig.inputs + #source_sig.results + #target.results)})
-  const applied_source = adapter and adapter.source or method and method.declared or source_sig
-  const applied_target = adapter and adapter.target or applied_source
+  local applied_source = adapter and adapter.source or method and method.declared or source_sig
+  local applied_target = adapter and adapter.target or applied_source
+  if scheme then
+    applied_source = types.erase_signature(applied_source, nil, scheme)
+    applied_target = types.erase_signature(applied_target, nil, scheme)
+  end
   const span? = relay and relay.span or site
   const actuals: {integer} = {}
   const hidden = method and 4 or 3
