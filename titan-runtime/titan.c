@@ -1661,14 +1661,14 @@ typedef struct {
 /* Only the private linkage spelling of a generated outline is eligible.
 ** A user-visible name or an unregistered ordinary symbol is not authority. */
 static size_t titan_outline_stem(const char *sym, size_t n) {
-    static const char marker[] = "_titan__protected_";
+    static const char marker[] = "__protected_";
     size_t digits = n;
     while (digits && sym[digits - 1] >= '0' && sym[digits - 1] <= '9')
         --digits;
-    if (digits == n || sym[digits] == '0' || digits < sizeof(marker) ||
+    if (digits == n || sym[digits] == '0' || digits <= sizeof(marker) - 1 ||
         memcmp(sym + digits - (sizeof(marker) - 1), marker, sizeof(marker) - 1))
         return 0;
-    return digits - (sizeof("__protected_") - 1);
+    return digits - (sizeof(marker) - 1);
 }
 #else
 typedef int TitanTraceParent;

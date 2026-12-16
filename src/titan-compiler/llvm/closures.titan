@@ -39,7 +39,8 @@ local function lua_result_kind(ty: types.Type): integer
 end
 
 local function Flow:indirect(callee: tir.Def, sig: types.Signature, inputs: const {tir.Def}, outputs: const {tir.Def},
-                              wanted: integer, input_tail: tir.Home?, output_tail: tir.Flex?): integer
+                              wanted: integer, input_tail: tir.Home?, output_tail: tir.Flex?,
+                              span: source.Span): integer
   const image, state, boxed = self.image, self.state, self.values[callee]
   const shape = image:call_type(sig)
   const mode = image:helper(abi.Helper.callable_mode(), {state, boxed, shape.key})
@@ -53,7 +54,7 @@ local function Flow:indirect(callee: tir.Def, sig: types.Signature, inputs: cons
   const fast, slow, join = image:block(self.fn), image:block(self.fn), image:block(self.fn)
   image:branch(image:binary(eq, mode, image:int(1)), fast, slow)
   image:position(fast)
-  image:location(self.body_scope, callee.span)
+  image:location(self.body_scope, span)
   const data = image:field("TValue", "value_")
   const closure = image:pointer(boxed, data)
   const module = image:pointer(closure, image:upvalue(0) + data)
@@ -69,7 +70,7 @@ local function Flow:indirect(callee: tir.Def, sig: types.Signature, inputs: cons
   if first == 2 and #outputs > 0 then image:store_result(state, slots[1], outputs[1].ty, result) end
   image:jump(join)
   image:position(slow)
-  image:location(self.body_scope, callee.span)
+  image:location(self.body_scope, span)
   const tag = image.spec.runtime_layout:structure("TValue")
   local snapshots = image:none()
   local nargs = image:int(#inputs)
@@ -99,7 +100,7 @@ local function Flow:indirect(callee: tir.Def, sig: types.Signature, inputs: cons
     const offset = image:binary(add, base, image:size((i - 1) * stride))
     image:external("titan_lua_result", void, {ptr, image.size_type, i32, i32, ptr},
                    {state, offset, image:int(lua_result_kind(ty)), mode, value})
-    const checked = image:checked(self.fn, state, self.values[self.owner], ty, value, callee.span, self.body_scope)
+    const checked = image:checked(self.fn, state, self.values[self.owner], ty, value, span, self.body_scope)
     image:store_result(state, slots[i], ty, checked)
     -- A projected Interface result may be freshly allocated and must
     -- stay alive while converting every later visible Lua result.
@@ -114,13 +115,13 @@ local function Flow:indirect(callee: tir.Def, sig: types.Signature, inputs: cons
     const item = home.ty
     const start = image:binary(add,base,image:size(#outputs * stride))
     image:each_index(self.fn,count,function(i:integer)
-      image:location(self.body_scope,callee.span)
+      image:location(self.body_scope,span)
       local offset = image:binary(37,i,image:integer(stride))
       if image.size_type == i32 then offset = image:cast(trunc,offset,i32) end
       const actual = image:snapshot()
       image:external("titan_lua_result",void,{ptr,image.size_type,i32,i32,ptr},
                      {state,image:binary(add,start,offset),image:int(lua_result_kind(item)),mode,actual})
-      const checked = image:checked(self.fn,state,self.values[self.owner],item,actual,callee.span,self.body_scope)
+      const checked = image:checked(self.fn,state,self.values[self.owner],item,actual,span,self.body_scope)
       self:write_tail(home,i,checked)
     end)
     image:set_count(output,count)
@@ -128,7 +129,7 @@ local function Flow:indirect(callee: tir.Def, sig: types.Signature, inputs: cons
   image:external("titan_values_close", void, {ptr, image.size_type}, {state, base})
   image:jump(join)
   image:position(join)
-  image:location(self.body_scope, callee.span)
+  image:location(self.body_scope, span)
   for i = 2, #outputs do self.values[outputs[i]] = image:load_result(slots[i], outputs[i].ty) end
   if #outputs == 0 then return 0 end
   return image:load_result(slots[1], outputs[1].ty)
@@ -142,11 +143,11 @@ local function Image:bound_entry(original: Entry, payload: integer): Entry
   const symbol, stem = original.symbol, original.native.name .. "_bound"
   const key = self:global(self:counted(abi.function_key(symbol.erased)), stem .. "_key", self.pointer_bytes)
   const signature = abi.callable_signature(symbol.erased, nil, self.spec)
-  const native = self:native(stem, signature, internal)
+  const native = self:native(stem, signature, internal, false, true)
   const flags = uwtable | noinline | nomerge
   const entry = Entry(symbol, original.span, native, self:declare(stem .. "_titanentry_lua", internal, i32, {ptr}, flags),
                       self:declare(stem .. "_titanentry_strict", internal, i32, {ptr}, flags), key, true)
-  const display = symbol.module .. "." .. symbol:qualified_name()
+  const display = trace_display(symbol.module, symbol, original.span, false)
   const span = original.span
   const scope = self:subprogram(native, span, display)
   self:start(native)

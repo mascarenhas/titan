@@ -155,6 +155,29 @@ typedef struct {
     size_t message_length, trace_length;
 } Failure;
 
+static int line_ends_with_main(const char *line, size_t len, const char *name, size_t name_len) {
+    const size_t suffix_len = 4 + name_len + 5;
+    if (len < suffix_len) return 0;
+    const char *p = line + len - suffix_len;
+    return memcmp(p, " in ", 4) == 0 && memcmp(p + 4, name, name_len) == 0 &&
+           memcmp(p + 4 + name_len, ".main", 5) == 0;
+}
+
+static size_t trim_main_trace(const char *trace, size_t length, const char *name) {
+    const size_t name_len = strlen(name);
+    const char *cursor = trace, *end = trace + length;
+    size_t trimmed = length;
+    while (cursor < end) {
+        const char *next = memchr(cursor, '\n', (size_t)(end - cursor));
+        const char *line_end = next ? next : end;
+        if (line_ends_with_main(cursor, (size_t)(line_end - cursor), name, name_len))
+            trimmed = (size_t)(line_end - trace);
+        if (!next) break;
+        cursor = next + 1;
+    }
+    return trimmed;
+}
+
 static Failure report(lua_State *L, const char *name) {
     const int error_index = lua_gettop(L);
     Failure failure = {0};
@@ -170,8 +193,10 @@ static Failure report(lua_State *L, const char *name) {
     titan_unwind_clear_trace(L);
     lua_pushvalue(L, error_index + 1);
     lua_setfield(L, LUA_REGISTRYINDEX, TITAN_BACKTRACE_KEY);
-    if (lua_type(L, error_index + 1) == LUA_TSTRING)
+    if (lua_type(L, error_index + 1) == LUA_TSTRING) {
         failure.trace = lua_tolstring(L, error_index + 1, &failure.trace_length);
+        failure.trace_length = trim_main_trace(failure.trace, failure.trace_length, name);
+    }
     const char *base = strrchr(name, '.');
     fprintf(stderr, "%s: ", base ? base + 1 : name);
     fwrite(failure.message, 1, failure.message_length, stderr);

@@ -1,5 +1,6 @@
 foreign import "ffi_values.h"
 foreign import "lobject.h"
+foreign import "lauxlib.h"
 foreign type FixtureSample = Sample
 
 local foreign function identity(x: int): int return x end
@@ -323,6 +324,29 @@ end
 
 function tvalue_option_test(v: value): boolean
   return v is (foreign TValue)?
+end
+
+foreign function public_raw_trace(state: *lua_State): int
+  return ffi.luaL_error(state, "raw-pub")
+end
+
+local foreign function private_raw_trace(state: *lua_State): int
+  return ffi.luaL_error(state, "raw-priv")
+end
+
+function foreign_trace_names(): (string, string)
+  local pub_tb, priv_tb = "", ""
+  do
+    const _ = public_raw_trace(L)
+  catch
+    pub_tb = traceback
+  end
+  do
+    const _ = private_raw_trace(L)
+  catch
+    priv_tb = traceback
+  end
+  return pub_tb, priv_tb
 end
 
 local union CaseStruct

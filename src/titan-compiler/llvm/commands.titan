@@ -90,6 +90,7 @@ local record Image
   pool_slot: integer
   current: integer
   active: Function?
+  active_location: integer
   functions: integer
   blocks: integer
   values: integer
@@ -107,7 +108,7 @@ local function Image.new(name: string, spec: targets.TargetSpec): Image
            public_count = 0, interfaces = {}, interface_order = {}, pairs = {}, pool = {}, pool_slot = -1,
            variables = {}, variable_types = {}, writers = {}, writer_order = {},
            adjustments = {}, relays = {}, lambdas = {}, inline_origin = 0,
-           current = 0,
+           current = 0, active_location = 0,
            c_declarations = {}, c_extents = {}, options = {}, raw_bindings = {}, raw_imports = {}, foreign_entries = {},
            adopters = {}, scope_identity = 0,
            owned_start = 0, owned_types = {}, owned_order = {},
@@ -182,10 +183,12 @@ local function Image:declare(name: string, linkage: integer, result: integer,
   return fn
 end
 
-local function Image:native(name: string, signature: abi.Signature, linkage: integer?, protected: boolean?): Function
+local function Image:native(name: string, signature: abi.Signature, linkage: integer?,
+                            protected: boolean?, allow_tail: boolean?): Function
   const params: {integer} = {}
   for i = 1, #signature.parameters do params[i] = self:carrier(signature.parameters[i]) end
   local flags = uwtable | noinline
+  if linkage ~= imported and not allow_tail then flags = flags | no_tail end
   if protected then flags = flags | nomerge | no_tail end
   return self:declare(name, linkage or public, self:carrier(signature.result), params as const {integer}, flags)
 end
@@ -214,10 +217,12 @@ end
 local function Image:position(block: integer)
   self.current = block
   self:command(5, strings.pack("<I4", block))
+  if self.active_location ~= 0 then self:command(30, strings.pack("<I4", self.active_location)) end
 end
 
 local function Image:start(fn: Function)
   self.active = fn
+  self.active_location = 0
   self:position(self:block(fn))
 end
 

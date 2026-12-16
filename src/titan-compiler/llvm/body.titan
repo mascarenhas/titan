@@ -37,7 +37,9 @@ local function Image:position_id(scope: integer, span: source.Span, origin: inte
 end
 
 local function Image:location(scope: integer, span: source.Span)
-  self:command(30, strings.pack("<I4", self:position_id(scope, span, self.inline_origin)))
+  const id = self:position_id(scope, span, self.inline_origin)
+  self.active_location = id
+  self:command(30, strings.pack("<I4", id))
 end
 
 local record Inlining
@@ -359,7 +361,7 @@ local function Flow:operation(inst: tir.Inst): integer
                  {self.state, module, values[receiver], image:c_string(bound_restore_name(method)), result})
     return result
   when indirect(callee, signature, args, request, input, output) then
-    return self:indirect(callee, signature, args, inst.outputs, request, input, output)
+    return self:indirect(callee, signature, args, inst.outputs, request, input, output, inst.span)
   when dots_count(home) then return self:dots_count(home)
   when run_range(origin, _, first, last) then return self:run_range(origin,first,last,inst.outputs,inst.span)
   when run_read(run, index, fill) then return self:run_read(run,index,fill,inst.outputs[1].ty,inst.span)
@@ -665,6 +667,7 @@ local function Flow:emit(entry: tir.Block, cancel: diagnostic.Cancel): boolean
       self.body_scope, image.inline_origin = inline.scope, inline.origin
     end
     const block_scope = image:lexical(self.body_scope, block.span)
+    image.active_location = 0
     image:position(self.blocks[block])
     image:location(block_scope, block.span)
     if i == 1 then
@@ -710,12 +713,14 @@ local function Flow:emit(entry: tir.Block, cancel: diagnostic.Cancel): boolean
   for i = 1, #self.trampolines do
     const item = self.trampolines[i]
     image.inline_origin = item.origin
+    image.active_location = 0
     image:position(item.block)
     image:location(item.scope, item.span)
     self:emit_copies(item.copies)
     image:jump(item.target)
   end
   image.inline_origin = 0
+  image.active_location = 0
   for i = 2, #self.order do self:attach(self.order[i]) end
   return true
 end

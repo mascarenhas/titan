@@ -205,7 +205,7 @@ export async function checkEmission(native, image, worker, buildPack) {
       assert.deepEqual(browserResult, result, 'different native/Node object, IR, launcher or key');
       const { object, launcher, ir, identity } = transcript(result);
       assert.match(ir, /!DISubprogram\(name: "fixture.adjust"/);
-      assert.match(ir, /!DISubprogram\(name: "fixture\.View\.read", linkageName: "[^"]+View\.read_titan"/);
+      assert.match(ir, /!DISubprogram\(name: "fixture\.View:read", linkageName: "[^"]+View\.read_titan"/);
       assert.match(ir, /call .*@titan_interface_method\(/);
       assert.match(ir, /call .*@titan_interface_witness\(/);
       assert.match(ir, /call .*@titan_transfer_restore_bound\(/);

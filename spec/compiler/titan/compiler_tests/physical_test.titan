@@ -395,3 +395,63 @@ end
   end
   test.assert(found)
 end
+
+function test_saved_action_preserves_home_initialization_across_defer(_: test.Context)
+  -- defer@122: repeat-until local declared after defer, definite assignment in
+  -- defer fallthrough, and definite assignment before break out of defer.
+  const repeat_ir = ok(physical.lower(semantic([[
+function run(): integer
+  local n = 0
+  repeat
+    defer n = n + 10
+    local done = true
+    n = n + 1
+  until done
+  return n
+end
+]]), active)).ir
+  ok(verifier.physical(repeat_ir, active))
+
+  const assign_ir = ok(physical.lower(semantic([[
+local function touch() end
+function fallthrough(): integer
+  local x: integer
+  do
+    defer touch()
+    x = 42
+  end
+  return x
+end
+function break_out(): integer
+  local x: integer
+  while true do
+    defer touch()
+    x = 42
+    break
+  end
+  return x
+end
+function nested_repeat(): integer
+  local n = 0
+  repeat
+    defer n = n + 10
+    local a = true
+    defer n = n + 100
+    local b = true
+    n = n + 1
+  until a and b
+  return n
+end
+function multi_exit(flag: boolean): integer
+  local x: integer
+  while true do
+    if flag then x = 1; break end
+    defer touch()
+    x = 2
+    break
+  end
+  return x
+end
+]]), active)).ir
+  ok(verifier.physical(assign_ir, active))
+end

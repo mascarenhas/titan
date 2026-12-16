@@ -17,6 +17,11 @@ local record Symbol
   const getter: Function?
 end
 
+local record RawTrace
+  const symbol: string
+  const display: string
+end
+
 local function mangle(name: string): string
   return (strings.gsub(name, "[.-]", function (_: string): string return "_" end))
 end
@@ -25,6 +30,20 @@ local function qualified(symbol: types.Callable): string
   const owner? = symbol.owner
   if owner then return owner.name .. "." .. symbol.name end
   return symbol.name
+end
+
+local function trace_display(module_name: string, symbol: types.Callable,
+                             span: source.Span, is_lambda: boolean): string
+  if is_lambda then
+    const line = span:line_column()
+    return "anonymous function at " .. span.file.display_path .. ":" .. line
+  end
+  const owner? = symbol.owner
+  if owner then
+    const sep = symbol.receiver and ":" or "."
+    return module_name .. "." .. owner.name .. sep .. symbol.name
+  end
+  return module_name .. "." .. symbol.name
 end
 
 local function body_name(symbol: types.Callable): string
@@ -148,10 +167,11 @@ local function browser_markers(ir: tir.TirModule): (boolean, boolean)
   return vfs, process
 end
 
-local function Image:initialize(init: Function, resolver: Function, view: integer,
-                                closures: const {Entry}, imports: const {Import}, payload: integer,
+local function Image:initialize(init: Function, resolver: Function, view: integer, closures: const {Entry},
+                                imports: const {Import}, payload: integer,
                                 plans: const {RecordPlan}, required: const {RecordPlan},
                                 pool: const {integer}, slots: integer, traced: const {Entry},
+                                raw_traced: const {RawTrace},
                                 unions: const {UnionPlan}, union_imports: const {UnionPlan},
                                 vfs_linked: boolean, process_linked: boolean)
   self:start(init)
@@ -201,10 +221,16 @@ local function Image:initialize(init: Function, resolver: Function, view: intege
   end
   for i = 1, #traced do
     const entry = traced[i]
-    const display = self.name .. "." .. qualified(entry.symbol)
+    const display = trace_display(self.name, entry.symbol, entry.span, entry.captures ~= nil)
     self:helper(abi.Helper.trace_function(),
                 {state, self:c_string(entry.native.name), self:c_string(display),
                  self:address(entry.lua), self:address(entry.strict)})
+  end
+  for i = 1, #raw_traced do
+    const item = raw_traced[i]
+    self:helper(abi.Helper.trace_function(),
+                {state, self:c_string(item.symbol), self:c_string(item.display),
+                 self:none(), self:none()})
   end
   if #closures > 0 then
     self:external("luaL_checkstack", void, {ptr, i32, ptr}, {state, self:int(1), self:c_string("installing Titan closures")})
@@ -262,6 +288,7 @@ local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagn
   const symbols: {Symbol} = {}
   const entries: {string: Entry} = {}
   const traced: {Entry} = {}
+  const raw_traced: {RawTrace} = {}
   self.c_declarations = ir.c_declarations
   const physical = self:declare(prefix .. "source_owner", public, ptr, {}, hidden_symbol)
   self.scope_identity = self:address(physical)
@@ -272,8 +299,11 @@ local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagn
     case fn.role
     when raw(raw) then
       self:declare_raw(fn, raw, symbols)
+      raw_traced[#raw_traced + 1] = RawTrace(fn.symbol.name, raw.module .. "." .. raw.name)
     when adopt(ordinal) then
-      self.adopters[fn.symbol] = self:native(prefix .. "adopt_" .. ordinal, fn.signature, internal, true)
+      const helper = self:native(prefix .. "adopt_" .. ordinal, fn.signature, internal, true)
+      self.adopters[fn.symbol] = helper
+      raw_traced[#raw_traced + 1] = RawTrace(helper.name, ir.name .. "." .. fn.symbol.name)
     when initializer() then self.initializer = self:native(prefix .. "initialize", fn.signature, internal, #fn.regions > 0)
     else
       const member = qualified(fn.symbol)
@@ -383,7 +413,7 @@ local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagn
     else
       const member = qualified(fn.symbol)
       const entry = entries[member]
-      const display = ir.name .. "." .. member
+      const display = trace_display(ir.name, entry.symbol, entry.span, entry.captures ~= nil)
       if not self:body(fn, entry.native, display, cancel) then return false end
       self:wrapper(entry, display, payload, false)
       self:wrapper(entry, display, payload, true)
@@ -416,7 +446,8 @@ local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagn
   local vfs_linked, process_linked = false, false
   case self.spec.source_label when browser() then vfs_linked, process_linked = browser_markers(ir) end
   self:initialize(init, resolver, view, closures as const {Entry}, imports, payload, plans, required, pool, slots,
-                  traced as const {Entry}, unions, union_imports, vfs_linked, process_linked)
+                  traced as const {Entry}, raw_traced as const {RawTrace}, unions, union_imports,
+                  vfs_linked, process_linked)
   self:accessors(prefix, envelope, symbols)
   symbols[#symbols + 1] = Symbol(runtime.name, self:address(runtime))
   symbols[#symbols + 1] = Symbol(init.name, self:address(init))

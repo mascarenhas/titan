@@ -1349,10 +1349,12 @@ void titan_trace_function(lua_State *L, const char *symbol, const char *name,
     lua_setfield(L, -2, symbol);
     lua_pop(L, 1);
 #ifdef TITAN_TARGET_BROWSER
-    trace_table(L, TITAN_ENTRIES_KEY);
-    lua_pushcfunction(L, coercive); lua_pushboolean(L, 1); lua_rawset(L, -3);
-    lua_pushcfunction(L, strict); lua_pushboolean(L, 1); lua_rawset(L, -3);
-    lua_pop(L, 1);
+    if (coercive || strict) {
+        trace_table(L, TITAN_ENTRIES_KEY);
+        if (coercive) { lua_pushcfunction(L, coercive); lua_pushboolean(L, 1); lua_rawset(L, -3); }
+        if (strict) { lua_pushcfunction(L, strict); lua_pushboolean(L, 1); lua_rawset(L, -3); }
+        lua_pop(L, 1);
+    }
 #else
     (void)coercive;
     (void)strict;

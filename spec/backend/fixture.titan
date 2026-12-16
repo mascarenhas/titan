@@ -919,6 +919,39 @@ function replaced_local_gc(watch: function(Cell), collect: function()): Cell
   return keep as Cell
 end
 
+function defer_repeat_until(): integer
+  local n = 0
+  repeat
+    defer n = n + 10
+    local done = true
+    n = n + 1
+  until done
+  return n
+end
+
+function trace_method_and_lambda(): (string, string)
+  const bad_lambda = function(): integer
+    raise "lambda-boom"
+  end
+  local lam_tb = ""
+  do
+    const _ = bad_lambda()
+  catch
+    lam_tb = traceback
+  end
+  local meth_tb = ""
+  do
+    const _ = ZRecMarker(1):fail_trace()
+  catch
+    meth_tb = traceback
+  end
+  return lam_tb, meth_tb
+end
+
+function ZRecMarker:fail_trace(): integer
+  raise "method-boom"
+end
+
 function main(args: {string}): integer
   return 63
 end

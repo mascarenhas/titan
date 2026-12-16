@@ -210,6 +210,12 @@ int check(void) {
         "assert(m.optional_ptr_roundtrip()==41)\n"
         "assert(m.borrowed_case_all()==333)\n"
         "assert(m.tvalue_option_test(42) and m.tvalue_option_test(nil))\n"
+        "do local pt, lt = m.foreign_trace_names()\n"
+#ifndef TITAN_TARGET_BROWSER
+        "assert(pt:find('in ffi_fixture.public_raw_trace', 1, true) and not pt:find('titan_impl_', 1, true), pt)\n"
+        "assert(lt:find('in ffi_fixture.private_raw_trace', 1, true) and not lt:find('titan_impl_', 1, true), lt)\n"
+#endif
+        "assert(type(pt) == 'string' and type(lt) == 'string') end\n"
         "do local f=m.capture_ullong_opt(); assert(f()==true and f()==false) end\n"
         "do local ok1,e1=pcall(m.capture_copy_ullong); assert(not ok1 and e1:find('outside its Titan carrier range',1,true),e1)\n"
         "local ok2,e2=pcall(m.capture_copy_opt_ullong); assert(not ok2 and e2:find('outside its Titan carrier range',1,true),e2) end\n"
@@ -234,7 +240,25 @@ int check(void) {
         "assert(m.single_round(0x4000004000000001) == 0x4000008000000000)\n"
         "local ok,why = pcall(m.missing); assert(not ok and why:find('cannot call a NULL C function pointer',1,true),why)\n"
         "assert(m.callback(13) == 13)\n");
-    if (status != LUA_OK) fprintf(stderr, "foreign client: %s\n", lua_tostring(L, -1));
+    if (status != LUA_OK) {
+        fprintf(stderr, "foreign client: %s\n", lua_tostring(L, -1));
+    } else {
+        lua_getfield(L, LUA_REGISTRYINDEX, TITAN_NAMES_KEY);
+        if (!lua_istable(L, -1)) {
+            status = 11;
+        } else {
+            int saw_pub_raw = 0, saw_priv_raw = 0;
+            lua_pushnil(L);
+            while (lua_next(L, -2) != 0) {
+                const char *val = lua_tostring(L, -1);
+                if (val && strcmp(val, "ffi_fixture.public_raw_trace") == 0) saw_pub_raw = 1;
+                if (val && strcmp(val, "ffi_fixture.private_raw_trace") == 0) saw_priv_raw = 1;
+                lua_pop(L, 1);
+            }
+            if (!saw_pub_raw || !saw_priv_raw) status = 12;
+        }
+        lua_pop(L, 1);
+    }
     lua_close(L);
     active = NULL;
     return status;

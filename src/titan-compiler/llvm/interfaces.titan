@@ -48,7 +48,7 @@ local function Image:plan_interfaces(ir: tir.TirModule, prefix: string, closures
         const span? = sites[method]
         if not span then raise Failure("LLVMInterface", "missing source site for " .. method:qualified_name()) end
         const stem = prefix .. "\226\132\179_" .. method:qualified_name()
-        const native = self:native(body_name(method), abi.signature(method, self.spec), internal)
+        const native = self:native(body_name(method), abi.signature(method, self.spec), internal, false, true)
         const lua = self:declare(stem .. "_titanentry_lua", internal, i32, {ptr}, uwtable | noinline | nomerge)
         const strict = self:declare(stem .. "_titanentry_strict", internal, i32, {ptr}, uwtable | noinline | nomerge)
         const key = self:global(self:counted(abi.callable_key(method)), stem .. "_key", self.pointer_bytes)
@@ -123,7 +123,7 @@ local function Image:emit_interfaces(payload: integer)
     const plan = self.interface_order[i]
     for j = 1, #plan.entries do
       const entry = plan.entries[j]
-      const name = record_name(plan.owner) .. "." .. entry.symbol.name
+      const name = record_name(plan.owner) .. ":" .. entry.symbol.name
       const scope = self:subprogram(entry.native, entry.span, name)
       self:start(entry.native)
       self:location(scope, entry.span)

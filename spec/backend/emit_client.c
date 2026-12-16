@@ -431,6 +431,13 @@ static int consume(lua_State *L) {
         "local a = f.adjust\n"
         "assert(a(-22) == -15 and a(12.0, false) == 5 and a(7) == 0)\n"
         "assert(f.constrained_box_sum() == 106 and f.recursive_constraint_sum() == 42)\n"
+        "assert(f.defer_repeat_until() == 11)\n"
+        "do local ltb, mtb = f.trace_method_and_lambda()\n"
+#ifndef TITAN_TARGET_BROWSER
+        "assert(ltb:find('in anonymous function at fixture.titan:', 1, true), ltb)\n"
+        "assert(mtb:find('in fixture.ZRecMarker:fail_trace', 1, true), mtb)\n"
+#endif
+        "assert(type(ltb) == 'string' and type(mtb) == 'string') end\n"
         "do local weak = setmetatable({}, {__mode='v'})\n"
         "local kept = f.immediate_gc_probe(function(c) weak.temp = c end,\n"
         "    function() collectgarbage('collect'); collectgarbage('collect'); assert(weak.temp == nil) end)\n"
@@ -453,6 +460,18 @@ static int consume(lua_State *L) {
         fprintf(stderr, "Lua check: %s\n", lua_tostring(L, -1));
         return 99;
     }
+    lua_getfield(L, LUA_REGISTRYINDEX, TITAN_NAMES_KEY);
+    CHECK(lua_istable(L, -1));
+    int saw_method = 0, saw_lambda = 0;
+    lua_pushnil(L);
+    while (lua_next(L, -2) != 0) {
+        const char *val = lua_tostring(L, -1);
+        if (val && strcmp(val, "fixture.ZRecMarker:fail_trace") == 0) saw_method = 1;
+        if (val && strncmp(val, "anonymous function at fixture.titan:", 36) == 0) saw_lambda = 1;
+        lua_pop(L, 1);
+    }
+    lua_pop(L, 1);
+    CHECK(saw_method && saw_lambda);
     lua_getglobal(L, "require");
     lua_pushliteral(L, "fixture");
     lua_call(L, 1, 1);
