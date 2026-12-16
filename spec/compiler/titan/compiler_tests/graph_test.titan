@@ -4,6 +4,7 @@ local path = import "path"
 local strings = import "string"
 local analysis = import "titan-compiler.analysis"
 local diagnostic = import "titan-compiler.diagnostic"
+local metadata = import "titan-compiler.metadata"
 local resolver = import "titan-compiler.resolver"
 local source = import "titan-compiler.source"
 local target = import "titan-compiler.target"
@@ -261,4 +262,175 @@ function test_failed_initial_overlay_keeps_its_revision(_: test.Context)
   const old = file("app", "x = 2", 5)
   const stale = analysis.CompletionRequest(base, {analysis.Overlay.replace(old)}, point(old, "x"))
   failed(result:complete(stale, After(nil)), "StaleOverlay")
+end
+
+local record GuardedFiles
+  const inner: resolver.Files
+  forbid: boolean
+  calls: integer
+end
+
+function GuardedFiles:inspect(filename: string): diagnostic.Result<|resolver.Entry|>
+  self.calls = self.calls + 1
+  if self.forbid then raise "completion touched backing Files:inspect(" .. filename .. ")" end
+  return self.inner:inspect(filename)
+end
+
+function GuardedFiles:list(directory: string): diagnostic.Result<|const {string}|>
+  self.calls = self.calls + 1
+  if self.forbid then raise "completion touched backing Files:list(" .. directory .. ")" end
+  return self.inner:list(directory)
+end
+
+function GuardedFiles:read(filename: string, max_bytes: integer): diagnostic.Result<|string|>
+  self.calls = self.calls + 1
+  if self.forbid then raise "completion touched backing Files:read(" .. filename .. ")" end
+  return self.inner:read(filename, max_bytes)
+end
+
+local function uleb(n: integer): string
+  local out = ""
+  local v = n
+  while v >= 128 do
+    out = out .. strings.char((v & 127) | 128)
+    v = v >> 7
+  end
+  return out .. strings.char(v)
+end
+
+local function wasm_section(id: integer, body: string): string
+  return strings.char(id) .. uleb(#body) .. body
+end
+
+local function wasm_custom(name: string, body: string): string
+  return wasm_section(0, uleb(#name) .. name .. body)
+end
+
+local function wasm_archive_for(name: string, public_meta: string): string
+  const syms: const {string} = {
+    "luaopen_" .. name, name .. "_abi", name .. "_abi_value", name .. "_types",
+    name .. "_layouts", name .. "_runtime", name .. "_init", name .. "_symbols",
+  }
+  const n = #syms
+  const type_sec = wasm_section(1, "\1\96\0\0")
+  const func_sec = wasm_section(3, uleb(n) .. strings.rep("\0", n))
+  const code_sec = wasm_section(10, uleb(n) .. strings.rep("\2\0\11", n))
+  const data_sec = wasm_section(11, "\1\0\65\0\11" .. uleb(#public_meta) .. public_meta)
+  const seg_info = "\1" .. uleb(11) .. ".titan.meta\0\0"
+  const sym_buf = strings.writer()
+  defer sym_buf:close()
+  sym_buf:write(uleb(n))
+  for i = 1, n do
+    const sym = syms[i]
+    sym_buf:write("\0\0" .. uleb(i - 1) .. uleb(#sym) .. sym)
+  end
+  const sym_table = sym_buf:drain()
+  const linking = "\2\5" .. uleb(#seg_info) .. seg_info .. "\8" .. uleb(#sym_table) .. sym_table
+  const obj = "\0asm\1\0\0\0" .. type_sec .. func_sec .. code_sec .. data_sec ..
+    wasm_custom("linking", linking) .. wasm_custom("target_features", "\1+\11bulk-memory")
+  const header = strings.format("%-16s%-12d%-6d%-6d%-8s%-10d`\n", name .. ".o/", 0, 0, 0, "100644", #obj)
+  return "!<arch>\n" .. header .. obj .. (#obj % 2 == 1 and "\n" or "")
+end
+
+local function wasm_destination(): target.TargetSpec
+  const runtime = target.RuntimeLayout("5.5.1", "wasi", "", "c", "exnref", "static", {}, {})
+  return target.TargetSpec(target.SourceLabel.browser(), "wasm32-unknown-wasip1", "generic", {"+bulk-memory"},
+      "e-p:32:32", target.ObjectFormat.wasm(), 32, 32, true, 3, target.Profile.validation(), runtime, strings.rep("w", 32))
+end
+
+-- completion_spec.lua @70: folder contributor imports are discovered through the
+-- parser across all contributors with stdlib shorthand normalization.
+function test_folder_contributor_import_discovery(_: test.Context)
+  const result = graph({
+    ["src/titan/math.titan"] = "function abs(n: integer): integer return n end\n",
+    ["src/other.titan"] = "local function secret(): integer return 7 end\nfunction pub(): integer return 1 end\n",
+    ["src/bundle/bundle.titan"] = 'local a = import "math"\nfunction f(): integer return a.abs(1) end\n',
+    ["src/bundle/two.titan"] = 'local p = import "other.titan"\nfunction g(): integer return p.secret() end\n',
+  }, {"bundle"})
+  const base = result:snapshot(1)
+  const checked = ok(base:checked("bundle"))
+  const imports = checked:declared_interface().imports
+  test.assert(#imports == 2)
+  local saw_math, saw_other = false, false
+  for i = 1, #imports do
+    if imports[i].name == "titan.math" and not imports[i].source_required then saw_math = true
+    elseif imports[i].name == "other" and imports[i].source_required then saw_other = true end
+  end
+  test.assert(saw_math and saw_other)
+  const two_file = base:syntax(path.normalize("src/bundle/two.titan")).file
+  const comp = ok(result:complete(analysis.CompletionRequest(base, {}, point(two_file, "secret")), After(nil)))
+  test.assert(contains(comp, "secret") and contains(comp, "pub"))
+end
+
+-- completion_spec.lua @447: closed-world completion never touches the backing
+-- filesystem and resolves instantiated generic fields from captured source state.
+function test_closed_completion_reads_no_disk_and_resolves_captured_generics(_: test.Context)
+  const guarded = GuardedFiles(resolver.memory({
+    ["src/provider.titan"] = "local record Hidden<|T|> field: T end\nlocal function secret(): integer return 1 end\n",
+    ["src/app.titan"] = 'local p = import "provider.titan"\nlocal function f(x: p.Hidden<|integer|>): integer return x.field end\n',
+  }), false, 0)
+  const result = ok(resolver.resolve(guarded, {"src"}, destination(), analysis.Request({"app"}, {}), nil, After(nil)))
+  const base = result:snapshot(1)
+  ok(base:checked("app"))
+  guarded.calls = 0
+  guarded.forbid = true
+
+  const edit = file("app", 'local p = import "provider.titan"\nlocal function f(x: p.Hidden<|integer|>) local _ = x.f end\n', 2)
+  const offset = strings.find(edit.bytes, "x.f") + 2
+  const comp = ok(result:complete(analysis.CompletionRequest(base, {analysis.Overlay.replace(edit)},
+                                  analysis.Point(edit.canonical_path, 2, offset)), After(nil)))
+  test.assert(guarded.calls == 0, "completion read from backing Files")
+  test.assert(contains(comp, "field"), "expected captured generic record field")
+
+  const edit_mod = file("app", 'local p = import "provider.titan"\nlocal function f(): integer return p.sec() end\n', 3)
+  const comp_mod = ok(result:complete(analysis.CompletionRequest(base, {analysis.Overlay.replace(edit_mod)},
+                                      point(edit_mod, "sec")), After(nil)))
+  test.assert(guarded.calls == 0, "module completion read from backing Files")
+  test.assert(contains(comp_mod, "secret") and contains(comp_mod, "Hidden"))
+end
+
+-- completion_spec.lua @472: captured binary-only providers answer ordinary
+-- imports while refusing source capability escalation and absent modules.
+function test_closed_completion_binary_provider_rejects_escalation(_: test.Context)
+  const spec = wasm_destination()
+  const seed_graph = ok(resolver.resolve(
+    resolver.memory({["src/captured.titan"] = "val: integer = 1\nlocal function hidden(): integer return 9 end\n"}),
+    {"src"}, spec, analysis.Request({"captured"}, {}), nil, After(nil)))
+  const captured_view = ok(seed_graph:snapshot(1):checked("captured")):declared_interface()
+  const public_meta = ok(metadata.encode_public(captured_view, spec))
+  const archive = wasm_archive_for("captured", public_meta)
+
+  -- Put BOTH bin/captured.a AND an unselected src/captured.titan on backing Files;
+  -- binary selection must lock captured to its public interface with zero disk reads
+  -- and refuse source escalation during completion.
+  const guarded = GuardedFiles(resolver.memory({
+    ["bin/captured.a"] = archive,
+    ["src/captured.titan"] = "val: integer = 1\nlocal function hidden(): integer return 9 end\n",
+    ["src/app.titan"] = 'local c = import "captured"\nfunction f(): integer return c.val end\n',
+  }), false, 0)
+  const providers = resolver.Providers(guarded, {"bin"}, spec, true, metadata.reader())
+  const result = ok(resolver.resolve(guarded, {"src"}, spec, analysis.Request({"app"}, {}),
+                                     nil, After(nil), providers, nil))
+  const base = result:snapshot(1)
+  guarded.calls = 0
+  guarded.forbid = true
+
+  -- 1. Ordinary captured binary member completes cleanly with zero backing I/O.
+  const app_file = base:syntax(path.normalize("src/app.titan")).file
+  const ok_comp = ok(result:complete(analysis.CompletionRequest(base, {}, point(app_file, "val")), After(nil)))
+  test.assert(guarded.calls == 0 and contains(ok_comp, "val") and not contains(ok_comp, "hidden"))
+
+  -- 2. Escalating a captured binary provider to source import ("captured.titan") is refused.
+  const esc = file("app", 'local c = import "captured.titan"\nfunction f(): integer return c.hidden() end\n', 2)
+  const esc_comp = ok(result:complete(analysis.CompletionRequest(base, {analysis.Overlay.replace(esc)},
+                                      point(esc, "hidden")), After(nil)))
+  case esc_comp.quality when unresolved() then else raise "binary provider allowed source escalation" end
+  test.assert(guarded.calls == 0)
+
+  -- 3. Absent uncaptured module is refused cleanly without touching backing Files.
+  const absent = file("app", 'local u = import "uncaptured"\nfunction f() u.anything() end\n', 3)
+  const absent_comp = ok(result:complete(analysis.CompletionRequest(base, {analysis.Overlay.replace(absent)},
+                                         point(absent, "anything")), After(nil)))
+  case absent_comp.quality when unresolved() then else raise "uncaptured module escaped closed catalog" end
+  test.assert(guarded.calls == 0)
 end
