@@ -85,7 +85,7 @@ export async function openCompiler(bundleDir, manifestPath, expectedDigest, work
 
 async function runner({ default: create, compile }, worker, legacy) {
   const bundle = await compile();
-  async function invoke({ pack, inputs, approved = [], args, sdk, query, clang, resources, systemIncludes = [], cwd }, inspect, onArchive) {
+  async function invoke({ pack, inputs, approved = [], args, sdk, query, clang, resources, systemIncludes = [], cwd, onTransfer }, inspect, onArchive) {
     if (!legacy && approved.length) throw new Error('legacy approvals require the private S1 compiler');
     // Clang jobs share the host's approved header roots. The guest sees
     // authored files and a manifest, not a filesystem bridge to those roots.
@@ -134,7 +134,11 @@ async function runner({ default: create, compile }, worker, legacy) {
         error.kind = result.kind;
         throw error;
       }
-      return outputs(Buffer.concat(chunks, size), inspect);
+      const published = outputs(Buffer.concat(chunks, size), inspect);
+      // Report complete TS1 frames, including internal mounts and framing,
+      // only after the guest and the host agree on a successful publication.
+      onTransfer?.({ input: input.length, output: size });
+      return published;
     } finally { await instance.dispose(); }
   }
   const run = request => invoke(request, false);
@@ -146,7 +150,7 @@ async function runner({ default: create, compile }, worker, legacy) {
     if (!planned) throw new Error('provider job did not create an archive');
     return { files, planned };
   };
-  run.inspect = ({ pack, inputs, approved, root, supportOnly = false, planned, cwd }) => {
+  run.inspect = ({ pack, inputs, approved, root, supportOnly = false, planned, cwd, onTransfer }) => {
     const args = [];
     if (root) args.push('--provider-root', root);
     if (supportOnly) args.push('--support-only');
@@ -161,7 +165,7 @@ async function runner({ default: create, compile }, worker, legacy) {
       }
     }
     args.push('--', ...inputs.keys());
-    return invoke({ pack, inputs: files, approved, args, cwd }, true);
+    return invoke({ pack, inputs: files, approved, args, cwd, onTransfer }, true);
   };
   return run;
 }

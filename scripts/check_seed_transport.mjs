@@ -2,7 +2,7 @@
 // authored roots. Neither image is ever reused across jobs.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, statSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { openCompiler, openSeed, providerManifest } from './compiler_seed.mjs';
@@ -50,14 +50,20 @@ const inputs = new Map([['/src/pkg/calc.titan', 'function adjust(v:integer):inte
 for (const pack of [linux, browser]) {
   const wasm = pack === browser;
   const request = { pack, inputs, args: ['-t', 'src', 'pkg.calc', 'pkg.other'] };
-  const old = await s1(request);
-  const current = await ordinary(request);
+  const receipts = [];
+  const onTransfer = row => receipts.push(row);
+  const { files: old } = await s1.provider({ ...request, onTransfer });
+  const current = await ordinary({ ...request, onTransfer });
+  const framed = rows => Array.from(rows).reduce((n, [path, bytes]) =>
+    n + 8 + Buffer.byteLength(path) + Buffer.byteLength(bytes), 0);
+  const base = 12 + 8 + Buffer.byteLength('/pack/target.tpk') + statSync(join(pack, 'target.tpk')).size;
+  assert.deepEqual(receipts, [old, current].map(files => ({ input: base + framed(inputs), output: 4 + framed(files) })));
   const archive = old.get('/out/pkg.a');
   assert(archive && archive.equals(current.get('/out/pkg.a')), 'archive differs between compiler images');
   const providers = new Map([['/lib/pkg.a', archive]]);
   if (!wasm) providers.set('/lib/pkg.so', old.get('/out/pkg.so'));
   const approved = providerManifest(archive);
-  const inspect = { pack, inputs: providers, root: '/lib' };
+  const inspect = { pack, inputs: providers, root: '/lib', onTransfer };
   const expected = ['pkg.calc', 'pkg.other'];
   await assert.rejects(s1.inspect(inspect), { kind: 'returned', status: 1 });
   assert.deepEqual((await s1.inspect({ ...inspect, approved })).sort(), expected);
@@ -67,6 +73,11 @@ for (const pack of [linux, browser]) {
   await assert.rejects(ordinary.inspect({ ...inspect, supportOnly: true, root: undefined }), { kind: 'returned', status: 1 });
   await assert.rejects(ordinary.inspect({ ...inspect, inputs: new Map([['/lib/pkg.a', archive.subarray(0, -1)]]) }),
     { kind: 'returned', status: 1 });
+  const report = 4 + expected.reduce((n, name) => n + 4 + Buffer.byteLength(name), 0);
+  assert.deepEqual(receipts.slice(2), [
+    { input: base + framed(providers) + 32 * approved.length, output: report },
+    { input: base + framed(providers), output: report },
+  ]);
   const consumer = new Map([['/lib/pkg.a', archive], ['/src/main.titan',
     'local c=import "pkg.calc" function main(_: {string}):integer return c.adjust(30) end']]);
   const file = wasm ? 'run.mjs' : 'run';
