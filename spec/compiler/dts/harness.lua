@@ -224,11 +224,19 @@ function M.run_suite(load_fn, filter)
       if not filter or filter == "" or tc.full:find(filter, 1, true) then
         ran = ran + 1
         local ok, err = pcall(tc.fn)
+        local cleanup_err
         for i = #g.after_each, 1, -1 do
-          pcall(g.after_each[i])
+          local cok, cerr = pcall(g.after_each[i])
+          if not cok and cleanup_err == nil then cleanup_err = cerr end
         end
         if not ok then
-          io.stderr:write("FAIL [" .. tc.full .. "]:\n" .. tostring(err) .. "\n")
+          local msg = tostring(err)
+          if cleanup_err ~= nil then msg = msg .. "\nafter_each failed: " .. tostring(cleanup_err) end
+          io.stderr:write("FAIL [" .. tc.full .. "]:\n" .. msg .. "\n")
+          os.exit(1)
+        end
+        if cleanup_err ~= nil then
+          io.stderr:write("FAIL [" .. tc.full .. "] (after_each):\n" .. tostring(cleanup_err) .. "\n")
           os.exit(1)
         end
         io.stdout:write("PASS [" .. tc.full .. "]\n")

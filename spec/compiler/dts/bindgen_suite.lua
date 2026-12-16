@@ -61,17 +61,31 @@ local function base_tool_env(extra)
   return e
 end
 
--- Pure-Lua Wasm import-section allowlist verifier against scripts/browser_imports.lua.
+-- Pure-Lua Wasm import-section allowlist verifier matching scripts/browser_stdlib.lua:
+-- checks module, name, import kind, and exact function/tag signature against scripts/browser_imports.lua.
+local WASM_VALTYPES = {
+  [0x7f] = "i32", [0x7e] = "i64", [0x7d] = "f32", [0x7c] = "f64",
+  [0x7b] = "v128", [0x70] = "funcref", [0x6f] = "externref", [0x69] = "exnref",
+}
+local WASM_IMPORT_KINDS = { [1] = "table", [2] = "memory", [3] = "global", [4] = "tag" }
+
 local function check_wasm_imports(image_mjs, classes)
   local wasm_path = image_mjs:gsub("%.mjs$", ".wasm")
   local raw = H.read(wasm_path)
   assert(raw:sub(1, 8) == "\0asm\1\0\0\0", "not a Wasm module: " .. wasm_path)
   local manifest = dofile(REPO .. "/scripts/browser_imports.lua")
-  local allowed = {}
+  local permitted = {}
   local want = {}
-  for _, c in ipairs(classes) do want[c] = true end
+  for _, c in ipairs(classes) do
+    assert(manifest.classes[c], "unknown browser import class " .. tostring(c))
+    want[c] = true
+  end
   for _, row in ipairs(manifest.imports) do
-    if want[row[1]] then allowed[row[2] .. "." .. row[3]] = true end
+    if want[row[1]] then
+      local key = row[2] .. "\0" .. row[3]
+      permitted[key] = permitted[key] or {}
+      permitted[key][row[4]] = true
+    end
   end
   local pos = 9
   local function uleb()
@@ -83,23 +97,57 @@ local function check_wasm_imports(image_mjs, classes)
       shift = shift + 7
     end
   end
+  local function read_valtypes()
+    local count = uleb()
+    local items = {}
+    for i = 1, count do
+      local code = raw:byte(pos); pos = pos + 1
+      items[i] = assert(WASM_VALTYPES[code], string.format("unsupported Wasm valtype 0x%02x", code))
+    end
+    return table.concat(items, ",")
+  end
+  local types = {}
   while pos <= #raw do
     local id = raw:byte(pos); pos = pos + 1
     local sz = uleb()
     local stop = pos + sz
-    if id == 2 then
+    if id == 1 then
+      local n = uleb()
+      for i = 0, n - 1 do
+        local form = raw:byte(pos); pos = pos + 1
+        assert(form == 0x60, string.format("unexpected Wasm type form 0x%02x", form))
+        local params = read_valtypes()
+        local results = read_valtypes()
+        types[i] = "(" .. params .. ")->(" .. results .. ")"
+      end
+    elseif id == 2 then
       local n = uleb()
       for _ = 1, n do
         local ml = uleb(); local mod = raw:sub(pos, pos + ml - 1); pos = pos + ml
         local nl = uleb(); local nm = raw:sub(pos, pos + nl - 1); pos = pos + nl
         local kind = raw:byte(pos); pos = pos + 1
-        if kind == 0 then uleb()
-        elseif kind == 1 then pos = pos + 1; local fl = uleb(); uleb(); if (fl & 1) ~= 0 then uleb() end
-        elseif kind == 2 then local fl = uleb(); uleb(); if (fl & 1) ~= 0 then uleb() end
-        elseif kind == 3 then pos = pos + 2
-        elseif kind == 4 then pos = pos + 1; uleb() end
-        local full = mod .. "." .. nm
-        assert(allowed[full], "disallowed Wasm import " .. full .. " in " .. wasm_path)
+        local sig
+        if kind == 0 then
+          local tidx = uleb()
+          sig = assert(types[tidx], "invalid Wasm function import type index " .. tostring(tidx))
+        elseif kind == 1 then
+          pos = pos + 1; local fl = uleb(); uleb(); if (fl & 1) ~= 0 then uleb() end
+          sig = WASM_IMPORT_KINDS[1]
+        elseif kind == 2 then
+          local fl = uleb(); uleb(); if (fl & 1) ~= 0 then uleb() end
+          sig = WASM_IMPORT_KINDS[2]
+        elseif kind == 3 then
+          pos = pos + 2
+          sig = WASM_IMPORT_KINDS[3]
+        elseif kind == 4 then
+          pos = pos + 1; local tidx = uleb()
+          sig = WASM_IMPORT_KINDS[4] .. " " .. assert(types[tidx], "invalid Wasm tag import type index")
+        else
+          error("unknown Wasm import kind " .. tostring(kind))
+        end
+        local key = mod .. "\0" .. nm
+        assert(permitted[key] and permitted[key][sig],
+          "disallowed Wasm import " .. mod .. "." .. nm .. " " .. sig .. " in " .. wasm_path)
       end
       break
     end
