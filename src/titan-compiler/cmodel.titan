@@ -127,3 +127,101 @@ union Adapter
   forward(symbol: string, callee: Origin?, prototype: Prototype, extras: const {CType})
   reverse(symbol: string, implementation: string, prototype: Prototype)
 end
+
+local function same_namespace(a: Namespace, b: Namespace): boolean
+  case a
+  when ordinary() then case b when ordinary() then return true end
+  when tag() then case b when tag() then return true end
+  when macro() then case b when macro() then return true end
+  end
+  return false
+end
+
+local function same_origin(a: Origin, b: Origin): boolean
+  return a.root == b.root and a.relative_path == b.relative_path and
+         a.name == b.name and a.scope == b.scope and same_namespace(a.namespace, b.namespace)
+end
+
+local function same_tag(a: TagKind, b: TagKind): boolean
+  case a
+  when c_struct() then case b when c_struct() then return true end
+  when c_union() then case b when c_union() then return true end
+  when c_enum() then case b when c_enum() then return true end
+  end
+  return false
+end
+
+local function same_float(a: FloatKind, b: FloatKind): boolean
+  case a
+  when f32() then case b when f32() then return true end
+  when f64() then case b when f64() then return true end
+  when long_double() then case b when long_double() then return true end
+  end
+  return false
+end
+
+local function same_convention(a: CallConv, b: CallConv): boolean
+  case a
+  when c() then case b when c() then return true end
+  when stdcall() then case b when stdcall() then return true end
+  when fastcall() then case b when fastcall() then return true end
+  when vectorcall() then case b when vectorcall() then return true end
+  when win64() then case b when win64() then return true end
+  when sysv64() then case b when sysv64() then return true end
+  end
+  return false
+end
+
+local function same_prototype(a: Prototype, b: Prototype): boolean
+  if a.variadic ~= b.variadic or #a.inputs ~= #b.inputs or #a.attributes ~= #b.attributes or
+     not same_convention(a.convention, b.convention) or not a.result:same(b.result) then
+    return false
+  end
+  for i = 1, #a.attributes do
+    if a.attributes[i] ~= b.attributes[i] then return false end
+  end
+  for i = 1, #a.inputs do
+    if not a.inputs[i]:same(b.inputs[i]) then return false end
+  end
+  return true
+end
+
+-- Collect just the qualifiers at this level; do not move them across a pointer.
+local function normalized(ty: CType): (CType, boolean, boolean)
+  local immutable, volatile = false, false
+  while true do
+    case ty
+    when typedef(_, base) then ty = base
+    when qualified(base, c, v) then
+      immutable, volatile = immutable or c, volatile or v
+      ty = base
+    else return ty, immutable, volatile
+    end
+  end
+end
+
+--- Exact normalized type identity, not assignment or call compatibility.
+-- Completing a tag does not change its identity. Prototype names are not types.
+function CType:same(other: CType): boolean
+  if self == other then return true end
+  const a, ac, av = normalized(self)
+  const b, bc, bv = normalized(other)
+  if ac ~= bc or av ~= bv then return false end
+  case a
+  when void_type() then case b when void_type() then return true end
+  when c_bool() then case b when c_bool() then return true end
+  when integer(rank, bits, signed) then
+    case b when integer(r, n, s) then return rank == r and bits == n and signed == s end
+  when floating(format) then
+    case b when floating(f) then return same_float(format, f) end
+  when pointer(pointee) then
+    case b when pointer(p) then return pointee:same(p) end
+  when array(element, count) then
+    case b when array(e, n) then return count == n and element:same(e) end
+  when tag(origin, kind) then
+    case b when tag(o, k) then return same_tag(kind, k) and same_origin(origin, o) end
+  when function_type(proto) then
+    case b when function_type(p) then return same_prototype(proto, p) end
+  end
+  return false
+end

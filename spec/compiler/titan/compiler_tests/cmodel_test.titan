@@ -1,0 +1,45 @@
+local test = import "test"
+local c = import "titan-compiler.cmodel"
+
+local function origin(root: string, scope: string): c.Origin
+  return c.Origin(root, "node.h", c.Namespace.tag(), scope, "Node")
+end
+
+function test_c_alias_qualifiers(_: test.Context)
+  const scalar = c.CType.integer(3, 32, true)
+  const alias = c.CType.typedef(c.Origin("sdk", "t.h", c.Namespace.ordinary(), "file", "Index"),
+                               c.CType.qualified(scalar, true, false))
+  const nested = c.CType.pointer(c.CType.qualified(alias, false, true))
+  const merged = c.CType.pointer(c.CType.qualified(c.CType.integer(3, 32, true), true, true))
+  test.assert(nested:same(merged) and merged:same(nested))
+  test.assert(not nested:same(c.CType.qualified(c.CType.pointer(scalar), true, true)))
+  test.assert(not nested:same(c.CType.pointer(alias)))
+  test.assert(not scalar:same(c.CType.integer(4, 32, true)))
+  test.assert(not scalar:same(c.CType.integer(3, 32, false)))
+  test.assert(not c.CType.c_bool():same(c.CType.integer(1, 8, false)))
+  test.assert(not c.CType.array(alias, 3):same(c.CType.array(alias, nil)))
+end
+
+function test_c_tag_completion(_: test.Context)
+  const forward = c.CType.tag(origin("a", "file"), c.TagKind.c_struct(), false)
+  const complete = c.CType.tag(origin("a", "file"), c.TagKind.c_struct(), true)
+  test.assert(forward:same(complete) and c.CType.pointer(complete):same(c.CType.pointer(forward)))
+  test.assert(not forward:same(c.CType.tag(origin("b", "file"), c.TagKind.c_struct(), true)))
+  test.assert(not forward:same(c.CType.tag(origin("a", "parameter"), c.TagKind.c_struct(), true)))
+  test.assert(not forward:same(c.CType.tag(origin("a", "file"), c.TagKind.c_union(), true)))
+end
+
+local function callback(name: string, variadic: boolean, convention: c.CallConv,
+                        attributes: const {string}): c.CType
+  const proto = c.Prototype({c.CType.floating(c.FloatKind.f32())}, {name}, c.CType.void_type(),
+                            variadic, convention, attributes)
+  return c.CType.pointer(c.CType.function_type(proto))
+end
+
+function test_c_prototype_identity(_: test.Context)
+  const a = callback("first", false, c.CallConv.c(), {"regparm(1)"})
+  test.assert(a:same(callback("other", false, c.CallConv.c(), {"regparm(1)"})))
+  test.assert(not a:same(callback("first", true, c.CallConv.c(), {"regparm(1)"})))
+  test.assert(not a:same(callback("first", false, c.CallConv.stdcall(), {"regparm(1)"})))
+  test.assert(not a:same(callback("first", false, c.CallConv.c(), {"regparm(2)"})))
+end
