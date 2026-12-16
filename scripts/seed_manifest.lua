@@ -69,6 +69,9 @@ local function sha256(input)
     return ("%08x"):rep(8):format(table.unpack(state)), length
 end
 
+-- The offline S0 mirror must also work before the support DSO is built.
+M.sha256 = sha256
+
 local function directory(path)
     local old = assert(lfs.currentdir())
     assert(lfs.chdir(path))
