@@ -63,6 +63,12 @@ union Helper
   project_adapter()
   restore_adapter()
   lua_call()
+  dots_index()
+  run_absent()
+  tail_extent()
+  argument_count()
+  flex_want()
+  open_results()
   lambda_new()
   lambda_project()
   lambda_restore()
@@ -182,6 +188,12 @@ function Helper:effects(): Effects
   when project_adapter() then return poll
   when restore_adapter() then return installation
   when lua_call() then return lookup
+  when dots_index() then return poll
+  when run_absent() then return poll
+  when tail_extent() then return poll
+  when argument_count() then return poll
+  when flex_want() then return poll
+  when open_results() then return poll
   when lambda_new() then return installation
   when lambda_project() then return poll
   when lambda_restore() then return installation
@@ -256,6 +268,12 @@ function Helper:symbol(): string
   when project_adapter() then return "titan_transfer_project_adapter"
   when restore_adapter() then return "titan_transfer_restore_adapter"
   when lua_call() then return "titan_lua_call"
+  when dots_index() then return "titan_dots_index"
+  when run_absent() then return "titan_run_absent"
+  when tail_extent() then return "titan_tail_extent"
+  when argument_count() then return "titan_argument_count"
+  when flex_want() then return "titan_flex_want"
+  when open_results() then return "titan_open_results"
   when lambda_new() then return "titan_lambda_new"
   when lambda_project() then return "titan_lambda_project"
   when lambda_restore() then return "titan_lambda_restore"
@@ -330,6 +348,12 @@ local const adapter_source = Signature({pointer, collectable, pointer}, collecta
 local const project_adapter = Signature({pointer, collectable}, nil)
 local const restore_adapter = Signature({pointer, collectable, i32, pointer, pointer, pointer, pointer}, nil)
 local const lua_call = Signature({pointer, boxed, pointer, i32, i32, i32}, offset)
+local const dots_index = Signature({pointer, i64, i64, i64, pointer, i32, i32}, i64)
+local const run_absent = Signature({pointer, i64, i64, pointer, i32, i32}, nil)
+local const tail_extent = Signature({pointer, i64, i64, i64, i32, i32, pointer, i32, i32}, i64)
+local const argument_count = Signature({pointer, i32}, i64)
+local const flex_want = Signature({pointer, i32}, i32)
+local const open_results = Signature({pointer, offset, i32, i32}, i64)
 local const lambda_new = Signature({pointer, collectable, pointer, pointer, pointer, pointer, i32, pointer, offset}, nil)
 local const lambda_project = Signature({pointer, collectable, pointer, i32, pointer}, nil)
 local const lambda_restore = Signature({pointer, collectable, i32, pointer, pointer, pointer, pointer, i32, pointer}, nil)
@@ -404,6 +428,12 @@ local function Helper:signature(target: targets.TargetSpec): Signature
   when project_adapter() then return project_adapter
   when restore_adapter() then return restore_adapter
   when lua_call() then return lua_call
+  when dots_index() then return dots_index
+  when run_absent() then return run_absent
+  when tail_extent() then return tail_extent
+  when argument_count() then return argument_count
+  when flex_want() then return flex_want
+  when open_results() then return open_results
   when lambda_new() then return lambda_new
   when lambda_project() then return lambda_project
   when lambda_restore() then return lambda_restore

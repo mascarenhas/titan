@@ -30,8 +30,8 @@ local function lua_result_kind(ty: types.Type): integer
   else return 0 end
 end
 
-local function Flow:indirect(callee: tir.Def, sig: types.Signature, inputs: const {tir.Def}, outputs: const {tir.Def}): integer
-  if sig.vararg or sig.flex then raise located(callee.span, "open indirect call") end
+local function Flow:indirect(callee: tir.Def, sig: types.Signature, inputs: const {tir.Def}, outputs: const {tir.Def},
+                              wanted: integer, input_tail: tir.Home?, output_tail: tir.Flex?): integer
   const image, state, boxed = self.image, self.state, self.values[callee]
   const shape = image:call_type(sig)
   const mode = image:helper(abi.Helper.callable_mode(), {state, boxed, shape.key})
@@ -40,6 +40,8 @@ local function Flow:indirect(callee: tir.Def, sig: types.Signature, inputs: cons
   -- Native calls receive every fixed destination. Lua projects only the
   -- visible prefix; never ask a discarded result to pass a typed guard.
   for i = 1, #sig.results do slots[i] = image:result_slot(sig.results[i]) end
+  local output, want = 0, 0
+  if output_tail then output, want = self:prepare_output(output_tail) end
   const fast, slow, join = image:block(self.fn), image:block(self.fn), image:block(self.fn)
   image:branch(image:binary(eq, mode, image:int(1)), fast, slow)
   image:position(fast)
@@ -50,23 +52,38 @@ local function Flow:indirect(callee: tir.Def, sig: types.Signature, inputs: cons
   const native = image:pointer(closure, image:upvalue(2) + data)
   const args = {state, module, closure}
   for i = 1, #inputs do args[#args + 1] = self.values[inputs[i]] end
+  if input_tail then args[#args + 1], args[#args + 2] = self:local_address(input_tail), image:int(0) end
   const first = witness.result == void and 1 or 2
   for i = first, #slots do args[#args + 1] = slots[i] end
+  if output_tail then args[#args + 1], args[#args + 2] = output, want end
   const result = image:call(witness, args as const {integer}, native)
+  if output_tail then self:publish_tail(output_tail.home) end
   if first == 2 and #outputs > 0 then image:store_result(state, slots[1], outputs[1].ty, result) end
   image:jump(join)
   image:position(slow)
   image:location(self.body_scope, callee.span)
   const tag = image.spec.runtime_layout:structure("TValue")
   local snapshots = image:none()
-  if #inputs > 0 then
-    snapshots = image:storage(tag.size * #inputs, tag.alignment)
+  local nargs = image:int(#inputs)
+  if #inputs > 0 or input_tail then
+    snapshots = image:storage(tag.size * (#inputs + (input_tail and 200 or 0)), tag.alignment)
     for i = 1, #inputs do
       const input = inputs[i]
       image:box(state, image:offset(snapshots, (i - 1) * tag.size), input.ty, self.values[input])
     end
   end
-  const base = image:helper(abi.Helper.lua_call(), {state, boxed, snapshots, image:int(#inputs), image:int(#outputs), mode})
+  if input_tail then
+    const desc, element = self:local_address(input_tail), input_tail.ty
+    const count = image:tail_count(desc)
+    const start = image:offset(snapshots,tag.size * #inputs)
+    image:each_index(self.fn,count,function(i:integer)
+      image:box(state,image:index(start,i,tag.size),element,image:tail_load(desc,element,i))
+    end)
+    nargs = image:binary(add,nargs,image:cast(trunc,count,i32))
+  end
+  const base = image:helper(abi.Helper.lua_call(), {state, boxed, snapshots, nargs, image:int(wanted), mode})
+  local count = 0
+  if output_tail then count = image:helper(abi.Helper.open_results(), {state,base,image:int(#outputs),want}) end
   const stride = image.spec.runtime_layout:structure("StackValue").size
   for i = 1, #outputs do
     const ty = outputs[i].ty
@@ -83,6 +100,22 @@ local function Flow:indirect(callee: tir.Def, sig: types.Signature, inputs: cons
       case owner.kind
       when interface_type() then image:box(state, image:root_at(state,base,i - 1), ty, checked) end
     end
+  end
+  if output_tail then
+    const home = output_tail.home
+    const item = home.ty
+    const start = image:binary(add,base,image:size(#outputs * stride))
+    image:each_index(self.fn,count,function(i:integer)
+      image:location(self.body_scope,callee.span)
+      local offset = image:binary(37,i,image:integer(stride))
+      if image.size_type == i32 then offset = image:cast(trunc,offset,i32) end
+      const actual = image:snapshot()
+      image:external("titan_lua_result",void,{ptr,image.size_type,i32,i32,ptr},
+                     {state,image:binary(add,start,offset),image:int(lua_result_kind(item)),mode,actual})
+      const checked = image:checked(self.fn,state,self.values[self.owner],item,actual,callee.span,self.body_scope)
+      self:write_tail(home,i,checked)
+    end)
+    image:set_count(output,count)
   end
   image:external("titan_values_close", void, {ptr, image.size_type}, {state, base})
   image:jump(join)

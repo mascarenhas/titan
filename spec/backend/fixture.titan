@@ -384,6 +384,68 @@ function WitnessHolder:make(): function(value): integer return typed_value end
 function field_relay(b: WitnessBox<|function(value): integer|>): FunctionView return b end
 function method_relay(h: WitnessHolder): FunctionMaker return h end
 
+function many(first:integer,...:integer):(integer,...:integer)
+  return first+1,...
+end
+
+function tail_passthrough(...:string):(...:string)
+  defer do end
+  return ...
+end
+
+function take3(...:integer):(integer,integer?,integer?)
+  local a:integer, b:integer?, c:integer? = ...
+  return a,b,c
+end
+
+function last_arg(...:integer):integer return ...[#...] end
+function head(...:string):string? return (...) end
+function tally(...:integer):integer return #... end
+function select_from(xs:{integer}, from:integer, last:integer):integer
+  return tally(11,...xs[from,last])
+end
+function append_words(words:{integer:string}):{string}
+  return {"first",...words[1,3]}
+end
+function append_raw(...:value):{value} return {...} end
+function more(...:integer):(integer,integer,...:float) return many(7,...) end
+function finite(): (integer,integer?,integer?) return many(12,22,33,44) end
+function relay_tail(callback:function(...:integer):(...:integer),...:integer):(...:integer)
+  return callback(...)
+end
+function finite_tail(callback:function(...:integer):(...:integer)):integer?
+  local n:integer? = relay_tail(callback,3,4)
+  return n
+end
+function echo_tail(...:value):(...:value)
+  return ...
+end
+function typed_tail():function(...:integer):(...:integer)
+  return echo_tail
+end
+function call_typed(): (integer?,integer?)
+  local fn:function(...:integer):(...:integer)=echo_tail
+  return fn(7,11)
+end
+function projected_tail():integer
+  local fn:function(...:integer):(integer,integer?)=echo_tail
+  local a:integer,b:integer?=fn(35)
+  if b then return b end
+  return a
+end
+
+function sum_tail(x:integer,...:integer):(integer,...:integer)
+  return many(x,...)
+end
+function inline_tail(...:string):(...:string)
+  return (function(...:string):(...:string) return ... end)(...)
+end
+function guard_tail(item:value):(...:integer) return 1,item end
+function discard_tail(item:value):integer
+  local n:integer = guard_tail(item)
+  return n
+end
+
 function siblings(seed:integer, stride:integer): (function():integer, function():integer)
   local current = seed
   const step = function():integer current = current + stride return current end

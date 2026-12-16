@@ -1,0 +1,102 @@
+-- A typed adapter has two independent budget boundaries. First materialize
+-- arguments for its source callable, then distribute results to its target.
+local record AdapterTail
+  const fn: Function
+  const state: integer
+  const module: integer
+  const roots: integer
+  const span: source.Span?
+  const actions: (const {types.AdapterAction})?
+  const element: types.Type
+  const applied: types.Type
+  const destination: integer
+  const want: integer
+  const output: boolean
+end
+
+local function Image:adapter_room(tail: AdapterTail, count: integer, skip: integer, used: integer): integer
+  local path_id, line, column = self:c_string(self.name), 1, 1
+  if tail.span then
+    path_id = self:c_string(tail.span.file.display_path)
+    line, column = tail.span:line_column()
+  end
+  return self:helper(abi.Helper.tail_extent(), {tail.state, count, skip, used, tail.want,
+                      self:int(flag(tail.output)),path_id,self:int(line),self:int(column)})
+end
+
+local function Image:adapted_tail_value(tail: AdapterTail, index: integer, actual: integer,
+                                       from: types.Type, applied: types.Type, plan: types.Adjustment?)
+  const value = self:boundary(tail.fn,tail.state,tail.module,actual,from,applied,
+                              tail.applied,tail.element,plan,tail.span)
+  self:box(tail.state,self:dynamic_root(tail.state,tail.roots,index),tail.element,value)
+  self:tail_store(tail.state,tail.destination,tail.element,index,value)
+end
+
+local function Image:adapt_tail(tail: AdapterTail, fixed: const {types.Type}, actuals: {integer},
+                                applied: const {types.Type}, nfixed: integer, source_tail: types.Type?,
+                                source_applied: types.Type?, source: integer, start: integer)
+  local used = self:integer(0)
+  for i = nfixed + 1, #fixed do
+    const available = self:adapter_room(tail,self:integer(1),self:integer(0),used)
+    const convert, done = self:block(tail.fn),self:block(tail.fn)
+    self:branch(self:binary(ne,available,self:integer(0)),convert,done)
+    self:position(convert)
+    local plan: types.Adjustment?
+    if tail.actions then
+      case tail.actions[i]
+      when into_tail(_, item) then plan = item
+      else raise Failure("LLVMAdjustment", "missing fixed-to-tail adjustment") end
+    end
+    self:adapted_tail_value(tail,used,actuals[i],fixed[i],applied[i],plan)
+    self:jump(done)
+    self:position(done)
+    used = self:binary(add,used,available)
+  end
+  if source_tail then
+    local plan: types.Adjustment?
+    if tail.actions then
+      case tail.actions[#tail.actions]
+      when tail(item) then plan = item
+      else raise Failure("LLVMAdjustment", "missing tail projection") end
+    end
+    local skip = start
+    if tail.output and nfixed > #fixed then skip = self:binary(add,skip,self:integer(nfixed - #fixed)) end
+    const length = self:adapter_room(tail,self:tail_count(source),skip,used)
+    const prior, base, incoming = used, skip, source_tail
+    self:each_index(tail.fn,length,function(index:integer)
+      const actual = self:tail_load(source,incoming,self:binary(add,base,index))
+      self:adapted_tail_value(tail,self:binary(add,prior,index),actual,incoming,source_applied,plan)
+    end)
+    used = self:binary(add,used,length)
+  end
+  self:set_count(tail.destination,used)
+end
+
+local function Image:fixed_from_tail(fn: Function, state: integer, module: integer, source: integer,
+                                     index: integer, element: types.Type, target: types.Type,
+                                     applied: types.Type, expected: types.Type, action: types.AdapterAction,
+                                     span: source.Span?): integer
+  case action
+  when from_tail(_, plan, absent) then
+    const present, missing, join = self:block(fn), self:block(fn), self:block(fn)
+    const at, slot = self:integer(index), self:result_slot(target)
+    self:branch(self:binary(57,at,self:tail_count(source)),present,missing)
+    self:position(missing)
+    case absent
+    when require_present() then
+      self:helper(abi.Helper.value_error(), {state,self:c_string("missing flexible result")})
+      self:command(25, "")
+    when keep_nil() then self:external("titan_value_nil",void,{ptr},{slot});self:jump(join)
+    when map_absent(step) then
+      const value = self:component(fn,state,module,types.Type.nil_type(),target,self:int(0),types.Adjustment.scalar(step),span)
+      self:store_result(state,slot,target,value)
+      self:jump(join)
+    end
+    self:position(present)
+    const result = self:boundary(fn,state,module,self:tail_load(source,element,at),element,applied,expected,target,plan,span)
+    self:store_result(state,slot,target,result)
+    self:jump(join)
+    self:position(join)
+    return self:load_result(slot,target)
+  else raise Failure("LLVMAdjustment", "invalid fixed projection from flexible source") end
+end

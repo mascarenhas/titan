@@ -114,11 +114,10 @@ local function Image:adaptation(fn: Function, source_sig: types.Signature, targe
   self:start(fn)
   const state, module = self:parameter(fn, 0), self:parameter(fn, 1)
   if relay then self:location(relay.scope, relay.span) end
-  if target.vararg or target.flex or source_sig.vararg or source_sig.flex then
-    raise Failure("LLVMAdjustment", "open method adapter")
-  end
-  const base = self:helper(abi.Helper.values_open(),
-                          {state, self:int(#source_sig.inputs + #source_sig.results + #target.results)})
+  const fixed_roots = #source_sig.inputs + #source_sig.results + #target.results
+  const extra = (source_sig.vararg and 200 or 0) + (source_sig.flex and 200 or 0) + (target.flex and 200 or 0)
+  const base = self:helper(abi.Helper.values_open(), {state,self:int(fixed_roots + extra)})
+  local next_root = fixed_roots
   local applied_source = adapter and adapter.source or method and method.declared or source_sig
   local applied_target = adapter and adapter.target or applied_source
   if scheme then
@@ -156,27 +155,83 @@ local function Image:adaptation(fn: Function, source_sig: types.Signature, targe
     self:box(state, self:root_at(state, base, i - 1), ty, value)
     args[#args + 1] = value
   end
+  if source_sig.vararg then
+    const element = source_sig.vararg
+    const desc = self:storage(self:tail_size(element,200),8)
+    const want = self:int(-1)
+    self:init_tail(desc,element,want)
+    local source, start = self:none(), self:integer(0)
+    if target.vararg then
+      source = self:parameter(fn,hidden + #target.inputs)
+      start = self:cast(zext,self:parameter(fn,hidden + #target.inputs + 1),i64)
+    end
+    const root = self:binary(add,base,self:size(next_root * self.spec.runtime_layout:structure("StackValue").size))
+    next_root = next_root + 200
+    const items = AdapterTail(fn,state,module,root,span,adapter and adapter.inputs,element,applied_source.vararg,
+                              desc,want,false)
+    self:adapt_tail(items,target.inputs,actuals,applied_target.inputs,#source_sig.inputs,target.vararg,
+                    applied_target.vararg,source,start)
+    args[#args + 1],args[#args + 2] = desc,self:int(0)
+  end
   const first = source_fn.result == void and 1 or 2
   for i = first, #source_sig.results do args[#args + 1] = self:result_slot(source_sig.results[i]) end
+  const fixed_last = #args
+  local incoming, requested = self:none(), self:int(0)
+  local outgoing = #fn.params
+  if target.flex then
+    outgoing = outgoing - 2
+    requested = self:parameter(fn,outgoing + 1)
+  end
+  if source_sig.flex then
+    const prefix = #target.results - #source_sig.results
+    const into = prefix < 0 and -prefix or 0
+    const before = prefix > 0 and prefix or 0
+    const budget = self:external("titan_tail_budget",i32,{i32,i64,i32},
+                          {requested,self:integer(into),self:int(before)})
+    incoming = self:storage(self:tail_size(source_sig.flex,200),8)
+    self:init_tail(incoming,source_sig.flex,budget)
+    args[#args + 1],args[#args + 2] = incoming,budget
+  end
   if relay then self:location(relay.scope, relay.span) end
   const call = self:call(source_fn, args as const {integer}, pointer)
   const produced: {integer} = {}
   if first == 2 then produced[1] = call end
   for i = first, #source_sig.results do
-    produced[i] = self:load_result(args[#args - #source_sig.results + i], source_sig.results[i])
+    produced[i] = self:load_result(args[fixed_last - #source_sig.results + i], source_sig.results[i])
   end
   for i = 1, #source_sig.results do
     self:box(state, self:root_at(state, base, #source_sig.inputs + i - 1), source_sig.results[i], produced[i])
   end
+  if source_sig.flex then
+    const element = source_sig.flex
+    const root = self:binary(add,base,self:size(next_root * self.spec.runtime_layout:structure("StackValue").size))
+    next_root = next_root + 200
+    self:each_index(fn,self:tail_count(incoming),function(i:integer)
+      self:box(state,self:dynamic_root(state,root,i),element,self:tail_load(incoming,element,i))
+    end)
+  end
   local direct: integer?
   for i = 1, #target.results do
     const ty = target.results[i]
-    const value = self:adapter_component(fn, state, module, i, source_sig.results, ty, produced,
+    local value: integer
+    if i > #source_sig.results and source_sig.flex then
+      value = self:fixed_from_tail(fn,state,module,incoming,i - #source_sig.results - 1,source_sig.flex,ty,
+                                  applied_source.flex,applied_target.results[i],adapter.outputs[i],span)
+    else
+      value = self:adapter_component(fn, state, module, i, source_sig.results, ty, produced,
                       applied_source.results, applied_target.results[i], adapter and adapter.outputs, span)
+    end
     const index = #source_sig.inputs + #source_sig.results + i - 1
     self:box(state, self:root_at(state, base, index), ty, value)
     if i == 1 and fn.result ~= void then direct = value
-    else self:store_result(state, self:parameter(fn, #fn.params - #target.results + i - 1), ty, value) end
+    else self:store_result(state, self:parameter(fn, outgoing - #target.results + i - 1), ty, value) end
+  end
+  if target.flex then
+    const root = self:binary(add,base,self:size(next_root * self.spec.runtime_layout:structure("StackValue").size))
+    const items = AdapterTail(fn,state,module,root,span,adapter and adapter.outputs,target.flex,applied_target.flex,
+                              self:parameter(fn,outgoing),requested,true)
+    self:adapt_tail(items,source_sig.results,produced,applied_source.results,#target.results,source_sig.flex,
+                    applied_source.flex,incoming,self:integer(0))
   end
   self:external("titan_values_close", void, {ptr, self.size_type}, {state, base})
   self:ret(direct)

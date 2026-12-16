@@ -18,8 +18,13 @@ local function Image:array_writers(ir: tir.TirModule, first: integer): integer
     for j = 1, #blocks do
       case blocks[j]:body().terminator
       when invoke(op, _, _, _, span) then
-        case op when alloc_array(ty) then
-          case ty when array(q, item) then
+        local candidate: types.Type?
+        case op
+        when alloc_array(ty) then candidate = ty
+        when collect(ty) then candidate = ty
+        end
+        if candidate then
+          case candidate when array(q, item) then
             case q when mutable() then
               const key = abi.storage_key(item)
               if not self.writers[key] then
@@ -55,14 +60,14 @@ local function Image:array_writer_bodies(resolver: Function)
   end
 end
 
-local function Flow:allocate_array(ty: types.Type, count: integer): integer
+local function Flow:make_vector(ty: types.Type, count: integer, root: integer): integer
   const image = self.image
   local slot = -1
   case ty
   when array(q, item) then
     case q when mutable() then slot = image.writers[abi.storage_key(item)].slot end
   end
-  return image:helper(abi.Helper.array_new(), {self.state, self.values[self.owner], image:int(slot), image:integer(count), self.base})
+  return image:helper(abi.Helper.array_new(), {self.state, self.values[self.owner], image:int(slot), count, root})
 end
 
 local function Image:check_array(fn: Function, state: integer, value: integer, q: types.Qualifier,

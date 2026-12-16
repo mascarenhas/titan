@@ -87,6 +87,7 @@ local record Flow
   const outline: Outline?
   const is_cleanup: boolean
   environment: integer
+  inline_frame: tir.InlineFrame?
 end
 
 -- Breadth-first discovery puts every strict dominator before its uses, with
@@ -145,6 +146,11 @@ local function Flow:declare(entry: tir.Block, cancel: diagnostic.Cancel): boolea
           when alloc_array() then self.reserve = true
           when closure() then self.reserve = true
           when cell_new() then self.reserve = true
+          when run_read() then self.reserve = true
+          when run_range() then self.reserve = true
+          when pack() then self.reserve = true
+          when collect() then self.reserve = true
+          when flex_append() then self.reserve = true
           when allocate_c() then self.reserve = true
           when c_bytes() then self.reserve = true
           when array_set() then self.reserve = true
@@ -240,7 +246,24 @@ local function Flow:operation(inst: tir.Inst): integer
     image:helper(abi.Helper.bind_method(),
                  {self.state, module, values[receiver], image:c_string(bound_restore_name(method)), result})
     return result
-  when indirect(callee, signature, args) then return self:indirect(callee, signature, args, inst.outputs)
+  when indirect(callee, signature, args, request, input, output) then
+    return self:indirect(callee, signature, args, inst.outputs, request, input, output)
+  when dots_count(home) then return self:dots_count(home)
+  when run_range(origin, _, first, last) then return self:run_range(origin,first,last,inst.outputs,inst.span)
+  when run_read(run, index, fill) then return self:run_read(run,index,fill,inst.outputs[1].ty,inst.span)
+  when pack(home, fixed, rest) then self:pack(home,fixed,rest,inst.span); return 0
+  when collect(ty, prefix, rest) then return self:collect(ty,prefix,rest,inst.span)
+  when flex_begin(home) then self:begin_return(home); return 0
+  when flex_push(home, input, plan) then self:push_flex(home,input,plan,nil,inst.span); return 0
+  when flex_append(home, rest) then self:push_flex(home,nil,nil,rest,inst.span); return 0
+  when flex_finish(home) then self:finish_return(home); return 0
+  when tail_params(home) then
+    values[inst.outputs[2]] = image:int(0)
+    return self:local_address(home)
+  when tail_results(output) then
+    const desc, wanted = self:prepare_output(output)
+    values[inst.outputs[2]] = wanted
+    return desc
   when mul_wrap(a, b) then return image:binary(37, values[a], values[b])
   when arithmetic(kind, left, right) then return self:arithmetic(kind, left, right, inst.span)
   when compare(kind, left, right, mode) then return self:compare(kind, left, right, mode)
@@ -272,7 +295,7 @@ local function Flow:operation(inst: tir.Inst): integer
     if #path == 0 then image:store_c(values[base], image:c_object(c_type_of(input.ty)), values[input], 1)
     else image:store_member(image:c_subobject(values[base], path, #path - 1), path[#path], values[input]) end
     return 0
-  when alloc_array(ty, count) then return self:allocate_array(ty, count)
+  when alloc_array(ty, count) then return self:make_vector(ty,image:integer(count),self.base)
   when array_get(owner, key) then return self:array_read(owner, values[key], inst.outputs[1].ty, inst.span)
   when array_init(owner, index, input) then return self:array_init(owner, index, input)
   when array_set(owner, key, input) then return self:array_store(owner, values[key], input)
@@ -383,9 +406,15 @@ local function Flow:exit(block: tir.Block, term: tir.Term)
       const result = self:operation(tir.Inst(normal.produced, op, span))
       if #normal.produced > 0 then self.values[normal.produced[1]] = result end
       case op
-      when native_call(_, signature, args) then
+      when native_call(symbol, signature, args) then
+        local last = #args
+        if symbol.erased.flex then
+          const code = block:body().instructions
+          case code[#code].op when tail_results(output) then self:publish_tail(output.home) end
+          last = last - 2
+        end
         for i = signature.result and 2 or 1, #normal.produced do
-          const slot = self.values[args[#args - #normal.produced + i]]
+          const slot = self.values[args[last - #normal.produced + i]]
           const output = normal.produced[i]
           self.values[output] = image:load_result(slot, output.ty)
         end
@@ -425,6 +454,7 @@ local function Flow:emit(entry: tir.Block, cancel: diagnostic.Cancel): boolean
     const block = self.order[i]
     const body = block:body()
     self.body_scope, image.inline_origin = root, 0
+    self.inline_frame = body.inline_frame
     if body.inline_frame then
       const inline = image:inlining(cache, body.inline_frame, root)
       self.body_scope, image.inline_origin = inline.scope, inline.origin

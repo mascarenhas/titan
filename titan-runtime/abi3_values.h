@@ -9,6 +9,18 @@
  * A pointer from titan_value_slot is valid only until the next moving call. */
 TITAN_RUNTIME_FUNC ptrdiff_t titan_values_open(lua_State *L, int count);
 TITAN_RUNTIME_FUNC void titan_values_close(lua_State *L, ptrdiff_t base);
+TITAN_RUNTIME_FUNC lua_Unsigned titan_run_distance(lua_Integer first, lua_Integer last);
+TITAN_RUNTIME_FUNC lua_Integer titan_dots_index(lua_State *L, lua_Integer index, lua_Integer start,
+    lua_Integer count, const char *file, int line, int column);
+TITAN_RUNTIME_FUNC void titan_run_absent(lua_State *L, lua_Integer index, lua_Unsigned count,
+    const char *file, int line, int column);
+TITAN_RUNTIME_FUNC int titan_tail_budget(int want, lua_Integer used, int prefix);
+TITAN_RUNTIME_FUNC lua_Integer titan_tail_extent(lua_State *L, lua_Unsigned count, lua_Integer skip,
+    lua_Integer used, int want, int sink, const char *file, int line, int column);
+TITAN_RUNTIME_FUNC lua_Integer titan_argument_count(lua_State *L, int fixed);
+TITAN_RUNTIME_FUNC int titan_flex_want(lua_State *L, int fixed);
+TITAN_RUNTIME_FUNC lua_Integer titan_open_results(lua_State *L, ptrdiff_t base, int prefix, int want);
+TITAN_RUNTIME_FUNC void titan_stack_argument(lua_State *L, int index, int expected, int strict, TValue *out);
 TITAN_RUNTIME_FUNC void titan_cell_new(lua_State *L, ptrdiff_t root, const TValue *initial);
 TITAN_RUNTIME_FUNC Udata *titan_checked_cell(lua_State *L, const TValue *value);
 TITAN_RUNTIME_FUNC void titan_capture_pointer(TValue *out, void *pointer);

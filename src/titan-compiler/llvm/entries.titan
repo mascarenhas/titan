@@ -182,11 +182,11 @@ end
 
 local function Image:stack_call(wrapper: Wrapper, carrier: integer, native: Function, receiver: types.Type?,
                                 shape: types.Signature)
-  if shape.vararg or shape.flex then
-    raise located(wrapper.span, "unsupported Lua entry result or argument tail")
-  end
   const state, hidden = wrapper.state, flag(wrapper.strict)
   const count = #shape.inputs + flag(receiver ~= nil)
+  local n, want = 0, 0
+  if shape.vararg then n = self:helper(abi.Helper.argument_count(), {state,self:int(count + hidden)}) end
+  if shape.flex then want = self:helper(abi.Helper.flex_want(), {state,self:int(#shape.results)}) end
   const previous = self:external("titan_entry_begin", self.size_type, {ptr, i32, i32},
                                  {state, self:int(count), self:int(hidden)})
   const module = self:pointer(carrier, self:field("CClosure", "upvalue") + self:field("TValue", "value_"))
@@ -195,19 +195,56 @@ local function Image:stack_call(wrapper: Wrapper, carrier: integer, native: Func
   for i = 1, #shape.inputs do
     args[#args + 1] = wrapper:input(shape.inputs[i], i + hidden + flag(receiver ~= nil), module)
   end
+  if shape.vararg then
+    const item = shape.vararg
+    const desc = self:storage(self:tail_size(item,200),8)
+    self:init_tail(desc,item,self:int(-1))
+    const base = self:helper(abi.Helper.values_open(),{state,self:cast(trunc,n,i32)})
+    const tag = self:snapshot()
+    self:each_index(wrapper.fn,n,function(i:integer)
+      self:location(wrapper.scope,wrapper.span)
+      const index = self:binary(add,self:int(count + hidden + 1),self:cast(trunc,i,i32))
+      self:external("titan_stack_argument",void,{ptr,i32,i32,i32,ptr},
+                    {state,index,self:int(lua_result_kind(item)),self:int(hidden),tag})
+      const value = self:checked(wrapper.fn,state,module,item,tag,wrapper.span,wrapper.scope)
+      self:box(state,self:dynamic_root(state,base,i),item,value)
+      self:tail_store(state,desc,item,i,value)
+    end)
+    self:set_count(desc,n)
+    args[#args + 1], args[#args + 2] = desc, self:int(0)
+  end
   const first = native.result == void and 1 or 2
-  if #shape.results > 1 then
+  if #shape.results > 1 or shape.flex then
     -- No stack growth or allocation once a native result is unrooted.
-    self:external("luaL_checkstack", void, {ptr, i32, ptr}, {state, self:int(#shape.results), self:c_string("returning results")})
+    self:external("luaL_checkstack", void, {ptr, i32, ptr},
+                  {state, self:int(#shape.results + (shape.flex and 200 or 0)), self:c_string("returning results")})
   end
   for i = first, #shape.results do args[#args + 1] = self:result_slot(shape.results[i]) end
+  const last = #args
+  local tail = 0
+  if shape.flex then
+    tail = self:storage(self:tail_size(shape.flex,200),8)
+    self:init_tail(tail,shape.flex,want)
+    args[#args + 1], args[#args + 2] = tail, want
+  end
+  self:location(wrapper.scope,wrapper.span)
   const result = self:call(native, args as const {integer})
   if first == 2 then wrapper:output(shape.results[1], result) end
   for i = first, #shape.results do
     const ty = shape.results[i]
-    wrapper:output(ty, self:load_result(args[#args - #shape.results + i], ty))
+    wrapper:output(ty, self:load_result(args[last - #shape.results + i], ty))
+  end
+  local returned = self:int(#shape.results)
+  if shape.flex then
+    const item = shape.flex
+    const size = self:tail_count(tail)
+    self:each_index(wrapper.fn,size,function(i:integer)
+      self:location(wrapper.scope,wrapper.span)
+      wrapper:output(item,self:tail_load(tail,item,i))
+    end)
+    returned = self:binary(add,returned,self:cast(trunc,size,i32))
   end
   const errfunc = self:offset(state, self:field("lua_State", "errfunc"))
   self:command(20, strings.pack("<I4I4I4", errfunc, previous, self.pointer_bytes))
-  self:ret(self:int(#shape.results))
+  self:ret(returned)
 end

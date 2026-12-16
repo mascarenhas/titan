@@ -738,9 +738,81 @@ CClosure *titan_adapter_source(lua_State *L, CClosure *adapter, const TitanStrin
     return titan_checked_callable(L, &adapter->upvalue[adapter->nupvalues - 2], source_key);
 }
 
+/* Only a descriptor or collection sink may narrow a selected range. In
+ * particular [MININTEGER, MAXINTEGER] must not wrap to the empty range. */
+lua_Unsigned titan_run_distance(lua_Integer first, lua_Integer last) {
+    if (last < first) return 0;
+    lua_Unsigned count = l_castS2U(last) - l_castS2U(first) + 1;
+    return count ? count : LUA_MAXUNSIGNED;
+}
+
+void titan_run_absent(lua_State *L, lua_Integer index, lua_Unsigned count,
+                      const char *file, int line, int column) {
+    luaL_error(L, "%s:%d:%d: variadic index %I out of range (count %I)",
+               file, line, column, index, l_castU2S(count));
+}
+
+lua_Integer titan_dots_index(lua_State *L, lua_Integer index, lua_Integer start, lua_Integer count,
+                             const char *file, int line, int column) {
+    if (index < 1 || index > count - start)
+        titan_run_absent(L, index, l_castS2U(count - start), file, line, column);
+    return start + index - 1;
+}
+
+int titan_tail_budget(int want, lua_Integer used, int prefix) {
+    if (want < 0) return LUA_MULTRET;
+    int budget = prefix + (want > used ? want - (int)used : 0);
+    return budget > TITAN_VARARG_MAX ? TITAN_VARARG_MAX : budget;
+}
+
+/* sink = 0: variadic input, 1: flexible output, 2: collection. A finite
+ * request can discard a very large range without reading its surplus. */
+lua_Integer titan_tail_extent(lua_State *L, lua_Unsigned count, lua_Integer skip,
+                              lua_Integer used, int want, int sink, const char *file, int line, int column) {
+    lua_Unsigned rest = count > l_castS2U(skip) ? count - l_castS2U(skip) : 0;
+    if (sink == 1 && want >= 0) {
+        if (used >= want) return 0;
+        if (rest > l_castS2U(want - used)) rest = l_castS2U(want - used);
+    }
+    lua_Unsigned limit = sink == 2 ? TITAN_ARRAY_MAX_CAPACITY : TITAN_VARARG_MAX;
+    if (l_castS2U(used) > limit || rest > limit - l_castS2U(used)) {
+        const char *message = sink == 2 ? "too many constructor elements" :
+            sink == 1 ? "too many flexible return values" : "too many variadic arguments";
+        luaL_error(L, "%s:%d:%d: %s (max %I)", file, line, column, message, l_castU2S(limit));
+    }
+    return l_castU2S(rest);
+}
+
+lua_Integer titan_argument_count(lua_State *L, int fixed) {
+    int n = lua_gettop(L) - fixed;
+    if (n > TITAN_VARARG_MAX) luaL_error(L, "too many variadic arguments (%d, max %d)", n, TITAN_VARARG_MAX);
+    return n > 0 ? n : 0;
+}
+
+int titan_flex_want(lua_State *L, int fixed) {
+    int n = get_nresults(L->ci->callstatus);
+    if (n == LUA_MULTRET) return n;
+    n -= fixed;
+    if (n > TITAN_VARARG_MAX) luaL_error(L, "too many flexible results requested (%d, max %d)", n, TITAN_VARARG_MAX);
+    return n > 0 ? n : 0;
+}
+
+lua_Integer titan_open_results(lua_State *L, ptrdiff_t base, int prefix, int want) {
+    ptrdiff_t n = L->top.p - restorestack(L, base);
+    if (n < prefix) {
+        luaL_checkstack(L, prefix - (int)n, "padding Lua results");
+        while (n++ < prefix) lua_pushnil(L);
+        return 0;
+    }
+    n -= prefix;
+    if (want >= 0 && n > want) n = want;
+    if (n > TITAN_VARARG_MAX) luaL_error(L, "too many flexible return values (%d, max %d)", (int)n, TITAN_VARARG_MAX);
+    return n;
+}
+
 ptrdiff_t titan_lua_call(lua_State *L, const TValue *value, const TValue *inputs,
                          int nargs, int wanted, int mode) {
-    luaL_checkstack(L, nargs + wanted + 2, "calling a Lua function");
+    luaL_checkstack(L, nargs + (wanted > 0 ? wanted : 0) + 2, "calling a Lua function");
     ptrdiff_t base = savestack(L, L->top.p);
     if (mode == 2) {
         CClosure *fn = clCvalue(value);
@@ -775,6 +847,11 @@ static void convert_lua_argument(lua_State *L, const TValue *input, int expected
 
 void titan_lua_result(lua_State *L, ptrdiff_t offset, int expected, int mode, TValue *out) {
     convert_lua_argument(L, s2v(restorestack(L, offset)), expected, mode, out);
+}
+
+void titan_stack_argument(lua_State *L, int index, int expected, int strict, TValue *out) {
+    TValue value = lua_totvalue(L, index);
+    convert_lua_argument(L, &value, expected, strict, out);
 }
 
 void titan_lua_argument(lua_State *L, int index, int expected, TValue *out) {

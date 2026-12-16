@@ -76,8 +76,35 @@ local function Image:store_result(state: integer, address: integer, ty: types.Ty
   else self:store(address, value, self:result_alignment(ty)) end
 end
 
+-- A closed pack reserves its exact fixed suffix, not 200 values per call.
+-- Dynamic producers are bounded at the point of materialization.
+local function capacities(ir: tir.Func): {tir.Home: integer}
+  const extents: {tir.Home: integer} = {}
+  const prepare = function(output: tir.Flex?)
+    if output then extents[output.home] = output.want < 0 and 200 or output.want end
+  end
+  for i = 1, #ir.blocks do
+    const body = ir.blocks[i]:body()
+    if body.inline_frame then prepare(body.inline_frame.output) end
+    case body.terminator
+    when invoke(op) then
+      case op
+      when pack(home, fixed, rest) then extents[home] = rest and 200 or #fixed
+      when indirect(_, _, _, _, _, output) then prepare(output)
+      when native_call(symbol) then
+        if symbol.erased.flex then
+          const code = body.instructions
+          case code[#code].op when tail_results(output) then prepare(output) end
+        end
+      end
+    end
+  end
+  return extents
+end
+
 local function activation(image: Image, ir: tir.Func, fn: Function): Activation
-  local start = 32
+  const shape = ir.symbol.erased
+  local start = (shape.vararg or shape.flex) and 64 or 32
   const result_offsets: {integer} = {}
   if #ir.regions > 0 then
     for i = 1, #ir.symbol.erased.results do
@@ -96,11 +123,19 @@ local function activation(image: Image, ir: tir.Func, fn: Function): Activation
   local align = 8
   local raw = false
   case ir.role when raw() then raw = true end
+  local extents: {tir.Home: integer}?
   for i = 1, #ir.homes do
     const home = ir.homes[i]
     case home.kind
     when root_slot() then slots[home], depth = depth, depth + 1
     when cell() then slots[home], depth = depth, depth + 1
+    when tail_roots(capacity) then slots[home], depth = depth, depth + capacity
+    when tail_backing() then
+      if not extents then extents = capacities(ir) end
+      bytes = (bytes + 7) & -8
+      locals[home] = bytes
+      bytes = bytes + image:tail_size(home.ty, extents[home] or 200)
+      if bytes > wire_limit then raise located(home.span, "tail storage exceeds frame limit") end
     when stable_local() then
       local size, alignment = 8, 8
       case home.ty
@@ -170,7 +205,7 @@ local function Activation:flow(image: Image, fn: Function, entry: tir.Block, dis
   local owner: tir.Def?
   if not self.raw then owner = self.ir.entry:body().parameters[2] end
   return Flow(image, fn, {}, {}, {}, {}, owner, scope,
-              self.slots, 0, 0, self.depth > 1, self, outline, is_cleanup, 0)
+              self.slots, 0, 0, self.depth > 1, self, outline, is_cleanup, 0, nil)
 end
 
 local function Flow:cleanup_site(block: tir.Block): Outline?
@@ -183,6 +218,19 @@ local function Flow:offset(index: integer): integer
   if index == 0 then return self.base end
   const size = self.image.spec.runtime_layout:structure("StackValue").size
   return self.image:binary(add, self.base, self.image:size(index * size))
+end
+
+-- A protected callback cannot directly use the enclosing function's SSA
+-- parameters. The caller owns descriptor backing through this entire frame.
+local function Flow:tail_parameter(first: integer, offset: integer)
+  const image, params = self.image, self.frame.ir.entry:body().parameters
+  if self.outline then
+    self.values[params[first]] = image:pointer(self.environment,offset)
+    self.values[params[first+1]] = image:load(image:offset(self.environment,offset+8),i32,4)
+  else
+    image:store(image:offset(self.environment,offset),self.values[params[first]],image.pointer_bytes)
+    image:store(image:offset(self.environment,offset+8),self.values[params[first+1]],4)
+  end
 end
 
 local function Flow:open_frame()
@@ -211,6 +259,12 @@ local function Flow:open_frame()
       image:store(image:offset(self.environment, 16), self.base, image.pointer_bytes)
       image:helper(abi.Helper.recovery_keys(), {self.state, self:offset(3)})
     end
+  end
+  if #frame.ir.regions > 0 then
+    const symbol = frame.ir.symbol
+    const sig = symbol.erased
+    if sig.vararg then self:tail_parameter(4 + #sig.inputs + flag(symbol.receiver ~= nil),32) end
+    if sig.flex then self:tail_parameter(#params - 1,48) end
   end
 end
 
@@ -259,7 +313,8 @@ local function Flow:finish(values: const {integer})
     const params = self.frame.ir.entry:body().parameters
     const first = self.fn.result == void and 1 or 2
     for i = first, #values do
-      image:store_result(self.state, self.values[params[#params - #values + i]], results[i], values[i])
+      const last = #params - (self.frame.ir.symbol.erased.flex and 2 or 0)
+      image:store_result(self.state, self.values[params[last - #values + i]], results[i], values[i])
     end
     if self.base ~= 0 then
       image:external("titan_values_close", void, {ptr, image.size_type}, {self.state, self.base})

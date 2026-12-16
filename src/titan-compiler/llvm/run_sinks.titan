@@ -1,0 +1,118 @@
+-- The descriptor limit and the collection limit are distinct. The full
+-- remaining extent is authorized before the first destination write.
+local function Flow:extent(count: integer, first: integer, used: integer, want: integer,
+                           sink: integer, span: source.Span): integer
+  const image = self.image
+  const line, column = span:line_column()
+  return image:helper(abi.Helper.tail_extent(), {self.state,count,image:integer(first - 1),used,want,image:int(sink),
+      image:c_string(span.file.display_path),image:int(line),image:int(column)})
+end
+
+local function Flow:append_value(rest: tir.Append, i: integer, span: source.Span): integer
+  const image = self.image
+  const position = image:binary(add,i,image:integer(rest.plan.first - 1))
+  const projection = rest.plan.element
+  const value = self:read_selected(rest.run,position,projection.source_type,span)
+  -- A strict Array read may have materialized an Interface not held by the
+  -- source. A later component adjustment can collect before storing it.
+  image:box(self.state,self:slot(0),projection.source_type,value)
+  return image:component(self.fn,self.state,self.values[self.owner],projection.source_type,
+                         projection.target_type,value,projection.adjustment,span)
+end
+
+local function Flow:write_tail(home: tir.Home, index: integer, value: integer)
+  self:tail_root(home,index,value)
+  self.image:tail_store(self.state,self:local_address(home),home.ty,index,value)
+end
+
+local function Flow:pack(home: tir.Home, fixed: const {tir.Def}, rest: tir.Append?, span: source.Span)
+  const image, desc = self.image, self:local_address(home)
+  const used = image:integer(#fixed)
+  local n = image:integer(0)
+  if rest then n = self:extent(self.values[rest.run.count],rest.plan.first,used,image:int(-1),0,span) end
+  image:init_tail(desc,home.ty,image:int(-1))
+  for i = 1, #fixed do self:write_tail(home,image:integer(i - 1),self.values[fixed[i]]) end
+  if rest then
+    const suffix = rest
+    image:each_index(self.fn,n,function(i:integer)
+      self:write_tail(home,image:binary(add,used,i),self:append_value(suffix,i,span))
+    end)
+  end
+  image:set_count(desc,image:binary(add,used,n))
+end
+
+local function Flow:push_flex(home: tir.Home, scalar: tir.Def?, plan: types.Projection?, rest: tir.Append?, span: source.Span)
+  const image, desc = self.image, self:local_address(home)
+  const used = image:tail_count(desc)
+  const want = image:load(image:want_field(desc,home.ty),i32,4)
+  local n: integer
+  if rest then n = self:extent(self.values[rest.run.count],rest.plan.first,used,want,1,span)
+  else n = self:extent(image:integer(1),1,used,want,1,span) end
+  if scalar then
+    -- Written operand evaluation already happened. A sink-only conversion
+    -- must not run when the caller has no budget for this position.
+    const convert, done = image:block(self.fn), image:block(self.fn)
+    image:branch(image:binary(ne,n,image:integer(0)),convert,done)
+    image:position(convert)
+    image:location(self.body_scope,span)
+    const actual = image:component(self.fn,self.state,self.values[self.owner],plan.source_type,
+                        plan.target_type,self.values[scalar],plan.adjustment,span)
+    self:write_tail(home,used,actual)
+    image:jump(done)
+    image:position(done)
+  else
+    const suffix = rest as tir.Append
+    image:each_index(self.fn,n,function(i:integer)
+      self:write_tail(home,image:binary(add,used,i),self:append_value(suffix,i,span))
+    end)
+  end
+  image:set_count(desc,image:binary(add,used,n))
+end
+
+local function Flow:put_index(collection: integer, array: boolean, index: integer,
+                              ty: types.Type, value: integer)
+  const image = self.image
+  const item = image:boxed(self.state,ty,value)
+  if array then
+    case ty
+    when array() then
+      image:external("titan_value_map",void,{ptr,ptr,ptr},{self.state,item,value})
+    end
+    image:external("titan_vector_init",void,{ptr,ptr,i32,ptr},
+                   {self.state,collection,image:cast(trunc,index,i32),item})
+  else
+    const key = image:boxed(self.state,types.Type.integer(),index)
+    -- A map insertion can allocate; anchor the projected value first.
+    image:box(self.state,self:slot(0),ty,value)
+    image:helper(abi.Helper.map_store(true),{self.state,collection,key,item,image:int(1)})
+  end
+end
+
+local function Flow:collect(ty: types.Type, fixed: const {tir.Def}, rest: tir.Append?, span: source.Span): integer
+  const image = self.image
+  const used = image:integer(#fixed)
+  local count = image:integer(0)
+  if rest then count = self:extent(self.values[rest.run.count],rest.plan.first,used,image:int(-1),2,span) end
+  const base = image:helper(abi.Helper.values_open(),{self.state,image:int(1)})
+  local collection: integer
+  local array = false
+  case ty
+  when array() then
+    array = true
+    collection = self:make_vector(ty,image:binary(add,used,count),base)
+  else collection = image:helper(abi.Helper.map_new(),{self.state,base}) end
+  for i = 1, #fixed do
+    const input = fixed[i]
+    self:put_index(collection,array,image:integer(i),input.ty,self.values[input])
+  end
+  if rest then
+    const suffix, first = rest, image:integer(#fixed + 1)
+    image:each_index(self.fn,count,function(i:integer)
+      const value = self:append_value(suffix,i,span)
+      self:put_index(collection,array,image:binary(add,first,i),suffix.plan.element.target_type,value)
+    end)
+  end
+  image:helper(abi.Helper.gc_poll(),{self.state})
+  image:external("titan_values_close",void,{ptr,image.size_type},{self.state,base})
+  return collection
+end

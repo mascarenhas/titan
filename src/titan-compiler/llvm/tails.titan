@@ -1,0 +1,232 @@
+-- Every native descriptor has its exact destination layout and a typed,
+-- caller-owned backing. A stack slot range is separate and survives polls.
+local function family(ty: types.Type): string
+  case ty
+  when integer() then return "TitanVargInteger"
+  when float() then return "TitanVargFloat"
+  when boolean() then return "TitanVargBoolean"
+  when string() then return "TitanVargString"
+  when array() then return "TitanVargArrayOrMap"
+  when map() then return "TitanVargArrayOrMap"
+  when nominal() then return "TitanVargNominal"
+  when owned() then return "TitanVargNominal"
+  else return "TitanVargValue" end
+end
+
+local function Image:stride(ty: types.Type): integer
+  case abi.parameter(ty)
+  when boxed() then return self.spec.runtime_layout:structure("TValue").size
+  when i32() then return 4
+  when i64() then return 8
+  when f64() then return 8
+  else return self.pointer_bytes end
+end
+
+local function Image:index(base: integer, index: integer, width: integer): integer
+  if width ~= 1 then index = self:binary(37,index,self:integer(width)) end
+  if self.size_type == i32 then index = self:cast(trunc,index,i32) end
+  return self:binary(gep,base,index)
+end
+
+-- Count and cursor use unsigned comparisons. The only backedge is the
+-- final block after all conversions and guards in the supplied body.
+local function Image:each_index(fn: Function, count: integer, body: function(integer))
+  const head, loop, done = self:block(fn), self:block(fn), self:block(fn)
+  const predecessor, zero, counter = self.current, self:integer(0), self:new_value()
+  self:jump(head)
+  self:command(4, strings.pack("<I4I4B", counter, head, i64))
+  self:position(head)
+  self:branch(self:binary(57,counter,count),loop,done)
+  self:position(loop)
+  body(counter)
+  const next, last = self:binary(add,counter,self:integer(1)), self.current
+  self:jump(head)
+  self:command(6,strings.pack("<I4I4I4I4I4I4",counter,2,predecessor,zero,last,next))
+  self:position(done)
+end
+
+local function Image:tail_count(desc: integer): integer
+  return self:cast(zext,self:load(desc,i8,1),i64)
+end
+
+local function Image:set_count(desc: integer, count: integer)
+  self:store(desc,self:cast(trunc,count,i8),1)
+end
+
+local function Image:tail_size(ty: types.Type, capacity: integer): integer
+  const descriptor = self.spec.runtime_layout:structure(family(ty))
+  return ((descriptor.size + 4 + 7) & -8) + capacity * self:stride(ty)
+end
+
+local function Image:want_field(desc: integer, ty: types.Type): integer
+  return self:offset(desc,self.spec.runtime_layout:structure(family(ty)).size)
+end
+
+local function Image:init_tail(desc: integer, ty: types.Type, want: integer)
+  const data = self:offset(desc,self:tail_size(ty,0))
+  self:store(self:offset(desc,self:field(family(ty),"args")),data,self.pointer_bytes)
+  self:store(self:want_field(desc,ty),want,4)
+  self:set_count(desc,self:integer(0))
+end
+
+local function Image:tail_address(desc: integer, ty: types.Type, index: integer): integer
+  return self:index(self:pointer(desc,self:field(family(ty),"args")),index,self:stride(ty))
+end
+
+local function Image:tail_load(desc: integer, ty: types.Type, index: integer): integer
+  return self:load_result(self:tail_address(desc,ty,index),ty)
+end
+
+local function Image:tail_store(state: integer, desc: integer, ty: types.Type, index: integer, value: integer)
+  self:store_result(state,self:tail_address(desc,ty,index),ty,value)
+end
+
+local function Image:dynamic_root(state: integer, base: integer, index: integer): integer
+  const bytes = self:binary(37,index,self:integer(self.spec.runtime_layout:structure("StackValue").size))
+  local amount = bytes
+  if self.size_type == i32 then amount = self:cast(trunc,bytes,i32) end
+  return self:external("titan_value_slot",ptr,{ptr,self.size_type},{state,self:binary(add,base,amount)})
+end
+
+local function Flow:tail_root(home: tir.Home, index: integer, value: integer)
+  case home.kind
+  when tail_backing(roots) then
+    if roots then
+      const destination = self.image:dynamic_root(self.state,self:offset(self.slots[roots]),index)
+      self.image:box(self.state,destination,home.ty,value)
+    end
+  end
+end
+
+-- Root the actual returned prefix before any later user call. The destination
+-- data bytes alone are not a tracer range, even for an identity conversion.
+local function Flow:publish_tail(home: tir.Home)
+  case home.kind when tail_backing(roots) then if not roots then return end end
+  const image, desc = self.image, self:local_address(home)
+  image:each_index(self.fn, image:tail_count(desc), function(index: integer)
+    self:tail_root(home,index,image:tail_load(desc,home.ty,index))
+  end)
+end
+
+local function Flow:input_descriptor(home: tir.Home?): (integer, integer)
+  if home then return self:local_address(home),self.image:integer(0) end
+  const fn = self.frame.ir
+  const first = 4 + flag(fn.symbol.receiver ~= nil) + #fn.symbol.erased.inputs
+  const params = fn.entry:body().parameters
+  return self.values[params[first]],self.image:cast(zext,self.values[params[first + 1]],i64)
+end
+
+local function Flow:output_descriptor(): (integer, integer)
+  const params = self.frame.ir.entry:body().parameters
+  return self.values[params[#params - 1]],self.values[params[#params]]
+end
+
+local function Flow:dots_count(input: tir.Home?): integer
+  const desc, start = self:input_descriptor(input)
+  return self.image:binary(sub,self.image:tail_count(desc),start)
+end
+
+local function Flow:run_range(origin: tir.RunSource, first: tir.Def?, last: tir.Def?,
+                              outputs: const {tir.Def}, span: source.Span): integer
+  const image = self.image
+  const start = first and self.values[first] or image:integer(1)
+  local finish: integer
+  if last then finish = self.values[last]
+  else
+    case origin
+    when dots(home) then finish = self:dots_count(home)
+    when array(base) then finish = self:length(base,span)
+    when map(base) then finish = self:length(base,span)
+    when buffer(home) then finish = image:tail_count(self:local_address(home))
+    end
+  end
+  self.values[outputs[2]] = image:external("titan_run_distance",i64,{i64,i64},{start,finish})
+  return start
+end
+
+-- An ordinary spread is not a dense list of existing Array/Map values:
+-- use the original source index, invoking Map fallback once at each read.
+local function Flow:read_selected(run: tir.Run, index: integer, ty: types.Type, span: source.Span): integer
+  const image = self.image
+  const key = image:binary(add,self.values[run.first],index)
+  local value: integer
+  case run.source
+  when map(base) then
+    image:box(self.state,self:slot(0),types.Type.integer(),key)
+    image:helper(abi.Helper.map_lookup(),{self.state,self.values[base],self.base})
+    const snapshot = image:copy(self.state,self:slot(0))
+    return image:checked(self.fn,self.state,self.values[self.owner],ty,snapshot,span,self.body_scope)
+  when array(base) then return self:array_read(base,key,ty,span)
+  when dots(home) then
+    const input, start = self:input_descriptor(home)
+    const line, column = span:line_column()
+    const at = image:helper(abi.Helper.dots_index(),{self.state,key,start,image:tail_count(input),
+              image:c_string(span.file.display_path),image:int(line),image:int(column)})
+    value = image:tail_load(input,run.element,at)
+  when buffer(home) then value = image:tail_load(self:local_address(home),run.element,image:binary(sub,key,image:integer(1)))
+  end
+  if ty:same(run.element) then return value end
+  return image:boxed(self.state,run.element,value)
+end
+
+local function Flow:run_read(run: tir.Run, position: tir.Def, fill: boolean, ty: types.Type, span: source.Span): integer
+  const image = self.image
+  const index = image:binary(sub,self.values[position],image:integer(1))
+  const present, missing, done = image:block(self.fn), image:block(self.fn), image:block(self.fn)
+  const output = image:result_slot(ty)
+  image:branch(image:binary(57,index,self.values[run.count]),present,missing)
+  image:position(missing)
+  image:location(self.body_scope,span)
+  if fill then
+    image:external("titan_value_nil",void,{ptr},{output})
+    image:jump(done)
+  else
+    const line, column = span:line_column()
+    image:helper(abi.Helper.run_absent(), {self.state,self.values[position],self.values[run.count],
+              image:c_string(span.file.display_path),image:int(line),image:int(column)})
+    image:command(25, "")
+  end
+  image:position(present)
+  image:location(self.body_scope,span)
+  image:store_result(self.state,output,ty,self:read_selected(run,index,ty,span))
+  image:jump(done)
+  image:position(done)
+  image:location(self.body_scope,span)
+  return image:load_result(output,ty)
+end
+
+local function Flow:budget(output: tir.Flex): integer
+  const image = self.image
+  if not output.inherit then return image:int(output.want) end
+  const desc = self:local_address(output.inherit)
+  const wanted = image:load(image:want_field(desc,output.inherit.ty),i32,4)
+  return image:external("titan_tail_budget",i32,{i32,i64,i32},
+                        {wanted,image:tail_count(desc),image:int(output.prefix)})
+end
+
+local function Flow:prepare_output(output: tir.Flex): (integer, integer)
+  const desc, want = self:local_address(output.home), self:budget(output)
+  self.image:init_tail(desc,output.home.ty,want)
+  return desc, want
+end
+
+local function Flow:begin_return(home: tir.Home)
+  local wanted: integer
+  if self.inline_frame then wanted = self:budget(self.inline_frame.output)
+  else
+    const _, want = self:output_descriptor()
+    wanted = want
+  end
+  self.image:init_tail(self:local_address(home),home.ty,wanted)
+end
+
+local function Flow:finish_return(home: tir.Home)
+  if self.inline_frame then return end
+  const image, from = self.image, self:local_address(home)
+  const to = self:output_descriptor()
+  const count = image:tail_count(from)
+  image:each_index(self.fn,count,function(i:integer)
+    image:tail_store(self.state,to,home.ty,i,image:tail_load(from,home.ty,i))
+  end)
+  image:set_count(to,count)
+end
