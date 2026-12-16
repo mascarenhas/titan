@@ -146,6 +146,27 @@ function test_arm_inside_recovery_keeps_payload_home(_: test.Context)
   else raise "arm-local catch saw no recovery value" end
 end
 
+function test_interface_sites_come_from_the_declaring_constituent(_: test.Context)
+  const primary = source.SourceFile("app.titan", "/src/app.titan", "function unrelated() end", 1)
+  const part = source.SourceFile("part.titan", "/src/part.titan",
+      "interface View\n  function read():integer\n  function send(n:integer)\nend", 3)
+  const cancel = After(nil)
+  const module = ok(checker.assemble("app", {ok(parser.parse_request(primary, cancel)), ok(parser.parse_request(part, cancel))}))
+  const result = ok(checker.check(module, {}, destination(), nil, cancel))
+  if #result.issues > 0 then raise describe(result.issues[1]) end
+  const ir = ok(verifier.semantic(ok(lower.build(result.checked, cancel)), cancel))
+  case ir.declared.exports[2]
+  when interface_type(_, _, methods) then
+    test.assert(#ir.method_sites == 2)
+    for i = 1, #methods do
+      const site = ir.method_sites[i]
+      const line = site.span:line_column()
+      test.assert(site.method == methods[i] and site.span.file == part and line == i + 1)
+      test.assert(site.span:text() == methods[i].name)
+    end
+  else raise "missing checked Interface" end
+end
+
 function test_method_receiver_and_bound_signature(_: test.Context)
   const module = compile([[union Maybe none() some(integer) end
     function Maybe:read():integer

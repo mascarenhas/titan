@@ -12,6 +12,13 @@ union Phase
   physical()
 end
 
+--- Interface declarations have no function body from which to recover the
+-- definition site of an owner-side dispatch trampoline.
+record MethodSite
+  const method: types.Callable
+  const span: source.Span
+end
+
 record TirModule
   const name: string
   const target: target.TargetSpec
@@ -27,6 +34,7 @@ record TirModule
   const c_declarations: const {cmodel.Declaration}
   const source_shapes: const {types.Export}
   const witnesses: const {types.Witness}
+  const method_sites: const {MethodSite}
 end
 
 function TirModule.new(name: string, target: target.TargetSpec, phase: Phase, declared: types.InterfaceSnapshot,
@@ -34,11 +42,11 @@ function TirModule.new(name: string, target: target.TargetSpec, phase: Phase, de
                        adapters: const {cmodel.Adapter}, local_entries: const {types.Export},
                        imported_layouts: const {types.Layout}, local_layouts: const {types.Layout},
                        c_declarations: (const {cmodel.Declaration})?, source_shapes: (const {types.Export})?,
-                       witnesses: (const {types.Witness})?): TirModule
+                       witnesses: (const {types.Witness})?, method_sites: (const {MethodSite})?): TirModule
   return { name = name, target = target, phase = phase, declared = declared, requirements = requirements,
            functions = functions, environment = environment, adapters = adapters, local_entries = local_entries,
            imported_layouts = imported_layouts, local_layouts = local_layouts, c_declarations = c_declarations or {},
-           source_shapes = source_shapes or {}, witnesses = witnesses or {} }
+           source_shapes = source_shapes or {}, witnesses = witnesses or {}, method_sites = method_sites or {} }
 end
 
 --- Same declaration, different choices for a body copy and a canonical address.

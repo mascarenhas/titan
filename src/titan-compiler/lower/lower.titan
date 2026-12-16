@@ -206,6 +206,23 @@ local function local_entries(checked: checker.CheckedModule): const {types.Expor
   end
 end
 
+-- Keep the exact lexical identifier from each owner file, not the location
+-- of a use (which may be in another module) or an arbitrary nearby body.
+local function method_sites(checked: checker.CheckedModule): const {tir.MethodSite}
+  const sites: {tir.MethodSite} = {}
+  const entries = checked:declared_interface().exports
+  for i = 1, #entries do
+    case entries[i]
+    when interface_type(_, _, methods) then
+      for j = 1, #methods do
+        const method = methods[j]
+        sites[#sites + 1] = tir.MethodSite(method, checked:method_origin(method))
+      end
+    end
+  end
+  return sites as const {tir.MethodSite}
+end
+
 function build(checked: checker.CheckedModule, cancel: diagnostic.Cancel,
                obligations: (const {string})?): diagnostic.Result<|tir.TirModule|>
   if cancel:cancelled() then return diagnostic.Result.cancelled() end
@@ -245,7 +262,7 @@ function build(checked: checker.CheckedModule, cancel: diagnostic.Cancel,
   return diagnostic.Result.ok(tir.TirModule(checked.name, checked.target, tir.Phase.semantic(),
       declared, checked.requirements, functions as const {tir.Func}, environment,
       unit.adapters as const {cmodel.Adapter}, local_entries(checked), checked:imported_layouts(), {}, checked.c_declarations,
-      unit.source_shapes, checked.witnesses))
+      unit.source_shapes, checked.witnesses, method_sites(checked)))
 catch
   if error is diagnostic.Issue then return diagnostic.Result.failed({error as diagnostic.Issue}) end
   raise
