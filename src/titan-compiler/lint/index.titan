@@ -1,0 +1,175 @@
+-- Build the join only for linting. Checked nodes retain the original syntax
+-- span identities even when an operation has extra result projections.
+local record Index
+  const expressions: {source.Span:checker.Expression}
+  const statements: {source.Span:checker.Statement}
+  const bindings: {source.Span:checker.Binding}
+  const read: {checker.Binding:boolean}
+  const written: {checker.Binding:boolean}
+  const fields: {types.Field:boolean}
+  const indexed: {source.Span:checker.PlacePlan}
+end
+
+local function Index:binding(binding: checker.Binding)
+  self.bindings[binding.span] = binding
+end
+
+local function Index:place(place: checker.PlacePlan, write: boolean, at: source.Span)
+  case place
+  when binding(b) then
+    if write then self.written[b] = true else self.read[b] = true end
+  when field(base, member) then
+    self:expression(base)
+    if write then self.fields[member] = true end
+  when index(base, key) then
+    self.indexed[at] = place
+    self:expression(base)
+    self:expression(key)
+  when c_field(base) then self:expression(base)
+  when c_index(base, key) then self:expression(base); self:expression(key)
+  end
+end
+
+local function Index:actuals(list: const {checker.Actual})
+  for i = 1, #list do self:expression(list[i].expr) end
+end
+
+local function Index:closure(fn: checker.Closure)
+  for i = 1, #fn.parameters do self:binding(fn.parameters[i]) end
+  self:block(fn.body)
+end
+
+local function Index:call(plan: checker.CallPlan)
+  case plan.callee
+  when indirect(input) then self:expression(input)
+  when immediate(fn) then self:closure(fn)
+  when foreign(_, pointer) then self:expression(pointer)
+  end
+  self:expression(plan.receiver)
+  self:actuals(plan.actuals)
+end
+
+local function Index:list(values: const {checker.Expression})
+  for i = 1, #values do self:expression(values[i]) end
+end
+
+local function Index:pair(a: checker.Expression, b: checker.Expression)
+  self:expression(a)
+  self:expression(b)
+end
+
+local function Index:expression(e: checker.Expression?)
+  if not e then return end
+  -- Keep the consuming adjustment at a written position. Unwrap it for
+  -- source-type queries rather than forgetting why a conversion was needed.
+  if not self.expressions[e.span] then self.expressions[e.span] = e end
+  case e.kind
+  when read(place) then self:place(place, false, e.span)
+  when add(a,b) then self:pair(a,b)
+  when sub(a,b) then self:pair(a,b)
+  when mul(a,b) then self:pair(a,b)
+  when less(a,b) then self:pair(a,b)
+  when binary(_,a,b) then self:pair(a,b)
+  when compare(_,a,b) then self:pair(a,b)
+  when logical(a,b) then self:pair(a,b)
+  when unary(_,input) then self:expression(input)
+  when length(input) then self:expression(input)
+  when array(values) then self:list(values)
+  when string_length(input) then self:expression(input)
+  when number_text(input) then self:expression(input)
+  when concat(parts) then self:list(parts)
+  when convert(input) then self:expression(input)
+  when adjust(input) then self:expression(input)
+  when type_test(input) then self:expression(input)
+  when call(plan) then self:call(plan)
+  when lambda(fn) then self:closure(fn)
+  when dots_index(key) then self:expression(key)
+  when spread(origin, _, first, last) then
+    case origin when array(base) then self:expression(base) when map(base) then self:expression(base) end
+    self:expression(first); self:expression(last)
+  when expand(input) then self:expression(input)
+  when nil_after(input) then self:expression(input)
+  when tail_value(input) then self:expression(input)
+  when construct(_,fields) then self:list(fields)
+  when construct_variant(_,_,parts) then self:list(parts)
+  when bound_method(base) then self:expression(base)
+  when instantiate(input) then self:expression(input)
+  when record_literal(_,actuals) then self:actuals(actuals)
+  when map(entries) then for i = 1, #entries do self:pair(entries[i].key, entries[i].item) end
+  when c_literal(_, fields) then for i = 1, #fields do self:expression(fields[i].item) end
+  when c_bytes(input,count) then self:expression(input); self:expression(count)
+  when borrow(base) then self:expression(base)
+  when allocate_c(_,count) then self:expression(count)
+  when from_foreign(input) then self:expression(input)
+  when address(b) then
+    self.read[b] = true
+    case e.ty when foreign(raw) then case cmodel.normalized(raw) when pointer(item) then
+      const _, readonly = cmodel.normalized(item)
+      if not readonly then self.written[b] = true end
+    end end
+  when c_reference(input) then self:expression(input)
+  when c_address(place) then self:place(place, true, e.span)
+  when record_field(owner) then self:expression(owner)
+  when c_truth(input) then self:expression(input)
+  end
+end
+
+local function Index:block(block: checker.Block?)
+  if not block then return end
+  for i = 1, #block.statements do
+    const statement = block.statements[i]
+    self.statements[statement.span] = statement
+    case statement.kind
+    when bind(bindings, values) then
+      for j = 1, #bindings do self:binding(bindings[j]) end
+      self:list(values)
+    when assign(places, values) then
+      for j = 1, #places do self:place(places[j], true, statement.span) end
+      self:list(values)
+    when branch(condition, yes, no) then self:expression(condition); self:block(yes); self:block(no)
+    when while_loop(test, body) then self:expression(test); self:block(body)
+    when repeat_loop(body, test) then self:block(body); self:expression(test)
+    when numeric_for(binding, first, last, step, body) then
+      self:binding(binding); self:pair(first, last); self:expression(step); self:block(body)
+    when iterate(plan, body) then
+      for j = 1, #plan.bindings do self:binding(plan.bindings[j].binding) end
+      self:list(plan.values); self:block(body)
+    when case_of(input, arms, other) then
+      self:expression(input)
+      for j = 1, #arms do self:block(arms[j].body) end
+      self:block(other)
+    when scope(body) then self:block(body)
+    when evaluate(input) then self:expression(input)
+    when return_values(values) then self:list(values)
+    when raise_error(payload, trace) then self:expression(payload); self:expression(trace)
+    when protected(body, handler, cleanup) then
+      self:block(body)
+      if handler then self:block(handler.body) end
+      self:block(cleanup)
+    when publish(storage, body) then self:place(storage, false, statement.span); self:block(body)
+    when adopt(token, body, handler, refused) then
+      self:expression(token); self:block(body); self:block(handler.body); self:block(refused)
+    end
+  end
+end
+
+local function index(module: checker.CheckedModule): Index
+  const result = Index({}, {}, {}, {}, {}, {}, {})
+  for i = 1, #module.functions do result:block(module.functions[i].body) end
+  result:block(module.initializer)
+  return result
+end
+
+local function bare(e: checker.Expression?): checker.Expression?
+  while e do
+    case e.kind
+    when convert(input) then if input.span ~= e.span then return e end; e = input
+    when adjust(input) then if input.span ~= e.span then return e end; e = input
+    when from_foreign(input) then if input.span ~= e.span then return e end; e = input
+    when tail_value(input) then e = input
+    when expand(input) then e = input
+    when instantiate(input) then e = input
+    else return e end
+  end
+  return nil
+end

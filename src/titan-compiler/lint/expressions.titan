@@ -1,0 +1,267 @@
+local function spelling(expr: syntax.Expr, calls: boolean): string?
+  case expr.kind
+  when name(id) then return id.text
+  when member(base, name) then
+    const prefix? = spelling(base, calls)
+    if prefix then return prefix .. "." .. name.text end
+  when method_ref(base, name) then
+    const prefix? = spelling(base, calls)
+    if prefix then return prefix .. ":" .. name.text end
+  when call(fn) then
+    if calls then
+      const prefix? = spelling(fn, true)
+      if prefix then return prefix .. "(...)" end
+    end
+  when group(input) then return spelling(input, calls)
+  end
+  return nil
+end
+
+local function c_number(raw: cmodel.CType): boolean
+  case cmodel.normalized(raw)
+  when integer() then return true when plain_char() then return true when floating() then return true
+  when tag(_, kind) then case kind when c_enum() then return true end
+  end
+  return false
+end
+
+local function Walk:c_condition(expr: syntax.Expr)
+  const input? = self:bare(expr)
+  if input then case input.ty when foreign(raw) then
+    if c_number(raw) then
+      const text? = spelling(expr, true)
+      self.sink:emit(expr.span, "c-number-condition", (text and "'" .. text .. "'" or "this expression") ..
+                      " is a C number, which is always true in a condition; compare it with '~= 0'")
+    end
+  end end
+end
+
+local function truthiness(step: types.Adjustment): boolean
+  case step
+  when scalar(action) then
+    case action when dynamic() then return true when test() then return true end
+  when optional(_, _, inner) then return truthiness(inner)
+  end
+  return false
+end
+
+local function boolean(ty: types.Type): boolean
+  case ty when boolean() then return true else return false end
+end
+
+local function Walk:boolean_test(expr: syntax.Expr, src: syntax.Expr)
+  const checked? = self:bare(expr)
+  if not checked then return end
+  case checked.kind when type_test(input, target, plan) then
+    if not boolean(target:required()) then return end
+    local always = truthiness(plan)
+    case plan when from_foreign() then case input.ty when foreign(raw) then
+      case cmodel.normalized(raw) when pointer() then always = true end
+    end end
+    if not always then return end
+    const text? = spelling(src, false)
+    const label = boolean(target) and "boolean" or "boolean?"
+    const subject = text and "'" .. text .. " is " .. label .. "'" or "this 'is " .. label .. "' test"
+    local why = ""
+    local dynamic = false
+    case input.ty when value() then dynamic = true end
+    if boolean(target) and not boolean(input.ty) and boolean(input.ty:required()) then
+      const alt = text and "'" .. text .. " ~= nil'" or "compare it with '~= nil'"
+      why = "because 'boolean?' converts to 'boolean' by Lua truthiness (nil becomes false); use " .. alt .. " to test for a non-nil boolean"
+    elseif dynamic then
+      local comparison = "== true or ... == false"
+      local replacement = ""
+      local object = "a boolean value"
+      if label == "boolean?" then
+        comparison, object = "== nil or ... == true or ... == false", "an optional boolean value"
+      end
+      if text then
+        const nil_test = label == "boolean?" and text .. " == nil or " or ""
+        replacement = "write '" .. nil_test .. text .. " == true or " .. text .. " == false'"
+      else replacement = "bind the expression to a local and compare it with '" .. comparison .. "'" end
+      why = "because conversion to '" .. label .. "' uses Lua truthiness (every value converts); " .. replacement .. " to test for " .. object
+    else
+      why = "because '" .. input.ty:display() .. "' converts to '" .. label .. "' by Lua truthiness (every value converts) " ..
+            "and cannot check a boolean tag; remove the tautological test"
+    end
+    self.sink:emit(expr.span, "tautological-boolean-test", subject .. " is always true " .. why)
+  end
+end
+
+local function truthy(ty: types.Type): boolean
+  case ty
+  when boolean() then return false when option() then return false
+  when nil_type() then return false when value() then return false when parameter() then return false
+  when foreign(raw) then
+    case cmodel.normalized(raw) when pointer() then return false when c_bool() then return false end
+  end
+  return true
+end
+
+local function nil_literal(expr: syntax.Expr): boolean
+  case expr.kind
+  when group(inner) then return nil_literal(inner)
+  when cast(inner) then return nil_literal(inner)
+  when literal(item) then case item when nil_value() then return true end
+  end
+  return false
+end
+
+local function Walk:falsy(expr: syntax.Expr, result: types.Type): boolean
+  case expr.kind
+  when group(item) then
+    if nil_literal(item) then return true end
+    -- Parenthesization replaces the outer span of the elaborated value. A
+    -- written boxing cast still inherits the truthiness of its own operand.
+    case item.kind when cast(input) then
+      const group? = self:bare(expr)
+      if group then case group.ty
+        when value() then return self:falsy(input, result)
+        when option() then return self:falsy(input, result)
+      end end
+    end
+    if self.index.expressions[item.span] then return self:falsy(item, result) end
+  when literal(item) then
+    case item when nil_value() then return true when boolean(flag) then return not flag else return false end
+  when constructor() then return false
+  when lambda() then return false
+  end
+  const checked? = self:bare(expr)
+  if not checked then return false end
+  case expr.kind when cast(input) then
+    case checked.ty when value() then return self:falsy(input, result) when option() then return self:falsy(input, result) end
+  end
+  case checked.ty when option(base) then if truthy(base) and truthy(result) then return false end end
+  return not truthy(checked.ty)
+end
+
+local function Walk:ternary(expr: syntax.Expr, left: syntax.Expr)
+  case left.kind when binary(_, op, branch) then
+    case op when logical_and() then
+      const result?, item? = self:bare(expr), self:bare(branch)
+      if not result or not item or not self:falsy(branch, result.ty) then return end
+      const text? = spelling(branch, true)
+      const ty = item.ty:display()
+      const subject = text and "'" .. text .. "' (type '" .. ty .. "')" or "its true-branch expression of type '" .. ty .. "'"
+      self.sink:emit(expr.span, "falsy-ternary-branch", "'a and b or c' falls through to the 'or' branch whenever " .. subject ..
+                     " evaluates to false or nil; use 'if ... then ... else ... end' (or parenthesize " ..
+                     "'(a and b) or c' if boolean algebra is intended)")
+    end
+  end
+end
+
+local const identity: {string:boolean} = {
+  ["titan.http.RedirectMode"]=true, ["titan.http.CacheMode"]=true, ["titan.http.CredentialsMode"]=true,
+  ["titan.http.RequestMode"]=true, ["titan.reflect.Type"]=true, ["titan.websocket.MessageType"]=true,
+}
+
+local function direct(expr: checker.Expression?): types.Callable?
+  if expr then case expr.kind when call(plan) then case plan.callee when direct(fn) then return fn end end end
+  return nil
+end
+
+local function Walk:fresh_variant(expr: syntax.Expr): string?
+  const fn? = direct(self:bare(expr))
+  if not fn or not fn.owner then return nil end
+  const owner = fn.owner
+  case owner.kind when union_type() then
+    const key = owner.module .. "." .. owner.name
+    if owner.module ~= "titan.async" and owner.module ~= "titan.uv" and not identity[key] then return nil end
+    const shape? = self.owners[key]
+    if shape then
+      for i = 1, #shape.variants do if shape.variants[i].name == fn.name then return key end end
+    end
+  end
+  return nil
+end
+
+local function Walk:identity_test(expr: syntax.Expr, left: syntax.Expr, right: syntax.Expr, equal: boolean)
+  const name? = self:fresh_variant(left) or self:fresh_variant(right)
+  if name then
+    self.sink:emit(expr.span, "union-identity-equality", "'" .. (equal and "==" or "~=") .. "' compares a freshly constructed '" ..
+        name .. "' variant by identity, so it is always " .. (equal and "false" or "true") ..
+        "; inspect the union with 'case' (or compare with a stored constant such as websocket.TEXT)")
+  end
+end
+
+local function non_collectable(ty: types.Type): boolean
+  case ty
+  when integer() then return true when float() then return true when string() then return true
+  when boolean() then return true when nil_type() then return true
+  when foreign(raw) then
+    case cmodel.normalized(raw) when pointer() then return true when c_bool() then return true end
+    return c_number(raw)
+  end
+  return false
+end
+
+local function Walk:finalizer(span: source.Span, args: const {syntax.Expr})
+  if not args[1] then return end
+  const object? = self:bare(args[1])
+  if not object then return end
+  if non_collectable(object.ty) then
+    self.sink:emit(span, "gc-finalizable-non-collectable-arg", "gc.finalizable needs a Map or full userdata at run time; a '" ..
+                   object.ty:display() .. "' value always raises (tests asserting that rejection are the exception)")
+  end
+  if not args[2] then return end
+  const action? = self:bare(args[2])
+  if action then case action.kind when lambda(fn) then
+    case object.kind when read(place) then case place when binding(binding) then
+      for i = 1, #fn.captures do
+        if fn.captures[i] == binding then
+          self.sink:emit(span, "gc-finalizable-captures-target", "the finalizer captures its own target '" .. binding.name ..
+                         "', which can keep it reachable through the registered callback; use the callback parameter instead")
+          break
+        end
+      end
+    end end
+  end end
+end
+
+local const races: {string:boolean} = {
+  ["race_two"]=true, ["race_three"]=true, ["race_four"]=true, ["race_five"]=true,
+  ["any_two"]=true, ["any_three"]=true, ["any_four"]=true, ["any_five"]=true,
+}
+
+local function Walk:call(expr: syntax.Expr, callee: syntax.Expr, args: (const {syntax.Expr})?)
+  const fn? = direct(self:bare(expr))
+  if not fn then return end
+  if fn.owner and fn.name == "new" and not fn.receiver then
+    case fn.owner.kind when record_type() then
+      case callee.kind when member(_, name) then
+        if name.text == "new" then
+          self.sink:emit(expr.span, "prefer-record-call-shorthand", "call the record directly: delete '.new' and keep the rest " ..
+                         "of the call, including any owner type arguments (the record-call shorthand selects the same 'new')")
+        end
+      end
+    end
+  end
+  if not args or fn.owner then return end
+  if fn.module == "titan.gc" and fn.name == "finalizable" then self:finalizer(expr.span, args)
+  elseif fn.module == "titan.async" and races[fn.name] then
+    for i = 1, #args do
+      const spawn? = direct(self:bare(args[i]))
+      if spawn and not spawn.owner and spawn.module == "titan.async" and (spawn.name == "run" or spawn.name == "run_with_cleanup") then
+        self.sink:emit(expr.span, "race-any-unmanaged-losers", "inline 'titan.async." .. spawn.name .. "' inside 'async." .. fn.name ..
+                       "' drops the Task handle, so a losing Task can never be cancelled or joined; " ..
+                       "bind each Task to a local first (a self-terminating arm may be intentional)")
+        break
+      end
+    end
+  end
+end
+
+local function Walk:index_key(place: checker.PlacePlan, span: source.Span)
+  case place when index(_, key) then
+    case key.kind when adjust(input, step) then
+      case step when wrapper(_, target) then
+        case target when nominal(owner) then
+          const name = owner.module .. "." .. owner.name
+          self.sink:emit(span, "ephemeral-interface-map-key", "Map keyed by Interface '" .. name .. "' is indexed with a '" ..
+                         input.ty:display() .. "' value, which builds a fresh wrapper (a new key) on every evaluation; bind 'local key: " ..
+                         name .. " = ...' once and reuse it")
+        end
+      end
+    end
+  end
+end

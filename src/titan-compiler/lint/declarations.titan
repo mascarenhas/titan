@@ -1,0 +1,329 @@
+-- The public data graph can be recursive. Keep private field inventories
+-- separate: they count for writes, not a public header dependency.
+local record Shape
+  const fields: const {types.Field}
+  const variants: const {types.Variant}
+  const methods: const {types.Callable}
+  const scheme: types.Scheme?
+end
+
+local function fqtn(owner: types.Owner): string return owner.module .. "." .. owner.name end
+
+local function add_shapes(owners: {string:Shape}, items: const {types.Export})
+  for i = 1, #items do
+    const item = items[i]
+    case item
+    when record_type(owner, fields) then owners[fqtn(owner)] = Shape(fields, {}, {}, item:scheme())
+    when union_type(owner, variants) then owners[fqtn(owner)] = Shape({}, variants, {}, item:scheme())
+    when interface_type(owner, fields, methods) then owners[fqtn(owner)] = Shape(fields, {}, methods, item:scheme())
+    end
+  end
+end
+
+local function owner_graph(module: checker.CheckedModule): {string:Shape}
+  const owners: {string:Shape} = {}
+  case module:source_view() when source(_, private) then add_shapes(owners, private) end
+  add_shapes(owners, module:declared_interface().exports)
+  for i = 1, #module.requirements do
+    case module.requirements[i]
+    when record_shape(owner, fields, _, scheme) then owners[fqtn(owner)] = Shape(fields, {}, {}, scheme)
+    when union_shape(owner, variants, _, scheme) then owners[fqtn(owner)] = Shape({}, variants, {}, scheme)
+    when interface_shape(owner, fields, methods, scheme) then owners[fqtn(owner)] = Shape(fields, {}, methods, scheme)
+    end
+  end
+  return owners
+end
+
+local function c_header(raw: cmodel.CType): cmodel.CType?
+  case raw
+  when typedef(origin) then
+    if origin.name == "lua_State" and origin.relative_path == "lua.h" then return nil end
+    return raw
+  when tag(origin, _, _, builtin) then
+    if builtin or (origin.name == "lua_State" and origin.relative_path == "lua.h") then return nil end
+    return raw
+  when array(element) then return c_header(element)
+  when pointer(item) then return c_header(item)
+  when qualified(item) then return c_header(item)
+  when function_type(proto) then
+    for i = 1, #proto.inputs do
+      const found? = c_header(proto.inputs[i])
+      if found then return found end
+    end
+    return c_header(proto.result)
+  end
+  return nil
+end
+
+local record Search
+  const graph: {string:Shape}
+  const seen: {types.Type:boolean}
+  const owners: {string:boolean}
+  const edges: {string}
+end
+
+local function Search:components(list: const {types.Type}): cmodel.CType?
+  for i = 1, #list do
+    const found? = self:visit(list[i])
+    if found then return found end
+  end
+  return nil
+end
+
+local function Search:bounds(scheme: types.Scheme?): cmodel.CType?
+  if scheme then
+    for i = 1, #scheme.parameters do
+      const found? = self:visit(scheme.parameters[i].constraint)
+      if found then return found end
+    end
+  end
+  return nil
+end
+
+local function Search:signature(sig: types.Signature): cmodel.CType?
+  return self:components(sig.inputs) or self:components(sig.results) or self:visit(sig.vararg) or self:visit(sig.flex)
+end
+
+local function Search:visit(ty: types.Type?): cmodel.CType?
+  if not ty or self.seen[ty] then return nil end
+  self.seen[ty] = true
+  case ty
+  when nominal(owner, args) then
+    const name = fqtn(owner)
+    if not self.owners[name] then self.owners[name] = true; self.edges[#self.edges + 1] = name end
+    return self:components(args)
+  when option(item) then return self:visit(item)
+  when array(_, item) then return self:visit(item)
+  when map(key, item) then return self:visit(key) or self:visit(item)
+  when callable(sig) then return self:signature(sig)
+  when owned(raw) then return c_header(raw)
+  when foreign(raw) then return c_header(raw)
+  end
+  return nil
+end
+
+local function Search:fields(fields: const {types.Field}): cmodel.CType?
+  for i = 1, #fields do
+    const found? = self:visit(fields[i].ty)
+    if found then return found end
+  end
+  return nil
+end
+
+-- Never publish a cached negative from an incomplete component. Each search
+-- visits one node per declared type or owner, including through back edges.
+local function Search:reachable(): cmodel.CType?
+  local pos = 1
+  while pos <= #self.edges do
+    const shape? = self.graph[self.edges[pos]]
+    if shape then
+      const direct? = self:bounds(shape.scheme) or self:fields(shape.fields)
+      if direct then return direct end
+      for i = 1, #shape.variants do
+        const found? = self:fields(shape.variants[i].parts)
+        if found then return found end
+      end
+      for i = 1, #shape.methods do
+        const fn = shape.methods[i]
+        const found? = self:bounds(fn.scheme) or self:signature(fn.declared)
+        if found then return found end
+      end
+    end
+    pos = pos + 1
+  end
+  return nil
+end
+
+local function Walk:public_type(at: source.Span, name: string, ty: types.Type, scheme: types.Scheme?)
+  if self.test_module or self.sink.config.selections["header-dependent-public-c-export"] == off then return end
+  const search = Search(self.owners, {}, {}, {})
+  const raw? = search:bounds(scheme) or search:visit(ty) or search:reachable()
+  if raw then
+    self.sink:emit(at, "header-dependent-public-c-export", "public '" .. name .. "' exposes header-dependent C type '" ..
+                   types.Type.foreign(raw):display() .. "', so every importer must 'foreign import' compatible headers; " ..
+                   "keep the C type in a 'local' field or behind a portable Titan type unless this is a deliberate C-binding API")
+  end
+end
+
+local function Walk:binary_owner(owner: types.Owner): boolean
+  const name, providers? = owner.module, self.unit.providers
+  return not self.test_module and name ~= self.unit.syntax.name and not self.source_imports[name] and
+         providers ~= nil and providers:binary(name)
+end
+
+local function Walk:case_inventory(stmt: syntax.Stmt, alternate: boolean)
+  const typed? = self.index.statements[stmt.span]
+  if typed then case typed.kind when case_of(subject, _, _, _, closed) then
+    if closed == true then case subject.ty when nominal(owner) then
+      if self:binary_owner(owner) then
+        local suffix = "at this use site; if the provider is replaced independently and may add variants, " ..
+                       "add an 'else' arm that terminates or assigns any required locals"
+        if alternate then suffix = "because its 'else' arm can fall through without establishing the same control-flow or " ..
+            "assignment facts; if the provider is replaced independently and may add variants, make the 'else' arm terminate " ..
+            "or assign the required locals" end
+        self.sink:emit(stmt.span, "dso-closed-union-case", "exhaustive 'case' on '" .. fqtn(owner) .. "' from the compiled provider '" ..
+                       owner.module .. "' relies on its current variant inventory " .. suffix)
+      end
+    end end
+  end end
+end
+
+local function Walk:constructor(expr: syntax.Expr, fields: const {syntax.Initializer})
+  const typed? = self:bare(expr)
+  if not typed then return end
+  case typed.kind when record_literal(owner) then
+    const names: {string:boolean} = {}
+    for i = 1, #fields do
+      case fields[i] when named(name) then
+        if names[name.text] then
+          self.sink:emit(name.span, "duplicate-record-literal-field", "duplicate field '" .. name.text .. "' in a record literal: " ..
+                         "every entry is evaluated and the last one wins; remove the earlier entry if its expression has no needed effect")
+        end
+        names[name.text] = true
+      end
+    end
+    if self:binary_owner(owner) then
+      self.sink:emit(expr.span, "dso-imported-record-literal", "raw record literal for '" .. fqtn(owner) ..
+                     "' from the compiled provider '" .. owner.module .. "' fixes that record's field layout at this use site; " ..
+                     "if the provider is replaced independently, prefer its constructor call")
+    end
+  end
+end
+
+local function test_signature(fn: types.Callable): boolean
+  const sig = fn.declared
+  if fn.owner ~= nil or fn.scheme ~= nil or sig.vararg ~= nil or #sig.inputs ~= 1 or
+     strings.sub(fn.name, 1, 5) ~= "test_" then return false end
+  case sig.inputs[1] when nominal(owner) then return fqtn(owner) == "titan.test.Context" else return false end
+end
+
+local function Walk:record_fields(decl: syntax.Decl, name: string, written: const {syntax.Field}, descriptor: types.Export)
+  case descriptor when record_type(_, fields) then
+    for i = 1, #fields do
+      const field = fields[i]
+      const item = written[field.logical_index + 1]
+      if decl.is_local or item.is_local then
+        if not field.is_const and not self.index.fields[field] and not aggregate(field.ty) then
+          const key = name .. "." .. field.name
+          local message = "field '" .. key .. "' of local record '" .. name ..
+                          "' is never assigned in this module; consider 'const' (unless a '.titan' source importer or Lua code assigns it)"
+          if item.is_local then message = "local field '" .. key .. "' is never assigned in this module; consider 'local const' " ..
+                                          "(unless a '.titan' source importer assigns it)" end
+          self.sink:emit(item.name.span, "prefer-const-local-field", message)
+        end
+      else self:public_type(item.span, name .. "." .. field.name, field.ty) end
+    end
+  end
+end
+
+local function Walk:declaration_header(decl: syntax.Decl, exports: {string:types.Export}, imports_test: boolean)
+  const at = decl.span
+  case decl.kind
+  when import_module(_, path) then
+    if strings.sub(path, 1, 6) == "titan." then
+      const name, explicit = syntax.normalize_import(path)
+      const short = strings.sub(path, 7)
+      if not explicit and syntax.normalize_import(short) == name then
+        self.sink:emit(at, "stdlib-import-spelling", 'use the short standard-library import "' .. short .. '" instead of "' .. path .. '"')
+      end
+    end
+  when variable(_, binding, initializer) then
+    if not decl.is_local then case exports[binding.name.text] when variable(_, ty) then self:public_type(at, binding.name.text, ty) end end
+    self:expression(initializer, false)
+  when record_type(id, fields) then self:record_fields(decl, id.text, fields, exports[id.text])
+  when union_type(id, written) then
+    if not decl.is_local then case exports[id.text] when union_type(_, variants) then
+      for i = 1, #variants do
+        const variant = variants[i]
+        for j = 1, #written do
+          if written[j].name.text == variant.name then
+            for k = 1, #variant.parts do
+              const part = written[j].parts[k]
+              self:public_type(part.name and part.name.span or part.annotation.span, id.text .. "." .. variant.name, variant.parts[k].ty)
+            end
+            break
+          end
+        end
+      end
+    end end
+  when interface_type(id) then
+    case exports[types.DocKey.type_name(id.text):pack()] when interface_type(owner) then
+      self:public_type(at, id.text, types.Type.nominal(owner, {}))
+    end
+  when alias(id) then
+    if not decl.is_local then case exports[types.DocKey.type_name(id.text):pack()] when alias(_, ty) then self:public_type(at, id.text, ty) end end
+  when raw_func(id) then
+    if not decl.is_local then case exports[id.text] when raw(entry) then
+      self:public_type(at, id.text, types.Type.foreign(cmodel.CType.function_type(entry.prototype)))
+    end end
+  when func(id, _, _, body) then
+    if not decl.is_local then case exports[id.text] when func(fn) then
+      if imports_test and strings.sub(fn.name, 1, 5) == "test_" and not test_signature(fn) then
+        self.sink:emit(at, "unmatched-public-test-signature", "public function '" .. id.text .. "' starts with 'test_' but does not " ..
+                       "take exactly one 'test.Context' parameter, so 'titanc --test' does not discover it as a test")
+      end
+      self:public_type(at, id.text, types.Type.callable(fn.declared), fn.scheme)
+    end end
+    self:block(body, true)
+  when method(owner, _, method, _, body) then
+    const item? = exports[owner.text .. "." .. method.text]
+    if item and not decl.is_local then case item when func(fn) then
+      self:public_type(at, owner.text .. ":" .. method.text, types.Type.callable(fn.declared), fn.scheme)
+    end end
+    self:block(body, true)
+  when static(owner, _, method, _, body) then
+    const item? = exports[owner.text .. "." .. method.text]
+    if item and not decl.is_local then case item when func(fn) then
+      self:public_type(at, owner.text .. "." .. method.text, types.Type.callable(fn.declared), fn.scheme)
+    end end
+    self:block(body, true)
+  end
+end
+
+local function register(entries: const {types.Export}, by_name: {string:types.Export}): boolean
+  local tests = false
+  for i = 1, #entries do
+    const entry = entries[i]
+    local name = entry:name()
+    case entry
+    when alias() then name = types.DocKey.type_name(name):pack()
+    when interface_type() then name = types.DocKey.type_name(name):pack()
+    when func(fn) then if test_signature(fn) then tests = true end
+    when record_type(owner, _, _, ctor) then if ctor then by_name[owner.name .. ".new"] = types.Export.func(ctor) end
+    end
+    by_name[name] = entry
+  end
+  return tests
+end
+
+local function lint_module(unit: Unit, sink: Sink)
+  const checked = unit.result.checked
+  const by_name: {string:types.Export} = {}
+  const tests = register(checked:declared_interface().exports, by_name)
+  case checked:source_view() when source(_, private) then register(private, by_name) end
+  local imports_test, reserved = false, false
+  const imports: {string:boolean} = {}
+  const decls = unit.syntax.declarations
+  for i = 1, #decls do
+    local id: syntax.Identifier?
+    case decls[i].kind
+    when import_module(name, path) then
+      id = name
+      const module, explicit = syntax.normalize_import(path)
+      if module == "titan.test" then imports_test = true end
+      if explicit then imports[module] = true end
+    when variable(_, binding) then id = binding.name
+    when alias(name) then id = name
+    when c_alias(name) then id = name
+    when record_type(name) then id = name
+    when union_type(name) then id = name
+    when interface_type(name) then id = name
+    when func(name) then id = name
+    when raw_func(name) then id = name
+    end
+    if id and id.text == "_" then reserved = true end
+  end
+  const walk = Walk(unit, sink, index(checked), owner_graph(checked), imports, tests, reserved, {}, 0, nil)
+  for i = 1, #decls do walk:declaration_header(decls[i], by_name, imports_test) end
+  walk:block(unit.syntax.initializer, false)
+end

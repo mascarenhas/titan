@@ -1,0 +1,198 @@
+-- Syntax and checking use the same source bytes on both compiler hosts.
+-- Every project dependency must come from a successful check in this image.
+local os = import "os"
+local strings = import "string"
+local c = import "titan-compiler.cmodel"
+local clang = import "titan-compiler.clang"
+local checker = import "titan-compiler.checker"
+local lint = import "titan-compiler.lint"
+local diagnostic = import "titan-compiler.diagnostic"
+local parser = import "titan-compiler.parser"
+local source = import "titan-compiler.source"
+local syntax = import "titan-compiler.syntax"
+local target = import "titan-compiler.target"
+local types = import "titan-compiler.types"
+
+local record Cancel end
+local function Cancel:cancelled(): boolean return false end
+
+local function message(issue: diagnostic.Issue): string
+  case issue.reason
+  when located(problem) then return problem:format() .. " [" .. problem.label .. "]"
+  when external(_, label, text) then return text .. " [" .. label .. "]"
+  end
+end
+
+local function ok<|T|>(r: diagnostic.Result<|T|>): T
+  case r
+  when ok(item) then return item
+  when failed(issues) then raise message(issues[1])
+  when cancelled() then raise "unexpected cancellation"
+  end
+end
+
+local record Project
+  const spec: target.TargetSpec
+  const cancel: diagnostic.Cancel
+  const views: {string: checker.Imported}
+  const modules: {string: syntax.ModuleSyntax}
+  const visiting: {string: boolean}
+  const failed: {string: boolean}
+  checked: integer
+  errors: integer
+  const root: string
+  const queries: c.Queries?
+  const config: checker.ForeignConfig?
+  const units: {lint.Unit}?
+end
+
+local function Project:binary(name: string): boolean
+  return not self.modules[name]
+end
+
+-- Transitive owner lookup can inspect public declarations of an already
+-- checked dependency, never its private overlay or a module in progress.
+local function Project:public_view(name: string): types.InterfaceSnapshot?
+  const view? = self.views[name]
+  if not view then return nil end
+  case view
+  when public(snapshot) then return snapshot
+  when source(snapshot) then return snapshot
+  end
+end
+
+local function Project:inspect(tree: syntax.ModuleSyntax, imports: const {checker.Imported}): checker.Check
+  case checker.check(tree, imports, self.spec, self.queries, self.cancel, self.config, self)
+  when ok(item) then return item
+  when failed(issues) then return checker.Check(nil, issues, {})
+  when cancelled() then raise "unexpected cancellation"
+  end
+end
+
+local function Project:check(name: string): checker.Imported?
+  const view? = self.views[name]
+  if view then return view end
+  if self.failed[name] then return nil end
+  const tree? = self.modules[name]
+  if not tree then raise "missing project module or SDK declaration: " .. name end
+  if self.visiting[name] then raise "cyclic compiler module dependency: " .. name end
+  self.visiting[name] = true
+  const imports: {checker.Imported} = {}
+  local blocked = false
+  for i = 1, #tree.declarations do
+    case tree.declarations[i].kind
+    when import_module(_, path) then
+      const dependency = syntax.normalize_import(path)
+      const imported? = self:check(dependency)
+      if imported then imports[#imports + 1] = imported else blocked = true end
+    end
+  end
+  self.visiting[name] = nil
+  if not blocked then
+    const result = self:inspect(tree, imports as const {checker.Imported})
+    if result.checked then
+      if #result.issues ~= 0 then raise "checked module had diagnostics: " .. name end
+      if self.units then self.units[#self.units + 1] = lint.Unit(tree, result, self) end
+      const published = result.checked:source_view()
+      self.views[name] = published
+      self.checked = self.checked + 1
+      os.stdout:write(name .. "\t" .. #tree.files .. "\t" .. #tree.declarations .. "\t" ..
+                      #result.checked.functions .. "\t" .. #result.facts .. "\n")
+      return published
+    end
+    if #result.issues == 0 then raise "missing failure evidence: " .. name end
+    self.errors = self.errors + #result.issues
+    for i = 1, #result.issues do os.stderr:write(message(result.issues[i]) .. "\n") end
+  end
+  self.failed[name] = true
+  return nil
+end
+
+local function Input:project(files: {string: string}, project: Project): const {string}
+  const names: {string} = {}
+  for i = 1, self:number() do
+    const name, main = self:text(), self:text()
+    const sources: {syntax.FileSyntax} = {}
+    const count = self:number() + 1
+    for j = 1, count do
+      const path = j == 1 and main or self:text()
+      const text? = files[path]
+      if not text then raise "missing selected file: " .. path end
+      const full = project.root == "" and path or project.root .. "/" .. path
+      const file = source.SourceFile(path, full, text, 1)
+      case parser.parse_request(file, project.cancel)
+      when ok(tree) then sources[#sources + 1] = tree
+      when failed(issues) then
+        project.failed[name] = true
+        project.errors = project.errors + #issues
+        for k = 1, #issues do os.stderr:write(message(issues[k]) .. "\n") end
+      when cancelled() then raise "unexpected cancellation"
+      end
+    end
+    if project.modules[name] then raise "duplicate selected module: " .. name end
+    if not project.failed[name] then
+      const tree = ok(checker.assemble(name, sources as const {syntax.FileSyntax}))
+      project.modules[name] = tree
+    end
+    names[i] = name
+  end
+  return names as const {string}
+end
+
+function main(_: {string}): integer
+  const buffer = strings.writer()
+  defer buffer:close()
+  for chunk in os.stdin:read do buffer:write(chunk) end
+  const input = Input(buffer:drain(), 1, "")
+  const destination, root = input:text(), input:text()
+  const pack = ok(target.load(input:text(), root))
+  case pack.spec.source_label
+  when linux() then if destination ~= "linux" then raise "expected the browser destination pack" end
+  when browser() then if destination ~= "browser" then raise "expected the Linux destination pack" end
+  else raise "unsupported destination pack" end
+  input.origin = input:text()
+  if #input.origin ~= 32 then raise "missing declaration archive digest" end
+  const stdlib, use_clang, lint_sources = input:flag(), input:flag(), input:flag()
+  local directory = ""
+  local queries: c.Queries?, config: checker.ForeignConfig?
+  if use_clang then
+    directory = input:text()
+    const driver, worker, resources, version = input:text(), input:text(), input:text(), input:text()
+    const system: {string} = {}
+    for i = 1, input:number() do system[i] = input:text() end
+    const tools = target.Toolchain(driver, worker, "", "", "", resources, version, system as const {string})
+    queries = clang.open(pack, tools)
+  elseif input:number() ~= 0 then raise "unexpected system roots for a pure Titan check" end
+  defer if queries then queries:close() end
+  const roots: {string} = {}
+  for i = 1, input:number() do roots[i] = input:text() end
+  if use_clang then
+    const defines: {string} = {}
+    if destination == "linux" then defines[1] = "_GNU_SOURCE" end
+    config = checker.ForeignConfig(roots as const {string}, defines as const {string}, pack.spec.abi_key)
+  end
+  const files: {string: string} = {}
+  for _ = 1, input:number() do
+    const path = input:text()
+    files[path] = input:text()
+  end
+  local units: {lint.Unit}?
+  if lint_sources then units = {} end
+  const project = Project(pack.spec, Cancel(), {}, {}, {}, {}, 0, 0, directory, queries, config, units)
+  local declarations, raw = 0, 0
+  if not stdlib then declarations, raw = input:providers(project.views, pack.spec, destination) end
+  const names = input:project(files, project)
+  if input.pos ~= #input.bytes + 1 then raise "unread fixture bytes" end
+  for i = 1, #names do project:check(names[i]) end
+  os.stdout:write("checked " .. project.checked .. "/" .. #names .. " modules; " .. declarations ..
+                  " SDK declarations, " .. raw .. " C-only exports excluded, " .. project.errors .. " errors\n")
+  if project.checked ~= #names or #names == 0 then return 1 end
+  if units then
+    const directives: const {lint.Directive} = {lint.Directive.enable("all"), lint.Directive.deny("warnings"), lint.Directive.deny("hints")}
+    const jobs = units
+    const report = ok(lint.check(jobs as const {lint.Unit}, ok(lint.configure(directives)), project.cancel))
+    if report.denied_count ~= #report.issues then raise "lint denial selection mismatch" end
+    os.stdout:write(report:json())
+  end
+  return 0
+end

@@ -1,0 +1,123 @@
+local test = import "test"
+local strings = import "string"
+local source = import "titan-compiler.source"
+local parser = import "titan-compiler.parser"
+local checker = import "titan-compiler.checker"
+local lint = import "titan-compiler.lint"
+local diagnostic = import "titan-compiler.diagnostic"
+local target = import "titan-compiler.target"
+
+local record Cancel
+  const stopped: boolean
+end
+function Cancel:cancelled(): boolean return self.stopped end
+local const running = Cancel(false)
+
+local function ok<|T|>(r: diagnostic.Result<|T|>): T
+  case r
+  when ok(item) then return item
+  when cancelled() then raise "unexpected cancellation"
+  when failed(issues) then
+    case issues[1].reason
+    when located(problem) then raise problem:format()
+    when external(_, _, problem) then raise problem
+    end
+  end
+end
+
+local function unit(path: string, text: string): lint.Unit
+  const runtime = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf", {}, {})
+  const spec = target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), runtime, strings.rep("a", 32))
+  const tree = ok(parser.parse_request(source.SourceFile(path, path, text, 3), running))
+  const module = ok(checker.assemble("sample", {tree}))
+  const result = ok(checker.check(module, {}, spec, nil, running))
+  if #result.issues > 0 then
+    case result.issues[1].reason when located(detail) then raise detail:format() end
+  end
+  return lint.Unit(module, result)
+end
+
+local function run(u: lint.Unit, flags: const {lint.Directive}): lint.Report
+  return ok(lint.check({u}, ok(lint.configure(flags)), running))
+end
+
+function test_ordered_rule_selection(_: test.Context)
+  const u = unit("choices.titan", "function f() local dropped=3 local kept=4 return kept end")
+  const d = run(u, {})
+  test.assert(d.warning_count == 1 and d.hint_count == 0 and d.denied_count == 0)
+  const strict = run(u, {lint.Directive.deny("warnings"), lint.Directive.deny("hints"), lint.Directive.enable("all")})
+  test.assert(strict.warning_count == 1 and strict.hint_count == 1 and strict.denied_count == 1)
+  const selected = run(u, {lint.Directive.enable("all"), lint.Directive.deny("hints"),
+      lint.Directive.allow("unused-local-binding"), lint.Directive.enable("prefer-const-local")})
+  test.assert(selected.warning_count == 0 and selected.hint_count == 1 and selected.denied_count == 1)
+  test.assert(strings.find(selected:human(), "hint[prefer-const-local]: local 'kept'") ~= nil)
+  case lint.configure({lint.Directive.allow("all")}) when failed(issues) then
+    case issues[1].reason when external(_, id, text) then
+      test.assert(id == "UnknownLintRule" and text == "unknown lint rule 'all' (--lint-allow=all)")
+    else raise "expected an option error" end
+  else raise "accepted invalid group" end
+  case lint.check({u}, ok(lint.configure({})), Cancel(true)) when cancelled() then
+  else raise "published a cancelled linter run" end
+end
+
+function test_lexical_exceptions(_: test.Context)
+  const body = [==[function f()
+  local a = "-- titan-lint: allow(unused-local-binding)"
+  local b = [=[-- titan-lint: allow(all)]=] -- titan-lint: allow(unused-local-binding)
+  -- titan-lint: allow(unused-local-binding): generated here
+  -- titan-lint: allow(prefer-const-local)
+  --- Comment about the next declaration.
+  local c = 3
+  --[[ titan-lint: allow(all) ]]
+end]==]
+  const result = run(unit("foo.titan", body), {lint.Directive.enable("all"), lint.Directive.deny("warnings")})
+  test.assert(result.warning_count == 1 and result.hint_count == 0 and result.denied_count == 1)
+  test.assert(strings.find(result:human(), "foo.titan:2:9: warning[unused-local-binding]: local 'a'") ~= nil)
+  const errors = {"-- titan-lint: allow(all)", "-- titan-lint: allow(unused-local-binding,unused-local-binding)",
+                  "-- titan-lint: allow(no-such)", "-- titan-lint allow(prefer-const-local)",
+                  "--- Docs.\n-- titan-lint: allow(unused-local-binding)", "-- titan-lint: allow(prefer-const-local)",
+                  "-- titan-lint: allow(prefer-const-local):"}
+  const reasons = {"name each rule", "duplicate lint rule", "unknown lint rule", "expected ':'", "inside a '---'",
+                   "before 'end'", "expected a reason"}
+  for i = 1, #errors do
+    const input = unit("test.titan", "function f()\n  " .. errors[i] .. "\nend")
+    case lint.check({input}, ok(lint.configure({})), running) when failed(issues) then
+      case issues[1].reason when located(detail) then
+        test.assert(detail.label == "InvalidLintDirective" and strings.find(detail.message, reasons[i]) ~= nil,
+                    "unexpected directive rejection: " .. detail.message)
+      else raise "missing directive position" end
+    else raise "invalid directive silently dropped: " .. errors[i] end
+  end
+end
+
+function test_sorted_output_and_escaped_filename(_: test.Context)
+  const later = unit("z.titan", "function f() local x=1 end")
+  const first = unit('a"b.titan', "function f()\n  local y=2\nend")
+  const config = ok(lint.configure({lint.Directive.deny("unused-local-binding")}))
+  const report = ok(lint.check({later, first}, config, running))
+  const hint = " is never used; rename it to '_' to discard it intentionally (its initializer still runs)"
+  const text = 'a"b.titan:2:9: warning[unused-local-binding]: local \'y\'' .. hint .. "\n" ..
+               "z.titan:1:20: warning[unused-local-binding]: local 'x'" .. hint .. "\n"
+  test.assert(report:human() == text, report:human())
+  const json = report:json()
+  test.assert(strings.find(json, '{"version":1,"diagnostics":[{"file":"a\\"b.titan","line":2,"col":9,') == 1)
+  test.assert(strings.find(json, '"severity":"warning","rule":"unused-local-binding"') ~= nil)
+  test.assert(strings.sub(json, -18) == ',"denied":true}]}\n')
+  const clean = run(unit("empty.titan", ""), {})
+  test.assert(clean:human() == "" and clean:json() == '{"version":1,"diagnostics":[]}\n')
+end
+
+function test_conditional_and_explicit_intent(_: test.Context)
+  const snippet = [[function f(v:value, maybe:boolean?, flag:boolean): boolean
+    const present = v is boolean
+    const fallthrough = flag and maybe or false
+    if flag and maybe or false then return true end
+    const grouped = (flag and maybe) or false
+    return present and grouped and fallthrough
+  end]]
+  const report = run(unit("control.titan", snippet), {lint.Directive.enable("all"), lint.Directive.deny("hints")})
+  test.assert(report.hint_count == 2 and report.warning_count == 0 and report.denied_count == 2, report:human())
+  test.assert(strings.find(report:human(), "write 'v == true or v == false'") ~= nil)
+  test.assert(strings.find(report:human(), "hint[falsy-ternary-branch]") ~= nil)
+end

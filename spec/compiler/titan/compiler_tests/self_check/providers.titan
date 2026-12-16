@@ -1,0 +1,221 @@
+-- scripts/compiler_interfaces.lua has already validated the historical ABI
+-- and decoded the actual provider. This is a fixture format, never TTMD.
+local record Input
+  const bytes: string
+  pos: integer
+  origin: string
+end
+
+local function Input:number(): integer
+  const n: integer, after: integer = strings.unpack("<I4", self.bytes, self.pos)
+  self.pos = after
+  return n
+end
+
+local function Input:flag(): boolean
+  return self:number() == 1
+end
+
+local function Input:text(): string
+  const s: string, after: integer = strings.unpack("<s4", self.bytes, self.pos)
+  self.pos = after
+  return s
+end
+
+local function Input:owner(): types.Owner
+  const module, name, kind = self:text(), self:text(), self:text()
+  if kind == "Type.Record" then return types.Owner(module, name, types.OwnerKind.record_type()) end
+  if kind == "Type.Union" then return types.Owner(module, name, types.OwnerKind.union_type()) end
+  if kind == "Type.Interface" then return types.Owner(module, name, types.OwnerKind.interface_type()) end
+  raise "invalid SDK owner kind: " .. kind
+end
+
+local function Input:binder(): types.Binder
+  const module, role, name = self:text(), self:text(), self:text()
+  local owner: types.Owner?
+  if self:flag() then owner = self:owner() end
+  const arity = self:number()
+  if role == "owner" then return types.Binder(module, owner, types.BinderKind.nominal(), owner.name, arity) end
+  if role == "function" then return types.Binder(module, nil, types.BinderKind.func(), name, arity) end
+  if role == "method" then return types.Binder(module, owner, types.BinderKind.method(), name, arity) end
+  if role == "static" then return types.Binder(module, owner, types.BinderKind.static(), name, arity) end
+  raise "invalid SDK binder: " .. role
+end
+
+local function Input:c_type(): c.CType
+  const tag = self:text()
+  if tag == "Type.CVoid" then return c.CType.void_type() end
+  if tag == "Type.CInteger" then
+    const spelling, rank, bits, signed = self:text(), self:number(), self:number(), self:flag()
+    if spelling == "char" then return c.CType.plain_char(signed) end
+    if spelling == "_Bool" then return c.CType.c_bool() end
+    return c.CType.integer(rank, bits, signed)
+  end
+  if tag == "Type.CFloat" then
+    const spelling = self:text()
+    if spelling == "float" then return c.CType.floating(c.FloatKind.f32()) end
+    if spelling == "double" then return c.CType.floating(c.FloatKind.f64()) end
+    if spelling == "long double" then return c.CType.floating(c.FloatKind.long_double()) end
+    raise "invalid SDK float: " .. spelling
+  end
+  if tag == "Type.CPointer" then
+    const immutable, volatile = self:flag(), self:flag()
+    const base = self:c_type()
+    if immutable or volatile then return c.CType.pointer(c.CType.qualified(base, immutable, volatile)) end
+    return c.CType.pointer(base)
+  end
+  if tag == "Type.CStruct" then
+    -- The only permitted tag is the SDK's opaque Lua state. It belongs to
+    -- the selected provider, not to a fabricated application header.
+    const origin = c.Origin(self.origin, "lua.h", c.Namespace.tag(), "", self:text())
+    return c.CType.tag(origin, c.TagKind.c_struct(), false)
+  end
+  if tag == "Type.CFunction" then
+    const inputs: {c.CType}, names: {string} = {}, {}
+    for i = 1, self:number() do inputs[i], names[i] = self:c_type(), "" end
+    return c.CType.function_type(c.Prototype(inputs as const {c.CType}, names as const {string}, self:c_type(),
+                                             self:flag(), c.CallConv.c(), {}))
+  end
+  raise "invalid SDK C type: " .. tag
+end
+
+local function Input:types(): const {types.Type}
+  const list: {types.Type} = {}
+  for i = 1, self:number() do list[i] = self:ty() end
+  return list as const {types.Type}
+end
+
+local function Input:optional(): types.Type?
+  if self:flag() then return self:ty() end
+  return nil
+end
+
+local function Input:signature(): types.Signature
+  return types.Signature(self:types(), self:optional(), self:types(), self:optional())
+end
+
+local function Input:ty(): types.Type
+  const tag = self:text()
+  if tag == "Type.Nil" then return types.Type.nil_type() end
+  if tag == "Type.Boolean" then return types.Type.boolean() end
+  if tag == "Type.Integer" then return types.Type.integer() end
+  if tag == "Type.Float" then return types.Type.float() end
+  if tag == "Type.String" then return types.Type.string() end
+  if tag == "Type.Value" then return types.Type.value() end
+  if tag == "Type.Nominal" then return types.Type.nominal(self:owner(), self:types()) end
+  if tag == "Type.Parameter" then return types.Type.parameter(self:binder(), self:number(), self:text()) end
+  if tag == "Type.Array" then
+    const q, item = self:text(), self:ty()
+    if q == "no" then return types.Type.array(types.Qualifier.mutable(), item) end
+    if q == "yes" then return types.Type.array(types.Qualifier.immutable(), item) end
+    if q == "maybe" then return types.Type.array(types.Qualifier.view(), item) end
+    raise "invalid SDK array qualifier: " .. q
+  end
+  if tag == "Type.Map" then return types.Type.map(self:ty(), self:ty()) end
+  if tag == "Type.Option" then return self:ty():optional() end
+  if tag == "Type.Function" then return types.Type.callable(self:signature()) end
+  if tag == "Type.COwned" then
+    const counted, base = self:flag(), self:c_type()
+    return types.Type.owned(counted and c.CType.array(base, nil) or c.CType.pointer(base))
+  end
+  if tag == "C" then return types.Type.foreign(self:c_type()) end
+  raise "invalid SDK declaration type: " .. tag
+end
+
+local function Input:scheme(): types.Scheme?
+  if not self:flag() then return nil end
+  const binder = self:binder()
+  const params: {types.Parameter} = {}
+  for i = 1, self:number() do params[i] = types.Parameter(self:text(), self:optional()) end
+  if binder.arity ~= #params then raise "invalid SDK scheme arity" end
+  return types.Scheme(binder, params as const {types.Parameter})
+end
+
+local function Input:callable(module: string, name: string, owner: types.Owner?,
+                              inherited: types.Scheme?, method: boolean?): types.Callable
+  const scheme? = self:scheme()
+  const names: {string} = {}
+  for i = 1, self:number() do names[i] = self:text() end
+  const sig = self:signature()
+  local receiver: types.Type?
+  if method == true then receiver = types.Type.nominal(owner, types.rigid_arguments(inherited)) end
+  return types.Callable(module, owner, name, names as const {string}, receiver, sig,
+                        types.erase_signature(sig, inherited, scheme), scheme)
+end
+
+local function Input:fields(): const {types.Field}
+  const fields: {types.Field} = {}
+  for i = 1, self:number() do fields[i] = types.Field(self:text(), self:ty(), self:flag(), self:number()) end
+  return fields as const {types.Field}
+end
+
+local function Input:nominal(rows: {types.Export})
+  const owner, scheme? = self:owner(), self:scheme()
+  case owner.kind
+  when interface_type() then
+    const fields = self:fields()
+    const methods: {types.Callable} = {}
+    for i = 1, self:number() do methods[i] = self:callable(owner.module, self:text(), owner, scheme, true) end
+    rows[#rows + 1] = types.Export.interface_type(owner, fields, methods as const {types.Callable}, scheme)
+    return
+  when record_type() then
+    const fields, literal = self:fields(), self:flag()
+    local ctor: types.Callable?
+    if self:flag() then ctor = self:callable(owner.module, "new", owner, scheme) end
+    rows[#rows + 1] = types.Export.record_type(owner, fields, literal, ctor, scheme)
+  when union_type() then
+    const total = self:number()
+    const variants: {types.Variant} = {}
+    for i = 1, self:number() do
+      const name, tag = self:text(), self:number()
+      const parts: {types.Field} = {}
+      for j = 1, self:number() do parts[j] = types.Field(self:text(), self:ty(), false, self:number()) end
+      variants[i] = types.Variant(name, tag, parts as const {types.Field}, self:callable(owner.module, name, owner, scheme))
+    end
+    rows[#rows + 1] = types.Export.union_type(owner, variants as const {types.Variant}, total, scheme)
+  end
+  for _ = 1, self:number() do
+    const name, method = self:text(), self:flag()
+    rows[#rows + 1] = types.Export.func(self:callable(owner.module, name, owner, scheme, method))
+  end
+end
+
+local function Input:projection(name: string, rows: {types.Export}): integer
+  local raw = 0
+  for _ = 1, self:number() do
+    const key, tag = self:text(), self:text()
+    if tag == "variable" then
+      const immutable = self:flag()
+      rows[#rows + 1] = types.Export.variable(key, self:ty(), immutable)
+    elseif tag == "func" then rows[#rows + 1] = types.Export.func(self:callable(name, key))
+    elseif tag == "alias" then rows[#rows + 1] = types.Export.alias(key, self:ty())
+    elseif tag == "nominal" then self:nominal(rows)
+    elseif tag == "raw" then
+      -- A C-ABI-only declaration cannot be projected as a Titan function.
+      -- No compiler source calls one; any such use fails ordinary lookup.
+      self:c_type()
+      raw = raw + 1
+    else raise "invalid SDK declaration kind: " .. tag end
+  end
+  return raw
+end
+
+local function Input:providers(views: {string: checker.Imported}, spec: target.TargetSpec,
+                               destination: string): (integer, integer)
+  if self:text() ~= "Titan public declarations" or self:text() ~= "0.6.7" or self:text() ~= "2" or
+     self:text() ~= destination then raise "unexpected declaration provider" end
+  local raw, count = 0, 0
+  for _ = 1, self:number() do
+    const name, digest = self:text(), self:text()
+    if #digest ~= 32 or views[name] then raise "invalid public interface: " .. name end
+    const entries: {types.Export} = {}
+    raw = raw + self:projection(name, entries)
+    raw = raw + self:projection(name, entries)
+    count = count + #entries
+    -- Bind semantic declarations to this checker's target. This does not
+    -- convert an ABI 2 provider into an ABI 3 binary, or supply layouts.
+    views[name] = checker.Imported.public(types.InterfaceSnapshot(name, spec.abi_key,
+                            entries as const {types.Export}, {}, {}, {}, {}))
+  end
+  return count, raw
+end
