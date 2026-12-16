@@ -204,6 +204,9 @@ local function Flow:predicate(input: tir.Def, target: types.Type, plan: types.Ad
     const array = image:external("titan_vector_backing", ptr, {ptr,ptr,i32}, {self.state,boxed,image:int(qualifier(q))})
     return image:cast(zext,image:binary(ne,array,image:none()),i32)
   when callable() then return image:external("titan_value_is_callable", i32, {ptr}, {boxed})
+  when owned(storage) then
+    const object = image:owned_match(self.values[self.owner], storage, boxed)
+    return image:cast(zext, image:binary(ne, object, image:none()), i32)
   when nominal(owner) then
     const expected = image:metatable(self.values[self.owner], owner)
     case owner.kind

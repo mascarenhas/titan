@@ -135,6 +135,15 @@ local function output_rep(op: tir.Op, span: source.Span): abi.Rep?
   when raw_address() then
   when c_constant() then
   when c_cast() then
+  when borrow() then
+  when c_storage() then
+  when c_subarray() then
+  when raw_index() then
+  when c_load() then
+  when c_store() then
+  when allocate_c() then
+  when root_clear() then
+  when keep_alive() then
   when c_read() then
   when c_write() then
   when c_literal() then
@@ -245,6 +254,8 @@ local function Graph:declare(block: tir.Block, body: tir.Body)
     when array_set() then
     when array_get() then
     when gc_poll() then
+    when allocate_c() then
+    when c_index() then
     when instantiate() then
     when from_foreign() then
     when raw_call() then
@@ -387,6 +398,16 @@ local function Graph:operation(op: tir.Op): tir.Op
     return tir.Op.adjust(actual, expected, plan)
   when type_test(input, ty, plan) then return tir.Op.type_test(self.defs[input], self:erase(ty), plan)
   when c_bytes(input, count, test) then return tir.Op.c_bytes(self.defs[input], count and self.defs[count], test)
+  when borrow(owner, ty) then return tir.Op.borrow(self.defs[owner], ty)
+  when allocate_c(ty, count, storage) then return tir.Op.allocate_c(ty, count and self.defs[count], storage)
+  when root_clear(slot) then return tir.Op.root_clear(self.storage[slot])
+  when keep_alive(input) then return tir.Op.keep_alive(self.defs[input])
+  when c_storage(home, path) then return tir.Op.c_storage(self.storage[home], path)
+  when c_subarray(base, path) then return tir.Op.c_subarray(self.defs[base], path)
+  when c_index(base, key, item, bounds) then return tir.Op.c_index(self.defs[base], self.defs[key], item, bounds)
+  when raw_index(base, key, item) then return tir.Op.raw_index(self.defs[base], self.defs[key], item)
+  when c_load(base) then return tir.Op.c_load(self.defs[base])
+  when c_store(base, path, input) then return tir.Op.c_store(self.defs[base], path, self.defs[input])
   when c_constant() then return op
   when c_cast(input, ct) then return tir.Op.c_cast(self.defs[input], ct)
   when raw_address() then return op

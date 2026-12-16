@@ -94,6 +94,130 @@ ptrdiff_t titan_values_open(lua_State *L, int count) {
 void titan_values_close(lua_State *L, ptrdiff_t base) { L->top.p = restorestack(L, base); }
 TValue *titan_value_slot(lua_State *L, ptrdiff_t offset) { return s2v(restorestack(L, offset)); }
 void *titan_value_payload(Udata *object) { return getudatamem(object); }
+const char *titan_string_bytes(TString *text) { return getstr(text); }
+
+int titan_byte_test(const void *base, lua_Integer length, lua_Integer capacity, int counted) {
+    if (!counted) return base != NULL;
+    return length >= 0 && l_castS2U(length) < MAX_SIZE - sizeof(TString)
+        && (capacity < 0 || length <= capacity) && (!length || base);
+}
+
+TString *titan_byte_copy(lua_State *L, const void *base, lua_Integer length, lua_Integer capacity,
+                         int counted, const char *file, int line, int column) {
+    if (!counted) {
+        if (!base) luaL_error(L, "%s:%d:%d: foreign string pointer was NULL", file, line, column);
+        return luaS_new(L, (const char *)base);
+    }
+    if (length < 0 || l_castS2U(length) > SIZE_MAX)
+        luaL_error(L, "%s:%d:%d: type error, numeric value is outside the range of size_t", file, line, column);
+    if (l_castS2U(length) >= MAX_SIZE - sizeof(TString))
+        luaL_error(L, "foreign counted string length is too large");
+    if (length && !base) luaL_error(L, "foreign counted string pointer was NULL");
+    if (capacity >= 0 && length > capacity) luaL_error(L, "foreign counted string exceeds owned storage");
+    return luaS_newlstr(L, length ? (const char *)base : "", (size_t)length);
+}
+
+void titan_c_index_check(lua_State *L, const void *base, lua_Integer index, lua_Integer length,
+                         const char *file, int line, int column) {
+    if (!base) luaL_error(L, "%s:%d:%d: cannot index a NULL C pointer", file, line, column);
+    if (length >= 0 && l_castS2U(index) >= l_castS2U(length))
+        luaL_error(L, "%s:%d:%d: C index %I out of range [0, %I)", file, line, column, index, length);
+}
+
+/* A builtin has a shared, authenticated metatable. A nominal C type must
+ * retain the declaring module, not a display spelling or a host address. */
+void titan_owned_install(lua_State *L, Udata *module, int slot, const char *builtin,
+                         const char *name, const TitanStringConst *key, lua_Integer stride) {
+    Table *mt;
+    if (builtin) {
+        const TitanOwnedBuiltin *type = titan_owned_find_builtin(builtin, strlen(builtin));
+        if (!type || type->elem_size != l_castS2U(stride)) luaL_error(L, "invalid builtin storage type");
+        mt = titan_owned_builtin_metatable(L, type, 1);
+    } else {
+        luaL_checkstack(L, 4, "installing owned C storage");
+        lua_pushlstring(L, key->data, key->len);
+        if (lua_rawget(L, LUA_REGISTRYINDEX) == LUA_TNIL) {
+            lua_pop(L, 1);
+            lua_newtable(L);
+            lua_pushinteger(L, TITAN_OWNED);
+            lua_rawsetp(L, -2, TITAN_BRAND);
+            lua_pushstring(L, name);
+            lua_setfield(L, -2, "__name");
+            lua_pushstring(L, name);
+            lua_setfield(L, -2, "__metatable");
+            lua_pushinteger(L, stride);
+            lua_rawsetp(L, -2, TITAN_MT_PAYLOAD);
+            setuvalue(L, s2v(L->top.p), module); L->top.p++;
+            lua_rawsetp(L, -2, TITAN_MT_MOD);
+            lua_pushlstring(L, key->data, key->len);
+            lua_rawsetp(L, -2, TITAN_MT_TYPE);
+            lua_pushlstring(L, key->data, key->len);
+            lua_pushvalue(L, -2);
+            lua_rawset(L, LUA_REGISTRYINDEX);
+        } else {
+            if (!lua_istable(L, -1) || lua_rawgetp(L, -1, TITAN_BRAND) != LUA_TNUMBER ||
+                !lua_isinteger(L, -1) || lua_tointeger(L, -1) != TITAN_OWNED)
+                luaL_error(L, "invalid Titan owned C metatable registry entry");
+            lua_pop(L, 1);
+            if (lua_rawgetp(L, -1, TITAN_MT_TYPE) != LUA_TSTRING ||
+                lua_rawlen(L, -1) != key->len || memcmp(lua_tostring(L, -1), key->data, key->len))
+                luaL_error(L, "invalid Titan owned C type identity");
+            lua_pop(L, 1);
+            if (lua_rawgetp(L, -1, TITAN_MT_PAYLOAD) != LUA_TNUMBER ||
+                !lua_isinteger(L, -1) || lua_tointeger(L, -1) != stride)
+                luaL_error(L, "invalid Titan owned C element size");
+            lua_pop(L, 1);
+        }
+        mt = hvalue(s2v(L->top.p - 1));
+        lua_pop(L, 1);
+    }
+    sethvalue(L, &module->uv[slot].uv, mt);
+    luaC_barrierback(L, obj2gco(module), &module->uv[slot].uv);
+}
+
+static int owned_bytes(lua_Integer count, lua_Integer minimum, lua_Integer prefix,
+                       lua_Integer stride, size_t *size) {
+    if (prefix < 0) {
+        *size = (size_t)minimum;
+        return 1;
+    }
+    if (count < 0 || l_castS2U(count) > (SIZE_MAX - (size_t)prefix) / (size_t)stride) return 0;
+    size_t extent = (size_t)prefix + (size_t)count * (size_t)stride;
+    *size = extent < (size_t)minimum ? (size_t)minimum : extent;
+    return 1;
+}
+
+Udata *titan_owned_new(lua_State *L, Table *mt, lua_Integer count, lua_Integer minimum, lua_Integer prefix,
+                       lua_Integer stride, ptrdiff_t root, const char *file, int line, int column) {
+    size_t bytes;
+    if (count < 0) luaL_error(L, "%s:%d:%d: C allocation count cannot be negative", file, line, column);
+    if (!owned_bytes(count, minimum, prefix, stride, &bytes))
+        luaL_error(L, "%s:%d:%d: %s", file, line, column,
+                   minimum ? "C flexible-array allocation size overflow" : "C allocation size overflow");
+    Udata *owner = luaS_newudata(L, bytes, prefix >= 0);
+    setuvalue(L, s2v(restorestack(L, root)), owner);
+    owner->metatable = mt;
+    if (prefix >= 0) setivalue(&owner->uv[0].uv, count);
+    memset(getudatamem(owner), 0, bytes);
+    luaC_checkGC(L);
+    return owner;
+}
+
+Udata *titan_owned_match(const TValue *value, const Table *mt, lua_Integer minimum,
+                        lua_Integer prefix, lua_Integer stride) {
+    if (!ttisfulluserdata(value)) return NULL;
+    Udata *owner = uvalue(value);
+    if (owner->metatable != mt || owner->nuvalue != (prefix >= 0)) return NULL;
+    lua_Integer count = 1;
+    if (prefix >= 0) {
+        if (!ttisinteger(&owner->uv[0].uv)) return NULL;
+        count = ivalue(&owner->uv[0].uv);
+    }
+    size_t bytes;
+    return owned_bytes(count, minimum, prefix, stride, &bytes) && bytes == owner->len ? owner : NULL;
+}
+
+lua_Integer titan_owned_count(const Udata *owner) { return ivalue(&owner->uv[0].uv); }
 void titan_value_copy(lua_State *L, TValue *out, const TValue *input) {
     (void)L;
     setobj(L, out, input);

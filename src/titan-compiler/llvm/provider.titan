@@ -126,6 +126,7 @@ local function Image:initialize(init: Function, resolver: Function, view: intege
   self:ret(module)
   self:position(create)
   self:bind(state, module, imports)
+  self:install_storage(state, module)
   self:initialize_interfaces(state, module)
   for i = 1, #self.raw_imports do
     const raw = self.raw_imports[i]
@@ -281,6 +282,7 @@ local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagn
   if #pool > 0 then slots = slots + 1 end
   const imports, payload = self:import_plan(ir, slots)
   slots = slots + #imports
+  self.owned_start = slots
   if slots > 65535 then raise Failure("LLVMModule", "module exceeds Lua uservalue count") end
   self:plan_witnesses(ir)
   const schemas = self:schemas(plans, prefix)
@@ -335,6 +337,8 @@ local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagn
   const resolver = self:declare(prefix .. "symbols", public, ptr, {ptr})
   self:array_writer_bodies(resolver)
   const manifest = self:manifest(name, prefix, payload, traced, symbols, resolver)
+  slots = slots + #self.owned_order
+  if slots > 65535 then raise Failure("LLVMModule", "module exceeds Lua uservalue count") end
   symbols[#symbols + 1] = Symbol("__titan_transfer_manifest", manifest)
   const info = self:structure({name, self:counted(self.spec.abi_key), self:address(init), self:size(#members),
                                table, self:size(#plans), schemas, manifest})

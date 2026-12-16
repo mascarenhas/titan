@@ -6,6 +6,10 @@ typedef int (*Identity)(int);
 typedef int (*ReadChar)(const char *);
 typedef Packed (*Repack)(Packed);
 typedef struct { unsigned code:3; signed bias:5; unsigned char tag; } Bits;
+typedef struct { int elements[4]; int value; } Sample;
+static inline int from_views(const unsigned char *a, const char *b, int *item) {
+    return a[0] + b[1] + ++item[0];
+}
 static inline int invoke_now(Identity fn, int n) { return fn(n); }
 static inline int read_now(ReadChar fn) { return fn("abc"); }
 static inline Packed invoke_packed(Repack fn, Packed p) { return fn(p); }

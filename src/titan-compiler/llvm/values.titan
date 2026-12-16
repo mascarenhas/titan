@@ -19,6 +19,7 @@ local function Image:box(state: integer, destination: integer, ty: types.Type, v
   when float() then self:external("titan_value_float", void, {ptr, f64}, {destination, value})
   when string() then self:external("titan_value_string", void, {ptr, ptr, ptr}, {state, destination, value})
   when nominal() then self:external("titan_value_userdata", void, {ptr, ptr, ptr}, {state, destination, value})
+  when owned() then self:external("titan_value_userdata", void, {ptr, ptr, ptr}, {state, destination, value})
   when map() then self:external("titan_value_map", void, {ptr, ptr, ptr}, {state, destination, value})
   when array() then self:external("titan_value_array", void, {ptr, ptr, ptr}, {state, destination, value})
   else
@@ -50,6 +51,8 @@ local function type_id(ty: types.Type): integer
   when map() then return 9
   when nominal() then return 10
   when callable() then return 12
+  when owned(storage) then
+    case cmodel.normalized(storage) when array() then return 14 else return 13 end
   else raise Failure("LLVMType", "missing runtime schema for " .. ty:display()) end
 end
 
@@ -88,6 +91,10 @@ local function Image:checked(fn: Function, state: integer, module: integer, ty: 
   case ty
   when value() then return value
   when array(q) then return self:check_array(fn, state, value, q, span, scope)
+  when owned(storage) then
+    const object = self:owned_match(module, storage, value)
+    self:require(fn, self:binary(ne, object, self:none()), state, value, ty:display(), span, scope)
+    return object
   when option(base) then
     -- A present Interface can allocate a distinct wrapper; do not mutate
     -- the borrowed input (which may be an aliased local or an argument).

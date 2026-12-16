@@ -29,6 +29,19 @@ TITAN_RUNTIME_FUNC double titan_c_from_long_double(lua_State *L, const void *val
     const char *file, int line, int column);
 TITAN_RUNTIME_FUNC TValue *titan_value_slot(lua_State *L, ptrdiff_t offset);
 TITAN_RUNTIME_FUNC void *titan_value_payload(Udata *object);
+TITAN_RUNTIME_FUNC const char *titan_string_bytes(TString *text);
+TITAN_RUNTIME_FUNC int titan_byte_test(const void *base, lua_Integer length, lua_Integer capacity, int counted);
+TITAN_RUNTIME_FUNC TString *titan_byte_copy(lua_State *L, const void *base, lua_Integer length,
+    lua_Integer capacity, int counted, const char *file, int line, int column);
+TITAN_RUNTIME_FUNC void titan_c_index_check(lua_State *L, const void *base, lua_Integer index,
+    lua_Integer length, const char *file, int line, int column);
+TITAN_RUNTIME_FUNC void titan_owned_install(lua_State *L, Udata *module, int slot,
+    const char *builtin, const char *name, const TitanStringConst *key, lua_Integer stride);
+TITAN_RUNTIME_FUNC Udata *titan_owned_new(lua_State *L, Table *mt, lua_Integer count,
+    lua_Integer minimum, lua_Integer prefix, lua_Integer stride, ptrdiff_t root, const char *file, int line, int column);
+TITAN_RUNTIME_FUNC Udata *titan_owned_match(const TValue *value, const Table *mt,
+    lua_Integer minimum, lua_Integer prefix, lua_Integer stride);
+TITAN_RUNTIME_FUNC lua_Integer titan_owned_count(const Udata *owner);
 TITAN_RUNTIME_FUNC void titan_value_copy(lua_State *L, TValue *out, const TValue *input);
 TITAN_RUNTIME_FUNC void titan_value_push(lua_State *L, const TValue *input);
 TITAN_RUNTIME_FUNC void titan_value_nil(TValue *out);

@@ -114,6 +114,8 @@ local function Flow:declare(entry: tir.Block, cancel: diagnostic.Cancel): boolea
           when map_get() then self.reserve = true
           when alloc_map() then self.reserve = true
           when alloc_array() then self.reserve = true
+          when allocate_c() then self.reserve = true
+          when c_bytes() then self.reserve = true
           when array_set() then self.reserve = true
           when length() then self.reserve = true
           when alloc_record() then self.reserve = true
@@ -204,6 +206,23 @@ local function Flow:operation(inst: tir.Inst): integer
   when for_init(index, limit, step) then return self:for_init(index, limit, step, inst.outputs, inst.span)
   when for_step(index, limit, step, count) then return self:for_step(index, limit, step, count, inst.outputs)
   when gc_poll() then return image:helper(abi.Helper.gc_poll(), {self.state})
+  when allocate_c(payload, count, storage) then
+    return self:allocate_c(payload, count, storage, inst.outputs[1].ty, inst.span)
+  when c_bytes(input, count, test) then return self:c_bytes(input, count, test, inst.span)
+  when borrow(owner) then return self:borrow(owner)
+  when keep_alive() then
+    -- Liveness has already forced the exact owner into a caller root;
+    -- the instruction imposes no additional runtime operation.
+    return 0
+  when c_storage(home, path) then return image:c_subobject(self:local_address(home), path)
+  when c_subarray(base, path) then return image:c_subobject(values[base], path)
+  when c_index(base, key, element, bounds) then return self:c_index(base, key, element, bounds, inst.span)
+  when raw_index(base, key, element) then return self:c_index(base, key, element, nil, inst.span)
+  when c_load(base) then return image:load_c(values[base], image:c_object(c_type_of(inst.outputs[1].ty)), 1)
+  when c_store(base, path, input) then
+    if #path == 0 then image:store_c(values[base], image:c_object(c_type_of(input.ty)), values[input], 1)
+    else image:store_member(image:c_subobject(values[base], path, #path - 1), path[#path], values[input]) end
+    return 0
   when alloc_array(ty, count) then return self:allocate_array(ty, count)
   when array_get(owner, key) then return self:array_read(owner, values[key], inst.outputs[1].ty, inst.span)
   when array_init(owner, index, input) then return self:array_init(owner, index, input)

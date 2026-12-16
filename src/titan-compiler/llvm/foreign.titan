@@ -38,6 +38,7 @@ local function Image:c_object(ct: cmodel.CType): CObject
   when plain_char(sign) then memory, signed = width(size * 8), sign
   when c_bool() then memory = width(size * 8)
   when pointer() then memory = ptr
+  when array(_, count) then if not count then memory = ptr end
   when floating(kind) then
     case kind when f32() then memory = i32 when f64() then memory = f64 end
   end

@@ -384,6 +384,69 @@ function WitnessHolder:make(): function(value): integer return typed_value end
 function field_relay(b: WitnessBox<|function(value): integer|>): FunctionView return b end
 function method_relay(h: WitnessHolder): FunctionMaker return h end
 
+function read_borrow(text: string, gc: function()): integer
+  local p: foreign const *unsigned char = text
+  text = "changed"
+  gc()
+  return p[0] as integer
+end
+
+function owned_buffer(n: integer): owned unsigned char[]
+  local bytes: owned unsigned char[] = foreign unsigned char.new_array(n)
+  if n > 0 then bytes[0] = 65 end
+  if n > 2 then bytes[2] = 66 end
+  return bytes
+end
+
+function contents(bytes: owned unsigned char[]): string return bytes as string end
+function byte_count(bytes: owned unsigned char[]): integer return #bytes end
+
+function slice(bytes: owned unsigned char[], n: integer): string
+  local p: foreign *unsigned char = bytes
+  return p as string(n)
+end
+
+function null_slice(n: integer): string
+  local p: foreign *char = nil
+  return p as string(n)
+end
+
+function null_bytes(n: integer): boolean
+  local p: foreign *char = nil
+  return p is string(n)
+end
+
+function read_null(): integer
+  local p: foreign *char = nil
+  return p[0] as integer
+end
+
+function fixed_index(pos: integer): integer
+  local fixed = foreign int.new_array(4)
+  fixed[1] = 41
+  return fixed[pos] as integer + #fixed
+end
+
+function checked_index(bytes: owned unsigned char[], pos: integer): integer return bytes[pos] as integer end
+
+function checked_store(bytes: owned unsigned char[], pos: integer, rhs: function(): integer)
+  bytes[pos] = rhs()
+end
+
+function hidden_view(n: integer, gc: function()): integer
+  local p: foreign *int = foreign int.new_array(n)
+  p[0] = 33
+  gc()
+  local q: foreign *int = foreign int.new_array(8)
+  q[7] = 5
+  return p[0] as integer + q[7] as integer
+end
+
+function terminated(text: string): string
+  local original: foreign const *char = text
+  return original as string
+end
+
 const initial: integer = 13
 current: integer = 0
 message = "fresh"

@@ -4,6 +4,29 @@ local foreign function identity(x: int): int return x end
 local foreign function accept(_: const *char): int return 17 end
 local foreign function repack(p: Packed): Packed return p end
 
+local foreign function indexed(items: *int, i: int): int return items[i] end
+
+function buffer_call(text: string, next: function(): string): integer
+  local fixed = foreign int.new_array(2)
+  fixed[0] = 9
+  local result = ffi.from_views(text .. "x", next(), fixed)
+  return result as integer + indexed(fixed, 0) as integer
+end
+
+function nested_buffers(index: integer, next: function(): integer): integer
+  local cells = foreign Sample.new_array(2)
+  cells[index].value = next()
+  cells[0].elements[1] = 32
+  return cells[index].value as integer + cells[0].elements[1] as integer
+end
+
+function heap_buffers(n: integer, collect: function()): integer
+  local items: owned Sample[] = foreign Sample.new_array(n)
+  items[0].elements[2] = 63
+  collect()
+  return items[0].elements[2] as integer + #items
+end
+
 function callback(n: integer): integer
   return ffi.invoke_now(identity, n) as integer
 end
