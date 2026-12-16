@@ -986,7 +986,7 @@ local function planned(ir: tir.TirModule, functions: const {tir.Func}): tir.TirM
     end
   end
   const view = types.InterfaceSnapshot(original.name, original.abi_key, original.exports, original.imports,
-                                       visible as const {types.Layout}, original.obligations, original.docs)
+                                       visible as const {types.Layout}, original.obligations, original.docs, original.link)
   return tir.TirModule(ir.name, ir.target, tir.Phase.physical(), view, ir.requirements, functions,
                        ir.environment, ir.adapters, ir.local_entries, imported as const {types.Layout},
                        private as const {types.Layout}, ir.c_declarations, ir.source_shapes, ir.witnesses, ir.method_sites)

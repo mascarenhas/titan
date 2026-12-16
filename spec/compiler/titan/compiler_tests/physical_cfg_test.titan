@@ -23,7 +23,9 @@ local function graph(entry: tir.Block, blocks: const {tir.Block}): tir.TirModule
   const sig = types.Signature({int}, nil, {bool}, nil)
   const symbol = types.Callable("loop", nil, "run", {"x"}, nil, sig, sig)
   const fn = tir.Func(symbol, tir.Role.body(), nil, entry, blocks, {}, {})
-  const view = types.InterfaceSnapshot("loop", spec.abi_key, {types.Export.func(symbol)}, {}, {}, {}, {})
+  const link = types.LinkGroup("loop", {types.LinkInput.library("a"), types.LinkInput.library("b"),
+                                         types.LinkInput.library("a")})
+  const view = types.InterfaceSnapshot("loop", spec.abi_key, {types.Export.func(symbol)}, {}, {}, {}, {}, link)
   return tir.TirModule("loop", spec, tir.Phase.semantic(), view, {}, {fn}, nil, {}, {}, {}, {})
 end
 
@@ -43,8 +45,10 @@ function test_physical_backedge(_: test.Context)
   done:seal(tir.Body({result}, {}, tir.Term.ret({result})))
   -- Every edge except head -> step targets an earlier-listed block. Neither
   -- block order nor the source graph's physical addresses define dominance.
-  case physical.lower(graph(entry, {done, head, step, entry}), Running())
+  const semantic = graph(entry, {done, head, step, entry})
+  case physical.lower(semantic, Running())
   when ok(proof) then
+    test.assert(proof.ir.declared.link == semantic.declared.link)
     const fn = proof.ir.functions[1]
     case fn.entry:body().terminator
     when jump(first) then
