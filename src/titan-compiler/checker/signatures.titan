@@ -1,0 +1,197 @@
+local function State:resolve_list(items: const {syntax.TypeSyntax}): (const {types.Type})?
+  const resolved: {types.Type} = {}
+  local success = true
+  for i = 1, #items do
+    const item? = self:resolve(items[i])
+    if item then resolved[i] = item else success = false end
+  end
+  if not success then return nil end
+  return resolved as const {types.Type}
+end
+
+local function State:resolve_tail(tail: syntax.Tail?): types.Type?
+  if tail then return self:resolve(tail.annotation) end
+  return nil
+end
+
+local function State:function_type(inputs: syntax.TypeList, outputs: syntax.TypeList?): types.Type?
+  const arguments? = self:resolve_list(inputs.fixed)
+  const vararg? = self:resolve_tail(inputs.tail)
+  if not arguments or (inputs.tail and not vararg) then return nil end
+  if not outputs then return types.Type.callable(types.Signature(arguments, vararg, {}, nil)) end
+  const results? = self:resolve_list(outputs.fixed)
+  const flex? = self:resolve_tail(outputs.tail)
+  if not results or (outputs.tail and not flex) then return nil end
+  return types.Type.callable(types.Signature(arguments, vararg, results, flex))
+end
+
+local function member_key(owner: types.Owner, name: string): string
+  return owner_key(owner) .. "\0" .. name
+end
+
+local function State:callable(span: source.Span, id: syntax.Identifier, owner: types.Owner?, method: boolean,
+                               binders: const {syntax.TypeParameter}, params: const {syntax.Parameter},
+                               tail: syntax.Tail?, results: const {syntax.TypeSyntax}, flex_tail: syntax.Tail?,
+                               exported: boolean): (types.Callable?, TypeScope?)
+  const outer? = owner and self.defs.parameters[owner.name]
+  local kind = types.BinderKind.func()
+  if owner then kind = method and types.BinderKind.method() or types.BinderKind.static() end
+  const context? = self:parameter_scope(owner, kind, id.text, binders, outer)
+  self.defs.current = context
+  local scheme: types.Scheme?
+  if context and context ~= outer then self:finish_scope(context); scheme = context.scheme end
+  const inputs: {types.Type}, names: {string}, seen: {string: boolean} = {}, {}, {}
+  local valid = true
+  for i = 1, #params do
+    const param = params[i]
+    const key = param.name.text
+    if (seen[key] and key ~= "_") or (method and key == "self") then
+      self:problem(span, "DuplicateParameter", "duplicate parameter '" .. key ..
+                   "' in declaration of function '" .. id.text .. "'")
+    end
+    seen[key], names[i] = true, key
+    const ty? = self:resolve(param.annotation)
+    if ty then inputs[i] = ty else valid = false end
+  end
+  const vararg? = self:resolve_tail(tail)
+  const outputs? = self:resolve_list(results)
+  const flex? = self:resolve_tail(flex_tail)
+  self.defs.current = nil
+  if not valid or not outputs or (tail and not vararg) or (flex_tail and not flex) then return nil, context end
+  const sig = types.Signature(inputs as const {types.Type}, vararg, outputs, flex)
+  local receiver: types.Type?
+  if method then receiver = self:owner_type(owner) end
+  const erased = erased_signature(sig, outer and outer.scheme, scheme)
+  const fn = types.Callable(self.module.name, owner, id.text, names as const {string}, receiver, sig, erased, scheme)
+  if exported then self:public_type(span, types.Type.callable(sig)) end
+  return fn, context
+end
+
+local function State:declare_function(decl: syntax.Decl, order: integer, id: syntax.Identifier,
+                                       binders: const {syntax.TypeParameter}, params: const {syntax.Parameter},
+                                       vararg: syntax.Tail?, results: const {syntax.TypeSyntax}, flex: syntax.Tail?)
+  const fn?, context? = self:callable(decl.span, id, nil, false, binders, params, vararg, results, flex, not decl.is_local)
+  if not fn then return end
+  if context then self.defs.scopes[decl] = context end
+  self.defs.origins[fn], self.defs.symbols[decl] = decl, fn
+  const kind = SymbolKind.declaration(self.module.name, types.Export.func(fn))
+  const symbol = Symbol(id.text, kind, id.span, nil, order)
+  self.top:put(symbol)
+  self:fact(id.span, symbol, types.Type.callable(fn.declared))
+end
+
+local function State:member_callable(span: source.Span, owner: types.Owner, id: syntax.Identifier,
+                                      method: boolean, sig: syntax.SignatureSyntax,
+                                      exported: boolean): (types.Callable?, TypeScope?)
+  const results? = sig.results
+  return self:callable(span, id, owner, method, sig.type_parameters, sig.parameters, sig.vararg,
+                       results and results.fixed or {}, results and results.tail, exported)
+end
+
+local function State:declare_member(decl: syntax.Decl, order: integer, class: syntax.Identifier,
+                                     id: syntax.Identifier, method: boolean, sig: syntax.SignatureSyntax)
+  const owner? = self.nominals[class.text]
+  if not owner or not self.first[class.text] then
+    self:problem(decl.span, "UnknownOwner", "record or union '" .. class.text .. "' not declared")
+    return
+  end
+  const key = member_key(owner, id.text)
+  case owner.kind
+  when record_type() then
+    if method and id.text == "new" and not self.defs.overrides[class.text] then
+      self:problem(decl.span, "MemberConflict", "cannot declare method '" .. class.text .. ":new' as record function '" ..
+                   class.text .. ".new' exists in record '" .. class.text .. "'")
+      return
+    end
+  end
+  if self.defs.members[key] then
+    self:problem(decl.span, "DuplicateMember", "redeclaration of " .. owner_kind(owner) ..
+                 (method and " method '" or " function '") .. owner.name .. "." .. id.text .. "'")
+    return
+  end
+  const exported = not decl.is_local and not self.first[class.text].is_local
+  const fn?, context? = self:member_callable(decl.span, owner, id, method, sig, exported)
+  if not fn then return end
+  if context then self.defs.scopes[decl] = context end
+  self.defs.origins[fn], self.defs.symbols[decl], self.defs.members[key] = decl, fn, fn
+  self:nominal_fact(class.span, owner, self:owner_type(owner))
+  const symbol = Symbol(fn:qualified_name(), SymbolKind.declaration(owner.module, types.Export.func(fn)), id.span, nil, order)
+  self:fact(id.span, symbol, types.Type.callable(fn.declared))
+end
+
+local function State:signatures()
+  const decls = self.module.declarations
+  -- A written record.new anywhere in the module replaces the generated one.
+  -- Bind member signatures before building the immutable record descriptor.
+  for i = 1, #decls do
+    const decl = decls[i]
+    case decl.kind
+    when method(owner, _, name, sig) then self:declare_member(decl, i, owner, name, true, sig)
+    when static(owner, _, name, sig) then self:declare_member(decl, i, owner, name, false, sig)
+    end
+  end
+  for i = 1, #decls do
+    const decl = decls[i]
+    self.defs.current = self.defs.scopes[decl]
+    case decl.kind
+    when record_type(name, fields) then
+      if self.first[name.text] == decl then self:record_signature(decl, i, name, fields) end
+    when union_type(name, variants) then
+      if self.first[name.text] == decl then self:union_signature(decl, i, name, variants) end
+    when interface_type(name, members) then
+      if self.defs.type_decls[name.text] == decl then self:interface_signature(decl, name, members) end
+    when raw_func(name, params, result) then
+      if self.first[name.text] == decl then self:raw_signature(decl, i, name, params, result) end
+    when func(name, params, results, _, binders, vararg, flex) then
+      if self.first[name.text] == decl then self:declare_function(decl, i, name, binders, params, vararg, results, flex) end
+    end
+    self.defs.current = nil
+  end
+end
+
+local function interface_identity(member: syntax.InterfaceMember): (syntax.Identifier, string)
+  case member
+  when field(id) then return id, "field"
+  when method(id) then return id, "method"
+  end
+end
+
+local function State:interface_signature(decl: syntax.Decl, name: syntax.Identifier,
+                                          members: const {syntax.InterfaceMember})
+  if #members == 0 then
+    self:problem(decl.span, "EmptyInterface", "interface '" .. name.text .. "' must declare at least one field or method")
+    return
+  end
+  const owner = self.nominals[name.text]
+  const fields: {types.Field}, methods: {types.Callable}, seen: {string: string} = {}, {}, {}
+  const before = #self.issues
+  for i = 1, #members do
+    self.defs.current = self.defs.scopes[decl]
+    const id, kind = interface_identity(members[i])
+    case members[i]
+    when field(field, annotation) then
+      const ty? = self:resolve(annotation)
+      if ty then
+        self:public_type(field.span, ty)
+        fields[#fields + 1] = types.Field(field.text, ty, true, #fields)
+      end
+    when method(method, sig) then
+      const callable? = self:member_callable(method.span, owner, method, true, sig, true)
+      if callable then methods[#methods + 1] = callable end
+    end
+    const previous? = seen[id.text]
+    if previous then
+      if previous == kind then
+        self:problem(id.span, "DuplicateMember", "redeclaration of " .. kind .. " '" .. id.text .. "' in interface '" .. name.text .. "'")
+      else
+        self:problem(id.span, "MemberConflict", "member '" .. id.text .. "' in interface '" .. name.text ..
+                     "' is declared as both a " .. previous .. " and a " .. kind)
+      end
+    end
+    seen[id.text] = kind
+  end
+  if before ~= #self.issues or #members ~= #fields + #methods then return end
+  self.owners[owner_key(owner)] = types.Export.interface_type(owner, fields as const {types.Field},
+                                                            methods as const {types.Callable}, self:owner_scheme(owner))
+  self:nominal_fact(name.span, owner, self:owner_type(owner))
+end

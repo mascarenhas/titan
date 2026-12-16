@@ -1,0 +1,100 @@
+-- Instantiation replaces only leaves of the named declaration. Erasure also
+-- drops nominal applications, even for owners with phantom parameters. Never
+-- rewrite a replacement again: it can be a rigid leaf of an enclosing scope.
+local record Substitution
+  const binder: types.Binder?
+  const arguments: const? {types.Type}
+  const owner_scheme: types.Scheme?
+  const local_scheme: types.Scheme?
+  const cache: {types.Type: types.Type}
+end
+
+local function instantiate(scheme: types.Scheme, args: const? {types.Type}): Substitution
+  return Substitution(scheme.binder, args, nil, nil, {})
+end
+
+local function erasure(owner: types.Scheme?, fn: types.Scheme?): Substitution
+  return Substitution(nil, {}, owner, fn, {})
+end
+
+local function Substitution:list(items: const {types.Type}): const {types.Type}
+  local changed: {types.Type}?
+  for i = 1, #items do
+    const item = self:rewrite(items[i])
+    if not changed and item ~= items[i] then
+      changed = {}
+      for j = 1, i - 1 do changed[j] = items[j] end
+    end
+    if changed then changed[i] = item end
+  end
+  if changed then
+    const result = changed
+    return result as const {types.Type}
+  end
+  return items
+end
+
+local function Substitution:signature(sig: types.Signature): types.Signature
+  const inputs, results = self:list(sig.inputs), self:list(sig.results)
+  const vararg? = sig.vararg and self:rewrite(sig.vararg)
+  const flex? = sig.flex and self:rewrite(sig.flex)
+  if inputs == sig.inputs and results == sig.results and vararg == sig.vararg and flex == sig.flex then return sig end
+  return types.Signature(inputs, vararg, results, flex)
+end
+
+local function Substitution:parameter(ty: types.Type, binder: types.Binder, ordinal: integer): types.Type
+  if self.binder then
+    if self.binder:same(binder) then return self.arguments[ordinal + 1] or ty end
+    return ty
+  end
+  local scheme? = self.owner_scheme
+  if self.local_scheme and self.local_scheme.binder:same(binder) then scheme = self.local_scheme end
+  if not scheme or not scheme.binder:same(binder) then raise "unbound type parameter during erasure" end
+  const constraint? = scheme.parameters[ordinal + 1].constraint
+  if not constraint then return value_type end
+  return self:rewrite(constraint)
+end
+
+local function Substitution:rewrite(ty: types.Type): types.Type
+  const hit? = self.cache[ty]
+  if hit then return hit end
+  local result = ty
+  case ty
+  when parameter(binder, ordinal) then result = self:parameter(ty, binder, ordinal)
+  when nominal(owner, arguments) then
+    if #arguments > 0 then
+      if self.binder then
+        const applied = self:list(arguments)
+        if applied ~= arguments then result = types.Type.nominal(owner, applied) end
+      else result = types.Type.nominal(owner, {}) end
+    end
+  when option(inner) then
+    const item = self:rewrite(inner)
+    if item ~= inner then result = item:optional() end
+  when array(qualifier, element) then
+    const item = self:rewrite(element)
+    if item ~= element then result = types.Type.array(qualifier, item:required()) end
+  when map(key, element) then
+    const k, item = self:rewrite(key), self:rewrite(element)
+    if k ~= key or item ~= element then result = types.Type.map(k, item:required()) end
+  when callable(sig) then
+    const mapped = self:signature(sig)
+    if mapped ~= sig then result = types.Type.callable(mapped) end
+  else return ty
+  end
+  self.cache[ty] = result
+  return result
+end
+
+local function rigid_arguments(scheme: types.Scheme?): const {types.Type}
+  if not scheme then return {} end
+  const arguments: {types.Type} = {}
+  for i = 1, #scheme.parameters do
+    arguments[i] = types.Type.parameter(scheme.binder, i - 1, scheme.parameters[i].name)
+  end
+  return arguments as const {types.Type}
+end
+
+local function erased_signature(sig: types.Signature, owner: types.Scheme?, fn: types.Scheme?): types.Signature
+  return erasure(owner, fn):signature(sig)
+end

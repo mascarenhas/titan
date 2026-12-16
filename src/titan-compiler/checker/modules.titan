@@ -42,9 +42,15 @@ local function State:reserve()
   const decls = self.module.declarations
   for i = 1, #decls do
     const decl = decls[i]
-    const id? = identifier(decl)
-    if id then self:reserve_name(decl, id.text) end
+    case decl.kind
+    when alias() then
+    when interface_type() then
+    else
+      const id? = identifier(decl)
+      if id then self:reserve_name(decl, id.text) end
+    end
   end
+  self:reserve_types()
 end
 
 local function State:reserve_name(decl: syntax.Decl, name: string)
@@ -56,7 +62,8 @@ local function State:reserve_name(decl: syntax.Decl, name: string)
   else
     self.first[name] = decl
     case decl.kind
-    when record_type() then self.nominals[name] = types.Owner(self.module.name, name, types.OwnerKind.record_type())
+    when record_type(id, _, binders) then self:owner_header(decl, id, types.OwnerKind.record_type(), binders)
+    when union_type(id, _, binders) then self:owner_header(decl, id, types.OwnerKind.union_type(), binders)
     end
   end
 end
@@ -66,10 +73,20 @@ local function State:import_entries(members: Scope, module: string, entries: con
   for i = 1, #entries do
     const item = entries[i]
     const name = item:name()
-    members:put(Symbol(name, SymbolKind.declaration(module, item), nil, docs[name], #members.ordered + 1))
+    local publish = true
     case item
-    when record_type(owner) then owners[owner_key(owner)] = item
+    when record_type(owner) then owners[owner_key(owner)] = item; members:add_type(item)
+    when union_type(owner) then owners[owner_key(owner)] = item; members:add_type(item)
+    when interface_type(owner) then owners[owner_key(owner)] = item; members:add_type(item)
+    when alias() then members:add_type(item)
+    when func(fn) then
+      if fn.owner then
+        const index = owners == self.owners and self.defs.members or self.defs.private_members
+        index[member_key(fn.owner, fn.name)] = fn
+        publish = false
+      end
     end
+    if publish then members:put(Symbol(name, SymbolKind.declaration(module, item), nil, docs[name], #members.ordered + 1)) end
   end
 end
 
@@ -133,46 +150,6 @@ local function State:load_imports(imports: const {Imported})
   if index < #imports then raise "resolver supplied more interfaces than written imports" end
 end
 
-local function State:signatures()
-  const decls = self.module.declarations
-  for i = 1, #decls do
-    const decl = decls[i]
-    case decl.kind
-    when record_type(name, fields) then
-      if self.first[name.text] == decl then self:record_signature(decl, i, name, fields) end
-    when raw_func(name, params, result) then
-      if self.first[name.text] == decl then self:raw_signature(decl, i, name, params, result) end
-    when func(name, params, results) then
-      if self.first[name.text] == decl then
-        const inputs: {types.Type}, names: {string}, outputs: {types.Type} = {}, {}, {}
-        const seen: {string: boolean} = {}
-        const before = #self.issues
-        for j = 1, #params do
-          const param = params[j]
-          const key = param.name.text
-          if seen[key] and key ~= "_" then
-            self:problem(decl.span, "DuplicateParameter", "duplicate parameter '" .. key ..
-                         "' in declaration of function '" .. name.text .. "'")
-          end
-          seen[key], names[j] = true, key
-          inputs[j] = self:resolve(param.annotation)
-        end
-        for j = 1, #results do outputs[j] = self:resolve(results[j]) end
-        if #self.issues == before and #inputs == #params and #outputs == #results then
-          const sig = types.Signature(inputs as const {types.Type}, nil, outputs as const {types.Type}, nil)
-          const callable = types.Callable(self.module.name, nil, name.text, names as const {string}, nil, sig, sig)
-          const kind = SymbolKind.declaration(self.module.name, types.Export.func(callable))
-          const symbol = Symbol(name.text, kind, name.span, nil, i)
-          self.top:put(symbol)
-          const ty = types.Type.callable(sig)
-          if not decl.is_local then self:public_type(decl.span, ty) end
-          self:fact(name.span, symbol, ty)
-        end
-      end
-    end
-  end
-end
-
 local function State:variable(decl: syntax.Decl, order: integer, is_const: boolean, binding: syntax.Binding,
                               init: syntax.Expr?, stores: {Statement})
   const name = binding.name
@@ -205,14 +182,23 @@ end
 local function State:body(decl: syntax.Decl, callable: types.Callable, params: const {syntax.Parameter},
                           body: syntax.Block): Function
   const sig = callable.declared
+  self.defs.current = self.defs.scopes[decl]
   const frame = Frame(self, scope(self.top), {}, false, sig.results, false, nil, false, false, false)
+  local receiver: Binding?
+  if callable.receiver then
+    receiver = Binding("self", callable.receiver, false, StorageClass.local_value(), decl.span)
+    frame.current:put(Symbol("self", SymbolKind.binding(receiver, true), decl.span, nil, 1))
+  end
   const bindings: {Binding} = {}
   for i = 1, #params do bindings[i] = frame:declare(params[i].name, sig.inputs[i], false, true, false) end
   const block = frame:block(body)
   if not frame.dead and #sig.results > 0 and not (#sig.results == 1 and sig.results[1]:same(nil_type)) then
-    self:problem(decl.span, "MissingReturn", "function can return nil but return type is not nil")
+    const message = #sig.results > 1 and "function can fall through but return type requires " .. #sig.results .. " fixed values"
+                                    or "function can return nil but return type is not nil"
+    self:problem(decl.span, "MissingReturn", message)
   end
-  return Function(callable, bindings as const {Binding}, block, decl.span)
+  self.defs.current = nil
+  return Function(callable, bindings as const {Binding}, block, decl.span, receiver)
 end
 
 local function State:program(): CheckedModule?
@@ -233,6 +219,21 @@ local function State:program(): CheckedModule?
     const decl = decls[i]
     const id? = identifier(decl)
     const symbol? = id and self.top.names[id.text]
+    case decl.kind
+    when alias(name) then
+      if self.defs.type_decls[name.text] == decl then
+        const target? = self.defs.aliases[name.text].resolved
+        const entries = decl.is_local and private or exports
+        if target then entries[#entries + 1] = types.Export.alias(name.text, target) end
+      end
+    when interface_type(name) then
+      if self.defs.type_decls[name.text] == decl then
+        const entry? = self.owners[owner_key(self.nominals[name.text])]
+        if entry then exports[#exports + 1] = entry end
+      end
+    when method(_, _, _, sig, body) then self:member_body(decl, sig, body, functions, exports, private)
+    when static(_, _, _, sig, body) then self:member_body(decl, sig, body, functions, exports, private)
+    end
     if symbol and self.first[id.text] == decl then
       case symbol.kind
       when raw(entry) then
@@ -247,14 +248,20 @@ local function State:program(): CheckedModule?
           case decl.kind
           when func(_, params, _, body) then functions[#functions + 1] = self:body(decl, callable, params, body)
           end
-        when record_type(owner, fields, _, ctor) then
+        when record_type(owner, fields, generated, ctor) then
           case decl.kind
           when record_type(_, written) then
-            functions[#functions + 1] = constructor_body(ctor, written, decl.span)
+            if generated then functions[#functions + 1] = constructor_body(ctor, written, decl.span) end
             if not decl.is_local then
-              view = public_record(owner, fields, written, item)
+              view = self:public_record(owner, fields, written, item, ctor)
               if view ~= item then private[#private + 1] = item end
             end
+          end
+        when union_type(owner, variants) then
+          case decl.kind
+          when union_type(_, written) then
+            const public = publish_union(item, owner, variants, written, functions)
+            if not decl.is_local and public ~= item then private[#private + 1] = item; view = public end
           end
         end
         entries[#entries + 1] = view
@@ -293,7 +300,7 @@ local function run(module: syntax.ModuleSyntax, imports: const {Imported}, desti
                    probe: Probe?, cancel: diagnostic.Cancel, config: ForeignConfig?,
                    catalog: cmodel.Answer?): (State, CheckedModule?)
   const state: State = {
-    module = module, destination = destination, cancel = cancel, top = scope(nil), first = {},
+    module = module, destination = destination, cancel = cancel, top = scope(nil), first = {}, defs = definitions(),
     issues = {}, facts = {}, imports = {}, layouts = {}, layout_owners = {},
     requirements = {}, required = {}, nominals = {}, owners = {},
     private_owners = {}, source_orders = {}, probe = probe, c = nil, stopped = false,
@@ -305,6 +312,7 @@ local function run(module: syntax.ModuleSyntax, imports: const {Imported}, desti
   if state:cancelled() then return state, nil end
   state:headers(config, catalog)
   if #state.issues > 0 and not probe then return state, nil end
+  state:prepare_types()
   state:signatures()
   if state:cancelled() then return state, nil end
   return state, state:program()

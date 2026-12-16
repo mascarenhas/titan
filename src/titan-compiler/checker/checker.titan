@@ -30,6 +30,7 @@ record Function
   const parameters: const {Binding}
   const body: Block
   const span: source.Span
+  const receiver: Binding?
 end
 
 --- Raw entries are neither Titan closures nor exported Titan declarations.
@@ -54,6 +55,18 @@ record Block
   const span: source.Span
 end
 
+record CaseBinding
+  const binding: Binding
+  const part: types.Field
+end
+
+record CaseArm
+  const variant: types.Variant
+  const bindings: const {CaseBinding}
+  const body: Block
+  const span: source.Span
+end
+
 record Handler
   const error_binding: Binding
   const trace_binding: Binding
@@ -69,6 +82,7 @@ union StatementKind
   bind(bindings: const {Binding}, values: const {Expression})
   assign(places: const {PlacePlan}, values: const {Expression})
   branch(condition: Expression, yes: Block, no: Block?)
+  case_of(subject: Expression, arms: const {CaseArm}, otherwise: Block?, exhaustive: boolean)
   evaluate(Expression)
   return_values(values: const {Expression})
   raise_error(payload: Expression?, trace: Expression?)
@@ -112,6 +126,8 @@ union ExpressionKind
   convert(source: Expression, plan: types.Conversion)
   call(CallPlan)
   construct(owner: types.Owner, fields: const {Expression})
+  construct_variant(owner: types.Owner, variant: types.Variant, parts: const {Expression})
+  bound_method(receiver: Expression, method: types.Callable)
   record_literal(owner: types.Owner, actuals: const {Actual}, slots: const {Slot})
   map(entries: const {MapEntry})
   c_literal(layout: cmodel.CRecordLayout, fields: const {CInit})

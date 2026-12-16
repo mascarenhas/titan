@@ -1,0 +1,146 @@
+local function State:member_body(decl: syntax.Decl, sig: syntax.SignatureSyntax, body: syntax.Block,
+                                 functions: {Function}, exports: {types.Export}, private: {types.Export})
+  const fn? = self.defs.symbols[decl]
+  if not fn then return end
+  functions[#functions + 1] = self:body(decl, fn, sig.parameters, body)
+  const owner = fn.owner
+  -- A record constructor is already published inside its owner, not again
+  -- as a top-level module callable. This includes a written override.
+  case owner.kind when record_type() then if not fn.receiver and fn.name == "new" then return end end
+  const list = (decl.is_local or self.first[owner.name].is_local) and private or exports
+  list[#list + 1] = types.Export.func(fn)
+end
+
+local function Frame:has_private(module: string): boolean
+  const order? = self.state.source_orders[module]
+  return order ~= nil and (not self.frontier or order < self.frontier)
+end
+
+local function Frame:nominal_member(owner: types.Owner, name: string): types.Callable?
+  const key = member_key(owner, name)
+  if self:has_private(owner.module) then
+    const hidden? = self.state.defs.private_members[key]
+    if hidden then return hidden end
+  end
+  return self.state.defs.members[key]
+end
+
+local function Frame:alias_namespace(ty: types.Type, span: source.Span): Symbol?
+  case ty
+  when nominal(owner) then
+    const item? = self:nominal_view(owner)
+    if item then return Symbol(owner.name, SymbolKind.declaration(owner.module, item), span, nil, 0) end
+  end
+  return nil
+end
+
+local function Frame:nominal_namespace(expr: syntax.Expr): Symbol?
+  local symbol: Symbol?
+  case expr.kind
+  when name(name) then
+    symbol = self:lookup(name.text)
+    if not symbol then
+      const alias? = self.state.defs.aliases[name.text]
+      if alias and alias.resolved then return self:alias_namespace(alias.resolved, alias.name.span) end
+    end
+  when member(receiver, name) then
+    const members? = self:namespace(receiver)
+    if members then symbol = members.names[name.text] end
+  end
+  if symbol then
+    case symbol.kind
+    when declaration(module, item) then
+      case item
+      when record_type() then return symbol
+      when union_type() then return symbol
+      when alias(_, ty) then
+        self.state:require_entry(module, item)
+        return self:alias_namespace(ty, expr.span)
+      end
+    end
+  end
+  return nil
+end
+
+local function State:callable_fact(name: syntax.Identifier, fn: types.Callable)
+  local definition: source.Span?
+  const origin? = self.defs.origins[fn]
+  if origin then
+    case origin.kind
+    when static(_, _, id) then definition = id.span
+    when method(_, _, id) then definition = id.span
+    end
+  end
+  const symbol = Symbol(fn:qualified_name(), SymbolKind.declaration(fn.module, types.Export.func(fn)), definition, nil, 0)
+  self:fact(name.span, symbol, types.Type.callable(fn.declared))
+end
+
+local function Frame:static_member(symbol: Symbol, name: syntax.Identifier, write: boolean): Access?
+  case symbol.kind
+  when declaration(module, item) then
+    local owner: types.Owner, fn: types.Callable?
+    local generated = false
+    case item
+    when record_type(declared) then
+      if name.text == "new" then return self:constructor_access(symbol, name.span, write) end
+      owner = declared
+    when union_type(declared, variants) then
+      owner = declared
+      const view? = self:nominal_view(owner)
+      if view then case view when union_type(_, visible) then variants = visible end end
+      const variant? = find_variant(variants, name.text)
+      if variant then fn, generated = variant.constructor, true end
+    else return nil
+    end
+    if not fn then fn = self:nominal_member(owner, name.text) end
+    if not fn or fn.receiver then
+      self.state:problem(name.span, "UnknownStatic", "trying to access invalid " .. owner_kind(owner) ..
+                         " function '" .. name.text .. "'")
+      return nil
+    end
+    if write then self.state:problem(name.span, "FunctionAssignment", "trying to assign to a function") end
+    if self.frontier and not generated and owner.module == self.state.module.name then
+      self.state:problem(name.span, "InitializerDependency", "module variable initializer cannot reference this module's variables, functions, or methods")
+    end
+    self.state:require_entry(module, item)
+    self.state:require_entry(module, types.Export.func(fn))
+    self.state:callable_fact(name, fn)
+    return Access(PlacePlan.global(module, fn:qualified_name()), types.Type.callable(fn.declared), fn)
+  end
+  return nil
+end
+
+local function interface_method(methods: const {types.Callable}, name: string): types.Callable?
+  for i = 1, #methods do if methods[i].name == name then return methods[i] end end
+  return nil
+end
+
+-- The receiver is evaluated exactly once. Reading a method without immediately
+-- calling it produces a positional-only bound closure, not a declaration.
+local function Frame:method(receiver: syntax.Expr, name: syntax.Identifier): (Expression?, types.Callable?)
+  const expr? = self:expression(receiver, 1)
+  if not expr then return nil, nil end
+  const ty = expr.ty:required()
+  case ty
+  when nominal(owner) then
+    const view? = self:nominal_view(owner)
+    if view then
+      local fn: types.Callable?
+      case view
+      when interface_type(_, _, methods) then fn = interface_method(methods, name.text)
+      else fn = self:nominal_member(owner, name.text)
+      end
+      if fn and fn.receiver then
+        self.state:require_entry(owner.module, view)
+        case owner.kind
+        when interface_type() then
+        else self.state:require_entry(owner.module, types.Export.func(fn))
+        end
+        self.state:callable_fact(name, fn)
+        return self.state:adjust(expr, ty, "method receiver"), fn
+      end
+    end
+  end
+  self.state:problem(name.span, "UnknownMethod", "method '" .. name.text .. "' not found in type '" .. ty:display() .. "'")
+  return nil, nil
+end

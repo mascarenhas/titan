@@ -18,6 +18,16 @@ local record Scope
   const depth: integer
   const ordered: {Symbol}
   const names: {string: Symbol}
+  type_names: {string: types.Export}?
+end
+
+local function Scope:type_item(name: string): types.Export?
+  return self.type_names and self.type_names[name]
+end
+
+local function Scope:add_type(item: types.Export)
+  if not self.type_names then self.type_names = {} end
+  self.type_names[item:name()] = item
 end
 
 local function scope(parent: Scope?): Scope
@@ -35,6 +45,7 @@ local record State
   const cancel: diagnostic.Cancel
   const top: Scope
   const first: {string: syntax.Decl}
+  const defs: Definitions
   const issues: {diagnostic.Issue}
   const facts: {Fact}
   const imports: {types.Import}
@@ -87,8 +98,26 @@ local function projection(module: string, item: types.Export, literal: boolean):
   end
 end
 
+local function State:closed_union(owner: types.Owner, total: integer)
+  if owner.module == self.module.name then return end
+  const slot? = self.required[owner_key(owner)]
+  if not slot then return end
+  case self.requirements[slot]
+  when union_shape(_, variants, _, scheme) then
+    self.requirements[slot] = types.Requirement.union_shape(owner, variants, total, scheme)
+  end
+end
+
 local function State:require_entry(module: string, item: types.Export, literal: boolean?)
   if module == self.module.name then return end
+  case item
+  when union_type(owner) then
+    -- A trusted source view may name private variants. A public runtime
+    -- compatibility row must never contain those names.
+    const public? = self.owners[owner_key(owner)]
+    if not public then return end
+    item = public
+  end
   const key = module .. "\0" .. item:name()
   const previous? = self.required[key]
   if previous and not literal then return end
@@ -123,6 +152,7 @@ local function Frame:visible(symbol: Symbol): boolean
     case item
     when func() then return true
     when record_type() then return true
+    when union_type() then return true
     end
   end
   return false

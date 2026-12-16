@@ -102,11 +102,11 @@ local function Frame:constructor(span: source.Span, fields: const {syntax.Initia
     const ty = expected:required()
     case ty
     when nominal(owner) then
-      const item? = self:record_view(owner)
+      const item? = self:nominal_view(owner)
       if item then
         case item
         when record_type(declared, members, literal_allowed) then
-          if not literal_allowed then
+          if not literal_allowed and owner.module ~= self.state.module.name then
             self.state:problem(span, "LiteralAuthority", "cannot construct record type '" .. ty:display() ..
                                "' outside module '" .. owner.module .. "'")
             return nil

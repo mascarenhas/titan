@@ -55,6 +55,11 @@ local function State:c_type(written: syntax.TypeSyntax): cmodel.CType?
     if not item then return nil end
     if immutable then return cmodel.CType.pointer(cmodel.CType.qualified(item, true, false)) end
     return cmodel.CType.pointer(item)
+  when c_array(base, immutable) then
+    const item? = self:c_type(base)
+    if not item then return nil end
+    if immutable then return cmodel.CType.array(cmodel.CType.qualified(item, true, false), nil) end
+    return cmodel.CType.array(item, nil)
   when c_function(inputs, result, variadic) then
     const types_in: {cmodel.CType}, names: {string} = {}, {}
     for i = 1, #inputs do

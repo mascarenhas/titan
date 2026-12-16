@@ -1,0 +1,304 @@
+-- Type declarations are module-wide, but aliases and interfaces do not occupy
+-- a runtime slot. A value with the same spelling wins expression lookup.
+local record Alias
+  const name: syntax.Identifier
+  const target: syntax.TypeSyntax
+  resolving: boolean
+  complete: boolean
+  resolved: types.Type?
+end
+
+local record TypeScope
+  const parent: TypeScope?
+  const binder: types.Binder
+  const written: const {syntax.TypeParameter}
+  const names: {string: types.Type}
+  scheme: types.Scheme?
+end
+
+local record Definitions
+  const type_decls: {string: syntax.Decl}
+  const aliases: {string: Alias}
+  const parameters: {string: TypeScope}
+  const scopes: {syntax.Decl: TypeScope}
+  const symbols: {syntax.Decl: types.Callable}
+  const origins: {types.Callable: syntax.Decl}
+  const overrides: {string: syntax.Decl}
+  const members: {string: types.Callable}
+  const private_members: {string: types.Callable}
+  current: TypeScope?
+end
+
+local function definitions(): Definitions
+  return {
+    type_decls = {}, aliases = {}, parameters = {}, scopes = {}, symbols = {}, origins = {},
+    overrides = {}, members = {}, private_members = {}, current = nil,
+  }
+end
+
+local function location(span: source.Span): string
+  const line, column = span:line_column()
+  return span.file.display_path .. ":" .. line .. ":" .. column
+end
+
+local function owner_kind(owner: types.Owner): string
+  case owner.kind
+  when record_type() then return "record"
+  when union_type() then return "union"
+  when interface_type() then return "interface"
+  end
+end
+
+local function State:type_alias(alias: Alias): types.Type?
+  if alias.complete then return alias.resolved end
+  if alias.resolving then
+    self:problem(alias.target.span, "AliasCycle", "cyclic type alias involving '" .. alias.name.text .. "'")
+    return nil
+  end
+  alias.resolving = true
+  const saved? = self.defs.current
+  self.defs.current = nil
+  local target? = self:resolve(alias.target)
+  if target then
+    case alias.target.kind
+    when named() then target = self:forward_alias(target)
+    when qualified() then target = self:forward_alias(target)
+    end
+  end
+  self.defs.current = saved
+  alias.resolving, alias.complete = false, true
+  if target then
+    case target
+    when foreign() then
+      self:problem(alias.name.span, "ForeignAlias", "type alias '" .. alias.name.text ..
+                   "' cannot name a direct foreign type; use 'foreign type'")
+      return nil
+    end
+    alias.resolved = target
+    self:fact(alias.name.span, Symbol(alias.name.text, SymbolKind.declaration(self.module.name,
+              types.Export.alias(alias.name.text, target)), alias.name.span, nil, 0), target)
+  end
+  return target
+end
+
+local function State:forward_alias(target: types.Type): types.Type
+  case target
+  when nominal(owner) then
+    const scheme? = self:owner_scheme(owner)
+    if scheme then return types.Type.nominal(owner, rigid_arguments(scheme)) end
+  end
+  return target
+end
+
+local function State:type_parameter(name: string): types.Type?
+  local here? = self.defs.current
+  while here do
+    if here.names[name] then return here.names[name] end
+    here = here.parent
+  end
+  return nil
+end
+
+local function State:parameter_scope(owner: types.Owner?, kind: types.BinderKind, name: string,
+                                     written: const {syntax.TypeParameter}, parent: TypeScope?): TypeScope?
+  if #written == 0 then return parent end
+  const binder = types.Binder(self.module.name, owner, kind, name, #written)
+  const names: {string: types.Type} = {}
+  for i = 1, #written do
+    const id = written[i].name
+    if names[id.text] or (parent and parent.names[id.text]) then
+      self:problem(id.span, "DuplicateTypeParameter", "duplicate type parameter '" .. id.text ..
+                   "' in declaration '" .. name .. "'")
+    end
+    names[id.text] = types.Type.parameter(binder, i - 1, id.text)
+  end
+  return TypeScope(parent, binder, written, names, nil)
+end
+
+local function State:finish_scope(context: TypeScope)
+  if context.scheme then return end
+  const saved? = self.defs.current
+  self.defs.current = context
+  const params: {types.Parameter} = {}
+  for i = 1, #context.written do
+    const item = context.written[i]
+    local bound: types.Type?
+    if item.constraint then
+      const ty? = self:resolve(item.constraint)
+      if ty then
+        case ty
+        when nominal(owner) then case owner.kind when interface_type() then bound = ty end
+        end
+        if not bound then
+          self:problem(item.constraint.span, "InvalidConstraint", "constraint of type parameter '" .. item.name.text ..
+                       "' must be an Interface application, found '" .. ty:display() .. "'")
+        end
+      end
+    end
+    params[i] = types.Parameter(item.name.text, bound)
+  end
+  self.defs.current = saved
+  context.scheme = types.Scheme(context.binder, params as const {types.Parameter})
+end
+
+local function State:reserve_type(decl: syntax.Decl, id: syntax.Identifier, category: string): boolean
+  const name = id.text
+  const previous? = self.defs.type_decls[name]
+  if previous then
+    local other = "type alias"
+    case previous.kind
+    when record_type() then other = "record"
+    when union_type() then other = "union"
+    when interface_type() then other = "interface"
+    end
+    self:problem(decl.span, "DuplicateType", category .. " '" .. name .. "' conflicts with " .. other ..
+                 " declared at " .. location(previous.span))
+    return false
+  end
+  self.defs.type_decls[name] = decl
+  return true
+end
+
+local function State:owner_header(decl: syntax.Decl, id: syntax.Identifier, kind: types.OwnerKind,
+                                  written: const {syntax.TypeParameter})
+  const owner = types.Owner(self.module.name, id.text, kind)
+  self.nominals[id.text] = owner
+  self.defs.type_decls[id.text] = decl
+  const parameters? = self:parameter_scope(owner, types.BinderKind.nominal(), id.text, written, nil)
+  if parameters then
+    self.defs.parameters[id.text] = parameters
+    self.defs.scopes[decl] = parameters
+  end
+end
+
+local function State:reserve_types()
+  const declarations = self.module.declarations
+  for i = 1, #declarations do
+    const decl = declarations[i]
+    case decl.kind
+    when alias(id, target) then
+      if self:reserve_type(decl, id, "type alias") then
+        self.defs.aliases[id.text] = Alias(id, target, false, false, nil)
+      end
+    when interface_type(id, _, binders) then
+      if self:reserve_type(decl, id, "interface") then
+        self:owner_header(decl, id, types.OwnerKind.interface_type(), binders)
+      end
+    when static(owner, _, name) then
+      if name.text == "new" and not self.defs.overrides[owner.text] then self.defs.overrides[owner.text] = decl end
+    end
+  end
+end
+
+local function State:prepare_types()
+  const declarations = self.module.declarations
+  for i = 1, #declarations do
+    const decl = declarations[i]
+    const scope? = self.defs.scopes[decl]
+    if scope then self:finish_scope(scope) end
+    case decl.kind
+    when alias(name) then
+      if self.defs.type_decls[name.text] == decl then
+        const ty? = self:type_alias(self.defs.aliases[name.text])
+        if ty and not decl.is_local then self:public_type(decl.span, ty) end
+      end
+    end
+  end
+end
+
+local function State:owner_scheme(owner: types.Owner): types.Scheme?
+  if owner.module == self.module.name then
+    const context? = self.defs.parameters[owner.name]
+    return context and context.scheme
+  end
+  const item? = self.owners[owner_key(owner)] or self.private_owners[owner_key(owner)]
+  return item and item:scheme()
+end
+
+local function State:owner_type(owner: types.Owner): types.Type
+  return types.Type.nominal(owner, rigid_arguments(self:owner_scheme(owner)))
+end
+
+local function State:annotation_application(id: syntax.Identifier, owner: types.Owner,
+                                            args: syntax.TypeArguments?): types.Type?
+  const scheme? = self:owner_scheme(owner)
+  const local_scope? = owner.module == self.module.name and self.defs.parameters[owner.name]
+  const binder? = (scheme and scheme.binder) or (local_scope and local_scope.binder)
+  const arity = binder and binder.arity or 0
+  local items: const {types.Type} = {}
+  if args then
+    if #args.items ~= arity then
+      self:problem(id.span, "TypeArity", "type '" .. owner.module .. "." .. owner.name .. "' expects " ..
+                   arity .. " type argument(s) but got " .. #args.items)
+      return nil
+    end
+    const actuals? = self:resolve_list(args.items)
+    if not actuals then return nil end
+    items = actuals
+  elseif binder then
+    const defaults: {types.Type} = {}
+    for i = 1, arity do
+      const constraint? = scheme and scheme.parameters[i].constraint
+      defaults[i] = constraint or value_type
+    end
+    items = defaults as const {types.Type}
+  end
+  const ty = types.Type.nominal(owner, items)
+  self:nominal_fact(id.span, owner, ty)
+  return ty
+end
+
+local function State:local_type(name: syntax.Identifier, args: syntax.TypeArguments?): types.Type?
+  const parameter? = self:type_parameter(name.text)
+  if parameter and not args then return parameter end
+  const owner? = self.nominals[name.text]
+  if owner then return self:annotation_application(name, owner, args) end
+  const alias? = self.defs.aliases[name.text]
+  if alias then
+    const ty? = self:type_alias(alias)
+    if ty and args then
+      case ty when nominal(target) then return self:annotation_application(name, target, args) end
+    end
+    if ty then
+      self:fact(name.span, Symbol(name.text, SymbolKind.declaration(self.module.name, types.Export.alias(name.text, ty)),
+                                alias.name.span, nil, 0), ty)
+    end
+    return ty
+  end
+  self:problem(name.span, "UnknownType", "invalid type '" .. self.module.name .. "." .. name.text .. "' in type declaration")
+  return nil
+end
+
+local function State:qualified_type(module: syntax.Identifier, name: syntax.Identifier,
+                                    args: syntax.TypeArguments?): types.Type?
+  if module.text == "M" then return self:local_type(name, args) end
+  const alias? = self.top.names[module.text]
+  if alias then
+    case alias.kind
+    when namespace(provider, members) then
+      const item? = members:type_item(name.text)
+      if item then
+        self:require_entry(provider, item)
+        case item
+        when record_type(owner) then return self:annotation_application(name, owner, args)
+        when union_type(owner) then return self:annotation_application(name, owner, args)
+        when interface_type(owner) then return self:annotation_application(name, owner, args)
+        when alias(_, ty) then
+          if args then case ty when nominal(owner) then return self:annotation_application(name, owner, args) end end
+          return ty
+        end
+      end
+    end
+  end
+  const owner? = self.nominals[module.text]
+  if owner then
+    case owner.kind
+    when union_type() then
+      self:problem(module.span, "VariantType", "union member '" .. module.text .. "." .. name.text ..
+                   "' is not a type; use union type '" .. module.text .. "' or a case statement")
+      return nil
+    end
+  end
+  self:problem(name.span, "UnknownType", "invalid type '" .. module.text .. "." .. name.text .. "' in type declaration")
+  return nil
+end

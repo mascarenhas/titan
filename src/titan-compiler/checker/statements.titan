@@ -178,6 +178,7 @@ local function Frame:statements(block: syntax.Block, items: {Statement})
     when bind(is_const, names, expressions) then kind = current:bind(is_const, names, expressions)
     when assign(targets, expressions) then kind = current:assign(targets, expressions)
     when branch(arms, otherwise) then kind = current:branch(arms, 1, otherwise, stmt.span)
+    when case_of(subject, arms, otherwise) then kind = current:case_of(subject, arms, otherwise)
     when return_values(expressions) then kind = current:return_values(stmt.span, expressions)
     when call(expr) then kind = current:call_statement(expr)
     when deferred(cleanup) then

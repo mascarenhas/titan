@@ -99,12 +99,44 @@ local function index_declarations(module: syntax.ModuleSyntax, definitions: {str
     when raw_func(name, params) then
       names[name.text] = range(name.span)
       for j = 1, #params do names[name.text .. "\0" .. j] = range(params[j].name.span) end
+    when alias(name) then names[name.text] = range(name.span)
+    when method(owner, _, name, sig) then
+      const key = owner.text .. "." .. name.text
+      names[key] = range(name.span)
+      for j = 1, #sig.parameters do names[key .. "\0" .. j] = range(sig.parameters[j].name.span) end
+    when static(owner, _, name, sig) then
+      const key = owner.text .. "." .. name.text
+      names[key] = range(name.span)
+      for j = 1, #sig.parameters do names[key .. "\0" .. j] = range(sig.parameters[j].name.span) end
+    when union_type(name, variants) then
+      names[name.text] = range(name.span)
+      for j = 1, #variants do
+        const variant = variants[j]
+        const key = name.text .. "." .. variant.name.text
+        names[key] = range(variant.name.span)
+        for k = 1, #variant.parts do
+          const part = variant.parts[k]
+          names[key .. "\0" .. k] = range(part.name and part.name.span or part.annotation.span)
+        end
+      end
+    when interface_type(name, members) then
+      names[name.text] = range(name.span)
+      for j = 1, #members do
+        case members[j]
+        when field(id) then names[name.text .. "." .. id.text] = range(id.span)
+        when method(id, sig) then
+          const key = name.text .. "." .. id.text
+          names[key] = range(id.span)
+          for k = 1, #sig.parameters do names[key .. "\0" .. k] = range(sig.parameters[k].name.span) end
+        end
+      end
     when record_type(name, fields) then
       names[name.text] = range(name.span)
       for j = 1, #fields do
         const member = range(fields[j].name.span)
         names[name.text .. "." .. fields[j].name.text] = member
-        names[name.text .. ".new\0" .. j] = member
+        const label = name.text .. ".new\0" .. j
+        if not names[label] then names[label] = member end
       end
     end
   end

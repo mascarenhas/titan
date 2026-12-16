@@ -1,0 +1,246 @@
+local function part_name(part: syntax.VariantPart): string
+  return part.name and part.name.text or "value"
+end
+
+local function State:variant(owner: types.Owner, result: types.Type, variant: syntax.Variant,
+                             tag: integer, scheme: types.Scheme?, exported: boolean): types.Variant?
+  const seen: {string: boolean} = {}
+  const parts: {types.Field}, names: {string}, inputs: {types.Type} = {}, {}, {}
+  const before = #self.issues
+  const name = variant.name.text
+  for i = 1, #variant.parts do
+    const part = variant.parts[i]
+    const label = part_name(part)
+    if seen[label] then
+      self:problem(part.name.span, "DuplicatePart", "redeclaration of payload part '" .. label ..
+                   "' in variant '" .. owner.name .. "." .. name .. "'")
+    end
+    seen[label] = true
+    const ty? = self:resolve(part.annotation)
+    if ty then
+      if exported then self:public_type(part.annotation.span, ty) end
+      inputs[i], names[i] = ty, label
+      parts[i] = types.Field(label, ty, false, i - 1)
+    end
+  end
+  if #self.issues ~= before or #parts ~= #variant.parts then return nil end
+  const sig = types.Signature(inputs as const {types.Type}, nil, {result}, nil)
+  const ctor = types.Callable(owner.module, owner, name, names as const {string}, nil, sig,
+                              erased_signature(sig, scheme, nil))
+  self:fact(variant.name.span, Symbol(ctor:qualified_name(), SymbolKind.declaration(owner.module,
+            types.Export.func(ctor)), variant.name.span, nil, 0), types.Type.callable(sig))
+  return types.Variant(name, tag, parts as const {types.Field}, ctor)
+end
+
+local function State:union_signature(decl: syntax.Decl, order: integer, name: syntax.Identifier,
+                                     variants: const {syntax.Variant})
+  const owner = self.nominals[name.text]
+  if #variants == 0 then
+    self:problem(decl.span, "EmptyUnion", "union '" .. name.text .. "' must declare at least one variant")
+    return
+  end
+  const scheme? = self:owner_scheme(owner)
+  const result = self:owner_type(owner)
+  const seen: {string: boolean}, members: {types.Variant} = {}, {}
+  local public_tag, private_tag = 0, 0
+  for i = 1, #variants do if not variants[i].is_local then private_tag = private_tag + 1 end end
+  const before = #self.issues
+  for i = 1, #variants do
+    const item = variants[i]
+    local tag: integer
+    if item.is_local then tag, private_tag = private_tag, private_tag + 1
+    else tag, public_tag = public_tag, public_tag + 1 end
+    if seen[item.name.text] then
+      self:problem(item.span, "DuplicateVariant", "redeclaration of variant '" .. item.name.text ..
+                   "' in union '" .. name.text .. "'")
+    end
+    const member? = self.defs.members[member_key(owner, item.name.text)]
+    if member then
+      const at = self.defs.origins[member].span
+      const key = name.text .. "." .. item.name.text
+      if member.receiver then
+        self:problem(at, "MemberConflict", "cannot declare method '" .. name.text .. ":" .. item.name.text ..
+                     "' as union function '" .. key .. "' exists in union '" .. name.text .. "'")
+      else self:problem(at, "DuplicateMember", "redeclaration of union function '" .. key .. "'") end
+    end
+    seen[item.name.text] = true
+    members[i] = self:variant(owner, result, item, tag, scheme, not decl.is_local and not item.is_local)
+  end
+  if #self.issues ~= before or #members ~= #variants then return end
+  const item = types.Export.union_type(owner, members as const {types.Variant}, #members, scheme)
+  self.owners[owner_key(owner)] = item
+  const symbol = Symbol(name.text, SymbolKind.declaration(owner.module, item), name.span, nil, order)
+  self.top:put(symbol)
+  self:fact(name.span, symbol, result)
+end
+
+local function variant_body(variant: types.Variant, written: syntax.Variant): Function
+  const ctor = variant.constructor
+  const parameters: {Binding}, values: {Expression} = {}, {}
+  for i = 1, #variant.parts do
+    const part = written.parts[i]
+    const span = part.name and part.name.span or part.annotation.span
+    const ty = variant.parts[i].ty
+    const binding = Binding(variant.parts[i].name, ty, false, StorageClass.local_value(), span)
+    parameters[i] = binding
+    values[i] = Expression(ty, span, ExpressionKind.read(PlacePlan.binding(binding)))
+  end
+  const kind = ExpressionKind.construct_variant(ctor.owner, variant, values as const {Expression})
+  const result = Expression(ctor.declared.results[1], written.span, kind)
+  const body = Block({Statement(written.span, StatementKind.return_values({result}))}, written.span)
+  return Function(ctor, parameters as const {Binding}, body, written.span)
+end
+
+local function publish_union(item: types.Export, owner: types.Owner, variants: const {types.Variant},
+                             written: const {syntax.Variant}, functions: {Function}): types.Export
+  local visible: {types.Variant}?
+  for i = 1, #variants do
+    functions[#functions + 1] = variant_body(variants[i], written[i])
+    if written[i].is_local then
+      if not visible then
+        visible = {}
+        for j = 1, i - 1 do visible[j] = variants[j] end
+      end
+    elseif visible then visible[#visible + 1] = variants[i] end
+  end
+  if not visible then return item end
+  const entries = visible
+  return types.Export.union_type(owner, entries as const {types.Variant}, #variants, item:scheme())
+end
+
+local function find_variant(variants: const {types.Variant}, name: string): types.Variant?
+  for i = 1, #variants do if variants[i].name == name then return variants[i] end end
+  return nil
+end
+
+local function Frame:case_binding(owner: types.Owner, variant: types.Variant, ctx: Substitution?,
+                                   written: syntax.CaseBinding, index: integer, named: boolean): CaseBinding?
+  local part: types.Field?
+  if named then
+    const key = written.part or written.name
+    for i = 1, #variant.parts do
+      if variant.parts[i].name == key.text then part = variant.parts[i]; break end
+    end
+    if not part then
+      self.state:problem(written.name.span, "UnknownPart", "payload part '" .. key.text .. "' not found in variant '" ..
+                         owner.module .. "." .. owner.name .. "." .. variant.name .. "'")
+      return nil
+    end
+  else part = variant.parts[index] end
+  if not part then
+    const key = owner.module .. "." .. owner.name .. "." .. variant.name
+    if #variant.parts == 0 then
+      self.state:problem(written.name.span, "EmptyPayload", "empty variant '" .. key .. "' has no payload to bind")
+    else
+      self.state:problem(written.name.span, "PayloadArity", "variant '" .. key .. "' has only " ..
+                         #variant.parts .. " payload parts to bind")
+    end
+    return nil
+  end
+  const ty = ctx and ctx:rewrite(part.ty) or part.ty
+  return CaseBinding(self:declare(written.name, ty, false, false, false), part)
+end
+
+local function Frame:case_arm(owner: types.Owner, variant: types.Variant, arm: syntax.CaseArm,
+                               ctx: Substitution?): CaseArm
+  const names: {CaseBinding} = {}
+  for i = 1, #arm.bindings do names[i] = self:case_binding(owner, variant, ctx, arm.bindings[i], i, arm.is_named) end
+  const ctor = variant.constructor
+  self.state:fact(arm.name.span, Symbol(ctor:qualified_name(), SymbolKind.declaration(owner.module,
+                  types.Export.func(ctor)), nil, nil, 0), types.Type.callable(ctor.declared))
+  return CaseArm(variant, names as const {CaseBinding}, self:block(arm.body), arm.span)
+end
+
+-- Track the meet using only the entry bindings. Locals introduced by an arm,
+-- handler or iteration never escape their lexical scope through a flow join.
+local record ExitSet
+  const entry: {Binding: boolean}
+  const missing: {Binding: boolean}
+  live: boolean
+end
+
+local function ExitSet:add(arm: Frame)
+  if arm.dead then return end
+  self.live = true
+  for binding in iteration.pairs(self.entry) do
+    if arm.pending[binding] then self.missing[binding] = true end
+  end
+end
+
+local function ExitSet:stronger_than(other: Frame): boolean
+  if other.dead then return false end
+  if not self.live then return true end
+  for binding in iteration.pairs(self.entry) do
+    if other.pending[binding] and not self.missing[binding] then return true end
+  end
+  return false
+end
+
+local function ExitSet:apply(frame: Frame)
+  frame.dead = not self.live
+  if self.live then
+    for binding in iteration.pairs(self.entry) do
+      if not self.missing[binding] then frame.pending[binding] = nil end
+    end
+  end
+end
+
+local function Frame:dispatch(subject: Expression, shape: types.Export, owner: types.Owner,
+                              variants: const {types.Variant}, total: integer, args: const {types.Type},
+                              written: const {syntax.CaseArm}, otherwise: syntax.Block?): StatementKind
+  const arms: {CaseArm}, seen: {string: source.Span} = {}, {}
+  const scheme? = shape:scheme()
+  const ctx? = scheme and instantiate(scheme, args)
+  const exits = ExitSet(self.pending, {}, false)
+  local matched = 0
+  for i = 1, #written do
+    const arm = written[i]
+    const key = arm.name.text
+    const variant? = find_variant(variants, key)
+    if not variant then
+      self.state:problem(arm.span, "UnknownVariant", "variant '" .. key .. "' not found in union '" ..
+                         owner.module .. "." .. owner.name .. "'")
+    else
+      const previous? = seen[key]
+      if previous then
+        self.state:problem(arm.span, "DuplicateCase", "duplicate case arm for variant '" .. key ..
+                           "', previous one at " .. location(previous))
+      else seen[key], matched = arm.span, matched + 1 end
+      const child = self:fork()
+      arms[i] = child:case_arm(owner, variant, arm, ctx)
+      exits:add(child)
+    end
+  end
+  local alternate: Block?
+  local unmatched = self
+  if otherwise then unmatched = self:fork(); alternate = unmatched:block(otherwise) end
+  const complete = matched == total
+  -- Always check and retain a written else. Demand the inventory only when
+  -- relying on exhaustive coverage changes termination or definite assignment.
+  if complete then
+    if exits:stronger_than(unmatched) then self.state:closed_union(owner, total) end
+  else exits:add(unmatched) end
+  exits:apply(self)
+  return StatementKind.case_of(subject, arms as const {CaseArm}, alternate, complete)
+end
+
+local function Frame:case_of(input: syntax.Expr, arms: const {syntax.CaseArm}, otherwise: syntax.Block?): StatementKind?
+  const value? = self:expression(input, 1)
+  if not value then return nil end
+  const ty = value.ty:required()
+  case ty
+  when nominal(owner, args) then
+    const item? = self:nominal_view(owner)
+    if item then
+      case item
+      when union_type(_, variants, total) then
+        const subject? = self.state:adjust(value, ty, "case expression")
+        if not subject then return nil end
+        self.state:require_entry(owner.module, item)
+        return self:dispatch(subject, item, owner, variants, total, args, arms, otherwise)
+      end
+    end
+  end
+  self.state:problem(input.span, "CaseType", "case expression must have a union type, but found '" .. ty:display() .. "'")
+  return nil
+end

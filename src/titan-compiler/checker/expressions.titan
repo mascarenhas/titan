@@ -57,6 +57,10 @@ local function Frame:use(symbol: Symbol, occurrence: source.Span, write: boolean
       state:problem(occurrence, "TypeAsValue", "trying to access record type '" .. owner.module .. "." ..
                     owner.name .. "' as a first-class value")
       return nil
+    when union_type(owner) then
+      state:problem(occurrence, "TypeAsValue", "trying to access union type '" .. owner.module .. "." ..
+                    owner.name .. "' as a first-class value")
+      return nil
     else
       state:problem(occurrence, "TypeAsValue", "type '" .. symbol.name .. "' cannot be used as a value")
       return nil
@@ -96,10 +100,8 @@ local function Frame:namespace(receiver: syntax.Expr): (Scope?, string?)
 end
 
 local function Frame:member(receiver: syntax.Expr, name: syntax.Identifier, write: boolean): Access?
-  if name.text == "new" then
-    const symbol? = self:record_namespace(receiver)
-    if symbol then return self:constructor_access(symbol, name.span, write) end
-  end
+  const namespace? = self:nominal_namespace(receiver)
+  if namespace then return self:static_member(namespace, name, write) end
   const members?, module? = self:namespace(receiver)
   const probe? = self.state.probe
   if members then
@@ -118,33 +120,42 @@ local function Frame:member(receiver: syntax.Expr, name: syntax.Identifier, writ
     else self.state:problem(name.span, "CDesignator", "expected a direct call to a C function") end
     return nil
   end
-  const base? = self:expression(receiver, 1)
-  if base == nil then return nil end
+  const value? = self:expression(receiver, 1)
+  if value == nil then return nil end
+  const base? = self.state:adjust(value, value.ty:required(), "member receiver")
+  if not base then return nil end
   case base.ty
   when foreign(ty) then return self:c_member(base, ty, name, write)
-  when nominal(owner) then
-    const item? = self:record_view(owner)
+  when nominal(owner, args) then
+    const item? = self:nominal_view(owner)
     if item then
       case item
-      when record_type(declared, fields) then
-        if owner:same(declared) then
-          if probe and probe:matches(name.span) then probe:fields(owner, fields); return nil end
-          for i = 1, #fields do
-            const field = fields[i]
-            if field.name == name.text then
-              if write and field.is_const then self.state:problem(name.span, "ConstField", "cannot assign to const field '" .. name.text .. "'") end
-              self.state:require_entry(owner.module, item)
-              self.state:field_fact(name.span, owner, field)
-              return Access(PlacePlan.field(base, field), field.ty, nil)
-            end
-          end
-          self.state:problem(name.span, "MissingField", "field '" .. name.text .. "' not found in record '" .. base.ty:display() .. "'")
-          return nil
-        end
+      when record_type(_, fields) then return self:field_access(base, owner, args, item, fields, name, write)
+      when interface_type(_, fields) then return self:field_access(base, owner, args, item, fields, name, write)
       end
     end
   end
   self.state:problem(name.span, "InvalidMember", "trying to access a member of value of type '" .. base.ty:display() .. "'")
+  return nil
+end
+
+local function Frame:field_access(base: Expression, owner: types.Owner, args: const {types.Type}, item: types.Export,
+                                  fields: const {types.Field}, name: syntax.Identifier, write: boolean): Access?
+  const probe? = self.state.probe
+  if probe and probe:matches(name.span) then probe:fields(owner, fields); return nil end
+  for i = 1, #fields do
+    const field = fields[i]
+    if field.name == name.text then
+      if write and field.is_const then self.state:problem(name.span, "ConstField", "cannot assign to const field '" .. name.text .. "'") end
+      self.state:require_entry(owner.module, item)
+      self.state:field_fact(name.span, owner, field)
+      const scheme? = item:scheme()
+      const ty = scheme and instantiate(scheme, args):rewrite(field.ty) or field.ty
+      return Access(PlacePlan.field(base, field), ty, nil)
+    end
+  end
+  self.state:problem(name.span, "MissingField", "field '" .. name.text .. "' not found in " ..
+                     owner_kind(owner) .. " '" .. base.ty:display() .. "'")
   return nil
 end
 
@@ -249,6 +260,10 @@ local function Frame:expression(expr: syntax.Expr, demand: integer, expected: ty
     const result? = self:expression(inner, 1, expected)
     if result then return Expression(result.ty, span, result.kind) end
     return nil
+  when method_ref(receiver, name) then
+    const base?, method? = self:method(receiver, name)
+    if not base or not method then return nil end
+    return Expression(types.Type.callable(method.declared), span, ExpressionKind.bound_method(base, method))
   when call(callee, args) then return self:call(span, callee, args, nil, nil, demand)
   when named_call(callee, args, opener) then return self:call(span, callee, {}, args, opener, demand)
   else

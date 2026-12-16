@@ -1,12 +1,16 @@
 -- A declaration can grant names. Reading its value into a local deliberately
 -- loses that authority even though the structural signature is unchanged.
-local function Frame:callee(expr: syntax.Expr): (Callee?, types.Signature?, types.Callable?)
+local function Frame:callee(expr: syntax.Expr): (Callee?, types.Signature?, types.Callable?, Expression?)
   case expr.kind
+  when method_ref(receiver, name) then
+    const base?, method? = self:method(receiver, name)
+    if not base or not method then return nil, nil, nil, nil end
+    return Callee.direct(method), method.declared, method, base
   when member(receiver, name) then
-    if self:is_ffi(receiver) then return self:ffi_target(name), nil, nil end
+    if self:is_ffi(receiver) then return self:ffi_target(name), nil, nil, nil end
   end
   const raw? = self:raw_designator(expr, true)
-  if raw then return Callee.raw(raw), nil, nil end
+  if raw then return Callee.raw(raw), nil, nil, nil end
   local access: Access?, computed: Expression?
   const record_symbol? = self:record_namespace(expr)
   if record_symbol then
@@ -25,31 +29,43 @@ local function Frame:callee(expr: syntax.Expr): (Callee?, types.Signature?, type
   end
   if access then
     const direct? = access.direct
-    if direct then return Callee.direct(direct), direct.declared, direct end
+    if direct then return Callee.direct(direct), direct.declared, direct, nil end
     computed = Expression(access.ty, expr.span, ExpressionKind.read(access.place))
   end
   if computed then
     case computed.ty
-    when callable(sig) then return Callee.indirect(computed, sig), sig, nil
+    when callable(sig) then return Callee.indirect(computed, sig), sig, nil, nil
     when foreign(ty) then
       const proto? = c_prototype(ty)
       if proto then
         const adapter = cmodel.Adapter.forward(self.state:bridge_name(), nil, proto, {})
-        return Callee.foreign(adapter, computed), nil, nil
+        return Callee.foreign(adapter, computed), nil, nil, nil
       end
     end
     self.state:problem(expr.span, "NotCallable", "'" .. expr.span:text() .. "' is not a function but " .. computed.ty:display())
   end
-  return nil, nil, nil
+  return nil, nil, nil, nil
 end
 
 local function State:label(name: syntax.Identifier, callable: types.Callable, index: integer)
   local definition: source.Span?
   if callable.module == self.module.name then
-    const declaration = callable.owner and callable.owner.name or callable.name
-    case self.first[declaration].kind
-    when func(_, params) then definition = params[index].name.span
-    when record_type(_, fields) then definition = fields[index].name.span
+    const declaration? = self.defs.origins[callable] or
+                         (callable.owner and self.defs.type_decls[callable.owner.name])
+    if declaration then
+      case declaration.kind
+      when func(_, params) then definition = params[index].name.span
+      when method(_, _, _, sig) then definition = sig.parameters[index].name.span
+      when static(_, _, _, sig) then definition = sig.parameters[index].name.span
+      when record_type(_, fields) then definition = fields[index].name.span
+      when union_type(_, variants) then
+        for i = 1, #variants do
+          if variants[i].name.text == callable.name then
+            const part = variants[i].parts[index]
+            definition = part.name and part.name.span or part.annotation.span
+          end
+        end
+      end
     end
   end
   const ty = callable.declared.inputs[index]
@@ -181,7 +197,7 @@ end
 
 local function Frame:call(span: source.Span, callee: syntax.Expr, args: const {syntax.Expr},
                           named: (const {syntax.NamedArgument})?, opener: source.Span?, demand: integer): Expression?
-  const target?, sig?, direct? = self:callee(callee)
+  const target?, sig?, direct?, receiver? = self:callee(callee)
   if target == nil then return nil end
   const start = opener or source.Span(span.file, callee.span.limit, callee.span.limit + 1)
   case target
@@ -212,6 +228,6 @@ local function Frame:call(span: source.Span, callee: syntax.Expr, args: const {s
     return nil
   end
   const results = ResultPlan(sig.results, sig.flex, Demand.finite(demand), demand)
-  const plan = CallPlan(target, nil, actuals as const {Actual}, slots as const {Slot}, results)
+  const plan = CallPlan(target, receiver, actuals as const {Actual}, slots as const {Slot}, results)
   return Expression(sig.results[1] or nil_type, span, ExpressionKind.call(plan))
 end

@@ -16,6 +16,27 @@ local function State:resolve(annotation: syntax.TypeSyntax): types.Type?
   when c_name() then return self:c_annotation(annotation)
   when c_pointer() then return self:c_annotation(annotation)
   when c_function() then return self:c_annotation(annotation)
+  when c_array() then return self:c_annotation(annotation)
+  when owned(storage) then
+    const ty? = self:c_type(storage)
+    if ty then
+      case cmodel.normalized(ty)
+      when pointer() then return types.Type.owned(ty)
+      when array() then return types.Type.owned(ty)
+      end
+      self:problem(storage.span, "OwnedShape", "expected a pointer or array type after 'owned'")
+    end
+  when grouped(inner) then return self:resolve(inner)
+  when callable(inputs, results) then return self:function_type(inputs, results)
+  when qualified_array(element, view) then
+    const item? = self:resolve(element)
+    if item then return types.Type.array(view and types.Qualifier.view() or types.Qualifier.immutable(), item:required()) end
+  when applied(base, args) then
+    case base.kind
+    when named(name) then return self:local_type(name, args)
+    when qualified(module, name) then return self:qualified_type(module, name, args)
+    else self:problem(base.span, "TypeArity", "type '" .. base.span:text() .. "' has no type parameters")
+    end
   when option(inner) then
     const ty? = self:resolve(inner)
     if ty then return ty:optional() end
@@ -27,38 +48,9 @@ local function State:resolve(annotation: syntax.TypeSyntax): types.Type?
     const item? = self:resolve(element)
     if key_type and item and self:map_key(key_type, key.span) then return types.Type.map(key_type, item:required()) end
   when named(name) then
-    const owner? = self.nominals[name.text]
-    if self.probe and self.probe:matches(name.span) then
-      self.probe:annotation()
-    elseif owner then
-      const ty = types.Type.nominal(owner, {})
-      self:nominal_fact(name.span, owner, ty)
-      return ty
-    else
-      self:problem(name.span, "UnknownType", "invalid type '" .. self.module.name .. "." .. name.text .. "' in type declaration")
-    end
-  when qualified(module, name) then
-    const alias? = self.top.names[module.text]
-    if alias then
-      case alias.kind
-      when namespace(provider, members) then
-        const symbol? = members.names[name.text]
-        if symbol then
-          case symbol.kind
-          when declaration(_, item) then
-            case item
-            when record_type(owner) then
-              const ty = types.Type.nominal(owner, {})
-              self:require_entry(provider, item)
-              self:nominal_fact(name.span, owner, ty)
-              return ty
-            when alias(_, ty) then self:require_entry(provider, item); return ty
-            end
-          end
-        end
-      end
-    end
-    self:problem(name.span, "UnknownType", "invalid type '" .. module.text .. "." .. name.text .. "' in type declaration")
+    if self.probe and self.probe:matches(name.span) then self.probe:annotation()
+    else return self:local_type(name, nil) end
+  when qualified(module, name) then return self:qualified_type(module, name, nil)
   end
   return nil
 end

@@ -6,17 +6,20 @@ end
 
 local function State:public_type(span: source.Span, ty: types.Type)
   case ty
-  when nominal(owner) then
-    if owner.module == self.module.name and self.first[owner.name].is_local then
-      self:problem(span, "PrivateType", "cannot export local record type '" .. ty:display() ..
+  when nominal(owner, args) then
+    if owner.module == self.module.name and self.defs.type_decls[owner.name].is_local then
+      self:problem(span, "PrivateType", "cannot export local " .. owner_kind(owner) .. " type '" .. ty:display() ..
                    "' from Titan module '" .. self.module.name .. "'")
     end
+    for i = 1, #args do self:public_type(span, args[i]) end
   when array(_, element) then self:public_type(span, element)
   when option(base) then self:public_type(span, base)
   when map(key, item) then self:public_type(span, key); self:public_type(span, item)
   when callable(sig) then
     for i = 1, #sig.inputs do self:public_type(span, sig.inputs[i]) end
     for i = 1, #sig.results do self:public_type(span, sig.results[i]) end
+    if sig.vararg then self:public_type(span, sig.vararg) end
+    if sig.flex then self:public_type(span, sig.flex) end
   end
 end
 
@@ -30,8 +33,12 @@ end
 local function State:field_fact(span: source.Span, owner: types.Owner, field: types.Field)
   local definition: source.Span?
   if owner.module == self.module.name then
-    case self.first[owner.name].kind
+    case self.defs.type_decls[owner.name].kind
     when record_type(_, fields) then definition = fields[field.logical_index + 1].name.span
+    when interface_type(_, members) then
+      for i = 1, #members do
+        case members[i] when field(id) then if id.text == field.name then definition = id.span; break end end
+      end
     end
   end
   self.facts[#self.facts + 1] = {
@@ -43,7 +50,8 @@ end
 local function State:record_signature(decl: syntax.Decl, order: integer, name: syntax.Identifier,
                                       fields: const {syntax.Field})
   const owner = self.nominals[name.text]
-  const result = types.Type.nominal(owner, {})
+  const result = self:owner_type(owner)
+  const scheme? = self:owner_scheme(owner)
   const names: {string}, inputs: {types.Type}, members: {types.Field} = {}, {}, {}
   const seen: {string: boolean} = {}
   const before = #self.issues
@@ -52,6 +60,13 @@ local function State:record_signature(decl: syntax.Decl, order: integer, name: s
     const key = field.name.text
     if seen[key] then
       self:problem(field.span, "DuplicateField", "redeclaration of field '" .. key .. "' in record '" .. name.text .. "'")
+    end
+    const member? = self.defs.members[member_key(owner, key)]
+    if member or key == "new" then
+      const at = member and self.defs.origins[member].span or decl.span
+      const kind = member and member.receiver and "method '" .. owner.name .. ":" or "record function '" .. owner.name .. "."
+      self:problem(at, "MemberConflict", "cannot declare " .. kind .. key .. "' as field '" .. key ..
+                   "' exists in record '" .. owner.name .. "'")
     end
     seen[key] = true
     const ty? = self:resolve(field.annotation)
@@ -64,9 +79,14 @@ local function State:record_signature(decl: syntax.Decl, order: integer, name: s
     end
   end
   if #self.issues ~= before or #members ~= #fields then return end
-  const sig = types.Signature(inputs as const {types.Type}, nil, {result}, nil)
-  const ctor = types.Callable(owner.module, owner, "new", names as const {string}, nil, sig, sig)
-  const item = types.Export.record_type(owner, members as const {types.Field}, true, ctor)
+  const override? = self.defs.overrides[name.text]
+  local ctor: types.Callable?
+  if override then ctor = self.defs.symbols[override]
+  else
+    const sig = types.Signature(inputs as const {types.Type}, nil, {result}, nil)
+    ctor = types.Callable(owner.module, owner, "new", names as const {string}, nil, sig, erased_signature(sig, scheme, nil))
+  end
+  const item = types.Export.record_type(owner, members as const {types.Field}, not override, ctor, scheme)
   self.owners[owner_key(owner)] = item
   const symbol = Symbol(name.text, SymbolKind.declaration(owner.module, item), name.span, nil, order)
   self.top:put(symbol)
@@ -75,8 +95,8 @@ end
 
 -- A public view must not leak private fields or their constructor parameters.
 -- The direct .titan collaboration view retains the original complete shape.
-local function public_record(owner: types.Owner, fields: const {types.Field}, written: const {syntax.Field},
-                             full: types.Export): types.Export
+local function State:public_record(owner: types.Owner, fields: const {types.Field}, written: const {syntax.Field},
+                                   full: types.Export, ctor: types.Callable?): types.Export
   local public: {types.Field}?
   for i = 1, #written do
     if written[i].is_local then
@@ -86,10 +106,13 @@ local function public_record(owner: types.Owner, fields: const {types.Field}, wr
       end
     elseif public then public[#public + 1] = fields[i] end
   end
+  const override? = self.defs.overrides[owner.name]
+  if override and override.is_local then ctor = nil end
   if public then
     const visible = public
-    return types.Export.record_type(owner, visible as const {types.Field}, false, nil)
+    return types.Export.record_type(owner, visible as const {types.Field}, false, override and ctor, full:scheme())
   end
+  if override and not ctor then return types.Export.record_type(owner, fields, false, nil, full:scheme()) end
   return full
 end
 
@@ -110,10 +133,9 @@ end
 
 -- Source authority belongs to the direct edge, not to whichever projection
 -- happened to be imported last. Initializers cannot use a later edge.
-local function Frame:record_view(owner: types.Owner): types.Export?
+local function Frame:nominal_view(owner: types.Owner): types.Export?
   const key = owner_key(owner)
-  const order? = self.state.source_orders[owner.module]
-  if order and (not self.frontier or order < self.frontier) then
+  if self:has_private(owner.module) then
     const private? = self.state.private_owners[key]
     if private then return private end
   end
@@ -121,13 +143,7 @@ local function Frame:record_view(owner: types.Owner): types.Export?
 end
 
 local function Frame:record_namespace(expr: syntax.Expr): Symbol?
-  local symbol: Symbol?
-  case expr.kind
-  when name(name) then symbol = self:lookup(name.text)
-  when member(receiver, name) then
-    const members? = self:namespace(receiver)
-    if members then symbol = members.names[name.text] end
-  end
+  const symbol? = self:nominal_namespace(expr)
   if symbol then
     case symbol.kind
     when declaration(_, item) then case item when record_type() then return symbol end
@@ -143,7 +159,7 @@ local function Frame:constructor_access(symbol: Symbol, span: source.Span, write
     when record_type(owner, _, _, constructor) then
       local ctor? = constructor
       if not ctor then
-        const view? = self:record_view(owner)
+        const view? = self:nominal_view(owner)
         if view then case view when record_type(_, _, _, visible) then ctor = visible end end
       end
       if not ctor then
@@ -152,6 +168,9 @@ local function Frame:constructor_access(symbol: Symbol, span: source.Span, write
         return nil
       end
       if write then self.state:problem(span, "FunctionAssignment", "trying to assign to a function") end
+      if module == self.state.module.name and self.frontier and self.state.defs.overrides[owner.name] then
+        self.state:problem(span, "InitializerDependency", "module variable initializer cannot reference this module's variables, functions, or methods")
+      end
       self.state:require_entry(module, types.Export.func(ctor))
       const ty = types.Type.callable(ctor.declared)
       self.state:fact(span, symbol, ty)

@@ -402,6 +402,131 @@ local function consumer(text: string, imported: checker.Imported): checker.Check
   return inspect(assemble(file("app", text, 1)), {imported})
 end
 
+local function library(text: string): checker.CheckedModule
+  const tree = ok(checker.assemble("utils", {parse(file("utils", text, 1))}))
+  return checked(inspect(tree, {}))
+end
+
+local function union_requirement(module: checker.CheckedModule, public_count: integer): integer?
+  for i = 1, #module.requirements do
+    case module.requirements[i]
+    when union_shape(owner, variants, total) then
+      test.assert(owner.module == "utils" and #variants == public_count)
+      for j = 1, #variants do test.assert(variants[j].tag == j - 1) end
+      return total
+    end
+  end
+  raise "missing union shape requirement"
+end
+
+function test_union_tags_and_constructors(_: test.Context)
+  const lib = library("union Token local hidden() lit(integer) local mark() pair(left:integer,right:string) end")
+  case lib:declared_interface().exports[1]
+  when union_type(owner, variants, count) then
+    test.assert(count == 4 and #variants == 2 and variants[1].name == "lit" and variants[2].name == "pair")
+    test.assert(variants[1].parts[1].name == "value" and variants[1].constructor == lib.functions[2].symbol)
+    const tags = {2, 0, 3, 1}
+    for i = 1, 4 do
+      const ctor = lib.functions[i]
+      case returned(ctor.body).kind
+      when construct_variant(own, variant, parts) then
+        test.assert(own == owner and variant.tag == tags[i] and ctor.symbol == variant.constructor)
+        for j = 1, #parts do
+          test.assert(read_binding(parts[j]) == ctor.parameters[j] and variant.parts[j].logical_index == j - 1)
+        end
+      else raise "missing synthesized union constructor" end
+    end
+  else raise "expected union projection" end
+  const view = lib:source_view()
+  const plain = "local lib = import 'utils' "
+  const rich = "local lib = import 'utils.titan' "
+  const producer = "function make(): lib.Token return lib.Token.hidden() end"
+  expect_error(consumer(plain .. producer, view), "UnknownStatic")
+  const direct = call(returned(checked(consumer(rich .. producer, view)).functions[1].body))
+  case direct.callee when direct(ctor) then test.assert(ctor == lib.functions[1].symbol)
+  else raise "private constructor lost its defining owner" end
+  const make = "function make(): lib.Token return lib.Token.pair {right='x',left=3} end"
+  const call_plan = call(returned(checked(consumer(plain .. make, view)).functions[1].body))
+  assert_slot(call_plan.slots[1], 2, 1)
+  assert_slot(call_plan.slots[2], 1, 1)
+  reject("union U end", "EmptyUnion")
+  reject("union U a() a(integer) end", "DuplicateVariant")
+  reject("union U a(x:integer,x:string) end", "DuplicatePart")
+end
+
+function test_case_flow_and_hidden_inventory(_: test.Context)
+  const full = library("union U a(x:integer,y:string) b() end"):source_view()
+  const hidden = library("union U a(x:integer,y:string) local other() b() end"):source_view()
+  const start = "local p = import 'utils' function f(v:p.U?): integer local n: integer case v "
+  const arms = "when a{z=x} then n=z catch n=z when b() then n=0 "
+  const tail = "end return n end"
+  const complete = checked(consumer(start .. arms .. tail, full))
+  test.assert(union_requirement(complete, 2) == 2)
+  case complete.functions[1].body.statements[2].kind
+  when case_of(subject, rows, alternative, exhaustive) then
+    test.assert(exhaustive and not alternative and rows[1].bindings[1].part.name == "x")
+    test.assert(rows[1].bindings[1].binding.name == "z" and rows[1].bindings[1].binding.ty:same(types.Type.integer()))
+    case subject.kind
+    when convert(_, plan) then case plan when present() then else raise "option not forced" end
+    else raise "case of option must force once" end
+  else raise "lost case" end
+  expect_error(consumer(start .. arms .. tail, hidden), "UninitializedLocal")
+  const fallback = checked(consumer(start .. arms .. "else n=7 " .. tail, hidden))
+  test.assert(union_requirement(fallback, 2) == nil)
+  const redundant = checked(consumer(start .. arms .. "else n=7 " .. tail, full))
+  test.assert(union_requirement(redundant, 2) == nil)
+  case redundant.functions[1].body.statements[2].kind
+  when case_of(_, _, alternative, exhaustive) then test.assert(exhaustive and alternative ~= nil)
+  else raise "discarded written else" end
+  const direct = "local p = import 'utils.titan' function f(v:p.U): integer case v "
+  const all = "when a(x) then return x when b() then return 0 when other() then return 1 end end"
+  test.assert(union_requirement(checked(consumer(direct .. all, hidden)), 2) == 3)
+  const partial = "function partial(v: p.U) case v when b() then return end end"
+  const open = checked(consumer("local p = import 'utils' " .. partial, full))
+  test.assert(union_requirement(open, 2) == nil)
+  const header = "union U a(x:integer,y:string) b() end function f(u:U) case u "
+  reject(header .. "when a(x,y,z) then end end", "PayloadArity")
+  reject(header .. "when missing() then end end", "UnknownVariant")
+  reject(header .. "when a{x=bad} then end end", "UnknownPart")
+  reject(header .. "when b(x) then end end", "EmptyPayload")
+  reject(header .. "when a() then when a() then end end", "DuplicateCase")
+  reject("function f() case 42 when a() then end end", "CaseType")
+end
+
+function test_method_and_override_authority(_: test.Context)
+  const lib = library([[type Alias = Box
+record Box local x: integer end
+function Box.new(seed: integer): Box return {x=seed} end
+function Box:add(n: integer): integer return self.x + n end
+function Box.empty(): Alias return Alias(0) end]])
+  test.assert(#lib.functions == 3)
+  case lib:declared_interface().exports[2]
+  when record_type(_, fields, literal_allowed, ctor) then
+    test.assert(not literal_allowed and #fields == 0 and ctor == lib.functions[1].symbol and ctor.names[1] == "seed")
+  else raise "missing record" end
+  const public = checker.Imported.public(lib:declared_interface())
+  const use = "local p = import 'utils' function f(): integer return p.Box{seed=3}:add{n=1} end"
+  const plan = call(returned(checked(consumer(use, public)).functions[1].body))
+  test.assert(plan.receiver ~= nil and plan.receiver.span:text() == "p.Box{seed=3}")
+  case plan.callee when direct(method) then test.assert(method == lib.functions[2].symbol)
+  else raise "missing direct method" end
+  case call(plan.receiver).callee when direct(ctor) then test.assert(ctor == lib.functions[1].symbol)
+  else raise "lost override" end
+  const private = "local p = import 'utils.titan' function bad(): p.Box return {x=1} end"
+  expect_error(consumer(private, lib:source_view()), "LiteralAuthority")
+  const custom = program("record R x:integer end function R.new(): integer return 4 end function run():integer return R() end")
+  test.assert(#custom.functions == 2 and returned(custom.functions[2].body).ty:same(types.Type.integer()))
+  reject("record R end function R.new(): R return {} end x=R()", "InitializerDependency")
+  reject("record R new:integer end", "MemberConflict")
+  reject("record R end function R:new() end", "MemberConflict")
+  reject("union U none() end function U.none() end", "DuplicateMember")
+  reject("union U none() end function U:none() end", "MemberConflict")
+  reject("type A = B type B = A", "AliasCycle")
+  reject("type R = integer record R end", "DuplicateType")
+  const separate = program("type n = integer n = 9 function run(): n return n end")
+  test.assert(returned(separate.functions[1].body).ty:same(types.Type.integer()))
+end
+
 function test_import_authority_and_requirements(_: test.Context)
   const checked_provider = checked(provider().result)
   const rich = checked_provider:source_view()
