@@ -25,7 +25,7 @@ const cases = mode
   ? ['aggregate_snapshot', 'alias_and_enumerator_authority', 'aliased_recovery', 'automatic_and_counted_storage', 'borrowed_call_owners',
     'canonical_and_copied_entries', 'captured_const_address', 'checked_index_order', 'closed_catalog', 'headerless_entry',
     'inline_storage_in_lexical_order', 'lua_storage_bridges',
-    'mismatched_adapter_and_storage', 'no_hidden_state_in_raw_body', 'numeric_cast_modes',
+    'mismatched_adapter_and_storage', 'no_hidden_state_in_raw_body', 'numeric_cast_modes', 'numeric_option_equality',
     'original_interior_owners_survive_reassignment', 'plain_character', 'projected_call_owners', 'promoted_storage',
     'raw_automatic_extent_and_character_array', 'raw_numeric_loop', 'rvalue_field_const_address', 'scope_adoption',
     'stable_subobject_address', 'variadic_witness']

@@ -230,9 +230,15 @@ local function Builder:expression(expr: checker.Expression, anchor: checker.Bind
     -- A direct fixed C array comparison uses the actual address, not a
     -- fresh by-value snapshot for each appearance of the same variable.
     const a, b = self:c_base(left), self:c_base(right)
-    local op = tir.Op.compare(predicate(operator), a, b, mode)
-    case mode when foreign() then op = tir.Op.c_compare(predicate(operator), a, b) end
-    const result = self:define(op, ty, token)
+    const relation = predicate(operator)
+    local op: tir.Op?
+    case mode
+    when foreign() then
+      -- The scalar C operator has no presence bit. Keep both Option
+      -- operands intact so equality can distinguish nil from present zero.
+      if a.ty == a.ty:required() and b.ty == b.ty:required() then op = tir.Op.c_compare(relation, a, b) end
+    end
+    const result = self:define(op or tir.Op.compare(relation, a, b, mode), ty, token)
     self:keep_owner(a, token); self:keep_owner(b, token)
     return result, nil
   when unary(operator, input) then

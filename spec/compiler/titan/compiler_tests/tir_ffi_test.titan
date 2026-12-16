@@ -815,6 +815,41 @@ function integral(n: foreign long): foreign int return n as foreign int end]]).o
   test.assert(seen)
 end
 
+function test_numeric_option_equality(_: test.Context)
+  const ir = verified(graph([[
+function equal(a: (foreign unsigned long long)?, b: (foreign unsigned long long)?): boolean return a == b end
+function different(a: (foreign long double)?, b: (foreign long double)?): boolean return a ~= b end
+function scalar(a: foreign unsigned long long, b: foreign unsigned long long): boolean return a == b end
+function echo(...: (foreign unsigned long long)?): (...: (foreign unsigned long long)?) return ... end
+function copy(a: (foreign unsigned long long)?): (foreign unsigned long long)? return echo(a) end
+]]).ordered[1])
+  for i = 1, 2 do
+    const body = ir.functions[i].entry:body()
+    case body.instructions[1].op
+    when compare(relation, a, b, mode) then
+      test.assert(a == body.parameters[1] and b == body.parameters[2] and a.ty ~= a.ty:required())
+      case mode when foreign() then else raise "numeric option equality lost its C payload" end
+      case relation
+      when eq() then test.assert(i == 1)
+      when ne() then test.assert(i == 2)
+      else raise "numeric option equality changed predicate" end
+    else raise "numeric option equality lost its presence checks" end
+  end
+  const scalar = ir.functions[3]
+  case scalar.entry:body().terminator
+  when ret(values) then
+    case producer(scalar, values[1])
+    when c_compare() then
+    else raise "required C operands lost the scalar operator" end
+  else raise "unexpected scalar comparison guard" end
+  case ir.functions[5].entry:body().terminator
+  when invoke(op) then
+    case op
+    when pack(home, fixed) then test.assert(#fixed == 1 and home.ty:same(fixed[1].ty) and home.ty ~= home.ty:required())
+    else raise "native Option input descriptor was not packed" end
+  else raise "missing checked variadic input" end
+end
+
 function test_canonical_and_copied_entries(_: test.Context)
   const dep = [[foreign import "counter.h"
 local foreign function increment(): int return ffi.next_val() end
