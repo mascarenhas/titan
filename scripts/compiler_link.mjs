@@ -147,7 +147,8 @@ export function compilerLink(dir, { clang = 'clang', ar = 'llvm-ar', wasi = proc
       }
       if (op === 3) {
         const target = browser ? ['-target', 'wasm32-unknown-wasip1', `--sysroot=${pack.sysroot}`, ...wasmFlags]
-          : ['-target', 'x86_64-unknown-linux-gnu', '-fuse-ld=lld', '-Wl,--gc-sections'];
+          : ['-target', 'x86_64-unknown-linux-gnu', '-fuse-ld=lld', '-Wl,--gc-sections',
+            '-Wl,--export-dynamic-symbol=lua_*', '-Wl,--export-dynamic-symbol=luaL_*'];
         const archives = browser ? [] : inputs.filter(path => path.endsWith('.a'));
         const payload = archives.length ? [...inputs.filter(path => !path.endsWith('.a')),
           '-Wl,--start-group', ...archives, '-Wl,--end-group',

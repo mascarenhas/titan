@@ -18,7 +18,10 @@ local const wasm_flags: const {string} = {
 
 local function program_flags(format: target.ObjectFormat): const {string}
   case format
-  when elf() then return {"-Wl,--gc-sections"}
+  when elf() then
+    -- Dynamically loaded Lua C modules share the executable's Lua state.
+    -- Keep the public API visible, not internal Lua or Titan symbols.
+    return {"-Wl,--gc-sections", "-Wl,--export-dynamic-symbol=lua_*", "-Wl,--export-dynamic-symbol=luaL_*"}
   when macho() then return {"-Wl,-dead_strip"}
   when coff() then return {"-Wl,--gc-sections"}
   when wasm() then return wasm_flags
