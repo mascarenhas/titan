@@ -189,7 +189,8 @@ local function Job:exported_inputs(): const {types.LinkInput}
   if not any then return {} end
   const all: {Producer}, by_key: {string:Producer}, by_name: {string:Producer} = {}, {}, {}
   for i = 1, #self.graph.bindings do
-    const provider? = self.graph.bindings[i].provider
+    const binding = self.graph.bindings[i]
+    const provider? = binding.provider
     if provider and not provider.shared then
       const view = provider.view
       const group? = view.link
@@ -203,18 +204,19 @@ local function Job:exported_inputs(): const {types.LinkInput}
         fail("LinkInputs", "conflicting exported link inputs for " .. label .. " in " .. provider.relative_path)
       end
       by_name[view.name] = node
+    else
+      -- A source or shared module contributes no flags, but can be the
+      -- only path from an archive to the library that satisfies its symbols.
+      const node = Producer("", binding.name, nil, {}, {}, {}, false, nil)
+      all[#all + 1], by_name[binding.name] = node, node
     end
   end
   for i = 1, #self.graph.bindings do
     const binding = self.graph.bindings[i]
-    const node? = by_name[binding.name]
-    if node then
-      const imports = binding.provider.view.imports
-      for j = 1, #imports do
-        const dependency? = by_name[imports[j].name]
-        if dependency then connect(node, dependency) end
-      end
-    end
+    const node = by_name[binding.name]
+    const view = binding.provider and binding.provider.view or self.by_name[binding.name].checked:declared_interface()
+    for j = 1, #view.imports do connect(node, by_name[view.imports[j].name]) end
+    for j = 1, #view.obligations do connect(node, by_name[view.obligations[j]]) end
   end
   return ordered_stream(all, self.cancel)
 end

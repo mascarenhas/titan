@@ -34,6 +34,15 @@ function test_cycle_keeps_archive_order_and_group_boundaries(_: test.Context)
   expect(build.ordered_stream({dep, alpha, root, beta}, Active()), {"startup", "right", "left", "left", "right", "left"})
 end
 
+function test_non_emitting_intermediaries_preserve_the_dependency(_: test.Context)
+  const first = provider("aa.a", "first", "definition")
+  const last = provider("zz.a", "last", "reference")
+  const source = build.Producer("", "mid", nil, {}, {}, {}, false, nil)
+  const shared = build.Producer("", "other", nil, {}, {}, {}, false, nil)
+  build.connect(last, source); build.connect(source, shared); build.connect(shared, first)
+  expect(build.ordered_stream({first, shared, source, last}, Active()), {"reference", "definition"})
+end
+
 function test_ordered_stream_is_iterative_and_deterministic(_: test.Context)
   const count = 512
   const chain: {build.Producer} = {}

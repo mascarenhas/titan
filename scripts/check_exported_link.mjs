@@ -21,10 +21,13 @@ mkdirSync(lib);
 const src = join(root, 'src');
 for (const name of ['aa', 'zz', 'third']) mkdirSync(join(src, name), { recursive: true });
 const define = (name, body) => writeFileSync(join(src, name + '.titan'), body);
-const nativeLib = (name, source) => {
-  const object = join(lib, `${name}.o`);
-  execFileSync(clang, ['-x', 'c', '-c', '-fPIC', '-o', object, '-'], { input: source });
-  execFileSync(join(bindir, 'llvm-ar'), ['rcsD', join(lib, `lib${name}.a`), object]);
+const nativeLib = (name, ...sources) => {
+  const objects = sources.map((input, index) => {
+    const object = join(lib, `${name}-${index}.o`);
+    execFileSync(clang, ['-x', 'c', '-c', '-fPIC', '-o', object, '-'], { input });
+    return object;
+  });
+  execFileSync(join(bindir, 'llvm-ar'), ['rcsD', join(lib, `lib${name}.a`), ...objects]);
 };
 nativeLib('pkgfirst', 'int from_c(void) { return 37; }');
 nativeLib('pkgsecond', 'int other_c(void) { return 5; }');
@@ -78,6 +81,32 @@ assert.equal(spawnSync(join(root, 'client/run'), []).status, 42);
 const dynamic = build(program);
 assert.deepEqual(dynamic.stream, []);
 assert.equal(spawnSync(join(root, 'client/run'), [], { env: { ...env, TITAN_PATH_0_7: output } }).status, 42);
+// zz.a -> mid (source or DSO) -> aa.a. Only one pass over the exported
+// C archives can satisfy the reference from pkgsecond into a separate member
+// of pkgfirst. LLD's lazy extraction alone would mask the reversed stream.
+nativeLib('pkgfirst', 'int from_c(void) { return 37; }', 'int helper_from_first(void) { return 5; }');
+nativeLib('pkgsecond', 'extern int helper_from_first(void); int other_c(void) { return helper_from_first(); }');
+writeFileSync(join(src, 'mixed.h'), 'int from_c(void); int other_c(void);\n');
+define('aa', 'foreign import "mixed.h" function read():integer return ffi.from_c() as integer end');
+define('mid', 'local a=import "aa" function read():integer return a.read() end');
+define('zz', 'local m=import "mid" foreign import "mixed.h" function total():integer return m.read()+(ffi.other_c() as integer) end');
+define('mixed', 'local z=import "zz" function main(_: {string}):integer return z.total() end');
+const mixed = join(root, 'intermediaries');
+const carrier = ['-o', mixed, '--binary-root', mixed];
+build([...carrier, '--export-lib', 'pkgfirst', 'aa']);
+build([...carrier, '--export-lib', 'pkgfirst', 'mid']);
+build([...carrier, '--export-lib', 'pkgsecond', 'zz']);
+for (const name of ['aa.so', 'zz.so', 'mid.a']) renameSync(join(mixed, name), join(root, name + '.saved'));
+const previousLinker = env.TITAN_LLD;
+env.TITAN_LLD = '/usr/bin/ld.bfd';
+for (const [mode, flags] of [['source', ['--static']], ['shared', []]]) {
+  const exe = join(root, mode, 'run');
+  const linked = build([...flags, '--binary-root', mixed, '-o', mode, '--exe', exe, 'mixed']);
+  assert.deepEqual(linked.stream, ['pkgsecond', 'pkgfirst']);
+  assert.equal(/^compiled mid$/m.test(linked.stderr), mode === 'source');
+  assert.equal(spawnSync(exe, [], { env: { ...env, TITAN_PATH_0_7: mixed } }).status, 42);
+}
+if (previousLinker === undefined) delete env.TITAN_LLD; else env.TITAN_LLD = previousLinker;
 define('bad', 'function value_of():integer return 14 end');
 for (const args of [['--export-lib', '../bad'], ['--export-lib', '-evil'], ['--export-lib='],
   ['--export-framework', 'CoreFoundation'], ['--export-lib', 'a'.repeat(65)],
@@ -110,4 +139,4 @@ let images;
 try { images = await runSeed(request); }
 finally { if (saved === undefined) delete process.env.LIBRARY_PATH; else process.env.LIBRARY_PATH = saved; }
 assert(images.has('/out/bad.a') && images.has('/out/bad.so'));
-console.log('PASS: repeated names, grouped dependency order, real C and static/shared execution, isolated seed and target policy');
+console.log('PASS: repeated groups, source and shared intermediaries under ld.bfd, static/shared execution, seed and target policy');
