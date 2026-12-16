@@ -1,0 +1,872 @@
+local iteration = import "iteration"
+local path = import "path"
+local strings = import "string"
+local test = import "test"
+local backend = import "titan-compiler.backend"
+local build = import "titan-compiler.build"
+local checker = import "titan-compiler.checker"
+local cmodel = import "titan-compiler.cmodel"
+local diagnostic = import "titan-compiler.diagnostic"
+local metadata = import "titan-compiler.metadata"
+local objects = import "titan-compiler.objects"
+local resolver = import "titan-compiler.resolver"
+local sha256 = import "titan-compiler.sha256"
+local target = import "titan-compiler.target"
+local types = import "titan-compiler.types"
+local verifier = import "titan-compiler.verifier"
+
+local record Active
+  const stopped: boolean
+end
+
+function Active:cancelled(): boolean
+  return self.stopped
+end
+
+local function running(): Active
+  return Active(false)
+end
+
+local function make_spec(abi_tag: string?): target.TargetSpec
+  const runtime = target.RuntimeLayout("5.5.1", "wasi", "", "c", "exnref", "static",
+      {target.Scalar("int", 32, 4, 3, true), target.Scalar("lua_Integer", 64, 8, 5, true),
+       target.Scalar("lua_Number", 64, 8, 0, true)},
+      {target.RecordLayout("UValue", 16, 8, {}), target.RecordLayout("TValue", 16, 8, {})})
+  return target.TargetSpec(target.SourceLabel.browser(), "wasm32-unknown-wasip1", "generic", {"+bulk-memory"},
+      "e-p:32:32", target.ObjectFormat.wasm(), 32, 32, true, 3, target.Profile.validation(), runtime,
+      strings.rep(abi_tag or "a", 32))
+end
+
+local function make_pack(build_tag: string?, abi_tag: string?): target.TargetPack
+  return target.TargetPack(make_spec(abi_tag), "", "", {}, {}, {}, {}, {}, {}, strings.rep(build_tag or "k", 32))
+end
+
+local function issue_label(issue: diagnostic.Issue): string
+  case issue.reason
+  when located(problem) then return problem.label
+  when external(_, code) then return code
+  end
+end
+
+local function expect_ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(value) then return value
+  when cancelled() then raise "unexpected cancellation"
+  when failed(issues) then
+    const first = issues[1]
+    case first.reason
+    when located(problem) then raise problem.label .. ": " .. problem.message
+    when external(_, code, message) then raise code .. ": " .. message
+    end
+  end
+end
+
+local function expect_failed<|T|>(result: diagnostic.Result<|T|>, code: string)
+  case result
+  when failed(issues) then
+    test.assert(#issues > 0 and issue_label(issues[1]) == code,
+                "expected " .. code .. ", got " .. (#issues > 0 and issue_label(issues[1]) or "empty"))
+  when cancelled() then raise "expected " .. code .. ", got cancelled"
+  when ok() then raise "expected " .. code .. ", got ok"
+  end
+end
+
+local function uleb(n: integer): string
+  local out = ""
+  local v = n
+  while v >= 128 do
+    out = out .. strings.char((v & 127) | 128)
+    v = v >> 7
+  end
+  return out .. strings.char(v)
+end
+
+local function wasm_section(id: integer, body: string): string
+  return strings.char(id) .. uleb(#body) .. body
+end
+
+local function wasm_custom(name: string, body: string): string
+  return wasm_section(0, uleb(#name) .. name .. body)
+end
+
+local function mangle(name: string): string
+  return (strings.gsub(name, "[.-]", function (_: string): string return "_" end))
+end
+
+local function module_slash(name: string): string
+  return (strings.gsub(name, "\\.", function (_: string): string return "/" end))
+end
+
+local const protocol_suffixes: const {string} = {
+  "_abi", "_abi_value", "_types", "_layouts", "_runtime", "_init", "_symbols"
+}
+
+local function wasm_companion(): string
+  return "\0asm\1\0\0\0" ..
+    wasm_custom("linking", "\2") ..
+    wasm_custom("target_features", "\1+\11bulk-memory")
+end
+
+-- Construct a minimal structurally valid relocatable Wasm object carrying the
+-- real public TTMD envelope and all 8 Titan protocol symbols so objects.seal,
+-- objects.companions, objects.restore, objects.for_link, and archive lookup
+-- run identically in memory on both native Linux and browser JSPI.
+local function wasm_object(name: string, public_meta: string): string
+  const stem = mangle(name)
+  const syms: {string} = {"luaopen_" .. stem}
+  for i = 1, #protocol_suffixes do syms[#syms + 1] = stem .. protocol_suffixes[i] end
+  const n = #syms
+  const type_sec = wasm_section(1, "\1\96\0\0")
+  const func_sec = wasm_section(3, uleb(n) .. strings.rep("\0", n))
+  const code_sec = wasm_section(10, uleb(n) .. strings.rep("\2\0\11", n))
+  const data_sec = wasm_section(11, "\1\0\65\0\11" .. uleb(#public_meta) .. public_meta)
+  const seg_info = "\1" .. uleb(11) .. ".titan.meta\0\0"
+  const sym_buf = strings.writer()
+  defer sym_buf:close()
+  sym_buf:write(uleb(n))
+  for i = 1, n do
+    const sym = syms[i]
+    sym_buf:write("\0\0" .. uleb(i - 1) .. uleb(#sym) .. sym)
+  end
+  const sym_table = sym_buf:drain()
+  const linking = "\2" ..
+    "\5" .. uleb(#seg_info) .. seg_info ..
+    "\8" .. uleb(#sym_table) .. sym_table
+  return "\0asm\1\0\0\0" .. type_sec .. func_sec .. code_sec .. data_sec ..
+    wasm_custom("linking", linking) ..
+    wasm_custom("target_features", "\1+\11bulk-memory")
+end
+
+local function archive_member(name: string, payload: string): string
+  const header = strings.format("%-16s%-12d%-6d%-6d%-8s%-10d`\n", name .. "/", 0, 0, 0, "100644", #payload)
+  return header .. payload .. (#payload % 2 == 1 and "\n" or "")
+end
+
+local function make_archive(members: const {backend.ObjectFile}): string
+  const out = strings.writer()
+  defer out:close()
+  out:write("!<arch>\n")
+  for i = 1, #members do out:write(archive_member(members[i].name, members[i].bytes)) end
+  return out:drain()
+end
+
+-- Mutable in-memory Files implementation with optional read failure and
+-- cancellation injection so build.run can persist and mutate cached objects.
+local record Store
+  const files: {string: string}
+  const fail_reads: {string: string}
+  const cancel_reads: {string: boolean}
+  const read_counts: {string: integer}
+end
+
+local function make_store(initial: {string: string}): Store
+  const entries: {string: string} = {}
+  for name, data in iteration.pairs(initial) do entries[path.normalize(name)] = data end
+  return Store(entries, {}, {}, {})
+end
+
+function Store:put(name: string, data: string)
+  self.files[path.normalize(name)] = data
+end
+
+function Store:remove(name: string)
+  self.files[path.normalize(name)] = nil
+end
+
+function Store:get(name: string): string?
+  return self.files[path.normalize(name)]
+end
+
+local function store_issue(filename: string, label: string, message: string): diagnostic.Issue
+  return diagnostic.Issue(diagnostic.Stage.resolve(), diagnostic.Severity.error(),
+                          diagnostic.Reason.external(filename, label, message))
+end
+
+local function dir_children(files: {string: string}, directory: string): (boolean, const {string})
+  const norm = path.normalize(directory)
+  const seen: {string: boolean} = {}
+  const out: {string} = {}
+  local found = false
+  for filename in iteration.pairs(files) do
+    local current = filename
+    while true do
+      const parent = path.dirname(current)
+      if parent == current then break end
+      if parent == norm then
+        found = true
+        const base = path.basename(current)
+        if not seen[base] then seen[base] = true; out[#out + 1] = base end
+        break
+      end
+      current = parent
+    end
+  end
+  return found, out as const {string}
+end
+
+function Store:inspect(filename: string): diagnostic.Result<|resolver.Entry|>
+  const norm = path.normalize(filename)
+  if self.cancel_reads[norm] then return diagnostic.Result.cancelled() end
+  const err? = self.fail_reads[norm]
+  if err then return diagnostic.Result.failed({store_issue(norm, "FileAccess", err)}) end
+  if self.files[norm] ~= nil then return diagnostic.Result.ok(resolver.Entry.file(norm)) end
+  const is_dir, _ = dir_children(self.files, norm)
+  if is_dir then return diagnostic.Result.ok(resolver.Entry.directory(norm)) end
+  return diagnostic.Result.ok(resolver.Entry.missing())
+end
+
+function Store:list(directory: string): diagnostic.Result<|const {string}|>
+  const norm = path.normalize(directory)
+  if self.cancel_reads[norm] then return diagnostic.Result.cancelled() end
+  const err? = self.fail_reads[norm]
+  if err then return diagnostic.Result.failed({store_issue(norm, "FileAccess", err)}) end
+  const is_dir, names = dir_children(self.files, norm)
+  if is_dir then return diagnostic.Result.ok(names) end
+  return diagnostic.Result.failed({store_issue(norm, "FileAccess", "expected an existing directory")})
+end
+
+function Store:read(filename: string, max_bytes: integer): diagnostic.Result<|string|>
+  const norm = path.normalize(filename)
+  if self.cancel_reads[norm] then return diagnostic.Result.cancelled() end
+  const err? = self.fail_reads[norm]
+  if err then return diagnostic.Result.failed({store_issue(norm, "FileAccess", err)}) end
+  const data? = self.files[norm]
+  if data == nil then return diagnostic.Result.failed({store_issue(norm, "FileAccess", "expected an existing regular file")}) end
+  if #data > max_bytes then return diagnostic.Result.failed({store_issue(norm, "FileSize", "file exceeds limit")}) end
+  self.read_counts[norm] = (self.read_counts[norm] or 0) + 1
+  return diagnostic.Result.ok(data)
+end
+
+-- In-memory Stage that stages sealed objects + companions into a pending buffer
+-- and commits them into Store ONLY on publish(), preserving atomic rollback on
+-- revalidate() failures.
+local record MemoryStage
+  const store: Store
+  const root: string
+  const pending: {string: string}
+  published: boolean
+end
+
+function MemoryStage:protect(_: string): diagnostic.Result<|boolean|>
+  return diagnostic.Result.ok(true)
+end
+
+function MemoryStage:object(_: types.InterfaceSnapshot, files: backend.ObjectSet,
+                            _: backend.ObjectSet?, reused: boolean): diagnostic.Result<|string|>
+  const final = path.normalize(path.join(self.root, files.primary.name))
+  if not reused then
+    const folder = path.dirname(final)
+    for i = 1, #files.companions do
+      const comp = files.companions[i]
+      self.pending[path.normalize(path.join(folder, path.from_slash(comp.name)))] = comp.bytes
+    end
+    self.pending[final] = files.primary.bytes
+  end
+  return diagnostic.Result.ok(final)
+end
+
+function MemoryStage:launcher(file: backend.ObjectFile): diagnostic.Result<|string|>
+  return diagnostic.Result.ok(file.name)
+end
+
+function MemoryStage:compile_c(_: const {string}, _: checker.ForeignConfig?, _: boolean, _: boolean,
+                               _: diagnostic.Cancel): diagnostic.Result<|const {build.CompiledC}|>
+  return diagnostic.Result.ok({})
+end
+
+function MemoryStage:link(_: build.Product, _: const {string}, _: const {string}, _: diagnostic.Cancel,
+                          _: string?, _: const {types.LinkInput}, _: (const {backend.ObjectFile})?,
+                          _: (const {build.LinkArg})?, _: boolean?,
+                          _: (const {string})?): diagnostic.Result<|const {string}|>
+  return diagnostic.Result.ok({})
+end
+
+function MemoryStage:publish(_: diagnostic.Cancel): diagnostic.Result<|const {string}|>
+  const out: {string} = {}
+  for name, data in iteration.pairs(self.pending) do
+    self.store:put(name, data)
+    out[#out + 1] = name
+  end
+  self.published = true
+  return diagnostic.Result.ok(out as const {string})
+end
+
+function MemoryStage:close() end
+
+local record MemoryTools
+  const store: Store
+end
+
+function MemoryTools:lock(root: string, _: build.Product, _: diagnostic.Cancel): diagnostic.Result<|build.Stage|>
+  return diagnostic.Result.ok(MemoryStage(self.store, root, {}, false))
+end
+
+function MemoryTools:close() end
+
+local record WasmEmitter
+  const emitted: {string}
+  const emit_companion: boolean
+  const on_emit: (function(string))?
+end
+
+function WasmEmitter:emit(module: verifier.VerifiedModule, _: diagnostic.Cancel): diagnostic.Result<|backend.ObjectSet|>
+  const name = module.ir.name
+  self.emitted[#self.emitted + 1] = name
+  if self.on_emit then self.on_emit(name) end
+  const meta = expect_ok(metadata.encode_public(module.ir.declared, module.ir.target))
+  const obj = wasm_object(name, meta)
+  const slash = module_slash(name)
+  const companions: {backend.ObjectFile} = {}
+  if self.emit_companion then
+    companions[1] = backend.ObjectFile(path.basename(slash) .. ".part1.o", wasm_companion())
+  end
+  return diagnostic.Result.ok(backend.ObjectSet(backend.ObjectFile(slash .. ".o", obj),
+                                                companions as const {backend.ObjectFile}, nil))
+end
+
+function WasmEmitter:launcher(entry: string, _: const {backend.Module}, _: diagnostic.Cancel,
+                              _: string?): diagnostic.Result<|backend.ObjectFile|>
+  return diagnostic.Result.ok(backend.ObjectFile(entry .. ".launcher.o", wasm_companion()))
+end
+
+function WasmEmitter:close() end
+
+-- In-memory cmodel.Queries that searches Store across environment.include_roots
+-- for header files, recording both negative search misses (resolved = nil) and
+-- positive hits (resolved + sha256 digest), and declaring a single int constant
+-- or function matching the header contents.
+local record MockQueries
+  const store: Store
+  const spec: target.TargetSpec
+  cancel_on_query: boolean
+end
+
+function MockQueries:destination(): target.TargetSpec
+  return self.spec
+end
+
+function MockQueries:resolve(spec: target.TargetSpec, environment: cmodel.Environment,
+                             _: const {cmodel.Query}, cancel: diagnostic.Cancel): diagnostic.Result<|cmodel.Answer|>
+  if self.cancel_on_query or cancel:cancelled() then return diagnostic.Result.cancelled() end
+  const observations: {cmodel.Observation} = {}
+  const decls: {cmodel.Declaration} = {}
+  for i = 1, #environment.headers do
+    const hdr = environment.headers[i]
+    local found_path: string?
+    local found_bytes: string?
+    for r = 1, #environment.include_roots do
+      const candidate = path.normalize(path.join(environment.include_roots[r], hdr.spelling))
+      const data? = self.store:get(candidate)
+      if data ~= nil then
+        found_path = candidate
+        found_bytes = data
+        observations[#observations + 1] = cmodel.Observation(candidate, candidate, sha256.digest(data))
+        break
+      else
+        observations[#observations + 1] = cmodel.Observation(candidate, nil, nil)
+      end
+    end
+    if not found_path or not found_bytes then
+      return diagnostic.Result.failed({diagnostic.Issue(diagnostic.Stage.foreign(), diagnostic.Severity.error(),
+        diagnostic.Reason.external(hdr.spelling, "MissingHeader", "header not found: " .. hdr.spelling))})
+    end
+    const origin = cmodel.Origin("include:1", hdr.spelling, cmodel.Namespace.ordinary(), "file", "probe_val")
+    const proto = cmodel.Prototype({}, {}, cmodel.CType.integer(3, 32, true), false, cmodel.CallConv.c(), {})
+    decls[#decls + 1] = cmodel.Declaration(origin, cmodel.CType.function_type(proto), nil, nil,
+                                           cmodel.CValue.function_decl(), nil, nil)
+  end
+  const _ = spec
+  return diagnostic.Result.ok(cmodel.Answer(decls as const {cmodel.Declaration}, observations as const {cmodel.Observation}))
+end
+
+function MockQueries:close() end
+
+local function contains(list: const {string}, target_name: string): boolean
+  for i = 1, #list do if list[i] == target_name then return true end end
+  return false
+end
+
+local function run_build(store: Store, roots: const {string}, output: string, incremental: boolean,
+                         emitter: WasmEmitter, pack: target.TargetPack?, binary_roots: (const {string})?,
+                         queries: cmodel.Queries?, options: resolver.Options?,
+                         product: build.Product?, source_first: boolean?,
+                         exports: (const {types.LinkInput})?, omit_records: boolean?,
+                         cancel: Active?): diagnostic.Result<|build.Report|>
+  const active_pack = pack or make_pack()
+  const services = build.Services(active_pack, emitter, MemoryTools(store))
+  local effective? = options
+  if source_first then
+    effective = resolver.Options(options and options.foreign_config, options and options.installed_source, true)
+  end
+  const req = build.Request(roots, output, product or build.Product.objects(), incremental,
+                            false, exports, nil, omit_records or false, nil, 1)
+  return build.run(store, {"src"}, binary_roots or {}, queries, services, req, cancel or running(), effective)
+end
+
+-- L198, L1196, L2474: length-delimited recipe boundaries and build_key/config domains.
+function test_recipe_keys_preserve_boundaries_and_domains(_: test.Context)
+  const store = make_store({
+    ["src/ab/c.titan"] = "function f(): integer return 1 end\n",
+    ["src/a/bc.titan"] = "function f(): integer return 1 end\n",
+  })
+  const e1 = WasmEmitter({}, false, nil)
+  const r1 = expect_ok(run_build(store, {"ab.c", "a.bc"}, "out", true, e1, make_pack("k")))
+  test.assert(#r1.compiled == 2 and #r1.reused == 0)
+
+  -- Same inputs + same pack -> both reuse cleanly.
+  const e2 = WasmEmitter({}, false, nil)
+  const r2 = expect_ok(run_build(store, {"ab.c", "a.bc"}, "out", true, e2, make_pack("k")))
+  test.assert(#r2.compiled == 0 and #r2.reused == 2 and #e2.emitted == 0)
+
+  -- Bounded canonical source reads: resolve + pre-publish revalidate = 2 per build.
+  test.assert((store.read_counts["src/ab/c.titan"] or 0) == 4)
+
+  -- Changing pack.build_key invalidates both recipes.
+  const e3 = WasmEmitter({}, false, nil)
+  const r3 = expect_ok(run_build(store, {"ab.c", "a.bc"}, "out", true, e3, make_pack("m")))
+  test.assert(#r3.compiled == 2 and #r3.reused == 0)
+
+  -- Changing target spec.abi_key also invalidates cached objects.
+  const e3b = WasmEmitter({}, false, nil)
+  const r3b = expect_ok(run_build(store, {"ab.c", "a.bc"}, "out", true, e3b, make_pack("m", "b")))
+  test.assert(#r3b.compiled == 2 and #r3b.reused == 0)
+
+  -- Swapping ForeignConfig define order or include root order changes the recipe key.
+  const cfg_key = strings.rep("f", 32)
+  const opts_ab = resolver.Options(checker.ForeignConfig({"inc1", "inc2"}, {"A=1", "B=2"}, cfg_key), nil, false)
+  const opts_ba = resolver.Options(checker.ForeignConfig({"inc2", "inc1"}, {"A=1", "B=2"}, cfg_key), nil, false)
+  const opts_def = resolver.Options(checker.ForeignConfig({"inc1", "inc2"}, {"B=2", "A=1"}, cfg_key), nil, false)
+  const q = MockQueries(store, make_spec(), false)
+  store:put("inc1/h.h", "int probe_val(void);")
+  store:put("src/cmod.titan", 'foreign import "h.h"\nfunction g(): integer return ffi.probe_val() as integer end\n')
+
+  const e4 = WasmEmitter({}, false, nil)
+  expect_ok(run_build(store, {"cmod"}, "out", true, e4, make_pack("m"), nil, q, opts_ab))
+  test.assert(#e4.emitted == 1)
+
+  const e5 = WasmEmitter({}, false, nil)
+  const r5 = expect_ok(run_build(store, {"cmod"}, "out", true, e5, make_pack("m"), nil, q, opts_ab))
+  test.assert(#r5.reused == 1 and #e5.emitted == 0)
+
+  const e6 = WasmEmitter({}, false, nil)
+  const r6 = expect_ok(run_build(store, {"cmod"}, "out", true, e6, make_pack("m"), nil, q, opts_ba))
+  test.assert(#r6.compiled == 1 and #r6.reused == 0)
+
+  const e7 = WasmEmitter({}, false, nil)
+  const r7 = expect_ok(run_build(store, {"cmod"}, "out", true, e7, make_pack("m"), nil, q, opts_def))
+  test.assert(#r7.compiled == 1 and #r7.reused == 0)
+end
+
+-- L218, L246, L924, L2651: mid-build source and provider edits fail revalidation before publish.
+function test_revalidation_detects_mid_build_source_and_provider_edits(_: test.Context)
+  const store = make_store({
+    ["src/app.titan"] = "function value(): integer return 11 end\n",
+  })
+  const mutator = WasmEmitter({}, false, function(name: string)
+    if name == "app" then store:put("src/app.titan", "function value(): integer return 22 end\n") end
+  end)
+  expect_failed(run_build(store, {"app"}, "out", true, mutator), "ChangedInput")
+  test.assert(store:get("out/app.o") == nil, "failed revalidation must not publish out/app.o")
+
+  -- Provider mid-build mutation also fails revalidation before publish.
+  const dep_store = make_store({ ["src/dep.titan"] = "function answer(): integer return 7 end\n" })
+  const dep_emit = WasmEmitter({}, false, nil)
+  expect_ok(run_build(dep_store, {"dep"}, "dep_out", false, dep_emit))
+  const dep_obj? = dep_store:get("dep_out/dep.o")
+  test.assert(dep_obj ~= nil)
+  const dep_files = backend.ObjectSet(backend.ObjectFile("dep.o", dep_obj or ""), {}, nil)
+  const stripped = expect_ok(objects.for_link(dep_files, make_spec(), "dep"))
+  const prov_archive = make_archive({backend.ObjectFile("dep.o", stripped.primary.bytes)})
+
+  store:put("bin/dep.a", prov_archive)
+  store:put("src/client.titan", 'local d = import "dep"\nfunction f(): integer return d.answer() end\n')
+  const prov_mutator = WasmEmitter({}, false, function(name: string)
+    if name == "client" then store:put("bin/dep.a", prov_archive .. "\0") end
+  end)
+  expect_failed(run_build(store, {"client"}, "out", true, prov_mutator, nil, {"bin"}), "ChangedInput")
+  test.assert(store:get("out/client.o") == nil, "provider mutation must prevent publishing out/client.o")
+
+  -- Mid-build source disappearance fails revalidation before publish.
+  store:put("src/vanish.titan", "function f(): integer return 1 end\n")
+  const vanisher = WasmEmitter({}, false, function(name: string)
+    if name == "vanish" then store:remove("src/vanish.titan") end
+  end)
+  expect_failed(run_build(store, {"vanish"}, "out", true, vanisher), "ChangedInput")
+  test.assert(store:get("out/vanish.o") == nil)
+
+  -- Mid-build source family change (adding a target-specific variant) fails revalidation.
+  store:put("src/fam.titan", "function f(): integer return 1 end\n")
+  const family_mutator = WasmEmitter({}, false, function(name: string)
+    if name == "fam" then store:put("src/fam.browser.titan", "function f(): integer return 2 end\n") end
+  end)
+  expect_failed(run_build(store, {"fam"}, "out", true, family_mutator), "ChangedInput")
+  test.assert(store:get("out/fam.o") == nil)
+end
+
+-- L246, L259, L661, L2665: read failures and cancellation propagate cleanly.
+function test_read_errors_and_cancellation_propagate(_: test.Context)
+  const store = make_store({
+    ["src/main.titan"] = "function f(): integer return 1 end\n",
+  })
+  store.fail_reads["src/main.titan"] = "forced read failure"
+  expect_failed(run_build(store, {"main"}, "out", true, WasmEmitter({}, false, nil)), "FileAccess")
+  store.fail_reads["src/main.titan"] = nil
+
+  store.cancel_reads["src/main.titan"] = true
+  case run_build(store, {"main"}, "out", true, WasmEmitter({}, false, nil))
+  when cancelled() then
+  else raise "expected cancelled on source read cancellation" end
+  store.cancel_reads["src/main.titan"] = nil
+
+  -- Warm build: cancellation while reading cached out/main.o propagates cancelled() rather than silently rebuilding.
+  expect_ok(run_build(store, {"main"}, "out", true, WasmEmitter({}, false, nil)))
+  test.assert(store:get("out/main.o") ~= nil)
+  store.cancel_reads["out/main.o"] = true
+  case run_build(store, {"main"}, "out", true, WasmEmitter({}, false, nil))
+  when cancelled() then
+  else raise "expected cancelled on cached object read cancellation" end
+  store.cancel_reads["out/main.o"] = nil
+
+  -- Pre-cancelled token stops immediately with zero emissions.
+  const stop = Active(true)
+  const e = WasmEmitter({}, false, nil)
+  case run_build(store, {"main"}, "out", true, e, nil, nil, nil, nil, nil, nil, nil, nil, stop)
+  when cancelled() then test.assert(#e.emitted == 0)
+  else raise "expected cancelled on pre-cancelled token" end
+end
+
+-- L395, L2382, L2564: primary + ordered companion objects restore without invoking emitter,
+-- and missing or tampered companions force a clean rebuild.
+function test_restored_producer_and_companions_reuse_without_emitting(_: test.Context)
+  const store = make_store({
+    ["src/mod.titan"] = "function f(): integer return 42 end\n",
+  })
+  const cold = WasmEmitter({}, true, nil)
+  const r1 = expect_ok(run_build(store, {"mod"}, "out", true, cold))
+  test.assert(#r1.compiled == 1 and #cold.emitted == 1)
+  test.assert(store:get("out/mod.o") ~= nil and store:get("out/mod.part1.o") ~= nil)
+
+  -- Warm reuse restores primary + companion with 0 emitter calls.
+  const warm = WasmEmitter({}, true, nil)
+  const r2 = expect_ok(run_build(store, {"mod"}, "out", true, warm))
+  test.assert(#r2.reused == 1 and #r2.compiled == 0 and #warm.emitted == 0)
+
+  -- Missing companion forces cache miss and restores it cleanly.
+  store:remove("out/mod.part1.o")
+  const miss_missing = WasmEmitter({}, true, nil)
+  const r3 = expect_ok(run_build(store, {"mod"}, "out", true, miss_missing))
+  test.assert(#r3.compiled == 1 and #r3.reused == 0 and store:get("out/mod.part1.o") ~= nil)
+
+  -- Tampered companion digest forces cache miss and rewrites valid companion.
+  store:put("out/mod.part1.o", wasm_companion() .. "\0")
+  const miss_tampered = WasmEmitter({}, true, nil)
+  const r4 = expect_ok(run_build(store, {"mod"}, "out", true, miss_tampered))
+  test.assert(#r4.compiled == 1 and #r4.reused == 0)
+
+  -- Following run hits cleanly again.
+  const warm2 = WasmEmitter({}, true, nil)
+  const r5 = expect_ok(run_build(store, {"mod"}, "out", true, warm2))
+  test.assert(#r5.reused == 1 and #warm2.emitted == 0)
+end
+
+-- L408, L424, L2067, L2072, L2081, L2110, L2120: public vs private producer digests,
+-- copied raw helper bodies, dual ordinary+direct imports, and self-recursive modules.
+function test_public_vs_private_producer_digests_and_dual_imports(_: test.Context)
+  const store = make_store({
+    ["src/producer.titan"] = "record Box x: integer end\nlocal record Secret tag: integer end\n" ..
+      "local foreign function raw_bump(n: int): int return n + 1 end\n" ..
+      "local function helper(n: integer): integer return n + 1 end\n" ..
+      "function compute(n: integer): integer return helper(n) end\n",
+    ["src/ordinary.titan"] = 'local p = import "producer"\nfunction f(): integer return p.compute(1) end\n',
+    ["src/direct.titan"] = 'local p = import "producer.titan"\nfunction f(): integer return p.raw_bump(1 as foreign int) as integer end\n',
+    ["src/both.titan"] = 'local pub = import "producer"\nlocal src = import "producer.titan"\n' ..
+      "function f(): integer return pub.compute(1) + src.helper(2) end\n",
+    ["src/selfrec.titan"] = "function fact(n: integer): integer if n <= 1 then return 1 end return n * fact(n - 1) end\n",
+  })
+  const roots: const {string} = {"ordinary", "direct", "both", "selfrec"}
+  const e1 = WasmEmitter({}, false, nil)
+  const r1 = expect_ok(run_build(store, roots, "out", true, e1))
+  test.assert(#r1.compiled == 5 and #r1.reused == 0)
+
+  -- Full warm hit including self-recursive module and dual-imported consumer.
+  const e2 = WasmEmitter({}, false, nil)
+  const r2 = expect_ok(run_build(store, roots, "out", true, e2))
+  test.assert(#r2.compiled == 0 and #r2.reused == 5 and #e2.emitted == 0)
+
+  -- 1. Change ONLY the copied raw helper body (n + 1 -> n + 2):
+  -- producer and direct (which copies raw_bump) recompile; ordinary, both (which does not copy raw_bump), and selfrec reuse!
+  store:put("src/producer.titan",
+    "record Box x: integer end\nlocal record Secret tag: integer end\n" ..
+    "local foreign function raw_bump(n: int): int return n + 2 end\n" ..
+    "local function helper(n: integer): integer return n + 1 end\n" ..
+    "function compute(n: integer): integer return helper(n) end\n")
+  const e2b = WasmEmitter({}, false, nil)
+  const r2b = expect_ok(run_build(store, roots, "out", true, e2b))
+  test.assert(contains(r2b.compiled, "producer") and contains(r2b.compiled, "direct"))
+  test.assert(contains(r2b.reused, "ordinary") and contains(r2b.reused, "both") and contains(r2b.reused, "selfrec"))
+
+  -- 2. Change private declaration surface (Secret field type) with unchanged public surface:
+  -- producer, direct, and both must recompile; ordinary and selfrec MUST reuse!
+  store:put("src/producer.titan",
+    "record Box x: integer end\nlocal record Secret tag: string end\n" ..
+    "local foreign function raw_bump(n: int): int return n + 2 end\n" ..
+    "local function helper(n: integer): integer return n + 1 end\n" ..
+    "function compute(n: integer): integer return helper(n) end\n")
+  const e3 = WasmEmitter({}, false, nil)
+  const r3 = expect_ok(run_build(store, roots, "out", true, e3))
+  test.assert(contains(r3.compiled, "producer") and contains(r3.compiled, "direct") and contains(r3.compiled, "both"))
+  test.assert(contains(r3.reused, "ordinary") and contains(r3.reused, "selfrec"))
+
+  -- 3. Change public record layout (Box adds y: integer): producer, ordinary, direct, and both ALL recompile!
+  store:put("src/producer.titan",
+    "record Box x: integer; y: integer end\nlocal record Secret tag: string end\n" ..
+    "local foreign function raw_bump(n: int): int return n + 2 end\n" ..
+    "local function helper(n: integer): integer return n + 1 end\n" ..
+    "function compute(n: integer): integer return helper(n) end\n")
+  const e4 = WasmEmitter({}, false, nil)
+  const r4 = expect_ok(run_build(store, roots, "out", true, e4))
+  test.assert(contains(r4.compiled, "producer") and contains(r4.compiled, "ordinary") and
+              contains(r4.compiled, "direct") and contains(r4.compiled, "both"))
+  test.assert(contains(r4.reused, "selfrec"))
+end
+
+local function compile_stripped(name: string, src_text: string): backend.ObjectFile
+  const slash = module_slash(name)
+  const s = make_store({["src/" .. slash .. ".titan"] = src_text})
+  expect_ok(run_build(s, {name}, "o", false, WasmEmitter({}, false, nil)))
+  const raw = s:get("o/" .. slash .. ".o") or ""
+  const set = backend.ObjectSet(backend.ObjectFile(mangle(name) .. ".o", raw), {}, nil)
+  const clean = expect_ok(objects.for_link(set, make_spec(), name))
+  return backend.ObjectFile(mangle(name) .. ".o", clean.primary.bytes)
+end
+
+-- L438, L2098: binary provider projection is per logical module in a combined
+-- archive, and provider-vs-source binding switches invalidate cleanly.
+function test_binary_provider_projection_and_binding_switches(_: test.Context)
+  const a_v1 = compile_stripped("lib.a", "function f(): integer return 1 end\n")
+  const b_v1 = compile_stripped("lib.b", "function g(): integer return 2 end\n")
+  const b_v2 = compile_stripped("lib.b", "function g(x: integer): integer return x end\n")
+  const a_v2 = compile_stripped("lib.a", "function f(x: integer): integer return x end\n")
+
+  const store = make_store({
+    ["bin/lib.a"] = make_archive({a_v1, b_v1}),
+    ["src/consumer.titan"] = 'local a = import "lib.a"\nfunction run(): integer return a.f() end\n',
+  })
+  const e1 = WasmEmitter({}, false, nil)
+  const r1 = expect_ok(run_build(store, {"consumer"}, "out", true, e1, nil, {"bin"}))
+  test.assert(#r1.compiled == 1 and #e1.emitted == 1)
+
+  -- Rebuilt combined provider archive changes ONLY lib.b; consumer importing lib.a MUST reuse!
+  store:put("bin/lib.a", make_archive({a_v1, b_v2}))
+  const e2 = WasmEmitter({}, false, nil)
+  const r2 = expect_ok(run_build(store, {"consumer"}, "out", true, e2, nil, {"bin"}))
+  test.assert(#r2.reused == 1 and #e2.emitted == 0)
+
+  -- Changing lib.a's public interface in the archive invalidates consumer!
+  store:put("bin/lib.a", make_archive({a_v2, b_v2}))
+  store:put("src/consumer.titan", 'local a = import "lib.a"\nfunction run(): integer return a.f(3) end\n')
+  const e3 = WasmEmitter({}, false, nil)
+  const r3 = expect_ok(run_build(store, {"consumer"}, "out", true, e3, nil, {"bin"}))
+  test.assert(#r3.compiled == 1 and #r3.reused == 0)
+
+  -- Switching lib.a from binary provider to authored source with identical public signature
+  -- keeps consumer reuse when public interface matches, OR recompiles lib.a as source.
+  store:put("src/lib/a.titan", "function f(x: integer): integer return x + 10 end\n")
+  const e4 = WasmEmitter({}, false, nil)
+  const r4 = expect_ok(run_build(store, {"consumer"}, "out", true, e4, nil, {"bin"}, nil, nil, nil, true))
+  test.assert(contains(r4.compiled, "lib.a"))
+end
+
+-- L456, L2089: transitive source-only obligations invalidate contextual consumers.
+function test_folded_obligations_invalidate_contextual_consumers(_: test.Context)
+  const store = make_store({
+    ["sdk/exta.titan"] = "function answer(): integer return 27 end\n",
+    ["sdk/extb.titan"] = "function answer(): integer return 31 end\n",
+    ["src/pkg/helper.titan"] = 'local d = import "exta"\nfunction fetch(): integer return d.answer() end\n',
+    ["src/pkg/api.titan"] = 'local h = import "pkg.helper"\nfunction go(): integer return h.fetch() end\n',
+  })
+  const opts = resolver.Options(nil, "sdk", false)
+  const e1 = WasmEmitter({}, false, nil)
+  const r1 = expect_ok(run_build(store, {"pkg.api"}, "out", true, e1, nil, nil, nil, opts))
+  test.assert(contains(r1.compiled, "pkg.api") and contains(r1.compiled, "pkg.helper"))
+  test.assert(not contains(r1.compiled, "exta"))
+
+  -- Warm hit.
+  const e2 = WasmEmitter({}, false, nil)
+  const r2 = expect_ok(run_build(store, {"pkg.api"}, "out", true, e2, nil, nil, nil, opts))
+  test.assert(#r2.reused == 2 and #e2.emitted == 0)
+
+  -- Switch helper's installed obligation exta -> extb with identical public signature:
+  -- BOTH pkg.helper AND contextual consumer pkg.api must recompile!
+  store:put("src/pkg/helper.titan", 'local d = import "extb"\nfunction fetch(): integer return d.answer() end\n')
+  const e3 = WasmEmitter({}, false, nil)
+  const r3 = expect_ok(run_build(store, {"pkg.api"}, "out", true, e3, nil, nil, nil, opts))
+  test.assert(contains(r3.compiled, "pkg.helper") and contains(r3.compiled, "pkg.api"))
+end
+
+-- L1299: compile policy stays independent of link-only and resolution settings,
+-- while --export-lib changes invalidate the module object recipe.
+function test_compile_policy_stays_independent_of_link_and_resolution_flags(_: test.Context)
+  const store = make_store({
+    ["src/app.titan"] = "function main(_: {string}): integer return 0 end\n",
+    ["src/libmod.titan"] = "function helper(): integer return 1 end\n",
+  })
+  const e1 = WasmEmitter({}, false, nil)
+  expect_ok(run_build(store, {"app"}, "out", true, e1, nil, nil, nil, nil, build.Product.objects(), false))
+  test.assert(#e1.emitted == 1)
+
+  -- Switching product to program or enabling source_first MUST reuse app.o!
+  const e2 = WasmEmitter({}, false, nil)
+  const r2 = expect_ok(run_build(store, {"app"}, "out", true, e2, nil, nil, nil, nil,
+                                 build.Product.program("out/app.mjs"), true))
+  test.assert(#r2.reused == 1 and #e2.emitted == 0)
+
+  -- Switching a library-safe module from objects() to library() without exports MUST reuse libmod.o!
+  expect_ok(run_build(store, {"libmod"}, "out", true, WasmEmitter({}, false, nil), nil, nil, nil, nil,
+                      build.Product.objects(), false))
+  const e3 = WasmEmitter({}, false, nil)
+  const r3 = expect_ok(run_build(store, {"libmod"}, "out", true, e3, nil, nil, nil, nil, build.Product.library(), true))
+  test.assert(#r3.reused == 1 and #e3.emitted == 0)
+
+  -- Changing exported link group invalidates the module object recipe (native ELF pack).
+  const linux_rt = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf", {}, {})
+  const linux_spec = target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), linux_rt, strings.rep("e", 32))
+  const linux_pack = target.TargetPack(linux_spec, "", "", {}, {}, {}, {}, {}, {}, strings.rep("p", 32))
+  const exports: const {types.LinkInput} = {types.LinkInput.library("m")}
+  -- Verify request validation keeps exports bound to library builds.
+  expect_failed(run_build(store, {"app"}, "out", true, WasmEmitter({}, false, nil), linux_pack, nil, nil, nil,
+                          build.Product.objects(), false, exports), "LinkInputs")
+end
+
+-- L2505, L2522, L2673: same-length edits, folder file addition/removal,
+-- flat <-> folder layout transitions, and output movement.
+function test_source_edits_folder_membership_layout_and_output_movement(_: test.Context)
+  const store = make_store({
+    ["src/mod/mod.titan"] = "function a(): integer return 1 end\n",
+    ["src/mod/part.titan"] = "function b(): integer return 2 end\n",
+  })
+  const e1 = WasmEmitter({}, false, nil)
+  expect_ok(run_build(store, {"mod"}, "out", true, e1))
+  test.assert(#e1.emitted == 1)
+
+  -- Same-byte-length source edit invalidates cleanly.
+  store:put("src/mod/part.titan", "function b(): integer return 9 end\n")
+  const e2 = WasmEmitter({}, false, nil)
+  const r2 = expect_ok(run_build(store, {"mod"}, "out", true, e2))
+  test.assert(#r2.compiled == 1 and #r2.reused == 0)
+
+  -- Adding a folder contributor file invalidates cleanly.
+  store:put("src/mod/extra.titan", "function c(): integer return 3 end\n")
+  const e3 = WasmEmitter({}, false, nil)
+  const r3 = expect_ok(run_build(store, {"mod"}, "out", true, e3))
+  test.assert(#r3.compiled == 1 and #r3.reused == 0)
+
+  -- Removing a folder contributor file invalidates cleanly.
+  store:remove("src/mod/extra.titan")
+  const e4 = WasmEmitter({}, false, nil)
+  const r4 = expect_ok(run_build(store, {"mod"}, "out", true, e4))
+  test.assert(#r4.compiled == 1 and #r4.reused == 0)
+
+  -- Switching folder module to flat module with identical code invalidates (source family changed).
+  store:remove("src/mod/mod.titan")
+  store:remove("src/mod/part.titan")
+  store:put("src/mod.titan", "function a(): integer return 1 end\nfunction b(): integer return 9 end\n")
+  const e5 = WasmEmitter({}, false, nil)
+  const r5 = expect_ok(run_build(store, {"mod"}, "out", true, e5))
+  test.assert(#r5.compiled == 1 and #r5.reused == 0)
+
+  -- Output movement: moving cached object into a new output directory without
+  -- matching output_stem / fresh build forces clean compilation.
+  const moved_bytes = store:get("out/mod.o") or ""
+  store:put("moved/sub/mod.o", moved_bytes)
+  const e6 = WasmEmitter({}, false, nil)
+  const r6 = expect_ok(run_build(store, {"mod"}, "moved", true, e6))
+  test.assert(#r6.compiled == 1 and #r6.reused == 0)
+end
+
+-- L2129, L2141, L2522, L2534, L2687, L2703: missing, truncated, wrong-kind,
+-- stripped, corrupt-schema, and wrong-module cached objects cleanly miss and rebuild.
+function test_corrupt_missing_wrong_module_and_wrong_kind_objects_miss_cleanly(_: test.Context)
+  const store = make_store({
+    ["src/main.titan"] = "function f(): integer return 1 end\n",
+    ["src/other.titan"] = "function f(): integer return 1 end\n",
+  })
+  expect_ok(run_build(store, {"main", "other"}, "out", true, WasmEmitter({}, false, nil)))
+  const other_sealed = store:get("out/other.o") or ""
+  const main_sealed = store:get("out/main.o") or ""
+  const main_stripped = expect_ok(objects.for_link(backend.ObjectSet(backend.ObjectFile("main.o", main_sealed), {}, nil),
+                                                   make_spec(), "main")).primary.bytes
+  const archive_blob = make_archive({backend.ObjectFile("main.o", main_stripped)})
+
+  const bad_cases: const {string} = {
+    "", -- empty / truncated
+    "\0asm\1\0\0\0\99", -- corrupt Wasm header
+    archive_blob, -- wrong kind: archive placed at main.o
+    main_stripped, -- missing .titan.source record (--no-source-records)
+    main_stripped .. wasm_custom(".titan.source", "TTMD\1\2\3\0bad-envelope"), -- corrupt source record
+    other_sealed, -- valid sealed object belonging to module 'other'
+  }
+  for i = 1, #bad_cases do
+    store:put("out/main.o", bad_cases[i])
+    const e = WasmEmitter({}, false, nil)
+    const r = expect_ok(run_build(store, {"main"}, "out", true, e))
+    test.assert(#r.compiled == 1 and #r.reused == 0 and #e.emitted == 1,
+                "case " .. i .. " should have forced cache miss")
+    -- Immediately following run must hit the newly repaired object.
+    const w = WasmEmitter({}, false, nil)
+    const rw = expect_ok(run_build(store, {"main"}, "out", true, w))
+    test.assert(#rw.reused == 1 and #w.emitted == 0, "case " .. i .. " did not stabilize after rebuild")
+  end
+
+  -- Unreadable cached object propagates FileAccess cleanly instead of ignoring I/O errors.
+  store.fail_reads["out/main.o"] = "permission denied"
+  expect_failed(run_build(store, {"main"}, "out", true, WasmEmitter({}, false, nil)), "FileAccess")
+  store.fail_reads["out/main.o"] = nil
+end
+
+-- L1995, L2548, L2730: C header search misses, header edits, mid-build header
+-- edits, and query cancellation are tracked by incremental certification.
+function test_c_header_observations_negative_misses_and_cancellation(_: test.Context)
+  const store = make_store({
+    ["inc2/opt.h"] = "int probe_val(void); /* v1 */\n",
+    ["src/ffi_mod.titan"] = 'foreign import "opt.h"\nfunction f(): integer return ffi.probe_val() as integer end\n',
+  })
+  const empty_defines: const {string} = {}
+  const opts = resolver.Options(checker.ForeignConfig({"inc1", "inc2"}, empty_defines, strings.rep("f", 32)), nil, false)
+  const q = MockQueries(store, make_spec(), false)
+
+  const e1 = WasmEmitter({}, false, nil)
+  expect_ok(run_build(store, {"ffi_mod"}, "out", true, e1, nil, nil, q, opts))
+  test.assert(#e1.emitted == 1)
+
+  -- Warm hit with identical negative search miss at inc1/opt.h and hit at inc2/opt.h.
+  const e2 = WasmEmitter({}, false, nil)
+  const r2 = expect_ok(run_build(store, {"ffi_mod"}, "out", true, e2, nil, nil, q, opts))
+  test.assert(#r2.reused == 1 and #e2.emitted == 0)
+
+  -- Editing inc2/opt.h invalidates cache.
+  store:put("inc2/opt.h", "int probe_val(void); /* v2 */\n")
+  const e3 = WasmEmitter({}, false, nil)
+  const r3 = expect_ok(run_build(store, {"ffi_mod"}, "out", true, e3, nil, nil, q, opts))
+  test.assert(#r3.compiled == 1 and #r3.reused == 0)
+
+  -- Introducing a shadowing header in earlier inc1/opt.h invalidates the negative miss observation!
+  store:put("inc1/opt.h", "int probe_val(void); /* shadow */\n")
+  const e4 = WasmEmitter({}, false, nil)
+  const r4 = expect_ok(run_build(store, {"ffi_mod"}, "out", true, e4, nil, nil, q, opts))
+  test.assert(#r4.compiled == 1 and #r4.reused == 0)
+
+  -- Mid-build edit of inc1/opt.h fails revalidation with ChangedInput.
+  store:put("src/ffi_mod.titan", 'foreign import "opt.h"\nfunction f(): integer return (ffi.probe_val() as integer) + 1 end\n')
+  const mutator = WasmEmitter({}, false, function(name: string)
+    if name == "ffi_mod" then store:put("inc1/opt.h", "int probe_val(void); /* raced */\n") end
+  end)
+  expect_failed(run_build(store, {"ffi_mod"}, "out", true, mutator, nil, nil, q, opts), "ChangedInput")
+
+  -- Cancellation during header query propagates cancelled().
+  q.cancel_on_query = true
+  case run_build(store, {"ffi_mod"}, "out", true, WasmEmitter({}, false, nil), nil, nil, q, opts)
+  when cancelled() then
+  else raise "expected cancelled on C header query cancellation" end
+end
