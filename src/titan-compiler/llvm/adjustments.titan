@@ -5,6 +5,11 @@ local function Image:component(fn: Function, state: integer, module: integer, fr
   if plan then
     case plan
     when wrapper(actual, expected) then return self:wrap_interface(state, module, input, actual, expected, span)
+    when unwrap(concrete) then
+      const source_value = self:boxed(state, from, input)
+      const receiver = self:unwrap(module, source_value, from, concrete)
+      self:require(fn, self:binary(ne, receiver, self:none()), state, source_value, concrete:display(), span, nil)
+      return receiver
     when callable(adapter) then
       if adapter.source:same(adapter.target) then return input end
       return self:adjust_callable(state, module, input, adapter, span)
@@ -165,11 +170,23 @@ local function Image:adaptation(fn: Function, source_sig: types.Signature, targe
   self:ret(direct)
 end
 
+-- Downcasting projects UV1 of an existing Interface; it never searches for
+-- or calls an Interface factory. A missing optional source is a failed test.
+local function Image:unwrap(module: integer, value: integer, from: types.Type, to: types.Type): integer
+  const source_mt = self:metatable(module, owner_of(from:required()))
+  const target_mt = self:metatable(module, owner_of(to))
+  return self:external("titan_interface_receiver", ptr, {ptr, ptr, ptr}, {value, source_mt, target_mt})
+end
+
 local function Flow:predicate(input: tir.Def, target: types.Type, plan: types.Adjustment): integer
   const image, value = self.image, self.values[input]
   case plan when wrapper() then return image:int(1) end
   case target when value() then return image:int(1) end
   const boxed = image:boxed(self.state, input.ty, value)
+  case plan when unwrap(concrete) then
+    const receiver = image:unwrap(self.values[self.owner], boxed, input.ty, concrete)
+    return image:cast(zext, image:binary(ne, receiver, image:none()), i32)
+  end
   case target
   when callable() then return image:external("titan_value_is_callable", i32, {ptr}, {boxed})
   when nominal(owner) then

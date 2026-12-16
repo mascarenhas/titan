@@ -64,6 +64,7 @@ TITAN_RUNTIME_FUNC Udata *titan_global_owner(lua_State *L, const char *name, siz
 TITAN_RUNTIME_FUNC void titan_lua_argument(lua_State *L, int index, int expected, TValue *out);
 TITAN_RUNTIME_FUNC int titan_value_is_callable(const TValue *value);
 TITAN_RUNTIME_FUNC int titan_matches_nominal(const TValue *value, Table *expected);
+TITAN_RUNTIME_FUNC Udata *titan_interface_receiver(const TValue *value, Table *interface_mt, Table *concrete_mt);
 TITAN_RUNTIME_FUNC int titan_callable_mode(lua_State *L, const TValue *value, const TitanStringConst *key);
 TITAN_RUNTIME_FUNC void titan_adjust_callable(lua_State *L, Udata *module, const TValue *input,
     const TitanStringConst *source_key, void (*restore)(lua_State *, Udata *, int), TValue *out);

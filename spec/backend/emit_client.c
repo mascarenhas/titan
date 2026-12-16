@@ -126,6 +126,8 @@ static int consume(lua_State *L) {
         "local row=f.Row('hello',19); local w=f.view(row); collectgarbage('collect')\n"
         "assert(not pcall(function() return f.View end) and not pcall(function() return f.Read end))\n"
         "assert(w.n==19.0 and math.type(w.n)=='float' and w.label=='hello')\n"
+        "assert(f.Counter==71 and f.matches(w) and f.cast_back(w)==row and not f.wrong_owner(w))\n"
+        "assert(not f.matches(nil) and not f.wrong_owner(nil) and not pcall(f.cast_back,nil))\n"
         "assert(f.apply_identity(11)==11 and f.apply_loose(9)==9)\n"
         "assert(f.call_action(f.identity,9)==9)\n"
         "local relay = f.as_int(); assert(relay(7)==7 and relay('unchanged')=='unchanged')\n"

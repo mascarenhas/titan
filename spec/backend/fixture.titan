@@ -384,6 +384,15 @@ message = "fresh"
 function state(): integer return current end
 function set_current(n: integer) current = n end
 
+interface Counter
+  function read(i: integer): integer
+end
+Counter = 71
+
+function cast_back(input: View?): Row return input as Row end
+function matches(input: View?): boolean return input is Row end
+function wrong_owner(input: View?): boolean return input is Other end
+
 function main(args: {string}): integer
   return 63
 end

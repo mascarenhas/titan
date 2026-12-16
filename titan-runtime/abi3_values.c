@@ -326,6 +326,14 @@ int titan_matches_nominal(const TValue *value, Table *expected) {
     return ttisfulluserdata(value) && uvalue(value)->metatable == expected;
 }
 
+Udata *titan_interface_receiver(const TValue *value, Table *interface_mt, Table *concrete_mt) {
+    if (!titan_matches_nominal(value, interface_mt)) return NULL;
+    const Udata *wrapper = uvalue(value);
+    if (wrapper->nuvalue < 2 || !titan_matches_nominal(&wrapper->uv[1].uv, concrete_mt))
+        return NULL;
+    return uvalue(&wrapper->uv[1].uv);
+}
+
 /* A claimed Titan closure must authenticate against its owner's roster
  * before either the raw call or the trailing strict entry can be selected.
  * No closure-supplied tag pointer is dereferenced during classification. */

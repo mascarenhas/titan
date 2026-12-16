@@ -58,7 +58,10 @@ function main(args: {string}): integer
   calc.current = calc.current + 1
   local wrapper:calc.View = calc.Row("other", 6)
   local read = wrapper:read
-  return increment(calc.adjust(cell.count)) + #calc.label(copy) - #hidden.text + n + secret + method + generic + read(7) + calc.state() - 102
+  local v:calc.Counter = calc.Row("same-name", 7)
+  local n0 = calc.Counter + v:read(1)
+  local back = wrapper as calc.Row
+  return increment(calc.adjust(cell.count)) + #calc.label(copy) - #hidden.text + n + secret + method + generic + read(7) + calc.state() + n0 + back.n - 180
 end
 `);
 const word = n => { const b = Buffer.alloc(4); b.writeUInt32LE(n); return b; };
