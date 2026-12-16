@@ -82,10 +82,20 @@ local function State:problem(span: source.Span, label: string, message: string)
                                                  diagnostic.Reason.located(problem))
 end
 
+-- An alias or Interface can legally share its spelling with a value.
+-- As with parameter-label keys, NUL cannot occur in a written identifier.
+local function declaration_key(item: types.Export): string
+  case item
+  when alias(name) then return name .. "\0type"
+  when interface_type(owner) then return owner.name .. "\0type"
+  else return item:name()
+  end
+end
+
 local function State:fact(span: source.Span, symbol: Symbol, ty: types.Type)
   local owner: string?, member: string?
   case symbol.kind
-  when declaration(module) then owner, member = module, symbol.name
+  when declaration(module, item) then owner, member = module, declaration_key(item)
   when raw(entry) then owner, member = entry.module, entry.name
   end
   self.facts[#self.facts + 1] = {
@@ -141,7 +151,7 @@ local function State:require_entry(module: string, item: types.Export, literal: 
     item = public
     case public when record_type(_, _, allowed) then literal = literal == true and allowed end
   end
-  const key = module .. "\0" .. item:name()
+  const key = module .. "\0" .. declaration_key(item)
   const previous? = self.required[key]
   if previous and not literal then return end
   self:dependency(module)

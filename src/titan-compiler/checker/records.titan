@@ -26,7 +26,7 @@ end
 local function State:nominal_fact(span: source.Span, owner: types.Owner, ty: types.Type)
   self.facts[#self.facts + 1] = {
     span = span, definition = nil, ty = ty, detail = ty:display(),
-    documentation = nil, owner = owner.module, member = owner.name,
+    documentation = nil, owner = owner.module, member = is_interface(owner) and owner.name .. "\0type" or owner.name,
   }
 end
 

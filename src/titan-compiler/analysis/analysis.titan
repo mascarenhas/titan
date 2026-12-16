@@ -99,7 +99,7 @@ local function index_declarations(module: syntax.ModuleSyntax, definitions: {str
     when raw_func(name, params) then
       names[name.text] = range(name.span)
       for j = 1, #params do names[name.text .. "\0" .. j] = range(params[j].name.span) end
-    when alias(name) then names[name.text] = range(name.span)
+    when alias(name) then names[name.text .. "\0type"] = range(name.span)
     when method(owner, _, name, sig) then
       const key = owner.text .. "." .. name.text
       names[key] = range(name.span)
@@ -120,7 +120,7 @@ local function index_declarations(module: syntax.ModuleSyntax, definitions: {str
         end
       end
     when interface_type(name, members) then
-      names[name.text] = range(name.span)
+      names[name.text .. "\0type"] = range(name.span)
       for j = 1, #members do
         case members[j]
         when field(id) then names[name.text .. "." .. id.text] = range(id.span)

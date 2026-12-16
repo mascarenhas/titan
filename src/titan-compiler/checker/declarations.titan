@@ -397,7 +397,10 @@ local function State:qualified_type(module: syntax.Identifier, name: syntax.Iden
         when record_type(owner) then return self:annotation_application(name, owner, args)
         when union_type(owner) then return self:annotation_application(name, owner, args)
         when interface_type(owner) then return self:annotation_application(name, owner, args)
-        when alias(_, ty) then return self:alias_application(name, ty, args)
+        when alias(_, ty) then
+          const result? = self:alias_application(name, ty, args)
+          if result then self:fact(name.span, Symbol(name.text, SymbolKind.declaration(provider, item), nil, nil, 0), result) end
+          return result
         end
       end
     end

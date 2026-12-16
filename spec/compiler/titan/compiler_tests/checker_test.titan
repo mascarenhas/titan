@@ -504,6 +504,41 @@ function CapturedOwners:public_view(name: string): types.InterfaceSnapshot?
   return nil
 end
 
+function test_disjoint_type_and_value_imports(_: test.Context)
+  const provider = file("utils", [[View=3
+interface View size:integer end
+type Miles=integer
+function Miles():integer return 4 end]], 1)
+  const tree = ok(checker.assemble("utils", {parse(provider)}))
+  const producer = inspect(tree, {})
+  const input = file("app", [[local u=import "utils"
+function run(v:u.View):u.Miles return u.View + u.Miles() end]], 1)
+  const application = assemble(input)
+  const result = inspect(application, {checked(producer):source_view()})
+  const uses = checked(result).requirements
+  local view, miles, number, fn = false, false, false, false
+  for i = 1, #uses do
+    case uses[i]
+    when interface_shape(owner) then view = owner.name == "View"
+    when alias(_, name) then miles = name == "Miles"
+    when variable(_, name) then number = name == "View"
+    when callable(symbol) then fn = symbol.name == "Miles"
+    end
+  end
+  test.assert(view and miles and number and fn)
+  const snapshot = analysis.snapshot(2, {analysis.Module(tree, producer), analysis.Module(application, result)}, {})
+  const from = {"View", "Miles", "View", "Miles"}
+  const targets = {"View size", "Miles=integer", "View=3", "Miles()"}
+  local cursor = 1
+  for i = 1, #from do
+    const first = strings.find(input.bytes, from[i], cursor, true)
+    const definition = snapshot:definition(analysis.Point(input.canonical_path, input.revision, first))
+    test.assert(definition.canonical_path == provider.canonical_path)
+    test.assert(definition.first == strings.find(provider.bytes, targets[i], 1, true))
+    cursor = first + 1
+  end
+end
+
 function test_transitive_public_owners(_: test.Context)
   const owner = library([[record Row local private_field:string n:integer end
 function Row:get():integer return self.n end

@@ -101,8 +101,11 @@ local function State:import_entries(members: Scope?, module: string, entries: co
     case item
     when record_type(owner) then owners[owner_key(owner)] = item; if members then members:add_type(item) end
     when union_type(owner) then owners[owner_key(owner)] = item; if members then members:add_type(item) end
-    when interface_type(owner) then owners[owner_key(owner)] = item; if members then members:add_type(item) end
-    when alias() then if members then members:add_type(item) end
+    when interface_type(owner) then
+      owners[owner_key(owner)] = item
+      if members then members:add_type(item); publish = members.names[name] == nil end
+    when alias() then
+      if members then members:add_type(item); publish = members.names[name] == nil end
     when func(fn) then
       if fn.owner then
         const index = owners == self.owners and self.defs.members or self.defs.private_members
