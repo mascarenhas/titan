@@ -1,0 +1,648 @@
+-- Native ABI 3 verification for Batch 6C Part 1:
+--   - spec/csemantics_spec.lua (TPK1 target profiles, C integer promotions, usual
+--     arithmetic conversions across LP64 Linux / ILP32 Browser / synthetic 16-bit int,
+--     integer macro evaluation, array decay, pointer arithmetic/comparison/subtraction,
+--     nominal tag separation, function-pointer nil targeting, lua_State callbacks,
+--     and C operator boundaries)
+--   - spec/cdeclarator_spec.lua (retained cmodel.Environment:unit() declarator
+--     rendering round-tripped through live libclang TCQ5 + InvalidUnit rejections)
+--   - spec/foreign_alias_headers_spec.lua (SourceRecord inherited_headers restore,
+--     transitive raw payload origin retention, and automatic <lua.h> prelude)
+local fs = import "fs"
+local os = import "os"
+local path = import "path"
+local strings = import "string"
+local test = import "test"
+local checker = import "titan-compiler.checker"
+local clang = import "titan-compiler.clang"
+local c = import "titan-compiler.cmodel"
+local diagnostic = import "titan-compiler.diagnostic"
+local metadata = import "titan-compiler.metadata"
+local parser = import "titan-compiler.parser"
+local sha256 = import "titan-compiler.sha256"
+local source = import "titan-compiler.source"
+local syntax = import "titan-compiler.syntax"
+local target = import "titan-compiler.target"
+local proc = import "compiler_tests.process_support"
+
+local record Cancel end
+function Cancel:cancelled(): boolean return false end
+local const running = Cancel()
+
+local function trim_right(s: string): string
+  local n = #s
+  while n > 0 do
+    const b = strings.byte(s, n)
+    if b == 10 or b == 13 or b == 32 or b == 9 then n = n - 1 else break end
+  end
+  return strings.sub(s, 1, n)
+end
+
+local function clang_resources(): string
+  const explicit? = os.getenv("TITAN_CLANG_RESOURCES")
+  if explicit and #explicit > 0 then return explicit end
+  const res = proc.spawn_capture(proc.clang_bin(), {"-print-resource-dir"}, proc.clean_env({}), ".")
+  test.assert(res.code == 0, "clang -print-resource-dir failed:\n" .. res.stderr)
+  return trim_right(res.stdout)
+end
+
+local function issue_msg(issue: diagnostic.Issue): string
+  case issue.reason
+  when located(prob) then return prob:format()
+  when external(_, _, msg) then return msg
+  end
+end
+
+local function ok<|T|>(res: diagnostic.Result<|T|>): T
+  case res
+  when ok(v) then return v
+  when cancelled() then raise "unexpected cancellation"
+  when failed(issues) then raise issue_msg(issues[1])
+  end
+end
+
+local function load_pack(sdk: string, browser: boolean): target.TargetPack
+  const sub = browser and "titan-browser" or "titan"
+  const dir = path.join(sdk, "lib", sub, "0.7")
+  return ok(target.load(fs.read_file(path.join(dir, "target.tpk")), dir))
+end
+
+local function make_tools(sdk: string, browser: boolean): target.Toolchain
+  const worker? = os.getenv("TITAN_QUERY_WORKER")
+  const qbin = (worker and #worker > 0) and worker or path.join(sdk, "libexec", "titan", "0.7", "query")
+  local sys: const {string} = {}
+  if not browser then sys = {"/usr/local/include", "/usr/include/x86_64-linux-gnu", "/usr/include"} end
+  return target.Toolchain(proc.clang_bin(), qbin, "", "", "", clang_resources(), "23.1.7", sys)
+end
+
+local function mk_span(name: string): source.Span
+  const file = source.SourceFile("q.titan", "/q.titan", name, 1)
+  return source.Span(file, 1, #name + 1)
+end
+
+local function q_val(name: string): c.Query return c.Query.value_name(name, mk_span(name)) end
+local function q_type(name: string): c.Query return c.Query.type_name(name, mk_span(name)) end
+
+local function parse_mod(name: string, filepath: string, text: string): syntax.ModuleSyntax
+  const file = source.SourceFile(name .. ".titan", filepath, text, 1)
+  const tree = ok(parser.parse_request(file, running))
+  return ok(checker.assemble(name, {tree}))
+end
+
+local function check_ok(spec: target.TargetSpec, client: c.Queries, cfg: checker.ForeignConfig,
+                        name: string, filepath: string, text: string,
+                        imports: const {checker.Imported}): checker.CheckedModule
+  const tree = parse_mod(name, filepath, text)
+  const res = ok(checker.check(tree, imports, spec, client, running, cfg))
+  if #res.issues > 0 then
+    raise "unexpected check failure in " .. name .. ":\n" .. issue_msg(res.issues[1])
+  end
+  const mod? = res.checked
+  test.assert(mod ~= nil)
+  return mod
+end
+
+local function check_fail(spec: target.TargetSpec, client: c.Queries, cfg: checker.ForeignConfig,
+                          name: string, filepath: string, text: string,
+                          imports: const {checker.Imported}, needle: string)
+  test.assert(#needle > 0, "check_fail requires a discriminating substring")
+  const tree = parse_mod(name, filepath, text)
+  const res = ok(checker.check(tree, imports, spec, client, running, cfg))
+  test.assert(res.checked == nil and #res.issues > 0, "expected check failure containing: " .. needle)
+  const msg = issue_msg(res.issues[1])
+  test.assert(strings.find(msg, needle) ~= nil,
+    "expected diagnostic containing '" .. needle .. "', got:\n" .. msg)
+end
+
+local function find_func_return(mod: checker.CheckedModule, fn_name: string): c.CType
+  const exps = mod:declared_interface().exports
+  for i = 1, #exps do
+    case exps[i]
+    when func(sym) then
+      if sym.name == fn_name then
+        case sym.declared.results[1]
+        when foreign(raw) then return raw
+        else raise fn_name .. " did not return a foreign C type" end
+      end
+    end
+  end
+  raise "function not found: " .. fn_name
+end
+
+-- Build a synthetic TPK1 manifest to test target.load structural & cryptographic rejections.
+local function pack_text(w: strings.StringWriter, s: string)
+  w:write(strings.pack("<I4", #s))
+  w:write(s)
+end
+
+local function make_tpk(facts: string, settings: string, bad_abi: boolean, bad_build: boolean): string
+  const abi_key = bad_abi and strings.rep("\0", 32) or sha256.digest(facts)
+  const bh = sha256.Context()
+  bh:write(abi_key, 1, #abi_key)
+  bh:write(settings, 1, #settings)
+  const build_key = bad_build and strings.rep("\1", 32) or bh:finish()
+  const out = strings.writer()
+  defer out:close()
+  out:write("TPK\1")
+  out:write(abi_key)
+  out:write(build_key)
+  out:write(strings.pack("<I4", #facts))
+  out:write(facts)
+  out:write(strings.pack("<I4", #settings))
+  out:write(settings)
+  return out:drain()
+end
+
+local function expect_tpk_fail(bytes: string, root: string, needle: string)
+  test.assert(#needle > 0)
+  case target.load(bytes, root)
+  when ok(_) then raise "target.load unexpectedly accepted malformed pack (" .. needle .. ")"
+  when cancelled() then raise "unexpected cancellation"
+  when failed(issues) then
+    const msg = issue_msg(issues[1])
+    test.assert(strings.find(msg, needle) ~= nil,
+      "expected target.load error containing '" .. needle .. "', got: " .. msg)
+  end
+end
+
+-- 1. TPK1 TargetPack metadata round-trip & rejection matrix (spec/csemantics_spec.lua L223, L306, L353, L374, L379, L415, L484, L527, L545).
+function test_tpk_target_profile_validation_and_scalars(_: test.Context)
+  const sdk = proc.abi3_prefix()
+  const linux = load_pack(sdk, false)
+  const browser = load_pack(sdk, true)
+
+  -- LP64 Linux vs ILP32 Browser exact target traits
+  test.assert(linux.spec.pointer_bits == 64 and linux.spec.long_bits == 64 and linux.spec.little_endian)
+  test.assert(browser.spec.pointer_bits == 32 and browser.spec.long_bits == 32 and browser.spec.little_endian)
+  test.assert(linux.spec.abi_key ~= browser.spec.abi_key)
+
+  const check_scalars = function(p: target.TargetPack)
+    const rl = p.spec.runtime_layout
+    const li? = rl:scalar("lua_Integer")
+    const ln? = rl:scalar("lua_Number")
+    const ci? = rl:scalar("int")
+    const cl? = rl:scalar("long")
+    const cs? = rl:scalar("size_t")
+    const cp? = rl:scalar("ptrdiff_t")
+    test.assert(li ~= nil and li.bits == 64 and li.signed == true)
+    test.assert(ln ~= nil and ln.bits == 64 and ln.signed == nil)
+    test.assert(ci ~= nil and ci.bits == 32 and ci.signed == true)
+    test.assert(cl ~= nil and cl.bits == p.spec.long_bits and cl.signed == true)
+    test.assert(cs ~= nil and cs.bits == p.spec.pointer_bits and cs.signed == false)
+    test.assert(cp ~= nil and cp.bits == p.spec.pointer_bits and cp.signed == true)
+    test.assert(rl:structure("TValue") ~= nil and rl:structure("UValue") ~= nil and
+                rl:structure("lua_State") ~= nil and rl:structure("TitanRuntimeModule") ~= nil)
+  end
+  check_scalars(linux)
+  check_scalars(browser)
+
+  -- Load raw Linux target.tpk bytes to test forged keys, trailing bytes, bad magic, and tampered facts/settings
+  const ldir = path.join(sdk, "lib", "titan", "0.7")
+  const raw = fs.read_file(path.join(ldir, "target.tpk"))
+  const facts_len: integer = strings.unpack("<I4", raw, 69)
+  const facts = strings.sub(raw, 73, 72 + facts_len)
+  const set_len: integer = strings.unpack("<I4", raw, 73 + facts_len)
+  const settings = strings.sub(raw, 77 + facts_len, 76 + facts_len + set_len)
+
+  expect_tpk_fail("BAD\1" .. strings.sub(raw, 5), ldir, "unsupported target pack format")
+  expect_tpk_fail(make_tpk(facts, settings, true, false), ldir, "target compatibility key mismatch")
+  expect_tpk_fail(make_tpk(facts, settings, false, true), ldir, "target build key mismatch")
+  expect_tpk_fail(raw .. "\0", ldir, "trailing target pack data")
+
+  -- Tamper ABI version 3 -> 2 inside facts with recomputed valid keys
+  const bad_abi_facts = strings.pack("<I4", 2) .. strings.sub(facts, 5)
+  expect_tpk_fail(make_tpk(bad_abi_facts, settings, false, false), ldir, "expected target ABI 3")
+
+  -- Inconsistent target (linux + 32-bit pointers) and missing scalar facts
+  const bad_facts_w = strings.writer()
+  defer bad_facts_w:close()
+  bad_facts_w:write(strings.pack("<I4", 3))
+  pack_text(bad_facts_w, "linux")
+  pack_text(bad_facts_w, "x86-64")
+  bad_facts_w:write(strings.pack("<I4", 0)) -- features
+  pack_text(bad_facts_w, "5.5.1"); pack_text(bad_facts_w, "glibc"); pack_text(bad_facts_w, "linux")
+  pack_text(bad_facts_w, "sysv64"); pack_text(bad_facts_w, "dwarf"); pack_text(bad_facts_w, "elf")
+  pack_text(bad_facts_w, "x86_64-unknown-linux-gnu"); pack_text(bad_facts_w, "elf"); pack_text(bad_facts_w, "e-p:64:64")
+  bad_facts_w:write(strings.pack("<BBB", 32, 64, 1))
+  bad_facts_w:write(strings.pack("<I4I4", 0, 0))
+  expect_tpk_fail(make_tpk(bad_facts_w:drain(), settings, false, false), ldir, "inconsistent or unsupported target")
+
+  -- Valid target triple/widths but zero scalars -> inconsistent target scalar facts
+  const empty_sc = strings.writer()
+  defer empty_sc:close()
+  empty_sc:write(strings.pack("<I4", 3))
+  pack_text(empty_sc, "linux"); pack_text(empty_sc, "x86-64"); empty_sc:write(strings.pack("<I4", 0))
+  pack_text(empty_sc, "5.5.1"); pack_text(empty_sc, "glibc"); pack_text(empty_sc, "linux")
+  pack_text(empty_sc, "sysv64"); pack_text(empty_sc, "dwarf"); pack_text(empty_sc, "elf")
+  pack_text(empty_sc, "x86_64-unknown-linux-gnu"); pack_text(empty_sc, "elf"); pack_text(empty_sc, "e-p:64:64")
+  empty_sc:write(strings.pack("<BBB", 64, 64, 1))
+  empty_sc:write(strings.pack("<I4I4", 0, 0))
+  expect_tpk_fail(make_tpk(empty_sc:drain(), settings, false, false), ldir, "inconsistent target scalar facts")
+
+  -- Bad profile name & path traversal inside settings
+  const bad_prof = strings.writer()
+  defer bad_prof:close()
+  pack_text(bad_prof, "debug-unknown")
+  expect_tpk_fail(make_tpk(facts, bad_prof:drain(), false, false), ldir, "invalid target profile")
+
+  const bad_rel = strings.writer()
+  defer bad_rel:close()
+  pack_text(bad_rel, "production")
+  pack_text(bad_rel, "id")
+  pack_text(bad_rel, "../escape")
+  expect_tpk_fail(make_tpk(facts, bad_rel:drain(), false, false), ldir, "canonical pack-relative path")
+end
+
+-- 2. C integer promotions, usual arithmetic conversions (LP64 vs ILP32 vs synthetic 16-bit int),
+--    integer macro evaluation, array decay, pointer rules, and operator boundaries
+--    (spec/csemantics_spec.lua L604..L1111).
+function test_c_promotions_usual_conversions_decay_pointers_and_operators(_: test.Context)
+  const sdk = proc.abi3_prefix()
+  const linux = load_pack(sdk, false)
+  const browser = load_pack(sdk, true)
+  const lclient = clang.open(linux, make_tools(sdk, false))
+  defer lclient:close()
+  const bclient = clang.open(browser, make_tools(sdk, true))
+  defer bclient:close()
+
+  const work = proc.temp_dir()
+  defer proc.remove_tree(work)
+  fs.write_file(path.join(work, "sem_a.h"), [[
+#include <limits.h>
+#include <lua.h>
+typedef short my_short;
+typedef int my_int;
+typedef unsigned short my_ushort;
+struct Opaque;
+struct SameTag { int x; };
+extern signed char v_sc;
+extern unsigned char v_uc;
+extern short v_sh;
+extern unsigned short v_ush;
+extern char v_ch;
+extern _Bool v_bool;
+extern my_short v_my_sh;
+extern my_int v_my_int;
+extern int v_i;
+extern unsigned int v_ui;
+extern long v_l;
+extern unsigned long v_ul;
+extern float v_f;
+extern double v_d;
+extern long double v_ld;
+extern int arr4[4];
+extern int arr_unsized[];
+extern int *p_int;
+extern const int *p_cint;
+extern double *p_dbl;
+extern void *p_void;
+extern const void *p_cvoid;
+extern struct Opaque *p_opaque;
+extern struct SameTag *p_tag_a;
+extern int (*fp_a)(int);
+extern int (*fp_b)(int);
+extern double (*fp_other)(int);
+extern int (*fp_lua)(struct lua_State *);
+
+/* Integer macro classification & short-circuiting */
+#define M_DEC 42
+#define M_HEX_HI 0x80000000
+#define M_HEX_64 0x100000000
+#define M_UMAX UINT_MAX
+#define M_COMP ((1U + 2) * 3)
+#define M_SHORT_OR (1 || (1 / 0))
+#define M_SHORT_AND (0 && (1 / 0))
+#define M_SHORT_COND (1 ? 7 : (1 / 0))
+]])
+  fs.write_file(path.join(work, "sem_b.h"), [[
+struct SameTag { int x; };
+extern struct SameTag *p_tag_b;
+]])
+
+  const lcfg = checker.ForeignConfig({work}, {}, linux.spec.abi_key)
+  const bcfg = checker.ForeignConfig({work}, {}, browser.spec.abi_key)
+  const src_path = path.join(work, "sem.titan")
+
+  -- L604, L627, L639, L671, L690, L700, L850, L883, L900, L921, L973, L999, L1034, L1065 on LP64 Linux
+  const mod_lp64 = check_ok(linux.spec, lclient, lcfg, "sem_lp64", src_path, [[
+foreign import "sem_a.h"
+function p_sc(): foreign int return -ffi.v_sc end
+function p_uc(): foreign int return -ffi.v_uc end
+function p_sh(): foreign int return ~ffi.v_sh end
+function p_ush(): foreign int return ~ffi.v_ush end
+function p_ch(): foreign int return -ffi.v_ch end
+function p_bool(): foreign int return -ffi.v_bool end
+function p_td_drop(): foreign int return -ffi.v_my_sh end
+function c_i_ui(): foreign unsigned int return ffi.v_i + ffi.v_ui end
+function c_l_ui(): foreign long return ffi.v_l + ffi.v_ui end
+function c_l_ul(): foreign unsigned long return ffi.v_l + ffi.v_ul end
+function c_f_i(): foreign float return ffi.v_f + ffi.v_i end
+function c_f_d(): foreign double return ffi.v_f + ffi.v_d end
+function c_d_ld(): foreign long double return ffi.v_d + ffi.v_ld end
+function c_td_arith(): foreign int return ffi.v_my_int + ffi.v_my_int end
+function c_sh_l(): foreign int return ffi.v_sh << ffi.v_ul end
+function c_sh_ul(): foreign unsigned long return ffi.v_ul << ffi.v_sh end
+function c_decay(): foreign *int return ffi.arr4 + 1 end
+function c_decay_rev(): foreign *int return 1 + ffi.arr4 end
+function c_pdiff(): foreign ptrdiff_t return ffi.p_int - ffi.p_cint end
+function c_peq(): boolean
+  return (ffi.p_int == ffi.p_cint) and (ffi.p_int < ffi.p_cint) and
+         (ffi.p_int == ffi.p_cvoid) and (ffi.p_void == ffi.p_dbl) and
+         (ffi.fp_a == ffi.fp_b) and (ffi.fp_a == nil) and (nil == ffi.fp_a)
+end
+function c_cb(s: foreign *lua_State): foreign int
+  const cb: foreign function (*lua_State): int = ffi.fp_lua
+  return cb(s)
+end
+]], {})
+  -- Verify typedef identity was dropped (returned type is plain int, not typedef)
+  const td_res = find_func_return(mod_lp64, "p_td_drop")
+  test.assert(td_res:same(c.CType.integer(3, 32, true)))
+  case td_res when typedef() then raise "promotion failed to drop typedef identity" end
+
+  -- L656: on Browser ILP32 (long is 32-bit), long + unsigned int produces unsigned long (not signed long!)
+  const mod_ilp32 = check_ok(browser.spec, bclient, bcfg, "sem_ilp32", src_path, [[
+foreign import "sem_a.h"
+function c_l_ui_ilp32(): foreign unsigned long return ffi.v_l + ffi.v_ui end
+]], {})
+  test.assert(find_func_return(mod_ilp32, "c_l_ui_ilp32"):same(c.CType.integer(4, 32, false)))
+  check_fail(browser.spec, bclient, bcfg, "sem_ilp32_bad", src_path, [[
+foreign import "sem_a.h"
+function bad(): foreign long return ffi.v_l + ffi.v_ui end
+]], {}, "expected foreign long but found foreign unsigned long")
+
+  -- L616: synthetic 16-bit int TargetSpec promotes 16-bit unsigned short to unsigned int (not signed int!)
+  const rl16_scalars: {target.Scalar} = {}
+  for i = 1, #linux.spec.runtime_layout.scalars do
+    const s = linux.spec.runtime_layout.scalars[i]
+    if s.name == "int" then rl16_scalars[i] = target.Scalar("int", 16, 2, 3, true)
+    elseif s.name == "unsigned int" then rl16_scalars[i] = target.Scalar("unsigned int", 16, 2, 3, false)
+    else rl16_scalars[i] = s end
+  end
+  const rl16 = target.RuntimeLayout(linux.spec.runtime_layout.lua_config, linux.spec.runtime_layout.crt,
+    linux.spec.runtime_layout.os_minimum, linux.spec.runtime_layout.call_abi,
+    linux.spec.runtime_layout.unwind_abi, linux.spec.runtime_layout.loader_abi,
+    rl16_scalars as const {target.Scalar}, linux.spec.runtime_layout.records)
+  const spec16 = target.TargetSpec(linux.spec.source_label, linux.spec.triple, linux.spec.cpu,
+    linux.spec.features, linux.spec.data_layout, linux.spec.object_format,
+    linux.spec.pointer_bits, linux.spec.long_bits, linux.spec.little_endian,
+    linux.spec.abi_revision, linux.spec.profile, rl16, linux.spec.abi_key)
+  const mod_16 = check_ok(spec16, lclient, lcfg, "sem_16", src_path, [[
+foreign import "sem_a.h"
+function p_ush16(): foreign unsigned int return -ffi.v_ush end
+]], {})
+  test.assert(find_func_return(mod_16, "p_ush16"):same(c.CType.integer(3, 16, false)))
+
+  -- L716, L759, L780, L802, L825: C integer macro classification across LP64 vs ILP32
+  const env_m_l = c.Environment("mac_l", {c.Header(src_path, "sem_a.h", true)}, {}, {work}, strings.rep("L", 32))
+  const env_m_b = c.Environment("mac_b", {c.Header(src_path, "sem_a.h", true)}, {}, {work}, strings.rep("B", 32))
+  const qs: const {c.Query} = {q_val("M_DEC"), q_val("M_HEX_HI"), q_val("M_HEX_64"), q_val("M_UMAX"),
+                               q_val("M_COMP"), q_val("M_SHORT_OR"), q_val("M_SHORT_AND"), q_val("M_SHORT_COND")}
+  const ml = ok(lclient:resolve(linux.spec, env_m_l, qs, running)).declarations
+  const mb = ok(bclient:resolve(browser.spec, env_m_b, qs, running)).declarations
+  test.assert(ml[1].ty:same(c.CType.integer(3, 32, true)) and ml[1].constant_bits == strings.pack("<i4", 42))
+  test.assert(ml[2].ty:same(c.CType.integer(3, 32, false)))
+  -- 0x100000000 is long (rank 4, 64-bit) on LP64 Linux vs long long (rank 5, 64-bit) on ILP32 Browser!
+  test.assert(ml[3].ty:same(c.CType.integer(4, 64, true)), "LP64 0x100000000 must be long")
+  test.assert(mb[3].ty:same(c.CType.integer(5, 64, true)), "ILP32 0x100000000 must be long long")
+  test.assert(ml[4].ty:same(c.CType.integer(3, 32, false)) and ml[4].constant_bits == strings.pack("<I4", 0xffffffff))
+  test.assert(ml[5].ty:same(c.CType.integer(3, 32, false)) and ml[5].constant_bits == strings.pack("<I4", 9))
+  test.assert(ml[6].constant_bits == strings.pack("<i4", 1) and
+              ml[7].constant_bits == strings.pack("<i4", 0) and
+              ml[8].constant_bits == strings.pack("<i4", 7))
+
+  -- L841, L863, L900, L921, L941, L973, L1097, L1111: every pointer/array/operator rejection
+  check_fail(linux.spec, lclient, lcfg, "bad_void_arith", src_path,
+    'foreign import "sem_a.h"\nfunction f() local _ = ffi.p_void + 1 end\n', {}, "invalid C pointer operands for '+'")
+  check_fail(linux.spec, lclient, lcfg, "bad_fn_arith", src_path,
+    'foreign import "sem_a.h"\nfunction f() local _ = ffi.fp_a + 1 end\n', {}, "invalid C pointer operands for '+'")
+  check_fail(linux.spec, lclient, lcfg, "bad_inc_arith", src_path,
+    'foreign import "sem_a.h"\nfunction f() local _ = ffi.p_opaque + 1 end\n', {}, "incomplete C type")
+  check_fail(linux.spec, lclient, lcfg, "bad_void_lt", src_path,
+    'foreign import "sem_a.h"\nfunction f(): boolean return ffi.p_int < ffi.p_void end\n', {}, "incompatible C pointer comparison")
+  check_fail(linux.spec, lclient, lcfg, "bad_unrel_eq", src_path,
+    'foreign import "sem_a.h"\nfunction f(): boolean return ffi.p_int == ffi.p_dbl end\n', {}, "incompatible C pointer comparison")
+  check_fail(linux.spec, lclient, lcfg, "bad_pdiff_void", src_path,
+    'foreign import "sem_a.h"\nfunction f() local _ = ffi.p_void - ffi.p_cvoid end\n', {}, "invalid C pointer operands for '-'")
+  check_fail(linux.spec, lclient, lcfg, "bad_pdiff_inc", src_path,
+    'foreign import "sem_a.h"\nfunction f() local _ = ffi.p_opaque - ffi.p_opaque end\n', {}, "incomplete C type")
+  check_fail(linux.spec, lclient, lcfg, "bad_pdiff_unrel", src_path,
+    'foreign import "sem_a.h"\nfunction f() local _ = ffi.p_int - ffi.p_dbl end\n', {}, "invalid C pointer operands for '-'")
+  const m_tag_a = check_ok(linux.spec, lclient, lcfg, "mod_tag_a", path.join(work, "mod_tag_a.titan"),
+    'foreign import "sem_a.h"\nfunction get_a(): foreign *SameTag return ffi.p_tag_a end\n', {})
+  check_fail(linux.spec, lclient, lcfg, "bad_nom_tags", path.join(work, "mod_tag_b.titan"),
+    'local a = import "mod_tag_a"\nforeign import "sem_b.h"\nfunction f(): boolean return a.get_a() == ffi.p_tag_b end\n',
+    {checker.Imported.public(m_tag_a:declared_interface())}, "incompatible C pointer comparison")
+  check_fail(linux.spec, lclient, lcfg, "bad_fp_mismatch", src_path,
+    'foreign import "sem_a.h"\nfunction f(): boolean return ffi.fp_a == ffi.fp_other end\n', {}, "incompatible C pointer comparison")
+  check_fail(linux.spec, lclient, lcfg, "bad_idiv_excluded", src_path,
+    'foreign import "sem_a.h"\nfunction f() local _ = ffi.v_i // ffi.v_i end\n', {}, "instead of a number")
+  check_fail(linux.spec, lclient, lcfg, "bad_pow_excluded", src_path,
+    'foreign import "sem_a.h"\nfunction f() local _ = ffi.v_i ^ ffi.v_i end\n', {}, "instead of a number")
+  check_fail(linux.spec, lclient, lcfg, "bad_unsized_local", src_path,
+    'foreign import "sem_a.h"\nfunction f() local x: foreign int[] end\n', {}, "no known extent")
+end
+
+-- 3. Retained cmodel declarator rendering (spec/cdeclarator_spec.lua) round-tripped through
+--    live libclang TCQ5 + spec/foreign_alias_headers_spec.lua (L38, L60, L106).
+function test_c_declarators_and_foreign_alias_headers(_: test.Context)
+  const sdk = proc.abi3_prefix()
+  const linux = load_pack(sdk, false)
+  const tools = make_tools(sdk, false)
+  const client = clang.open(linux, tools)
+  defer client:close()
+
+  const work = proc.temp_dir()
+  defer proc.remove_tree(work)
+
+  fs.write_file(path.join(work, "decl_base.h"), [[
+typedef unsigned long base_word;
+struct tag_s { int a; };
+union tag_u { int a; };
+enum tag_e { TE_A = 1 };
+]])
+  const i32 = c.CType.integer(3, 32, true)
+  const u64 = c.CType.integer(4, 64, false)
+  const f64 = c.CType.floating(c.FloatKind.f64())
+  const td_base = c.CType.typedef(c.Origin("m", "decl_base.h", c.Namespace.ordinary(), "file", "base_word"), u64)
+  const st_t = c.CType.tag(c.Origin("m", "decl_base.h", c.Namespace.tag(), "file", "tag_s"), c.TagKind.c_struct(), true)
+  const un_t = c.CType.tag(c.Origin("m", "decl_base.h", c.Namespace.tag(), "file", "tag_u"), c.TagKind.c_union(), true)
+  const en_t = c.CType.tag(c.Origin("m", "decl_base.h", c.Namespace.tag(), "file", "tag_e"), c.TagKind.c_enum(), true)
+  const q_ci = c.CType.qualified(i32, true, false)
+  const q_cvi = c.CType.qualified(i32, true, true)
+  const p_ci = c.CType.pointer(q_ci)
+  const cp_ci = c.CType.qualified(p_ci, true, false)
+  const arr4 = c.CType.array(i32, 4)
+  const arr_u = c.CType.array(i32, nil)
+  const arr23 = c.CType.array(c.CType.array(i32, 3), 2)
+  const ptr_to_arr = c.CType.pointer(arr4)
+  const arr_of_ptr = c.CType.array(c.CType.pointer(i32), 4)
+  const nested_ap = c.CType.array(c.CType.pointer(c.CType.array(c.CType.pointer(i32), 3)), 2)
+  const fn_zero = c.CType.function_type(c.Prototype({}, {}, i32, false, c.CallConv.c(), {}))
+  const fnptr_v = c.CType.pointer(c.CType.function_type(c.Prototype({c.CType.pointer(c.CType.qualified(c.CType.plain_char(true), true, false))},
+    {""}, i32, true, c.CallConv.c(), {})))
+  const fn_ret_q = c.CType.pointer(c.CType.function_type(c.Prototype({td_base}, {""}, q_ci, false, c.CallConv.c(), {})))
+  const cb_arr = c.CType.array(c.CType.pointer(c.CType.function_type(c.Prototype({i32}, {""}, i32, false, c.CallConv.c(), {}))), 3)
+  const cb_ret_ptr = c.CType.pointer(c.CType.function_type(c.Prototype({i32}, {""}, c.CType.pointer(i32), false, c.CallConv.c(), {})))
+  const cb_ret_cb = c.CType.pointer(c.CType.function_type(c.Prototype({i32}, {""},
+    c.CType.pointer(c.CType.function_type(c.Prototype({f64}, {""}, i32, false, c.CallConv.c(), {}))),
+    false, c.CallConv.c(), {})))
+
+  const hdrs: const {c.Header} = {
+    c.Header(path.join(work, "u.titan"), "decl_base.h", true),
+    c.Header(path.join(work, "u.titan"), "D_PRIM", false, c.TypeDef("D_PRIM", c.CType.c_bool(), "u")),
+    c.Header(path.join(work, "u.titan"), "D_TD", false, c.TypeDef("D_TD", td_base, "u")),
+    c.Header(path.join(work, "u.titan"), "D_ST", false, c.TypeDef("D_ST", st_t, "u")),
+    c.Header(path.join(work, "u.titan"), "D_UN", false, c.TypeDef("D_UN", un_t, "u")),
+    c.Header(path.join(work, "u.titan"), "D_EN", false, c.TypeDef("D_EN", en_t, "u")),
+    c.Header(path.join(work, "u.titan"), "D_Q", false, c.TypeDef("D_Q", cp_ci, "u")),
+    c.Header(path.join(work, "u.titan"), "D_CV", false, c.TypeDef("D_CV", q_cvi, "u")),
+    c.Header(path.join(work, "u.titan"), "D_ARR4", false, c.TypeDef("D_ARR4", arr4, "u")),
+    c.Header(path.join(work, "u.titan"), "D_ARRU", false, c.TypeDef("D_ARRU", arr_u, "u")),
+    c.Header(path.join(work, "u.titan"), "D_ARR23", false, c.TypeDef("D_ARR23", arr23, "u")),
+    c.Header(path.join(work, "u.titan"), "D_P2A", false, c.TypeDef("D_P2A", ptr_to_arr, "u")),
+    c.Header(path.join(work, "u.titan"), "D_A2P", false, c.TypeDef("D_A2P", arr_of_ptr, "u")),
+    c.Header(path.join(work, "u.titan"), "D_NEST", false, c.TypeDef("D_NEST", nested_ap, "u")),
+    c.Header(path.join(work, "u.titan"), "D_FN0", false, c.TypeDef("D_FN0", fn_zero, "u")),
+    c.Header(path.join(work, "u.titan"), "D_FNV", false, c.TypeDef("D_FNV", fnptr_v, "u")),
+    c.Header(path.join(work, "u.titan"), "D_FNQ", false, c.TypeDef("D_FNQ", fn_ret_q, "u")),
+    c.Header(path.join(work, "u.titan"), "D_CBARR", false, c.TypeDef("D_CBARR", cb_arr, "u")),
+    c.Header(path.join(work, "u.titan"), "D_CBPTR", false, c.TypeDef("D_CBPTR", cb_ret_ptr, "u")),
+    c.Header(path.join(work, "u.titan"), "D_CBCB", false, c.TypeDef("D_CBCB", cb_ret_cb, "u")),
+  }
+  const env = c.Environment("decl_mod", hdrs, {}, {work}, strings.rep("M", 32))
+  const unit = env:unit(linux, tools)
+  test.assert(strings.find(unit.source, "typedef _Bool D_PRIM;") ~= nil)
+  test.assert(strings.find(unit.source, "typedef base_word D_TD;") ~= nil)
+  test.assert(strings.find(unit.source, "typedef struct tag_s D_ST;") ~= nil)
+  test.assert(strings.find(unit.source, "typedef union tag_u D_UN;") ~= nil)
+  test.assert(strings.find(unit.source, "typedef enum tag_e D_EN;") ~= nil)
+  test.assert(strings.find(unit.source, "typedef const int *const D_Q;") ~= nil)
+  test.assert(strings.find(unit.source, "typedef int (*D_P2A)[4];") ~= nil)
+  test.assert(strings.find(unit.source, "typedef int *D_A2P[4];") ~= nil)
+  test.assert(strings.find(unit.source, "typedef int D_FN0(void);") ~= nil)
+  test.assert(strings.find(unit.source, "typedef const int (*D_FNQ)(base_word );") ~= nil)
+
+  -- Round-trip ALL 19 rendered declarators through live libclang TCQ5!
+  const ans = ok(client:resolve(linux.spec, env, {
+    q_type("D_PRIM"), q_type("D_TD"), q_type("D_ST"), q_type("D_UN"), q_type("D_EN"),
+    q_type("D_Q"), q_type("D_CV"), q_type("D_ARR4"), q_type("D_ARRU"), q_type("D_ARR23"),
+    q_type("D_P2A"), q_type("D_A2P"), q_type("D_NEST"), q_type("D_FN0"), q_type("D_FNV"),
+    q_type("D_FNQ"), q_type("D_CBARR"), q_type("D_CBPTR"), q_type("D_CBCB"),
+  }, running)).declarations
+  test.assert(c.normalized(ans[1].ty):same(c.CType.c_bool()))
+  test.assert(c.normalized(ans[2].ty):same(u64))
+  test.assert(c.normalized(ans[8].ty):same(arr4))
+  test.assert(c.normalized(ans[9].ty):same(arr_u))
+  test.assert(c.normalized(ans[10].ty):same(arr23))
+  test.assert(c.normalized(ans[11].ty):same(ptr_to_arr))
+  test.assert(c.normalized(ans[12].ty):same(arr_of_ptr))
+  test.assert(c.normalized(ans[13].ty):same(nested_ap))
+  test.assert(c.normalized(ans[14].ty):same(fn_zero))
+  test.assert(c.normalized(ans[15].ty):same(fnptr_v))
+  test.assert(c.normalized(ans[17].ty):same(cb_arr))
+  test.assert(c.normalized(ans[18].ty):same(cb_ret_ptr))
+  test.assert(c.normalized(ans[19].ty):same(cb_ret_cb))
+
+  -- InvalidUnit checks on declarator: bad identifier, non-positive array extent, bad rank, depth > 48
+  const expect_invalid_unit = function(td: c.TypeDef, needle: string)
+    const bad = c.Environment("bad_u", {c.Header(path.join(work, "u.titan"), td.name, false, td)}, {}, {}, strings.rep("X", 32))
+    local caught = false
+    do
+      const _ = bad:unit(linux, tools)
+    catch
+      if error is c.InvalidUnit then
+        test.assert(strings.find((error as c.InvalidUnit).message, needle) ~= nil)
+        caught = true
+      else raise end
+    end
+    test.assert(caught, "expected InvalidUnit: " .. needle)
+  end
+  expect_invalid_unit(c.TypeDef("1bad", i32, "u"), "invalid C typedef identifier")
+  expect_invalid_unit(c.TypeDef("ZERO", c.CType.array(i32, 0), "u"), "invalid C array typedef extent")
+  expect_invalid_unit(c.TypeDef("RANK", c.CType.integer(99, 32, true), "u"), "unsupported C integer rank")
+  local deep: c.CType = i32
+  for _ = 1, 52 do deep = c.CType.pointer(deep) end
+  expect_invalid_unit(c.TypeDef("DEEP", deep, "u"), "nesting exceeds 48")
+
+  -- foreign_alias_headers_spec L38: metadata.SourceRecord round-trips inherited_headers (Word + WordPointer)
+  const cfg = checker.ForeignConfig({work}, {}, linux.spec.abi_key)
+  const prov = check_ok(linux.spec, client, cfg, "foreign_alias_cached", path.join(work, "fac.titan"), [[
+foreign type Word = unsigned long
+foreign type WordPointer = *Word
+]], {})
+  test.assert(prov.environment ~= nil and #prov.environment.headers == 2)
+  const pub_view = prov:declared_interface()
+  const pub_hash = sha256.digest("pub-ttmd")
+  const obj_hash = sha256.digest("obj-bytes")
+  const src_rec = metadata.SourceRecord("foreign_alias_cached", strings.rep("R", 32), {}, {}, {}, {}, {}, metadata.test_functions(pub_view), nil, prov.environment.headers)
+  const sealed_src = ok(metadata.encode_source(src_rec, linux.spec, pub_hash, obj_hash, pub_view))
+  const restored = ok(metadata.read_source(sealed_src, "foreign_alias_cached", linux.spec, pub_hash, obj_hash,
+                                           metadata.reader(), running, pub_view))
+  const got_hdrs? = restored.inherited_headers
+  test.assert(got_hdrs ~= nil and #got_hdrs == 2)
+  const restored_imp = checker.Imported.source(pub_view, {}, got_hdrs, {}, {})
+  const _ = check_ok(linux.spec, client, cfg, "foreign_alias_cached_consumer", path.join(work, "facc.titan"), [[
+local provider = import "foreign_alias_cached.titan"
+local function read(p: foreign WordPointer): integer
+  return p[0] as integer
+end
+]], {restored_imp})
+
+  -- foreign_alias_headers_spec L60: transitive 3-module source import retains raw payload origin vs typedef origin
+  fs.write_file(path.join(work, "raw_scope.h"), "struct restored_raw { int member; };\n")
+  const m_origin = check_ok(linux.spec, client, cfg, "scope_origin.item", path.join(work, "origin.titan"), [[
+foreign import "raw_scope.h"
+foreign type Item = restored_raw
+foreign type Pointer = *restored_raw
+foreign type Array = restored_raw[]
+]], {})
+  const m_middle = check_ok(linux.spec, client, cfg, "scope_bridge.middle", path.join(work, "middle.titan"), [[
+local src = import "scope_origin.item.titan"
+]], {m_origin:source_view()})
+  const m_consumer = check_ok(linux.spec, client, cfg, "scope_user.consumer", path.join(work, "consumer.titan"), [[
+local middle = import "scope_bridge.middle.titan"
+function f(a: owned *Item, b: owned Pointer, c_arr: owned Array): integer
+  return (a[0].member + b[0].member + c_arr[0].member) as integer
+end
+]], {m_middle:source_view()})
+  -- Verify owned *Item retains typedef Item while owned Pointer / owned Array pointees retain raw_scope.h tag origin
+  const c_exps = m_consumer:declared_interface().exports
+  case c_exps[1]
+  when func(sym) then
+    case sym.declared.inputs[1]
+    when owned(ptr_it) then
+      case ptr_it when pointer(it) then
+        case it when typedef(orig) then test.assert(orig.name == "Item")
+        else raise "Item lost typedef origin" end
+      else raise "param 1 not pointer" end
+    else raise "param 1 not owned" end
+    case sym.declared.inputs[2]
+    when owned(p_td) then
+      case c.normalized(p_td) when pointer(raw) then
+        case raw when tag(orig) then test.assert(orig.relative_path == "raw_scope.h" and orig.name == "restored_raw")
+        else raise "Pointer lost raw tag origin" end
+      else raise "param 2 not pointer" end
+    else raise "param 2 not owned" end
+    case sym.declared.inputs[3]
+    when owned(a_td) then
+      case c.normalized(a_td) when array(raw) then
+        case raw when tag(orig) then test.assert(orig.relative_path == "raw_scope.h" and orig.name == "restored_raw")
+        else raise "Array lost raw tag origin" end
+      else raise "param 3 not array" end
+    else raise "param 3 not owned" end
+  else raise "missing consumer function" end
+
+  -- foreign_alias_headers_spec L106: foreign type naming lua_State automatically prepends <lua.h> before typedef
+  const m_lua = check_ok(linux.spec, client, cfg, "foreign_alias_state", path.join(work, "fas.titan"), [[
+foreign type StateCallback = function (*lua_State): int
+]], {})
+  test.assert(m_lua.environment ~= nil)
+  const lua_unit = m_lua.environment:unit(linux, tools)
+  const inc_pos? = strings.find(lua_unit.source, "#include <lua.h>")
+  const td_pos? = strings.find(lua_unit.source, "typedef int (*StateCallback)(lua_State *);")
+  test.assert(inc_pos ~= nil and td_pos ~= nil and inc_pos < td_pos,
+    "expected #include <lua.h> before StateCallback typedef:\n" .. lua_unit.source)
+  const cb_ans = ok(client:resolve(linux.spec, m_lua.environment, {q_type("StateCallback")}, running))
+  test.assert(#cb_ans.declarations == 1)
+end
