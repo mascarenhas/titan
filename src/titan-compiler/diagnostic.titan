@@ -1,0 +1,12 @@
+local source = import "titan-compiler.source"
+
+record Diagnostic
+  const span: source.Span
+  const label: string
+  const message: string
+end
+
+function Diagnostic:format(): string
+  const line, column = self.span:line_column()
+  return self.span.file.display_path .. ":" .. line .. ":" .. column .. ": " .. self.message
+end

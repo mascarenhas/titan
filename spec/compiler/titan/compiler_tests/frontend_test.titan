@@ -1,0 +1,304 @@
+local test = import "test"
+local strings = import "string"
+local source = import "titan-compiler.source"
+local parser = import "titan-compiler.parser"
+local syntax = import "titan-compiler.syntax"
+
+local function parse(text: string): syntax.FileSyntax
+  const file = source.SourceFile("test.titan", "/src/test.titan", text, 7)
+  const tree?, issue? = parser.parse(file)
+  if issue then raise issue:format() end
+  test.assert(tree ~= nil and tree.file == file)
+  return tree
+end
+
+local function reject(text: string, label: string, line: integer, column: integer)
+  const file = source.SourceFile("bad.titan", "/src/bad.titan", text, 8)
+  const tree?, issue? = parser.parse(file)
+  test.assert(tree == nil and issue ~= nil, "unexpected acceptance: " .. text)
+  test.assert(issue.label == label, "expected " .. label .. ", got " .. issue.label)
+  const actual_line, actual_column = issue.span:line_column()
+  test.assert(actual_line == line and actual_column == column, issue:format())
+  test.assert(issue.span.file == file and issue.span.first == issue.span.limit)
+end
+
+local function expression(text: string): syntax.Expr
+  const tree = parse("x = " .. text)
+  test.assert(#tree.declarations == 1)
+  case tree.declarations[1].kind
+  when variable(_, _, expr) then return expr
+  else raise "expected variable"
+  end
+end
+
+local function literal(text: string): syntax.Literal
+  const expr = expression(text)
+  test.assert(expr.span:text() == text and expr.span.first == 5 and expr.span.limit == 5 + #text)
+  case expr.kind
+  when literal(item) then return item
+  else raise "expected literal: " .. text
+  end
+end
+
+local function expect_integer(text: string, n: integer)
+  case literal(text)
+  when integer(number, spelling) then test.assert(number == n and spelling == text)
+  else raise "expected integer: " .. text
+  end
+end
+
+local function expect_float(text: string, n: float)
+  case literal(text)
+  when float(number, spelling) then test.assert(number == n and spelling == text)
+  else raise "expected float: " .. text
+  end
+end
+
+local function expect_string(text: string, decoded: string)
+  case literal(text)
+  when string(s) then test.assert(s == decoded, "wrong decoded bytes: " .. text)
+  else raise "expected string: " .. text
+  end
+end
+
+function test_numeric_tags_and_spelling(_: test.Context)
+  expect_integer("0", 0)
+  expect_integer("0x1e", 30)
+  expect_integer("0XFFFFFFFFFFFFFFFF", -1)
+  expect_integer("9223372036854775807", 9223372036854775807)
+  expect_float("9223372036854775808", 0x1p63)
+  expect_float(".5", 0.5)
+  expect_float("4.", 4.0)
+  expect_float("1E+2", 100.0)
+  expect_float("0x1.8p1", 3.0)
+  expect_float("0X2P-1", 1.0)
+  const invalid = { "1337require", "1.2.3", ".1.", "1p5", "1e", "4.." }
+  for i = 1, #invalid do reject("x = " .. invalid[i], "MalformedNumber", 1, 5) end
+end
+
+function test_short_string_escapes(_: test.Context)
+  expect_string([==[""]==], "")
+  expect_string([==['\a\b\f\n\r\t\v\\\'\"']==], "\a\b\f\n\r\t\v\\'\"")
+  expect_string([==["\0;\09;\1000;\255;\x00\xFF"]==], "\0;\t;d0;\255;\0\255")
+  expect_string([==["\u{0}\u{7f}\u{80}\u{20AC}\u{010FFFF}"]==], "\0\127\194\128\226\130\172\244\143\191\191")
+  expect_string("'a\\z \t\r\n\v\fb'", "ab")
+  const breaks = { "\n", "\r", "\r\n", "\n\r" }
+  for i = 1, #breaks do expect_string("'a\\" .. breaks[i] .. "b'", "a\nb") end
+  expect_string("'" .. strings.rep("\\x61", 250) .. "'", strings.rep("a", 250))
+end
+
+function test_committed_escape_diagnostics(_: test.Context)
+  reject([==[x = "\q"]==], "InvalidEscape", 1, 7)
+  reject([==[x = "\256"]==], "MalformedEscape_decimal", 1, 8)
+  reject([==[x = "\xA"]==], "MalformedEscape_x", 1, 8)
+  reject([==[x = "\u{110000}"]==], "MalformedEscape_u", 1, 8)
+  reject([==[x = "\u{}"]==], "MalformedEscape_u", 1, 8)
+  reject([==[x = "\u{7G}"]==], "MalformedEscape_u", 1, 8)
+  reject("x = \"foo\nbar\"", "UnclosedShortString", 2, 1)
+  reject("x = \"foo", "UnclosedShortString", 1, 6)
+  reject("x = \"foo\\", "UnclosedShortString", 1, 10)
+end
+
+function test_long_strings_comments_and_brackets(_: test.Context)
+  expect_string("[[\r\n\\no escapes\n]]", "\\no escapes\n")
+  expect_string("[==[ Hi ]]]]=]==]", " Hi ]]]]=")
+  expect_string("[=[\n\n]]abc]=]", "\n]]abc")
+  reject("x = [=[hello]]", "UnclosedLongString", 1, 8)
+  reject("x = [[\nhello", "UnclosedLongString", 2, 1)
+  reject("x = 1 --[==[test", "UnclosedLongString", 1, 13)
+  const tree = parse("--[[x = false]]\n-- no declaration\n x = true ---[[\n--more")
+  test.assert(#tree.declarations == 1 and tree.declarations[1].span:text() == "x = true")
+  case expression("a[ [=[key]=] ]").kind
+  when index(receiver, key) then test.assert(receiver.span:text() == "a" and key.span:text() == "[=[key]=]")
+  else raise "expected index"
+  end
+  case expression("a[[key]]").kind
+  when call(_, args) then test.assert(#args == 1 and args[1].span:text() == "[[key]]")
+  else raise "expected long-string call"
+  end
+end
+
+local function position(file: source.SourceFile, offset: integer, line: integer, column: integer)
+  const actual_line, actual_column = file:line_column(offset)
+  test.assert(actual_line == line and actual_column == column, "wrong position at byte " .. offset)
+end
+
+function test_byte_columns_and_eof(_: test.Context)
+  const file = source.SourceFile("display.titan", "/path/file.titan", "a\r\n\195\188\nz\r", 42)
+  position(file, 1, 1, 1)
+  position(file, 3, 1, 3)
+  position(file, 4, 2, 1)
+  position(file, 6, 2, 3)
+  position(file, 7, 3, 1)
+  position(file, 9, 3, 3)
+  position(source.SourceFile("lf", "/lf", "\n", 1), 2, 2, 1)
+  test.assert(source.Span(file, 4, 6):text() == "\195\188")
+  const empty = parse("")
+  position(empty.file, 1, 1, 1)
+  test.assert(#empty.declarations == 0 and empty.initializer == nil)
+  reject("local x = 42\r\ny = 1e", "MalformedNumber", 2, 5)
+  reject("x = (1+2", "RParSimpleExp", 1, 9)
+  reject("  @", "fail", 1, 3)
+end
+
+function test_contextual_names_and_postfix(_: test.Context)
+  const tree = parse("local integer = 1; const if = false; function end(integer: integer) return integer end")
+  test.assert(#tree.declarations == 3 and tree.declarations[1].is_local)
+  case tree.declarations[2].kind
+  when variable(is_const, item) then test.assert(is_const and item.name.text == "if")
+  else raise "expected keyword-named variable"
+  end
+  case expression("return17.end(1, integer)").kind
+  when call(callee, args) then
+    test.assert(#args == 2 and args[2].span:text() == "integer")
+    case callee.kind
+    when member(receiver, name) then test.assert(receiver.span:text() == "return17" and name.text == "end")
+    else raise "expected member"
+    end
+  else raise "expected call"
+  end
+  reject("x = f(1,)", "ExpExpList", 1, 9)
+  reject("x = a.", "NameDotExpSuf", 1, 7)
+  reject("x = a[2", "RBracketExpSuf", 1, 8)
+end
+
+function test_precedence_and_occurrence_spans(_: test.Context)
+  case expression("-x ^ -y ^ z + (x) * x").kind
+  when binary(lhs, op, rhs, token) then
+    case op when add() then test.assert(token:text() == "+") else raise "expected add" end
+    case lhs.kind
+    when unary(_, operand) then
+      case operand.kind
+      when binary(_, _, exponent) then test.assert(exponent.span:text() == "-y ^ z")
+      else raise "expected power"
+      end
+    else raise "expected negation"
+    end
+    case rhs.kind
+    when binary(group, _, right) then
+      case group.kind
+      when group(inner) then
+        test.assert(inner ~= right and inner.span.first < right.span.first and inner.span:text() == right.span:text())
+      else raise "missing written grouping"
+      end
+    else raise "expected multiplication"
+    end
+  else raise "expected binary expression"
+  end
+  case expression("a .. b .. c").kind
+  when binary(_, _, right) then test.assert(right.span:text() == "b .. c")
+  else raise "expected right-associated concatenation"
+  end
+  case expression("a - b - c").kind
+  when binary(left) then test.assert(left.span:text() == "a - b")
+  else raise "expected left-associated subtraction"
+  end
+  case expression("a--comment\n <= b and c ~= d").kind
+  when binary(left, op, right) then
+    case op when logical_and() then test.assert(left.span:text() == "a--comment\n <= b" and right.span:text() == "c ~= d")
+    else raise "expected logical and" end
+  else raise "expected comparison chain"
+  end
+end
+
+local const sample = [[function adjust(x: integer): integer
+  local y: integer
+  if x < 0 then
+    y = x + 7
+  else
+    y = x - 7
+  end
+  return y
+end
+]]
+
+local function check_assignment(body: syntax.Block, operator: string)
+  case body.statements[1].kind
+  when assign(targets, expressions) then
+    test.assert(#targets == 1 and targets[1].span:text() == "y" and #expressions == 1)
+    case expressions[1].kind
+    when binary(left, _, right, span) then
+      test.assert(left.span:text() == "x" and span:text() == operator and right.span:text() == "7")
+    else raise "expected branch arithmetic"
+    end
+  else raise "expected assignment"
+  end
+end
+
+function test_adjust_fixture(_: test.Context)
+  const tree = parse(sample)
+  test.assert(#tree.declarations == 1 and tree.initializer == nil)
+  const decl = tree.declarations[1]
+  test.assert(not decl.is_local and decl.span.first == 1 and decl.span.limit == #sample)
+  case decl.kind
+  when func(name, params, results, body) then
+    test.assert(name.text == "adjust" and name.span.first == 10 and name.span.limit == 16)
+    test.assert(#params == 1 and params[1].name.text == "x" and params[1].annotation.span.first == 20)
+    test.assert(#results == 1 and results[1].span:text() == "integer" and #body.statements == 3)
+    case body.statements[1].kind
+    when bind(is_const, bindings, initializers) then
+      test.assert(not is_const and #bindings == 1 and #initializers == 0 and bindings[1].name.text == "y")
+      case bindings[1].annotation.kind when integer() then test.assert(not bindings[1].preserve_option)
+      else raise "expected integer annotation" end
+    else raise "expected uninitialized local"
+    end
+    case body.statements[2].kind
+    when branch(arms, otherwise) then
+      test.assert(#arms == 1 and arms[1].condition.span:text() == "x < 0" and otherwise ~= nil)
+      check_assignment(arms[1].body, "+")
+      check_assignment(otherwise, "-")
+    else raise "expected conditional"
+    end
+    case body.statements[3].kind
+    when return_values(exprs) then test.assert(#exprs == 1 and exprs[1].span:text() == "y")
+    else raise "expected return"
+    end
+  else raise "expected function"
+  end
+end
+
+function test_initializer_and_binding_boundaries(_: test.Context)
+  const tree = parse("  do local a, b -- ?\n  ?  -- trailing\n local c: integer?  end  ")
+  const init = tree.initializer
+  test.assert(init.span.first == 3 and init.span:text() == "do local a, b -- ?\n  ?  -- trailing\n local c: integer?  end")
+  test.assert(init.statements[1].span:text() == "local a, b -- ?\n  ?")
+  test.assert(init.statements[2].span:text() == "local c: integer?")
+  case init.statements[1].kind
+  when bind(_, names, values) then
+    test.assert(#names == 2 and not names[1].preserve_option and names[2].preserve_option and #values == 0)
+  else raise "expected bindings"
+  end
+  reject("function f() x, y end", "AssignAssign", 1, 19)
+end
+
+function test_nested_groups_and_flat_folds(_: test.Context)
+  const nested = strings.rep("(", 16) .. "v" .. strings.rep(")", 16)
+  const grouped = expression(nested)
+  test.assert(grouped.span:text() == nested)
+  const chain = "x" .. strings.rep(" + 1", 256)
+  case expression(chain).kind
+  when binary(lhs, _, rhs) then
+    test.assert(lhs.span.limit == #chain + 1 and rhs.span.first == #chain + 4)
+  else raise "missing left fold"
+  end
+  reject("x = 1 + -", "ExpSimpleExp", 1, 10)
+end
+
+function test_wide_lists_and_recovery(_: test.Context)
+  const first = parse(strings.rep("local x = 42\n", 256))
+  test.assert(#first.declarations == 256 and first.declarations[256].span:text() == "local x = 42")
+  reject("x = f(" .. strings.rep("1,", 100) .. "1)", "ListTooLong", 1, 208)
+  reject("function f(): integer return 1 + end", "OpExp", 1, 34)
+  reject("function f() if 1 else end end", "ThenIf", 1, 19)
+  case expression("f(" .. strings.rep("1,", 99) .. "1)").kind
+  when call(_, args) then test.assert(#args == 100 and args[100].span:text() == "1")
+  else raise "expected full argument list"
+  end
+  const last = parse("do local x? = f() end")
+  test.assert(#last.declarations == 0 and #last.initializer.statements == 1)
+  case last.initializer.statements[1].kind
+  when bind(_, bindings) then test.assert(bindings[1].preserve_option and bindings[1].annotation == nil)
+  else raise "expected inferred option"
+  end
+  test.assert(#first.declarations == 256 and first.declarations[1].span.file ~= last.file)
+end

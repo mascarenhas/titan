@@ -1,0 +1,161 @@
+local function identifier(file: source.SourceFile, first: integer, text: string,
+                          limit: integer): syntax.Identifier
+  return syntax.Identifier(source.Span(file, first, limit), text)
+end
+
+local function name_expr(name: syntax.Identifier): syntax.Expr
+  return syntax.Expr(name.span, syntax.ExprKind.name(name))
+end
+
+local function literal_expr(file: source.SourceFile, first: integer, literal: syntax.Literal,
+                            limit: integer): syntax.Expr
+  return syntax.Expr(source.Span(file, first, limit), syntax.ExprKind.literal(literal))
+end
+
+local function group_expr(file: source.SourceFile, first: integer, expr: syntax.Expr,
+                          limit: integer): syntax.Expr
+  return syntax.Expr(source.Span(file, first, limit), syntax.ExprKind.group(expr))
+end
+
+local union Suffix
+  call(args: const {syntax.Expr}, limit: integer)
+  member(syntax.Identifier)
+  index(key: syntax.Expr, limit: integer)
+end
+
+local function string_call(expr: syntax.Expr): Suffix
+  return Suffix.call({expr}, expr.span.limit)
+end
+
+local function apply_suffix(receiver: syntax.Expr, suffix: Suffix): syntax.Expr
+  const span = receiver.span
+  case suffix
+  when member(name) then
+    return syntax.Expr(source.Span(span.file, span.first, name.span.limit), syntax.ExprKind.member(receiver, name))
+  when call(args, limit) then
+    return syntax.Expr(source.Span(span.file, span.first, limit), syntax.ExprKind.call(receiver, args))
+  when index(key, limit) then
+    return syntax.Expr(source.Span(span.file, span.first, limit), syntax.ExprKind.index(receiver, key))
+  end
+end
+
+local union Operation
+  unary(syntax.UnaryOp)
+  binary(syntax.BinaryOp)
+end
+
+local record Operator
+  const kind: Operation
+  const precedence: integer
+  const right_associative: boolean
+end
+
+local record OperatorToken
+  const operator: Operator
+  const span: source.Span
+end
+
+local function operator_token(file: source.SourceFile, first: integer, operator: Operator,
+                              limit: integer): OperatorToken
+  return OperatorToken(operator, source.Span(file, first, limit))
+end
+
+local function infix(token: peg.Pattern, op: syntax.BinaryOp, precedence: integer, right: boolean?): peg.Pattern
+  return peg.sequence(token, peg.constant(Operator(Operation.binary(op), precedence, right == true)))
+end
+
+local function prefix_op(token: peg.Pattern, op: syntax.UnaryOp): peg.Pattern
+  return peg.sequence(token, peg.constant(Operator(Operation.unary(op), 12, true)))
+end
+
+local function binary_operators(): peg.Pattern
+  return peg.choice(
+    infix(keyword("or"), syntax.BinaryOp.logical_or(), 1),
+    infix(keyword("and"), syntax.BinaryOp.logical_and(), 2),
+    infix(peg.literal("=="), syntax.BinaryOp.eq(), 3),
+    infix(peg.literal("~="), syntax.BinaryOp.ne(), 3),
+    infix(peg.compile("'<' ![=<|]"), syntax.BinaryOp.lt(), 3),
+    infix(peg.compile("'>' ![=>]"), syntax.BinaryOp.gt(), 3),
+    infix(peg.literal("<="), syntax.BinaryOp.le(), 3),
+    infix(peg.literal(">="), syntax.BinaryOp.ge(), 3),
+    infix(peg.compile("'|' !'>'"), syntax.BinaryOp.bit_or(), 4),
+    infix(peg.compile("'~' !'='"), syntax.BinaryOp.bit_xor(), 5),
+    infix(peg.literal("&"), syntax.BinaryOp.bit_and(), 6),
+    infix(peg.literal("<<"), syntax.BinaryOp.shl(), 7),
+    infix(peg.literal(">>"), syntax.BinaryOp.shr(), 7),
+    infix(peg.compile("'..' !'.'"), syntax.BinaryOp.concat(), 8, true),
+    infix(peg.literal("+"), syntax.BinaryOp.add(), 9),
+    infix(peg.compile("'-' !'-'"), syntax.BinaryOp.sub(), 9),
+    infix(peg.literal("*"), syntax.BinaryOp.mul(), 10),
+    infix(peg.compile("'/' !'/'"), syntax.BinaryOp.div(), 10),
+    infix(peg.literal("//"), syntax.BinaryOp.idiv(), 10),
+    infix(peg.literal("%"), syntax.BinaryOp.mod(), 10),
+    infix(peg.literal("^"), syntax.BinaryOp.pow(), 13, true))
+end
+
+local function unary_operators(): peg.Pattern
+  return peg.choice(
+    prefix_op(keyword("not"), syntax.UnaryOp.logical_not()),
+    prefix_op(peg.compile("'-' !'-'"), syntax.UnaryOp.negate()),
+    prefix_op(peg.compile("'~' !'='"), syntax.UnaryOp.bit_not()),
+    prefix_op(peg.literal("#"), syntax.UnaryOp.length()))
+end
+
+local record Operand
+  const prefixes: {OperatorToken}
+  const expression: syntax.Expr
+end
+
+local record Precedence
+  const operators: {OperatorToken}
+  const values: {syntax.Expr}
+end
+
+-- Prefix operators always wait for their operand. A following power binds
+-- more tightly, so both -a^b and a^-b^c reduce without recursive PEG calls.
+local function Precedence:push(operand: Operand)
+  const operators = self.operators
+  for i = 1, #operand.prefixes do operators[#operators + 1] = operand.prefixes[i] end
+  self.values[#self.values + 1] = operand.expression
+end
+
+local function Precedence:reduce()
+  const operators, values = self.operators, self.values
+  const token = operators[#operators]
+  operators[#operators] = nil
+  const rhs = values[#values]
+  case token.operator.kind
+  when unary(op) then
+    const span = source.Span(token.span.file, token.span.first, rhs.span.limit)
+    values[#values] = syntax.Expr(span, syntax.ExprKind.unary(op, rhs, token.span))
+  when binary(op) then
+    values[#values] = nil
+    const lhs = values[#values]
+    const span = source.Span(token.span.file, lhs.span.first, rhs.span.limit)
+    values[#values] = syntax.Expr(span, syntax.ExprKind.binary(lhs, op, rhs, token.span))
+  end
+end
+
+local function begin_expression(first: Operand): Precedence
+  const state = Precedence({}, {})
+  state:push(first)
+  return state
+end
+
+local function step(state: Precedence, token: OperatorToken, rhs: Operand): Precedence
+  const operators, incoming = state.operators, token.operator
+  while #operators > 0 do
+    const previous = operators[#operators].operator.precedence
+    if previous < incoming.precedence or
+       (previous == incoming.precedence and incoming.right_associative) then break end
+    state:reduce()
+  end
+  operators[#operators + 1] = token
+  state:push(rhs)
+  return state
+end
+
+local function finish_expression(state: Precedence): syntax.Expr
+  while #state.operators > 0 do state:reduce() end
+  return state.values[1]
+end

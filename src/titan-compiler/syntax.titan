@@ -1,0 +1,128 @@
+local source = import "titan-compiler.source"
+
+record Identifier
+  const span: source.Span
+  const text: string
+end
+
+record TypeSyntax
+  const span: source.Span
+  const kind: TypeKind
+end
+
+union TypeKind
+  nil_type()
+  boolean()
+  integer()
+  float()
+  string()
+  value()
+  named(Identifier)
+  option(TypeSyntax)
+end
+
+record Parameter
+  const name: Identifier
+  const annotation: TypeSyntax
+end
+
+record Binding
+  const name: Identifier
+  const annotation: TypeSyntax?
+  const preserve_option: boolean
+end
+
+union Literal
+  nil_value()
+  boolean(boolean)
+  integer(number: integer, spelling: string)
+  float(number: float, spelling: string)
+  string(string)
+end
+
+union UnaryOp
+  negate()
+  logical_not()
+  bit_not()
+  length()
+end
+
+union BinaryOp
+  logical_or()
+  logical_and()
+  eq()
+  ne()
+  lt()
+  le()
+  gt()
+  ge()
+  bit_or()
+  bit_xor()
+  bit_and()
+  shl()
+  shr()
+  concat()
+  add()
+  sub()
+  mul()
+  div()
+  idiv()
+  mod()
+  pow()
+end
+
+record Expr
+  const span: source.Span
+  const kind: ExprKind
+end
+
+union ExprKind
+  name(Identifier)
+  literal(Literal)
+  unary(op: UnaryOp, operand: Expr, operator_span: source.Span)
+  binary(left: Expr, op: BinaryOp, right: Expr, operator_span: source.Span)
+  group(Expr)
+  call(callee: Expr, arguments: const {Expr})
+  member(receiver: Expr, name: Identifier)
+  index(receiver: Expr, key: Expr)
+end
+
+record Block
+  const span: source.Span
+  const statements: const {Stmt}
+end
+
+record Branch
+  const condition: Expr
+  const body: Block
+end
+
+record Stmt
+  const span: source.Span
+  const kind: StmtKind
+end
+
+union StmtKind
+  bind(is_const: boolean, bindings: const {Binding}, initializers: const {Expr})
+  assign(targets: const {Expr}, expressions: const {Expr})
+  branch(arms: const {Branch}, otherwise: Block?)
+  return_values(expressions: const {Expr})
+  call(Expr)
+end
+
+record Decl
+  const span: source.Span
+  const is_local: boolean
+  const kind: DeclKind
+end
+
+union DeclKind
+  func(name: Identifier, parameters: const {Parameter}, results: const {TypeSyntax}, body: Block)
+  variable(is_const: boolean, binding: Binding, initializer: Expr?)
+end
+
+record FileSyntax
+  const file: source.SourceFile
+  const declarations: const {Decl}
+  const initializer: Block?
+end

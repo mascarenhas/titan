@@ -1,0 +1,111 @@
+local peg = import "peg"
+local source = import "titan-compiler.source"
+local diagnostic = import "titan-compiler.diagnostic"
+local syntax = import "titan-compiler.syntax"
+
+local const grammar: peg.Pattern?
+
+--- Parse one revision. The worker reuses the grammar, never the source or lists.
+function parse(file: source.SourceFile): (syntax.FileSyntax?, diagnostic.Diagnostic?)
+  const tree, label, position = grammar:match(file.bytes, 1, file)
+  if tree == nil then return nil, syntax_error(file, label as string, position as integer) end
+  return tree as syntax.FileSyntax, nil
+catch
+  if error is diagnostic.Diagnostic then return nil, error as diagnostic.Diagnostic end
+  raise
+end
+
+do
+  const defs = terminals()
+  const actions = {
+    peg.define("binary", binary_operators()), peg.define("unary", unary_operators()),
+    peg.define("nil_literal", peg.constant(syntax.Literal.nil_value())),
+    peg.define("true_literal", peg.constant(syntax.Literal.boolean(true))),
+    peg.define("false_literal", peg.constant(syntax.Literal.boolean(false))),
+    peg.define_value("fresh", fresh), peg.define_value("append", append),
+    peg.define_value("freeze", freeze), peg.define_value("checked", checked_list),
+    peg.define_value("identifier", identifier), peg.define_value("program", program),
+    peg.define_value("top_variable", top_variable), peg.define_value("top_function", top_function),
+    peg.define_value("annotation", annotation), peg.define_value("parameter", syntax.Parameter.new),
+    peg.define_value("block", block), peg.define_value("binding", binding),
+    peg.define_value("bind", bind), peg.define_value("candidate", candidate),
+    peg.define_value("return_values", return_values), peg.define_value("branch", branch),
+    peg.define_value("arm", syntax.Branch.new), peg.define_value("name_expr", name_expr),
+    peg.define_value("text", syntax.Literal.string), peg.define_value("literal_expr", literal_expr),
+    peg.define_value("group_expr", group_expr), peg.define_value("string_call", string_call),
+    peg.define_value("call", Suffix.call), peg.define_value("member", Suffix.member),
+    peg.define_value("index", Suffix.index), peg.define_value("apply_suffix", apply_suffix),
+    peg.define_value("operator", operator_token), peg.define_value("operand", Operand.new),
+    peg.define_value("begin_expression", begin_expression), peg.define_value("step", step),
+    peg.define_value("finish_expression", finish_expression),
+  }
+  for i = 1, #actions do defs[#defs + 1] = actions[i] end
+
+  -- Fixed tokens are external patterns, not additional Relabel rules. FIRST
+  -- predicates inspect only bounded heads, never an expression or a block.
+  grammar = peg.compile([==[
+    program <- (%file S ((fresh (&declstart decl^TopLevelDecl)*) ~> append)
+               (initializer / %absent) !.) -> program
+    initializer <- (%file {} %DO S statements^Statement %END^EndBlock {}) -> block S
+    S <- %SKIP
+    fresh <- {} -> fresh
+    empty <- fresh -> freeze
+    raw_name <- (%file {} {%NAME} {}) -> identifier
+    name <- raw_name S
+    anyname <- (%file {} {%ANYNAME} {}) -> identifier S
+
+    declstart <- ';' / variablehead / %LOCAL / %FUNCTION
+    decl <- ';' S / &variablehead variable^AssignVar / &(%LOCAL S %FUNCTION / %FUNCTION) func^NameFunc
+    variablehead <- %ANYNAME S (':' / %ASSIGN) / %LOCAL S %ANYNAME S (':' / %ASSIGN)
+                  / %CONST S %ANYNAME S (':' / %ASSIGN) / %LOCAL S %CONST S %ANYNAME S (':' / %ASSIGN)
+    localopt <- %LOCAL S !(':' / %ASSIGN) %yes / %no
+    constopt <- %CONST S !(':' / %ASSIGN) %yes / %no
+    variable <- (%file {} localopt constopt anyname
+                (':' S type^TypeDecl (%ASSIGN S exp^ExpVarDec / %absent)
+                / %absent %ASSIGN S exp^ExpVarDec)) -> top_variable
+    func <- (%file {} localopt %FUNCTION S anyname^NameFunc '('^LParPList S
+             parameters^DeclParList ')'^RParPList S (':' S results^TypeFunc / empty)
+             block^Statement %END^EndFunc {}) -> top_function S
+    parameters <- (%file ((fresh (&%NAME parameter^DeclParList (',' S parameter^DeclParList)*)?) ~> append) {}) -> checked
+    parameter <- (name ':'^ParamSemicolon S type^TypeDecl) -> parameter
+    type <- (anyname ('?' {} S / %absent)) -> annotation
+    results <- '(' S ((fresh (type (',' S type^TypelistType)*)?) ~> append) -> freeze ')'^RParenTypelist S
+             / ((fresh type) ~> append) -> freeze
+
+    block <- (%file {} statements %absent) -> block
+    statements <- (fresh (&stmtstart stmt^Statement)* (&%RETURN ret^ExpReturn)?) ~> append
+    stmtstart <- ';' / %LOCAL / %CONST / %IF / start
+    stmt <- ';' S / &%IF conditional^Statement / &(%LOCAL S %FUNCTION) %{LocalFunctionInBlock}
+          / (%file {} (%LOCAL S)? %CONST S %yes bindings^DeclLocal %ASSIGN^AssignLocal S exprs^ExpLocal) -> bind
+          / (%file {} %LOCAL S %no bindings^DeclLocal (%ASSIGN S exprs^ExpLocal / empty)) -> bind
+          / &start assignment_or_call^ExpStat
+    bindings <- ((fresh binding (S ',' S binding^DeclParList)*) ~> append) -> freeze {} S
+    binding <- (raw_name (S '?' %yes / %no) (S ':' S type^TypeDecl / %absent)) -> binding
+    assignment_or_call <- (((fresh prefix (',' S prefix^ExpVarList)*) ~> append) {}
+                           (%ASSIGN S exprs^ExpAssign / %absent)) -> candidate
+    ret <- (%file {} %RETURN {} S (&start exprs^ExpReturn / empty) (';' {} S / %absent)) -> return_values
+    conditional <- (%file {} %IF S ((fresh first_arm^ExpIf (%ELSEIF S next_arm^ExpElseIf)*) ~> append)
+                    (%ELSE S block^Statement / %absent) %END^EndIf {}) -> branch S
+    first_arm <- (exp %THEN^ThenIf S block^Statement) -> arm
+    next_arm <- (exp %THEN^ThenElseIf S block^Statement) -> arm
+
+    exprs <- &start (%file ((fresh exp^ExpExpList (',' S exp^ExpExpList)*) ~> append) {}) -> checked
+    start <- base_start / %NOT / [#~-]
+    base_start <- %NAME / %NIL / %FALSE / %TRUE / '(' / [0-9] / '.' [0-9] / ['"[]
+    string_start <- ['"] / '[' [=[]
+    exp <- &start (((operand -> begin_expression) {: binary operand^OpExp :}*) ~> step) -> finish_expression
+    binary <- (%file {} %binary {}) -> operator S
+    unary <- (%file {} %unary {}) -> operator S
+    operand <- &start (((fresh unary*) ~> append) prefix^ExpSimpleExp) -> operand
+    prefix <- &base_start (base^ExpSimpleExp (&suffixstart suffix^ExpSuffix)*) ~> apply_suffix
+    base <- name -> name_expr / (%file {} scalar {}) -> literal_expr S / string_expr
+          / (%file {} '(' S exp^ExpSimpleExp ')'^RParSimpleExp {}) -> group_expr S
+    scalar <- %NUMBER / %NIL %nil_literal / %TRUE %true_literal / %FALSE %false_literal
+    string_expr <- (%file {} (%STRING -> text) {}) -> literal_expr S
+    suffixstart <- %DOT / '(' / %LBRACKET / string_start
+    suffix <- (%DOT S anyname^NameDotExpSuf) -> member
+            / ('(' S (&start exprs^ExpExpList / empty) ')'^RParFuncArgs {}) -> call S
+            / (%LBRACKET S exp^ExpExpSuf ']'^RBracketExpSuf {}) -> index S
+            / string_expr -> string_call
+  ]==], defs)
+end

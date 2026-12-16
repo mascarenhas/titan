@@ -1,0 +1,56 @@
+local strings = import "string"
+
+--- One revision of a source file. Paths are supplied by the resolver.
+record SourceFile
+  const display_path: string
+  const canonical_path: string
+  const bytes: string
+  const revision: integer
+  local const line_starts: const {integer}
+end
+
+function SourceFile.new(display_path: string, canonical_path: string,
+                        bytes: string, revision: integer): SourceFile
+  const starts = {1}
+  local cursor = 1
+  while true do
+    const newline? = strings.find(bytes, "\n", cursor)
+    if newline == nil then break end
+    cursor = newline + 1
+    starts[#starts + 1] = cursor
+  end
+  return { display_path = display_path, canonical_path = canonical_path,
+           bytes = bytes, revision = revision, line_starts = starts as const {integer} }
+end
+
+--- The compiler counts LF only, even in CRLF, and reports byte columns.
+function SourceFile:line_column(offset: integer): (integer, integer)
+  if offset < 1 or offset > #self.bytes + 1 then raise "source offset outside file" end
+  const starts = self.line_starts
+  local lo, hi = 1, #starts
+  while lo < hi do
+    const mid = (lo + hi + 1) >> 1
+    if starts[mid] <= offset then lo = mid else hi = mid - 1 end
+  end
+  return lo, offset - starts[lo] + 1
+end
+
+--- Half-open byte range [first, limit); EOF is a valid empty span.
+record Span
+  const file: SourceFile
+  const first: integer
+  const limit: integer
+end
+
+function Span.new(file: SourceFile, first: integer, limit: integer): Span
+  if first < 1 or limit < first or limit > #file.bytes + 1 then raise "invalid source span" end
+  return { file = file, first = first, limit = limit }
+end
+
+function Span:line_column(): (integer, integer)
+  return self.file:line_column(self.first)
+end
+
+function Span:text(): string
+  return strings.sub(self.file.bytes, self.first, self.limit - 1)
+end

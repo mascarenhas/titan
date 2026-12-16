@@ -1,0 +1,98 @@
+-- LPeg invokes these erased list actions one item at a time. A new Array is
+-- created per capture, then frozen once when it enters a syntax node.
+local function fresh<|T|>(_: integer): {T}
+  return {}
+end
+
+local function append<|T|>(items: {T}, item: T): {T}
+  items[#items + 1] = item
+  return items
+end
+
+local function freeze<|T|>(items: {T}): const {T}
+  return items as const {T}
+end
+
+local function checked_list<|T|>(file: source.SourceFile, items: {T}, limit: integer): const {T}
+  if #items > 100 then raise syntax_error(file, "ListTooLong", limit) end
+  return items as const {T}
+end
+
+local function annotation(name: syntax.Identifier, limit: integer?): syntax.TypeSyntax
+  local kind: syntax.TypeKind
+  if name.text == "nil" then kind = syntax.TypeKind.nil_type()
+  elseif name.text == "boolean" then kind = syntax.TypeKind.boolean()
+  elseif name.text == "integer" then kind = syntax.TypeKind.integer()
+  elseif name.text == "float" then kind = syntax.TypeKind.float()
+  elseif name.text == "string" then kind = syntax.TypeKind.string()
+  elseif name.text == "value" then kind = syntax.TypeKind.value()
+  else kind = syntax.TypeKind.named(name) end
+  const base = syntax.TypeSyntax(name.span, kind)
+  if limit == nil then return base end
+  const span = source.Span(name.span.file, name.span.first, limit)
+  return syntax.TypeSyntax(span, syntax.TypeKind.option(base))
+end
+
+local function binding(name: syntax.Identifier, preserve: boolean, typ: syntax.TypeSyntax?): syntax.Binding
+  return syntax.Binding(name, typ, preserve)
+end
+
+local function top_variable(file: source.SourceFile, first: integer, is_local: boolean,
+                            is_const: boolean, name: syntax.Identifier, typ: syntax.TypeSyntax?,
+                            expr: syntax.Expr?): syntax.Decl
+  const limit = expr and expr.span.limit or typ.span.limit
+  const item = syntax.Binding(name, typ, false)
+  return syntax.Decl(source.Span(file, first, limit), is_local, syntax.DeclKind.variable(is_const, item, expr))
+end
+
+local function top_function(file: source.SourceFile, first: integer, is_local: boolean,
+                            name: syntax.Identifier, params: const {syntax.Parameter},
+                            results: const {syntax.TypeSyntax}, body: syntax.Block, limit: integer): syntax.Decl
+  const kind = syntax.DeclKind.func(name, params, results, body)
+  return syntax.Decl(source.Span(file, first, limit), is_local, kind)
+end
+
+local function block(file: source.SourceFile, first: integer, statements: {syntax.Stmt},
+                     end_limit: integer?): syntax.Block
+  const limit = end_limit or (#statements == 0 and first or statements[#statements].span.limit)
+  return syntax.Block(source.Span(file, first, limit), statements as const {syntax.Stmt})
+end
+
+local function bind(file: source.SourceFile, first: integer, is_const: boolean,
+                    bindings: const {syntax.Binding}, bindings_limit: integer, exprs: const {syntax.Expr}): syntax.Stmt
+  local limit = bindings_limit
+  if #exprs > 0 then
+    limit = exprs[#exprs].span.limit
+  else
+    const last = bindings[#bindings]
+    if last.annotation then limit = last.annotation.span.limit end
+  end
+  return syntax.Stmt(source.Span(file, first, limit), syntax.StmtKind.bind(is_const, bindings, exprs))
+end
+
+local function candidate(targets: {syntax.Expr}, next_pos: integer,
+                         exprs: (const {syntax.Expr})?): syntax.Stmt
+  const first = targets[1]
+  if exprs == nil then
+    if #targets > 1 then raise syntax_error(first.span.file, "AssignAssign", next_pos) end
+    return syntax.Stmt(first.span, syntax.StmtKind.call(first))
+  end
+  const span = source.Span(first.span.file, first.span.first, exprs[#exprs].span.limit)
+  return syntax.Stmt(span, syntax.StmtKind.assign(targets as const {syntax.Expr}, exprs))
+end
+
+local function return_values(file: source.SourceFile, first: integer, keyword_limit: integer,
+                             exprs: const {syntax.Expr}, semicolon_limit: integer?): syntax.Stmt
+  const limit = semicolon_limit or (#exprs > 0 and exprs[#exprs].span.limit or keyword_limit)
+  return syntax.Stmt(source.Span(file, first, limit), syntax.StmtKind.return_values(exprs))
+end
+
+local function branch(file: source.SourceFile, first: integer, arms: {syntax.Branch},
+                      otherwise: syntax.Block?, limit: integer): syntax.Stmt
+  const kind = syntax.StmtKind.branch(arms as const {syntax.Branch}, otherwise)
+  return syntax.Stmt(source.Span(file, first, limit), kind)
+end
+
+local function program(file: source.SourceFile, decls: {syntax.Decl}, initializer: syntax.Block?): syntax.FileSyntax
+  return syntax.FileSyntax(file, decls as const {syntax.Decl}, initializer)
+end

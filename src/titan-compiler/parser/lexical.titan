@@ -1,0 +1,113 @@
+local math = import "math"
+local strings = import "string"
+
+-- Validation is eager so a malformed token commits at the correct byte. Keep
+-- decoded values in delayed captures, not on the match-time capture stack.
+local function valid_number(_: string, _: integer, spelling: string): boolean
+  return math.tonumber(spelling) ~= nil
+end
+
+local function numeral(spelling: string): syntax.Literal
+  const number = math.tonumber(spelling)
+  -- `is integer` also accepts integral floats. Fractional and exponent syntax
+  -- must retain the float tag even when the value is exactly representable.
+  if number is integer and not strings.find(spelling, ".") then
+    const prefix = strings.sub(spelling, 1, 2)
+    const hex = prefix == "0x" or prefix == "0X"
+    if not strings.find(spelling, hex and "p" or "e") and
+       not strings.find(spelling, hex and "P" or "E") then
+      return syntax.Literal.integer(number as integer, spelling)
+    end
+  end
+  return syntax.Literal.float(number as float, spelling)
+end
+
+local function valid_unicode(_: string, _: integer, digits: string): boolean
+  local first = 1
+  while first <= #digits and strings.byte(digits, first) == 48 do first = first + 1 end
+  if #digits - first + 1 > 6 then return false end
+  return (math.tonumber(digits, 16) as integer) <= 0x10ffff
+end
+
+local function utf8_char(n: integer): string
+  if n < 0x80 then return strings.char(n) end
+  const last = 0x80 | (n & 0x3f)
+  if n < 0x800 then return strings.char(0xc0 | (n >> 6), last) end
+  const third = 0x80 | ((n >> 6) & 0x3f)
+  if n < 0x10000 then return strings.char(0xe0 | (n >> 12), third, last) end
+  return strings.char(0xf0 | (n >> 18), 0x80 | ((n >> 12) & 0x3f), third, last)
+end
+
+local const escapes: {string: string} = {
+  ["a"] = "\a", ["b"] = "\b", ["f"] = "\f", ["n"] = "\n", ["r"] = "\r",
+  ["t"] = "\t", ["v"] = "\v", ["\\"] = "\\", ["'"] = "'", ['"'] = '"',
+  ["\n"] = "\n", ["\r"] = "\n", ["z"] = "",
+}
+
+local function decode_escape(raw: string): string
+  const kind = strings.sub(raw, 2, 2)
+  const simple? = escapes[kind]
+  if simple ~= nil then return simple end
+  if kind == "x" then return strings.char(math.tonumber(strings.sub(raw, 3), 16) as integer) end
+  if kind == "u" then return utf8_char(math.tonumber(strings.sub(raw, 4, -2), 16) as integer) end
+  return strings.char(math.tointeger(strings.sub(raw, 2)))
+end
+
+local function keyword(word: string): peg.Pattern
+  return peg.sequence(peg.literal(word), peg.negative(peg.compile("[a-zA-Z_0-9]")))
+end
+
+local function terminals(): {peg.Definition}
+  const newline = peg.choice(peg.literal("\n\r"), peg.literal("\r\n"), peg.set("\r\n"))
+  const space = peg.set(" \t\n\v\f\r")
+  const long_string = peg.compile([==[
+    '[' {:level: '='* :} '[' %newline?
+    ({(!(']' =level ']') .)*} ']' =level ']' / %{UnclosedLongString})
+  ]==], { peg.define("newline", newline) })
+  const skip = peg.compile([=[
+    (%space+ / '--' (%long -> 0 / (!%nl .)* %nl?))*
+  ]=], { peg.define("space", space), peg.define("long", long_string) })
+  const quoted = peg.compile([==[
+    quoted <- '"' ({~ (!'"' part)* ~} '"' / %{UnclosedShortString})
+            / "'" ({~ (!"'" part)* ~} "'" / %{UnclosedShortString})
+    part <- %eol %{UnclosedShortString} / escape / .
+    escape <- ('\' (!. %{UnclosedShortString} / [abfnrtv\'"] / %newline / decimal
+                / 'u' ((('{' {hex+} '}') => validate) / %{MalformedEscape_u})
+                / 'x' (hex hex / %{MalformedEscape_x}) / 'z' %space* / %{InvalidEscape})) -> decode
+    hex <- [a-fA-F0-9]
+    decimal <- [01] [0-9] [0-9] / '2' [0-4] [0-9] / '25' [0-5]
+             / [0-9] [0-9] ![0-9] / [0-9] (![0-9] / %{MalformedEscape_decimal})
+  ]==], {
+    peg.define("eol", peg.set("\r\n")), peg.define("newline", newline), peg.define("space", space),
+    peg.define_value("validate", valid_unicode), peg.define_value("decode", decode_escape),
+  })
+  const number = peg.compile([=[
+    &('.'? [0-9]) ({({([EePp] [+-]? / [a-zA-Z0-9.])+} => valid)} / %{MalformedNumber}) -> numeral
+  ]=], { peg.define_value("valid", valid_number), peg.define_value("numeral", numeral) })
+  const words = {
+    "and", "as", "break", "case", "catch", "const", "defer", "do", "else", "elseif", "end",
+    "false", "finally", "for", "foreign", "function", "goto", "if", "import", "in", "interface",
+    "is", "local", "nil", "not", "or", "owned", "raise", "record", "repeat", "return", "then",
+    "true", "type", "union", "until", "when", "while",
+  }
+  const reserved: {peg.Pattern} = {}
+  const defs: {peg.Definition} = {
+    peg.define("file", peg.argument(1)), peg.define("absent", peg.constant(nil)),
+    peg.define("yes", peg.constant(true)), peg.define("no", peg.constant(false)),
+    peg.define("SKIP", skip), peg.define("NUMBER", number),
+    peg.define("STRING", peg.choice(quoted, long_string)),
+    peg.define("ASSIGN", peg.compile("'=' !'='")),
+    peg.define("DOT", peg.compile("'.' ![.0-9]")),
+    peg.define("LBRACKET", peg.compile("'[' !('='* '[')")),
+  }
+  for i = 1, #words do
+    const word = words[i]
+    const pattern = keyword(word)
+    reserved[i] = pattern
+    defs[#defs + 1] = peg.define(strings.upper(word), pattern)
+  end
+  const identifier = peg.compile("[a-zA-Z_] [a-zA-Z_0-9]*")
+  defs[#defs + 1] = peg.define("ANYNAME", identifier)
+  defs[#defs + 1] = peg.define("NAME", peg.difference(identifier, peg.choice(...reserved)))
+  return defs
+end
