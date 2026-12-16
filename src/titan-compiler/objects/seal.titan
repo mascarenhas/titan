@@ -1,0 +1,167 @@
+-- All object identities are computed before inserting the private section.
+-- The same format reader and link transformation handle fresh and cached
+-- primaries. Neither path decodes an unapproved S1 compiler product.
+local record Binding
+  const image: Image
+  const public_bytes: string
+  const public_digest: string
+  const object_digest: string
+  const inputs: const {metadata.Input}
+end
+
+local function extent(file: Slice, target: targets.TargetSpec, name: string?): Image
+  const hash = sha256.Context()
+  token(hash, "titan-object\0\1")
+  token(hash, target.triple)
+  token(hash, target.abi_key)
+  const image = parse(file, target, hash)
+  if not image.relocatable then reject("primary is not a relocatable object") end
+  const stem = image:sole_stem()
+  if name and stem ~= mangle(name) then reject("primary protocol name mismatch") end
+  image:protocol(stem)
+  return image
+end
+
+local function relative(path: string)
+  if #path == 0 or #path > 4096 or strings.find(path, "\0") or strings.find(path, "\\") or strings.find(path, ":") then
+    reject("invalid relative companion path")
+  end
+  const padded = "/" .. path .. "/"
+  if strings.find(padded, "//") or strings.find(padded, "/../") or strings.find(padded, "/./") then
+    reject("noncanonical companion path")
+  end
+end
+
+local function check_paths(items: const {metadata.Input}, target: targets.TargetSpec)
+  const seen: {string: boolean} = {}
+  for i = 1, #items do
+    const path = items[i].path
+    relative(path)
+    local key = path
+    case target.object_format
+    when coff() then key = strings.lower(path)
+    end
+    if seen[key] then reject("duplicate companion file") end
+    seen[key] = true
+  end
+end
+
+local function match_inputs(actual: const {metadata.Input}, expected: const {metadata.Input})
+  if #actual ~= #expected then reject("companion count mismatch") end
+  for i = 1, #actual do
+    if actual[i].path ~= expected[i].path or actual[i].digest ~= expected[i].digest then
+      reject("companion identity mismatch")
+    end
+  end
+end
+
+local function bind(files: backend.ObjectSet, target: targets.TargetSpec, name: string?, budget: Budget): Binding
+  const image = extent(input(files.primary.bytes, budget), target, name)
+  const data = image:envelope()
+  const public_digest = take(metadata.checksum(data, false))
+  const hash = image.hash
+  token(hash, "companions")
+  word(hash, #files.companions)
+  const inputs: {metadata.Input} = {}
+  local total = #files.primary.bytes
+  for i = 1, #files.companions do
+    budget:row()
+    const file = files.companions[i]
+    relative(file.name)
+    if #file.bytes > file_limit - total then reject("object set exceeds byte limit") end
+    total = total + #file.bytes
+    const part = parse(input(file.bytes, budget), target, nil)
+    if not part.relocatable or part.private_bytes or part.public_bytes then reject("invalid companion object") end
+    const digest = sha256.digest(file.bytes)
+    token(hash, file.name)
+    token(hash, digest)
+    inputs[i] = metadata.Input(file.name, digest)
+  end
+  const ordered = inputs as const {metadata.Input}
+  check_paths(ordered, target)
+  return Binding(image, data, public_digest, hash:finish(), ordered)
+end
+
+local function source_bytes(image: Image): string
+  if not image.private_bytes then raise Refusal.invalid("missing source record") end
+  return image.private_bytes:copy()
+end
+
+local function emit(image: Image, source_record: string?): string
+  case image.rewrite
+  when elf(plan) then return plan:emit(image.file, source_record)
+  when macho(plan) then return plan:emit(image.file, source_record)
+  when coff(plan) then return plan:emit(image.file, source_record)
+  when wasm(length) then return emit_wasm(image.file, length, source_record)
+  end
+end
+
+local function transform(files: backend.ObjectSet, original: Binding, target: targets.TargetSpec,
+                         source_record: string?): backend.ObjectSet
+  const primary = backend.ObjectFile(files.primary.name, emit(original.image, source_record))
+  const result = backend.ObjectSet(primary, files.companions, files.ir_text)
+  const checked = bind(result, target, nil, Budget(nil, nil, 0, 0))
+  if checked.object_digest ~= original.object_digest or checked.public_digest ~= original.public_digest then
+    reject("object transformation changed a public section")
+  end
+  if source_record then
+    if source_bytes(checked.image) ~= source_record then reject("incorrectly placed private section") end
+  elseif checked.image.private_bytes then reject("private metadata survived link preparation") end
+  return result
+end
+
+--- Attach exactly one record, bound to the primary and ordered companions.
+function seal(files: backend.ObjectSet, source_record: metadata.SourceRecord,
+              target: targets.TargetSpec): diagnostic.Result<|backend.ObjectSet|>
+  return protect(files.primary.name, function (): backend.ObjectSet
+    const original = bind(files, target, source_record.name, Budget(nil, nil, 0, 0))
+    if original.image.private_bytes then reject("primary is already sealed") end
+    match_inputs(original.inputs, source_record.companions)
+    const encoded = take(metadata.encode_source(source_record, target, original.public_digest, original.object_digest))
+    return transform(files, original, target, encoded)
+  end)
+end
+
+--- Strip cache-only sections. Call on both fresh and restored sets before
+-- linking or archiving; a public-only input still receives structural checks.
+function for_link(files: backend.ObjectSet, target: targets.TargetSpec): diagnostic.Result<|backend.ObjectSet|>
+  return protect(files.primary.name, function (): backend.ObjectSet
+    const original = bind(files, target, nil, Budget(nil, nil, 0, 0))
+    if not original.image.private_bytes then return files end
+    take(metadata.checksum(source_bytes(original.image), true))
+    return transform(files, original, target, nil)
+  end)
+end
+
+--- These paths are candidates only. A caller must supply the corresponding
+-- bytes to restore before using any cached declarations or artifacts.
+function companions(primary: backend.ObjectFile, name: string, target: targets.TargetSpec,
+                    reader: metadata.Reader, cancel: diagnostic.Cancel): diagnostic.Result<|const {metadata.Input}|>
+  return protect(primary.name, function (): const {metadata.Input}
+    const budget = Budget(reader, cancel, 0, 0)
+    const image = parse(input(primary.bytes, budget), target, nil)
+    if not image.relocatable then reject("primary is not a relocatable object") end
+    image:protocol(mangle(name))
+    const bytes = image:envelope()
+    const directory = take(metadata.inspect_public(bytes, target, reader, cancel))
+    if directory.name ~= name then reject("public module name mismatch") end
+    const items = take(metadata.companion_inputs(source_bytes(image), name, target, strings.sub(bytes, 17, 48),
+                                               reader, cancel))
+    check_paths(items, target)
+    return items
+  end)
+end
+
+--- Check both TTMD records against this object set, not a checksum or
+-- object name supplied by the private record itself.
+function restore(files: backend.ObjectSet, name: string, target: targets.TargetSpec,
+                 reader: metadata.Reader, cancel: diagnostic.Cancel): diagnostic.Result<|Restored|>
+  return protect(files.primary.name, function (): Restored
+    const bound = bind(files, target, name, Budget(reader, cancel, 0, 0))
+    const view = take(metadata.read_public(bound.public_bytes, name, target, reader, cancel))
+    const source_record = take(metadata.read_source(source_bytes(bound.image), name, target, bound.public_digest,
+                                                   bound.object_digest, reader, cancel))
+    match_inputs(bound.inputs, source_record.companions)
+    return Restored(view, source_record)
+  end)
+end

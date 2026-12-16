@@ -1,0 +1,293 @@
+--- ABI 3 object discovery, sealing and link preparation. No file is mapped
+-- as executable code and no target library is loaded to inspect a candidate.
+local strings = import "string"
+local backend = import "titan-compiler.backend"
+local diagnostic = import "titan-compiler.diagnostic"
+local metadata = import "titan-compiler.metadata"
+local sha256 = import "titan-compiler.sha256"
+local targets = import "titan-compiler.target"
+local types = import "titan-compiler.types"
+
+union Claim
+  absent()
+  public(envelope: string)
+end
+
+record Restored
+  const view: types.InterfaceSnapshot
+  const source_record: metadata.SourceRecord
+end
+
+local union Refusal
+  invalid(message: string)
+  issues(const {diagnostic.Issue})
+  cancelled()
+end
+
+local function reject(message: string)
+  raise Refusal.invalid(message)
+end
+
+local function take<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(item) then return item
+  when cancelled() then raise Refusal.cancelled()
+  when failed(issues) then raise Refusal.issues(issues)
+  end
+end
+
+local function issue(path: string, message: string): diagnostic.Issue
+  return diagnostic.Issue(diagnostic.Stage.resolve(), diagnostic.Severity.error(),
+                          diagnostic.Reason.external(path, "InvalidObject", message))
+end
+
+local function protect<|T|>(path: string, operation: function (): T): diagnostic.Result<|T|>
+  return diagnostic.Result.ok(operation())
+catch
+  if error is Refusal then
+    case error as Refusal
+    when invalid(message) then return diagnostic.Result.failed({issue(path, message)})
+    when issues(items) then return diagnostic.Result.failed(items)
+    when cancelled() then return diagnostic.Result.cancelled()
+    end
+  elseif error is string then
+    const text: string = error
+    if strings.sub(text, 1, 10) == "protobuf: " then return diagnostic.Result.failed({issue(path, text)}) end
+  end
+  raise
+end
+
+local const file_limit = 512 * 1024 * 1024
+local const count_limit = 4000000
+local const name_limit = 64 * 1024 * 1024
+
+local record Budget
+  const reader: metadata.Reader?
+  const cancel: diagnostic.Cancel?
+  count: integer
+  names: integer
+end
+
+local function Budget:check()
+  if self.cancel and self.cancel:cancelled() then raise Refusal.cancelled() end
+end
+
+local function Budget:spend(work: integer, allocation: integer)
+  if self.reader then self.reader:charge(work, allocation) end
+end
+
+local function Budget:row()
+  if self.count >= count_limit then reject("object row limit exceeded") end
+  if self.count % 512 == 0 then self:check() end
+  self.count = self.count + 1
+  self:spend(1, 192)
+end
+
+local function Budget:name(size: integer)
+  if size > name_limit - self.names then reject("object name budget exceeded") end
+  self.names = self.names + size
+  self:spend(size, size + 64)
+end
+
+-- Offsets in each slice are zero-based. The holder stays rooted during all
+-- reads, including subviews into large archives and individual object tables.
+local record Slice
+  const bytes: string
+  const base: integer
+  const size: integer
+  const budget: Budget
+end
+
+local function input(bytes: string, budget: Budget): Slice
+  budget:check()
+  if #bytes == 0 or #bytes > file_limit then reject("invalid object file size") end
+  budget:spend(#bytes, 128)
+  return Slice(bytes, 0, #bytes, budget)
+end
+
+local function Slice:range(offset: integer, size: integer)
+  if offset < 0 or size < 0 or offset > self.size or size > self.size - offset then
+    reject("object range exceeds its enclosing extent")
+  end
+end
+
+local function Slice:view(offset: integer, size: integer): Slice
+  self:range(offset, size)
+  return Slice(self.bytes, self.base + offset, size, self.budget)
+end
+
+local function Slice:array(offset: integer, count: integer, width: integer): Slice
+  if count < 0 or count > count_limit or count > self.size // width then reject("invalid object table count") end
+  return self:view(offset, count * width)
+end
+
+local function Slice:part(offset: integer, size: integer): string
+  self:range(offset, size)
+  self.budget:spend(size, size + 32)
+  return strings.sub(self.bytes, self.base + offset + 1, self.base + offset + size)
+end
+
+local function Slice:copy(): string
+  return self:part(0, self.size)
+end
+
+local function Slice:u8(offset: integer): integer
+  self:range(offset, 1)
+  const p = self.bytes as foreign const *unsigned char
+  return p[self.base + offset] as integer
+end
+
+local function Slice:u16(offset: integer): integer
+  self:range(offset, 2)
+  const p = self.bytes as foreign const *unsigned char
+  const start = self.base + offset
+  return (p[start] as integer) | ((p[start + 1] as integer) << 8)
+end
+
+local function Slice:u32(offset: integer): integer
+  self:range(offset, 4)
+  const p = self.bytes as foreign const *unsigned char
+  const start = self.base + offset
+  return (p[start] as integer) | ((p[start + 1] as integer) << 8) |
+         ((p[start + 2] as integer) << 16) | ((p[start + 3] as integer) << 24)
+end
+
+local function Slice:u64(offset: integer): integer
+  const low, high = self:u32(offset), self:u32(offset + 4)
+  if high >= 0x80000000 then reject("object offset exceeds integer range") end
+  return low | (high << 32)
+end
+
+local function Slice:text(offset: integer, size: integer): string
+  self:range(offset, size)
+  self.budget:name(size)
+  return strings.sub(self.bytes, self.base + offset + 1, self.base + offset + size)
+end
+
+local function Slice:name(offset: integer, width: integer?): string
+  const length = width or self.size - offset
+  self:range(offset, length)
+  const p = self.bytes as foreign const *unsigned char
+  for i = 0, length - 1 do
+    if i >= 1048576 then reject("oversized object name") end
+    if p[self.base + offset + i] == 0 then return self:text(offset, i) end
+  end
+  if not width then reject("unterminated object name") end
+  return self:text(offset, length)
+end
+
+local function decimal(text: string): integer
+  local n, digits, padded = 0, 0, false
+  const data = text as foreign const *unsigned char
+  for i = 0, #text - 1 do
+    const b = data[i] as integer
+    if b == 32 then padded = true
+    elseif padded or b < 48 or b > 57 or n > (file_limit - (b - 48)) // 10 then
+      reject("invalid object decimal extent")
+    else
+      n = n * 10 + b - 48
+      digits = digits + 1
+    end
+  end
+  if digits == 0 then reject("missing object decimal extent") end
+  return n
+end
+
+local function align(size: integer, alignment: integer): integer
+  if alignment <= 0 or alignment > file_limit or (alignment & (alignment - 1)) ~= 0 then
+    reject("invalid object alignment")
+  end
+  return (size + alignment - 1) & -alignment
+end
+
+local function power(exponent: integer): integer
+  if exponent > 28 then reject("object alignment too large") end
+  return 1 << exponent
+end
+
+local function write(hash: sha256.Context, bytes: string)
+  hash:write(bytes, 1, #bytes)
+end
+
+local function word(hash: sha256.Context, n: integer)
+  write(hash, strings.pack("<i8", n))
+end
+
+local function token(hash: sha256.Context, bytes: string)
+  word(hash, #bytes)
+  write(hash, bytes)
+end
+
+local function block(hash: sha256.Context, view: Slice)
+  word(hash, view.size)
+  for offset = 0, view.size - 1, 65536 do
+    view.budget:check()
+    local length = view.size - offset
+    if length > 65536 then length = 65536 end
+    hash:write(view.bytes, view.base + offset + 1, view.base + offset + length)
+  end
+end
+
+local union Rewrite
+  elf(Elf)
+  macho(Mach)
+  coff(Coff)
+  wasm(public_length: integer)
+end
+
+local record Image
+  const file: Slice
+  const exports: {string: boolean}
+  const markers: {string}
+  const hash: sha256.Context?
+  relocatable: boolean
+  public_bytes: Slice?
+  private_bytes: Slice?
+  rewrite: Rewrite?
+end
+
+local function Image:section(name: string, kind: integer, flags: integer, alignment: integer, size: integer)
+  if self.hash then
+    token(self.hash, name)
+    write(self.hash, strings.pack("<i8i8i8i8", kind, flags, alignment, size))
+  end
+end
+
+local function Image:data(data: Slice)
+  if self.hash then block(self.hash, data) end
+end
+
+local function Image:symbol(name: string, defined: boolean)
+  if not defined or #name == 0 then return end
+  self.exports[name] = true
+  local length = 0
+  if strings.sub(name, -6) == "_types" then length = 6
+  elseif strings.sub(name, -4) == "_abi" then length = 4
+  elseif strings.sub(name, -10) == "_abi_value" then length = 10 end
+  if length > 0 and length < #name then
+    self.markers[#self.markers + 1] = strings.sub(name, 1, #name - length)
+  end
+end
+
+local function Image:metadata(bytes: Slice, private_record: boolean)
+  if bytes.size == 0 then reject("empty Titan metadata section") end
+  if private_record then
+    if self.private_bytes or not self.relocatable then reject("invalid private metadata section") end
+    self.private_bytes = bytes
+  else
+    if self.public_bytes then reject("duplicate public metadata section") end
+    self.public_bytes = bytes
+  end
+end
+
+local function parse(file: Slice, target: targets.TargetSpec, hash: sha256.Context?): Image
+  const image = Image(file, {}, {}, hash, false, nil, nil, nil)
+  if not target.little_endian then reject("unsupported object endianness") end
+  case target.object_format
+  when elf() then elf(image, target)
+  when macho() then macho(image, target)
+  when coff() then coff(image, target)
+  when wasm() then wasm(image, target)
+  end
+  return image
+end

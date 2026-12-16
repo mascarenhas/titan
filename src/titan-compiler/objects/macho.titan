@@ -1,0 +1,218 @@
+-- ARM64 Mach-O. Preserve load commands, the segment's addresses, and every
+-- existing section ordinal when appending an unrelocated __TITAN,__src row.
+local record MachSection
+  const header: Slice
+  const name: string
+  const flags: integer
+  const offset: integer
+  const size: integer
+end
+
+local record Mach
+  const commands: {Slice}
+  const sections: {MachSection}
+  const symbols: {string}
+  segment: Slice?
+  symtab: Slice?
+end
+
+local function Mach:label(index: integer): string
+  if index == 0 then return "" end
+  if index > #self.sections then reject("invalid Mach-O section index") end
+  const name = self.sections[index].name
+  if name == "__TITAN,__src" then reject("reference to private Mach-O metadata") end
+  return name
+end
+
+local function Mach:load_segment(image: Image, command: Slice)
+  const file = image.file
+  if image.relocatable and self.segment then reject("multiple segments in Mach-O object") end
+  self.segment = command
+  const start, length = command:u64(40), command:u64(48)
+  file:range(start, length)
+  const count = command:u32(64)
+  if count > 255 - #self.sections or command.size ~= 72 + 80 * count then reject("invalid Mach-O section count") end
+  for i = 0, count - 1 do
+    file.budget:row()
+    const header = command:view(72 + i * 80, 80)
+    const name = header:name(16, 16) .. "," .. header:name(0, 16)
+    const size, offset = header:u64(40), header:u32(48)
+    const flags = header:u32(64)
+    const kind = flags & 255
+    const alignment = power(header:u32(52))
+    const zero = kind == 1 or kind == 12 or kind == 18
+    if not zero and size > 0 then
+      if offset < start or offset > start + length or size > start + length - offset then
+        reject("Mach-O section outside segment")
+      end
+      file:range(offset, size)
+    end
+    if name == "__TEXT,__titanmeta" or name == "__TITAN,__src" then
+      const private_record = name == "__TITAN,__src"
+      if kind ~= 0 or alignment ~= 1 or header:u32(60) ~= 0 then reject("invalid Mach-O metadata storage") end
+      if private_record and (i + 1 ~= count or offset + size ~= start + length) then
+        reject("invalid Mach-O private section placement")
+      end
+      image:metadata(file:view(offset, size), private_record)
+    end
+    if name ~= "__TITAN,__src" then
+      image:section(name, kind, flags, alignment, size)
+      if image.hash then
+        word(image.hash, header:u64(32))
+        image:data(header:view(68, 12))
+        if not zero then image:data(file:view(offset, size)) end
+      end
+    end
+    self.sections[#self.sections + 1] = MachSection(header, name, flags, offset, size)
+  end
+end
+
+local function Mach:read_symbols(image: Image, command: Slice)
+  const table = image.file:array(command:u32(8), command:u32(12), 16)
+  const names = image.file:view(command:u32(16), command:u32(20))
+  for pos = 0, table.size - 1, 16 do
+    image.file.budget:row()
+    const name = names:name(table:u32(pos))
+    const kind, ordinal = table:u8(pos + 4), table:u8(pos + 5)
+    const owner = self:label(ordinal)
+    if kind == 0x0f and ordinal > 0 and (self.sections[ordinal].flags & 0x80000400) ~= 0 and
+       strings.sub(name, 1, 1) == "_" then image:symbol(strings.sub(name, 2), true) end
+    const label = strings.pack("<s4Bs4", name, kind, owner) .. table:part(pos + 6, 10)
+    self.symbols[#self.symbols + 1] = label
+    if image.hash then token(image.hash, label) end
+  end
+end
+
+local function Mach:relocations(image: Image, section: MachSection)
+  const h = section.header
+  const rows = image.file:array(h:u32(56), h:u32(60), 8)
+  for pos = 0, rows.size - 1, 8 do
+    image.file.budget:row()
+    const offset, bits = rows:u32(pos), rows:u32(pos + 4)
+    if offset >= section.size then reject("Mach-O relocation outside section") end
+    const ref = bits & 0xffffff
+    local label: string
+    if bits >> 28 == 10 then label = strings.pack("<I4", ref) -- ARM64_RELOC_ADDEND
+    elseif (bits & 0x08000000) ~= 0 then
+      if ref >= #self.symbols then reject("invalid Mach-O relocation symbol") end
+      label = self.symbols[ref + 1]
+    else label = self:label(ref) end
+    if image.hash then
+      write(image.hash, strings.pack("<I4B", offset, bits >> 24))
+      token(image.hash, label)
+    end
+  end
+end
+
+local function link_data(kind: integer): boolean
+  return kind == 0x1d or kind == 0x1e or kind == 0x26 or kind == 0x29 or kind == 0x2b or kind == 0x2e
+end
+
+local function macho(image: Image, target: targets.TargetSpec)
+  const file = image.file
+  if file:u32(0) ~= 0xfeedfacf or file:u32(4) ~= 0x0100000c or target.pointer_bits ~= 64 or
+     strings.sub(target.triple, 1, 6) ~= "arm64-" then reject("Mach-O target mismatch") end
+  const kind = file:u32(12)
+  if kind ~= 1 and kind ~= 6 and kind ~= 8 then reject("not a Mach-O object or provider") end
+  image.relocatable = kind == 1
+  const n = file:u32(16)
+  const commands = file:view(32, file:u32(20))
+  if n > 65535 or n > commands.size // 8 then reject("invalid Mach-O command count") end
+  const plan = Mach({}, {}, {}, nil, nil)
+  if image.hash then image:data(file:view(0, 16)); image:data(file:view(24, 8)) end
+  local pos = 0
+  for i = 1, n do
+    file.budget:row()
+    const code, size = commands:u32(pos), commands:u32(pos + 4)
+    if size < 8 or size % 8 ~= 0 then reject("invalid Mach-O command size") end
+    const command = commands:view(pos, size)
+    plan.commands[i] = command
+    if code == 0x19 then plan:load_segment(image, command)
+    elseif code == 2 then
+      if plan.symtab or size ~= 24 then reject("invalid Mach-O symbol command") end
+      plan.symtab = command
+    elseif code == 0xb then
+      if size ~= 80 then reject("invalid Mach-O dynamic symbol command") end
+      for field = 32, 72, 8 do
+        local width = 8
+        if field == 40 then width = 56 elseif field == 48 or field == 56 then width = 4 end
+        const data = file:array(command:u32(field), command:u32(field + 4), width)
+        if image.hash and data.size > 0 then image:data(data) end
+      end
+    elseif link_data(code) then
+      const data = file:view(command:u32(8), command:u32(12))
+      if image.hash then word(image.hash, code); image:data(data) end
+    elseif image.hash then image:data(command) end
+    pos = pos + size
+  end
+  if pos ~= commands.size or not plan.segment then reject("incomplete Mach-O commands") end
+  if plan.symtab then plan:read_symbols(image, plan.symtab) end
+  for i = 1, #plan.sections do plan:relocations(image, plan.sections[i]) end
+  image.rewrite = Rewrite.macho(plan)
+end
+
+local function mach_patch(command: Slice, first: integer, last: integer, delta: integer): string
+  const out = strings.writer()
+  defer out:close()
+  out:write(command:part(0, first))
+  for offset = first, last, 8 do
+    out:write(strings.pack("<I4I4", shifted(command:u32(offset), delta), command:u32(offset + 4)))
+  end
+  out:write(command:part(last + 8, command.size - last - 8))
+  return out:drain()
+end
+
+local function Mach:emit(file: Slice, source_record: string?): string
+  const segment = self.segment
+  const sections = #self.sections
+  const old_header = 32 + file:u32(20)
+  const change = source_record and 80 or -80
+  const length = source_record and #source_record or self.sections[sections].size
+  const padded = align(length, 8)
+  const tail_shift = change + (source_record and padded or -padded)
+  const added = source_record and length or -length
+  const end_offset = segment:u64(40) + segment:u64(48)
+  const boundary = source_record and end_offset or end_offset - length
+  if boundary < old_header or (source_record and sections >= 255) or file.size + tail_shift > file_limit then
+    reject("invalid Mach-O publication extent")
+  end
+  const out = strings.writer()
+  defer out:close()
+  out:write(file:part(0, 20))
+  out:write(strings.pack("<I4", file:u32(20) + change))
+  out:write(file:part(24, 8))
+  for i = 1, #self.commands do
+    const cmd = self.commands[i]
+    const kind = cmd:u32(0)
+    if kind == 0x19 then
+      out:write(strings.pack("<I4I4", kind, cmd.size + change))
+      out:write(cmd:part(8, 24))
+      out:write(strings.pack("<I8I8I8", cmd:u64(32) + added, cmd:u64(40) + change, cmd:u64(48) + added))
+      out:write(cmd:part(56, 8))
+      out:write(strings.pack("<I4I4", sections + (source_record and 1 or -1), cmd:u32(68)))
+      for j = 1, sections - (source_record and 0 or 1) do
+        const h = self.sections[j].header
+        out:write(h:part(0, 48))
+        out:write(strings.pack("<I4I4I4", shifted(h:u32(48), change), h:u32(52), shifted(h:u32(56), tail_shift)))
+        out:write(h:part(60, 20))
+      end
+      if source_record then
+        out:write(strings.pack("<c16c16I8I8I4", "__src", "__TITAN", cmd:u64(24) + cmd:u64(32),
+                               length, boundary + change))
+        out:write(strings.rep("\0", 28))
+      end
+    elseif kind == 2 then out:write(mach_patch(cmd, 8, 16, tail_shift))
+    elseif kind == 0xb then out:write(mach_patch(cmd, 32, 72, tail_shift))
+    elseif link_data(kind) then out:write(mach_patch(cmd, 8, 8, tail_shift))
+    elseif kind == 0x32 or kind == 0x24 or kind == 0x2d then out:write(cmd:copy())
+    else reject("unsupported Mach-O object command for publication") end
+  end
+  out:write(file:part(old_header, boundary - old_header))
+  if source_record then
+    out:write(source_record)
+    out:write(strings.rep("\0", padded - length))
+  end
+  const from = source_record and boundary or boundary + padded
+  out:write(file:part(from, file.size - from))
+  return out:drain()
+end

@@ -1,0 +1,124 @@
+-- Binary probe for scripts/check_objects.mjs. Only the runner opens files.
+local os = import "os"
+local strings = import "string"
+local objects = import "titan-compiler.objects"
+local metadata = import "titan-compiler.metadata"
+local backend = import "titan-compiler.backend"
+local targets = import "titan-compiler.target"
+local diagnostic = import "titan-compiler.diagnostic"
+local sha256 = import "titan-compiler.sha256"
+
+local record Running
+  const stopped: boolean
+end
+
+function Running:cancelled(): boolean return self.stopped end
+
+local record Failure
+  const message: string
+end
+
+local function take<|T|>(response: diagnostic.Result<|T|>): T
+  case response
+  when ok(item) then return item
+  when failed(issues) then
+    case issues[1].reason
+    when external(_, _, message) then raise Failure(message)
+    when located(problem) then raise Failure(problem:format())
+    end
+  when cancelled() then raise Failure("cancelled")
+  end
+end
+
+local function destination(label: string, triple: string): targets.TargetSpec
+  local source, format = targets.SourceLabel.linux(), targets.ObjectFormat.elf()
+  if label == "browser" then source, format = targets.SourceLabel.browser(), targets.ObjectFormat.wasm()
+  elseif label == "darwin" then source, format = targets.SourceLabel.darwin(), targets.ObjectFormat.macho()
+  elseif label == "windows" then source, format = targets.SourceLabel.windows(), targets.ObjectFormat.coff() end
+  const runtime = targets.RuntimeLayout("5.5.1", "", "", "", "", "", {}, {})
+  const bits = label == "browser" and 32 or 64
+  local features: const {string} = {}
+  if label == "browser" then
+    features = {"+bulk-memory", "+bulk-memory-opt", "+call-indirect-overlong", "+exception-handling",
+                "+multivalue", "+mutable-globals", "+nontrapping-fptoint", "+reference-types", "+sign-ext"}
+  end
+  return targets.TargetSpec(source, triple, "generic", features, "", format, bits, label == "windows" and 32 or bits,
+                            true, 3, targets.Profile.validation(), runtime, strings.rep("a", 32))
+end
+
+local function process(args: {string}, input: string): string
+  const op, name = args[1], args[2]
+  const bytes: string, extra: string, manifest: string = strings.unpack("<s4s4s4", input)
+  local target = destination(args[3], args[4])
+  if #manifest > 0 then target = take(targets.load(manifest, "/unused")).spec end
+  const cancel = Running(op == "cancel")
+  const job = metadata.reader()
+  local helpers: const {backend.ObjectFile} = {}
+  local paths: const {metadata.Input} = {}
+  if #extra > 0 then
+    const path = op == "escape" and "../aux.o" or "aux.o"
+    helpers = {backend.ObjectFile(path, extra)}
+    paths = {metadata.Input(path, sha256.digest(extra))}
+  end
+  const primary = backend.ObjectFile("moved.o", bytes)
+  const files = backend.ObjectSet(primary, helpers, "retained IR")
+  const recipe = sha256.digest("private-object-recipe")
+  if op == "seal" or op == "escape" then
+    const source = metadata.SourceRecord(name, recipe, {metadata.Input("private/source.titan", sha256.digest("source"))},
+                                         {}, {}, {}, paths)
+    const sealed = take(objects.seal(files, source, target))
+    if sealed.ir_text ~= files.ir_text or sealed.companions ~= helpers then raise "lost object context" end
+    return sealed.primary.bytes
+  elseif op == "restore" then
+    const checked = take(objects.restore(files, name, target, job, cancel))
+    if checked.view.name ~= name or checked.source_record.name ~= name then raise "wrong logical owner" end
+    return checked.source_record.recipe
+  elseif op == "companions" then
+    const items = take(objects.companions(primary, name, target, job, cancel))
+    if #items == 0 then return "empty" end
+    if #items ~= 1 then raise "unexpected companion count" end
+    return items[1].path .. "\0" .. items[1].digest
+  elseif op == "strip" then
+    const link = take(objects.for_link(files, target))
+    if link.ir_text ~= files.ir_text or link.companions ~= helpers then raise "lost link context" end
+    return link.primary.bytes
+  end
+  if op == "index" then
+    const index = take(objects.index(bytes, target, cancel, job, true))
+    const out = strings.writer()
+    defer out:close()
+    for i = 1, #index.names do
+      const key = index.names[i]
+      case take(index:lookup(key))
+      when public(envelope) then out:write(key .. "\0" .. sha256.digest(envelope))
+      when absent() then raise "index lost a declared member"
+      end
+    end
+    case take(index:lookup("missing"))
+    when absent() then
+    else raise "missing sibling claimed" end
+    return out:drain()
+  end
+  local archive: boolean? = nil
+  if op == "shared" then archive = false elseif op == "archive" then archive = true end
+  case take(objects.lookup(bytes, name, target, cancel, job, archive))
+  when absent() then return "absent"
+  when public(envelope) then
+    const view = take(metadata.read_public(envelope, name, target, job, cancel))
+    if view.name ~= name then raise "wrong public owner" end
+    return envelope
+  end
+end
+
+function main(args: {string}): integer
+  const data = strings.writer()
+  defer data:close()
+  for chunk in os.stdin:read do data:write(chunk) end
+  os.stdout:write(process(args, data:drain()))
+  return 0
+catch
+  if not (error is Failure) then raise end
+  const failure: Failure = error
+  os.stdout:write("!" .. failure.message)
+  return 0
+end

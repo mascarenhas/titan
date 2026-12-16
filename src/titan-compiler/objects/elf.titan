@@ -1,0 +1,249 @@
+-- The Linux pack is little-endian ELF64. A shared provider is read through
+-- DYNSYM, not through a possibly stripped static symbol table. Only ET_REL
+-- objects can enter the private-section writer.
+local record ElfSection
+  const header: Slice
+  const name: string
+  const kind: integer
+  const flags: integer
+  const offset: integer
+  const size: integer
+  const alignment: integer
+  const link: integer
+  const info: integer
+  const width: integer
+end
+
+local record Elf
+  const sections: {ElfSection}
+  const names: integer
+  const symbols: {integer: const {string}}
+  public_section: ElfSection?
+end
+
+local const private_name = ".titan.source\0"
+
+local function Elf:section(index: integer): ElfSection
+  if index <= 0 or index > #self.sections then reject("invalid ELF section reference") end
+  return self.sections[index]
+end
+
+local function Elf:label(index: integer): string
+  if index == 0 then return "" end
+  const section = self:section(index)
+  if section.name == ".titan.source" then reject("reference to private ELF metadata") end
+  return section.name
+end
+
+local function Elf:strings(file: Slice, index: integer, sealed: boolean): Slice
+  const section = self:section(index)
+  if section.kind ~= 3 then reject("ELF names require a string table") end
+  local size = section.size
+  if sealed and index == self.names then size = size - #private_name end
+  return file:view(section.offset, size)
+end
+
+local function Elf:read_symbols(image: Image, index: integer): const {string}
+  const table = self.sections[index]
+  if table.width ~= 24 or table.size % 24 ~= 0 then reject("invalid ELF symbol table extent") end
+  const names = self:strings(image.file, table.link, image.private_bytes ~= nil)
+  const labels: {string} = {}
+  for offset = table.offset, table.offset + table.size - 1, 24 do
+    image.file.budget:row()
+    const symbol = image.file:view(offset, 24)
+    const name = names:name(symbol:u32(0))
+    const flags, visibility, owner = symbol:u8(4), symbol:u8(5), symbol:u16(6)
+    const binding = flags >> 4
+    const kind = flags & 15
+    local section = ""
+    if owner >= 0xff00 then
+      if owner == 0xffff then reject("extended ELF section index not supported") end
+      section = "#" .. owner
+    else section = self:label(owner) end
+    if image.relocatable or table.kind == 11 then
+      image:symbol(name, owner > 0 and owner < 0xff00 and (kind == 2 or kind == 10) and
+                   (binding == 1 or binding == 2) and (visibility & 3) ~= 1 and (visibility & 3) ~= 2)
+    end
+    -- Section symbols often have an empty name. Include their logical owner
+    -- and section-relative value so relocating a reference changes the seal.
+    const label = strings.pack("<s4s4BB", name, section, flags, visibility) .. symbol:part(8, 16)
+    labels[#labels + 1] = label
+  end
+  return labels as const {string}
+end
+
+local function Elf:symbol(table: integer, ordinal: integer): string
+  const labels? = self.symbols[table]
+  if not labels or ordinal < 0 or ordinal >= #labels then raise Refusal.invalid("invalid ELF symbol reference") end
+  return labels[ordinal + 1]
+end
+
+local function Elf:relocations(image: Image, section: ElfSection)
+  const width = section.kind == 4 and 24 or 16
+  if section.width ~= width or section.size % width ~= 0 then reject("invalid ELF relocation extent") end
+  local limit = 0
+  if section.info ~= 0 then
+    const target = self:section(section.info)
+    if target.name == ".titan.meta" or target.name == ".titan.source" then
+      reject("ELF relocation targets metadata")
+    end
+    limit = target.size
+  elseif image.relocatable then reject("missing ELF relocation target") end
+  for start = section.offset, section.offset + section.size - 1, width do
+    image.file.budget:row()
+    const offset, ordinal = image.file:u64(start), image.file:u32(start + 12)
+    if image.relocatable and offset >= limit then reject("ELF relocation outside target") end
+    if not image.relocatable and self.public_section then
+      const address = self.public_section.header:u64(16)
+      if offset >= address and offset - address < self.public_section.size then
+        reject("ELF relocation targets metadata")
+      end
+    end
+    const symbol = self:symbol(section.link, ordinal)
+    if image.hash then
+      write(image.hash, image.file:part(start, 12))
+      token(image.hash, symbol)
+      if width == 24 then write(image.hash, image.file:part(start + 16, 8)) end
+    end
+  end
+end
+
+local function Elf:bind(image: Image, index: integer)
+  const section = self.sections[index]
+  const kind, hash? = section.kind, image.hash
+  if section.name == ".titan.source" then return end
+  if kind == 3 then
+    -- The addressable bytes of string tables are container bookkeeping.
+    -- Every section/symbol name is bound where its offset would appear.
+    image:section(section.name, kind, section.flags, section.alignment, 0)
+    return
+  end
+  image:section(section.name, kind, section.flags, section.alignment, section.size)
+  if hash then
+    token(hash, self:label(section.link))
+    word(hash, section.width)
+    word(hash, section.header:u64(16))
+    if kind == 4 or kind == 9 or (section.flags & 64) ~= 0 then token(hash, self:label(section.info))
+    elseif kind == 17 then token(hash, self:symbol(section.link, section.info))
+    else word(hash, section.info) end
+  end
+  if kind == 4 or kind == 9 then self:relocations(image, section)
+  elseif kind == 2 or kind == 11 then
+    if hash then
+      const entries = self.symbols[index]
+      for j = 1, #entries do token(hash, entries[j]) end
+    end
+  elseif kind == 17 then
+    if section.size < 4 or section.size % 4 ~= 0 then reject("invalid ELF section group") end
+    if hash then word(hash, image.file:u32(section.offset)) end
+    for pos = section.offset + 4, section.offset + section.size - 1, 4 do
+      image.file.budget:row()
+      const name = self:label(image.file:u32(pos))
+      if hash then token(hash, name) end
+    end
+  elseif kind ~= 8 and hash then image:data(image.file:view(section.offset, section.size)) end
+end
+
+local function elf(image: Image, target: targets.TargetSpec)
+  const file = image.file
+  if file:u32(0) ~= 0x464c457f or file:u8(4) ~= 2 or file:u8(5) ~= 1 or file:u8(6) ~= 1 or
+     file:u32(20) ~= 1 or file:u16(52) ~= 64 or file:u16(58) ~= 64 then reject("invalid ELF64 header") end
+  if target.pointer_bits ~= 64 or file:u16(18) ~= 62 or strings.sub(target.triple, 1, 7) ~= "x86_64-" then
+    reject("ELF target mismatch")
+  end
+  const kind = file:u16(16)
+  if kind ~= 1 and kind ~= 3 then reject("not a relocatable or shared ELF object") end
+  image.relocatable = kind == 1
+  const programs = file:u16(56)
+  if programs > 0 then
+    if image.relocatable or file:u16(54) ~= 56 then reject("invalid ELF program headers") end
+    file:array(file:u64(32), programs, 56)
+  end
+  const offset = file:u64(40)
+  if offset < 64 then reject("invalid ELF section table offset") end
+  const first = file:view(offset, 64)
+  local count, names = file:u16(60), file:u16(62)
+  if count == 0 then count = first:u64(32) end
+  if names == 0xffff then names = first:u32(40) end
+  if names < 1 or names >= count or count > 65535 then reject("invalid ELF section table") end
+  const headers = file:array(offset, count, 64)
+  const table = headers:view(names * 64, 64)
+  if table:u32(4) ~= 3 then reject("not an ELF string table") end
+  const labels = file:view(table:u64(24), table:u64(32))
+  const plan = Elf({}, names, {}, nil)
+  for i = 1, count - 1 do
+    file.budget:row()
+    const h = headers:view(i * 64, 64)
+    const name = labels:name(h:u32(0))
+    const s = ElfSection(h, name, h:u32(4), h:u64(8), h:u64(24), h:u64(32),
+                         h:u64(48), h:u32(40), h:u32(44), h:u64(56))
+    if s.kind ~= 8 then file:range(s.offset, s.size) end
+    if s.alignment > 1 then align(0, s.alignment) end
+    if s.link >= count then reject("invalid ELF linked section") end
+    if name == ".titan.meta" or name == ".titan.source" then
+      const private_record = name == ".titan.source"
+      if s.kind ~= 1 or (s.flags & 0x810) ~= 0 or s.alignment ~= 1 then reject("invalid ELF metadata flags") end
+      if private_record and (i ~= count - 1 or h:u32(0) ~= labels.size - #private_name) then
+        reject("invalid ELF private section placement")
+      end
+      image:metadata(file:view(s.offset, s.size), private_record)
+      if not private_record then plan.public_section = s end
+    end
+    plan.sections[i] = s
+  end
+  if image.hash then
+    image:data(file:view(0, 32))
+    word(image.hash, file:u32(48))
+  end
+  for i = 1, #plan.sections do
+    const section = plan.sections[i]
+    if section.kind == 2 or section.kind == 11 then plan.symbols[i] = plan:read_symbols(image, i) end
+  end
+  for i = 1, #plan.sections do plan:bind(image, i) end
+  image.rewrite = Rewrite.elf(plan)
+end
+
+-- Rebuild the section table, not the object model. Keep every existing
+-- section and symbol ordinal. The private section and its name are appended
+-- last, so there is no need to renumber relocation targets or group members.
+local function Elf:emit(file: Slice, source_record: string?): string
+  const headers, body = strings.writer(), strings.writer()
+  defer headers:close()
+  defer body:close()
+  headers:write(strings.rep("\0", 64))
+  local position = 64
+  const n = #self.sections - (source_record and 0 or 1)
+  if n >= 0xfefe then reject("too many ELF sections for publication") end
+  local name_offset = 0
+  for i = 1, n do
+    const s = self.sections[i]
+    const start = align(position, s.alignment > 0 and s.alignment or 1)
+    local size = s.size
+    if i == self.names then
+      name_offset = size
+      size = size + (source_record and #private_name or -#private_name)
+    end
+    if s.kind ~= 8 then
+      if start > file_limit or size > file_limit - start then reject("ELF output exceeds byte limit") end
+      body:write(strings.rep("\0", start - position))
+      if i == self.names and source_record then
+        body:write(file:part(s.offset, s.size))
+        body:write(private_name)
+      else body:write(file:part(s.offset, size)) end
+      position = start + size
+    end
+    headers:write(s.header:part(0, 24))
+    headers:write(strings.pack("<I8I8", start, size))
+    headers:write(s.header:part(40, 24))
+  end
+  if source_record then
+    headers:write(strings.pack("<I4I4I8I8I8I8I4I4I8I8", name_offset, 1, 0, 0,
+                               position, #source_record, 0, 0, 1, 0))
+    body:write(source_record)
+    position = position + #source_record
+  end
+  const start, count = align(position, 8), n + (source_record and 2 or 1)
+  if start > file_limit - count * 64 then reject("ELF output exceeds byte limit") end
+  return file:part(0, 40) .. strings.pack("<I8", start) .. file:part(48, 12) ..
+         strings.pack("<I2I2", count, self.names) .. body:drain() .. strings.rep("\0", start - position) .. headers:drain()
+end

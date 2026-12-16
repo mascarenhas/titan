@@ -106,6 +106,75 @@ digest prevents even the directory decode, including after a substituted
 file has had its embedded checksum recomputed. The ordinary reader has no
 manifest installation API and uses the compiled metered protobuf provider.
 
+## ABI 3 container boundary
+
+`titan-compiler.objects.lookup` accepts a byte string and a frozen
+destination. It returns an unclaimed candidate or one complete public TTMD
+envelope, never a symbol address. An archive pass must receive an archive; a
+shared pass must receive a shared image. An invalid structure, mangled-name
+collision, partial protocol, private section, wrong target, or repeated
+logical module is an error, not permission to continue the search. Each
+selected primary must define the module's `_abi`, `_abi_value`, `_types`,
+`_layouts`, `_runtime`, `_init`, `_symbols`, and `luaopen_` entries. The
+resolver passes one reader for the job and decides whether a clean
+nonclaim was an ancestor or an exact path.
+
+For multi-module providers, `objects.index` checks the whole carrier once
+and returns immutable `Index.names` in physical order. `Index:lookup` reuses
+the checked envelopes without rereading the file or decoding dormant
+graphs. A marker without its own metadata remains a failure for its
+mangled name, even when another archive member defines a matching record.
+
+| Destination | Public data | Private build data | Definitions |
+|---|---|---|---|
+| Linux x86-64 | `.titan.meta` | `.titan.source` | ELF64 `SYMTAB` for objects, `DYNSYM` for shared images |
+| macOS arm64 | `__TEXT,__titanmeta` | `__TITAN,__src` | Mach-O section definitions, after selecting the requested universal slice |
+| Windows x86-64 | `.ttmeta` | `.ttsrc` | COFF externals or the PE32+ DLL export directory |
+| Browser wasm32 | `.titan.meta` DATA segment | `.titan.source` custom section | `linking` v2 symbol table |
+
+Each offset and count is checked against the enclosing file, member,
+section, or subsection. A PE section contributes its virtual bytes rather
+than the entire file-aligned tail. The Wasm reader checks segment names,
+active storage and alignment, relocation spans, memory model, and target
+feature tokens. A Wasm executable is not a relocatable provider. Regular
+archives support short names, GNU name tables, and attached BSD names.
+An auxiliary object has no logical metadata and does not claim a module.
+
+### Sealing an object set
+
+`seal` hashes the target and the primary's ordered non-private inventory
+before encoding the source record. The domain-separated stream binds
+sections by names, attributes, extents and contents. References in symbol
+and relocation records use the referenced names instead of file positions;
+container bookkeeping such as an added section header is not an input.
+The stream also binds each companion's relative name and binary SHA-256
+in producer order. The staging directory, primary filename and optional
+textual IR are not part of the object identity.
+
+The private section is last. The writer appends its name to the ELF
+section-name table, extends the single Mach-O object segment or the COFF
+section table, or appends a custom section to Wasm. Existing symbol and
+section ordinals do not move. A transformation is re-read and compared
+against the previous public checksum and structural identity. No payload
+is zeroed or encoded twice. The compiler does not rely on an object copier
+reproducing file offsets or padding.
+
+`companions` validates the directory and public binding before exposing
+candidate relative paths. `restore` requires the actual ordered objects,
+validates their target and public/private role, and compares both digests
+before returning the checked public and source views. `for_link` strips the
+private section on both cold and warm paths. Only the stripped objects may
+be archived or linked. The separate link certificate hashes those exact
+output bytes.
+
+`scripts/check_objects.mjs` drives native and Wasm readers with the same
+Clang-produced objects, regular and universal archives, linked ELF and
+Mach-O images, and a cross-linked PE DLL. It compares stripped and sealed
+bytes across hosts, inspects symbols and debug sections with LLVM, links
+the stripped products, and substitutes an intact source record onto
+different code with the same public interface. An optional LLVM fixture
+root runs the same controls against the compiler's physical output.
+
 ## Why metadata is an object section
 
 An archive can contain arbitrary raw bytes, but the native operations Titan

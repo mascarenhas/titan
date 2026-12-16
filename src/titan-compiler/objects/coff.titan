@@ -1,0 +1,244 @@
+-- Both sides use short section names. PE data occupies VirtualSize bytes,
+-- not the full file-alignment range; object relocations use symbol ordinals.
+local record CoffSection
+  const name: string
+  const header: Slice
+  const offset: integer
+  const size: integer
+  const address: integer
+  const flags: integer
+end
+
+local record Coff
+  const sections: {CoffSection}
+  const table: Slice
+  const names: Slice?
+  const symbols: {integer: string}
+end
+
+local function Coff:name(row: Slice, symbol: boolean): string
+  local offset = 0
+  if symbol and row:u32(0) == 0 then offset = row:u32(4)
+  elseif not symbol and row:u8(0) == 47 then offset = decimal(row:name(1, 7))
+  else return row:name(0, 8) end
+  if not self.names or offset < 4 then raise Refusal.invalid("invalid COFF string offset") end
+  return self.names:name(offset)
+end
+
+local function Coff:label(ordinal: integer): string
+  if ordinal == 0 then return "" end
+  if ordinal >= 0xfffe then return "#" .. ordinal end
+  if ordinal > #self.sections then reject("invalid COFF section index") end
+  const name = self.sections[ordinal].name
+  if name == ".ttsrc" then reject("reference to private COFF metadata") end
+  return name
+end
+
+local function Coff:read_symbols(image: Image)
+  local pos = 0
+  while pos < self.table.size do
+    image.file.budget:row()
+    const row = self.table:view(pos, 18)
+    const name = self:name(row, true)
+    const number, ty, class, extra = row:u16(12), row:u16(14), row:u8(16), row:u8(17)
+    const section = self:label(number)
+    if class == 2 and number > 0 and number <= #self.sections and (ty & 0x20) ~= 0 then
+      image:symbol(name, true)
+    end
+    const label = strings.pack("<s4s4I4I2B", name, section, row:u32(8), ty, class)
+    self.symbols[pos // 18] = label
+    if image.hash then token(image.hash, label) end
+    pos = pos + 18
+    const aux = self.table:array(pos, extra, 18)
+    if image.hash and extra > 0 then
+      if class == 3 and ty == 0 and number > 0 and number <= #self.sections and extra == 1 then
+        -- A section definition's associative COMDAT owner is a section, not
+        -- an address. Do not interpret other auxiliary records as that form.
+        image:data(aux:view(0, 12))
+        token(image.hash, self:label(aux:u16(12)))
+        image:data(aux:view(14, 4))
+      else image:data(aux) end
+    end
+    pos = pos + aux.size
+  end
+end
+
+local function Coff:relocations(image: Image, section: CoffSection)
+  const header = section.header
+  local count = header:u16(32)
+  const offset = header:u32(24)
+  local first = 0
+  if (section.flags & 0x01000000) ~= 0 then
+    if count ~= 65535 or offset == 0 then reject("invalid COFF relocation overflow") end
+    count = image.file:u32(offset)
+    if count <= 65535 then reject("invalid extended COFF relocation count") end
+    first = 1
+  end
+  if count == 0 then return end
+  if offset == 0 then reject("missing COFF relocations") end
+  const rows = image.file:array(offset, count, 10)
+  for i = first, count - 1 do
+    image.file.budget:row()
+    const row = rows:view(i * 10, 10)
+    const symbol? = self.symbols[row:u32(4)]
+    if not symbol then raise Refusal.invalid("invalid COFF relocation symbol") end
+    if row:u32(0) >= section.size then reject("COFF relocation outside section") end
+    if image.hash then
+      word(image.hash, row:u32(0))
+      token(image.hash, symbol)
+      word(image.hash, row:u16(8))
+    end
+  end
+end
+
+local function Coff:resolve(file: Slice, rva: integer, length: integer): Slice
+  for i = 1, #self.sections do
+    const section = self.sections[i]
+    const offset = rva - section.address
+    if offset >= 0 and offset < section.size then
+      if length > section.size - offset then
+        reject("invalid PE address extent")
+      end
+      return file:view(section.offset + offset, length == 0 and section.size - offset or length)
+    end
+  end
+  raise Refusal.invalid("unmapped PE address")
+end
+
+local function Coff:exports(image: Image, optional: Slice)
+  const count = optional:u32(108)
+  if count > (optional.size - 112) // 8 then reject("invalid PE directory count") end
+  if count == 0 then return end
+  const rva, length = optional:u32(112), optional:u32(116)
+  if rva == 0 and length == 0 then return end
+  if length < 40 then reject("truncated PE export directory") end
+  const exports = self:resolve(image.file, rva, length)
+  const functions, names = exports:u32(20), exports:u32(24)
+  if names > count_limit or functions > count_limit then reject("oversized PE export directory") end
+  if names == 0 then return end
+  const entries = self:resolve(image.file, exports:u32(28), 4 * functions)
+  const names_table = self:resolve(image.file, exports:u32(32), 4 * names)
+  const ordinals = self:resolve(image.file, exports:u32(36), 2 * names)
+  for i = 0, names - 1 do
+    image.file.budget:row()
+    const name = self:resolve(image.file, names_table:u32(i * 4), 0):name(0)
+    const ordinal = ordinals:u16(i * 2)
+    if ordinal >= functions then reject("invalid PE export ordinal") end
+    const address = entries:u32(ordinal * 4)
+    if address ~= 0 and (address < rva or address - rva >= length) then
+      -- Data exports are valid PE exports but are not callable protocol entries.
+      for j = 1, #self.sections do
+        const s = self.sections[j]
+        if address >= s.address and address - s.address < s.size then
+          image:symbol(name, (s.flags & 0x20000000) ~= 0)
+          break
+        end
+      end
+    end
+  end
+end
+
+local function coff(image: Image, target: targets.TargetSpec)
+  const file = image.file
+  const pe = file:u16(0) == 0x5a4d
+  local start = 0
+  if pe then
+    const signature = file:u32(60)
+    if file:u32(signature) ~= 0x4550 then reject("invalid PE signature") end
+    start = signature + 4
+  end
+  const header = file:view(start, 20)
+  if header:u16(0) ~= 0x8664 or target.pointer_bits ~= 64 or strings.sub(target.triple, 1, 7) ~= "x86_64-" then
+    reject("COFF target mismatch")
+  end
+  const count, symoff, symbols, size = header:u16(2), header:u32(8), header:u32(12), header:u16(16)
+  const optional = file:view(start + 20, size)
+  if pe then
+    if (header:u16(18) & 0x2000) == 0 or optional:u16(0) ~= 0x20b then reject("not a PE32+ DLL") end
+  elseif size ~= 0 then reject("unexpected COFF optional header") end
+  if count == 0 or count >= 0xfffe or (pe and count > 96) then reject("invalid COFF section count") end
+  image.relocatable = not pe
+  const table = file:array(symoff, symbols, 18)
+  local names: Slice? = nil
+  if symoff > 0 then
+    const at = symoff + table.size
+    const length = file:u32(at)
+    if length < 4 then reject("invalid COFF string table") end
+    names = file:view(at, length)
+  elseif symbols > 0 then reject("missing COFF symbol table") end
+  const headers = file:array(start + 20 + size, count, 40)
+  const plan = Coff({}, table, names, {})
+  if image.hash then word(image.hash, header:u16(18)) end
+  for i = 1, count do
+    file.budget:row()
+    const h = headers:view((i - 1) * 40, 40)
+    const name = plan:name(h, false)
+    const flags, offset, length = h:u32(36), h:u32(20), h:u32(16)
+    const zero = (flags & 0x80) ~= 0 and offset == 0
+    if not zero then
+      if length > 0 and offset < start + 20 + size + headers.size then reject("COFF data overlaps headers") end
+      file:range(offset, length)
+    end
+    local extent = length
+    if pe and h:u32(8) < length then extent = h:u32(8) end
+    const s = CoffSection(name, h, offset, extent, h:u32(12), flags)
+    plan.sections[i] = s
+    const exponent = (flags >> 20) & 15
+    if name == ".ttsrc" or name == ".ttmeta" then
+      const private_record = name == ".ttsrc"
+      if zero or (flags & 0x40) == 0 or h:u16(32) ~= 0 or (not pe and exponent ~= 1) then
+        reject("invalid COFF metadata storage")
+      end
+      if private_record and (i ~= count or length ~= file.size - offset) then
+        reject("invalid COFF private section placement")
+      end
+      image:metadata(file:view(offset, extent), private_record)
+    end
+    if name ~= ".ttsrc" and image.hash then
+      image:section(name, flags & 0xe0, flags, exponent == 0 and 1 or power(exponent - 1), extent)
+      if not zero then image:data(file:view(offset, length)) end
+    end
+    if h:u16(34) > 0 then image:data(file:array(h:u32(28), h:u16(34), 6)) end
+  end
+  if pe then plan:exports(image, optional)
+  else
+    plan:read_symbols(image)
+    for i = 1, count do plan:relocations(image, plan.sections[i]) end
+  end
+  image.rewrite = Rewrite.coff(plan)
+end
+
+local function shifted(offset: integer, delta: integer): integer
+  if offset == 0 then return 0 end
+  if offset + delta < 0 then reject("object offset before section table") end
+  return offset + delta
+end
+
+-- The private row is the last header, and the payload follows all original
+-- data and symbol records. No existing section or symbol ordinal moves.
+local function Coff:emit(file: Slice, source_record: string?): string
+  const headers = strings.writer()
+  defer headers:close()
+  const count = #self.sections
+  const delta = source_record and 40 or -40
+  const stored = source_record and count or count - 1
+  const first = 20 + count * 40
+  const finish = source_record and file.size or self.sections[count].offset
+  if finish < first or finish + delta + (source_record and #source_record or 0) > file_limit then
+    reject("invalid COFF output extent")
+  end
+  headers:write(file:part(0, 2))
+  headers:write(strings.pack("<I2I4I4", count + (source_record and 1 or -1), file:u32(4), shifted(file:u32(8), delta)))
+  headers:write(file:part(12, 8))
+  for i = 1, stored do
+    const h = self.sections[i].header
+    headers:write(h:part(0, 20))
+    headers:write(strings.pack("<I4I4I4", shifted(h:u32(20), delta), shifted(h:u32(24), delta), shifted(h:u32(28), delta)))
+    headers:write(h:part(32, 8))
+  end
+  if source_record then
+    headers:write(strings.pack("<c8I4I4I4I4I4I4I2I2I4", ".ttsrc", 0, 0, #source_record,
+                               finish + delta, 0, 0, 0, 0, 0x40100840))
+  end
+  return headers:drain() .. file:part(first, finish - first) .. (source_record or "")
+end

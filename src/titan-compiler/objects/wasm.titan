@@ -1,0 +1,375 @@
+-- Wasm object files use linking v2. The public payload owns a named DATA
+-- segment; the private compiler-only record is a final custom section.
+local record Cursor
+  const data: Slice
+  pos: integer
+end
+
+local function Cursor:done(): boolean
+  return self.pos == self.data.size
+end
+
+local function Cursor:finish()
+  if not self:done() then reject("trailing Wasm section data") end
+end
+
+local function Cursor:byte(): integer
+  const b = self.data:u8(self.pos)
+  self.pos = self.pos + 1
+  return b
+end
+
+-- Relocatable operands may have padded LEB encodings. Enforce the bit
+-- limit, including sign extension in the final byte, not minimality.
+local function Cursor:leb(bits: integer, signed: boolean): integer
+  local result = 0
+  for shift = 0, bits - 1, 7 do
+    const b = self:byte()
+    local payload = b & 127
+    const remaining = bits - shift
+    if remaining < 7 then
+      const mask = (1 << remaining) - 1
+      if signed and (payload & (1 << (remaining - 1))) ~= 0 then
+        if (payload | mask) ~= 127 then reject("invalid Wasm signed LEB extension") end
+      elseif payload > mask then reject("Wasm LEB overflow") end
+    end
+    if b < 128 and signed and payload >= 64 then payload = payload - 128 end
+    result = result | (payload << shift)
+    if b < 128 then return result end
+  end
+  raise Refusal.invalid("Wasm LEB exceeds width")
+end
+
+local function Cursor:word(): integer
+  return self:leb(32, false)
+end
+
+local function Cursor:take(size: integer): Slice
+  const view = self.data:view(self.pos, size)
+  self.pos = self.pos + size
+  return view
+end
+
+local function Cursor:name(): string
+  const length = self:word()
+  const name = self.data:text(self.pos, length)
+  self.pos = self.pos + length
+  return name
+end
+
+local function Cursor:count(): integer
+  const count = self:word()
+  if count > count_limit or count > self.data.size - self.pos then reject("invalid Wasm vector size") end
+  return count
+end
+
+local function Cursor:limits()
+  const flags = self:word()
+  if flags > 1 then reject("unsupported Wasm limits or memory model") end
+  const first = self:word()
+  if flags == 1 and self:word() < first then reject("invalid Wasm maximum") end
+end
+
+local record WasmSection
+  const kind: integer
+  const name: string
+  const data: Slice
+end
+
+local record Segment
+  const body: Slice
+  const active: boolean
+  name: string
+end
+
+local record Wasm
+  const sections: {WasmSection}
+  const segments: {Segment}
+  const symbols: {string}
+  const functions: {string}
+  const globals: {string}
+  const tables: {string}
+  const tags: {string}
+  declared_data: integer?
+  declared_functions: integer
+  types: integer
+  linked: boolean
+  features: boolean
+end
+
+local function Wasm:imports(cur: Cursor)
+  for _ = 1, cur:count() do
+    cur.data.budget:row()
+    const module, name, kind = cur:name(), cur:name(), cur:byte()
+    if module == "GOT.mem" or module == "GOT.func" then reject("unsupported Wasm GOT import") end
+    if kind == 0 then
+      if cur:word() >= self.types then reject("invalid Wasm function type") end
+      self.functions[#self.functions + 1] = name
+    elseif kind == 1 then
+      cur:byte()
+      cur:limits()
+      self.tables[#self.tables + 1] = name
+    elseif kind == 2 then cur:limits()
+    elseif kind == 3 then
+      cur:byte()
+      if cur:byte() > 1 then reject("invalid Wasm global mutability") end
+      self.globals[#self.globals + 1] = name
+    elseif kind == 4 then
+      if cur:byte() ~= 0 or cur:word() >= self.types then reject("invalid Wasm tag import") end
+      self.tags[#self.tags + 1] = name
+    else reject("unsupported Wasm import kind") end
+  end
+end
+
+local function Wasm:standard(kind: integer, cur: Cursor)
+  if kind == 1 then self.types = cur:count(); return
+  elseif kind == 2 then self:imports(cur)
+  elseif kind == 3 then
+    self.declared_functions = cur:count()
+    for _ = 1, self.declared_functions do
+      cur.data.budget:row()
+      if cur:word() >= self.types then reject("invalid Wasm function type index") end
+    end
+  elseif kind == 5 then
+    for _ = 1, cur:count() do cur.data.budget:row(); cur:limits() end
+  elseif kind == 10 then
+    if cur:count() ~= self.declared_functions then reject("Wasm function count mismatch") end
+    for _ = 1, self.declared_functions do
+      cur.data.budget:row()
+      const body = cur:take(cur:word())
+      if body.size == 0 or body:u8(body.size - 1) ~= 11 then reject("invalid Wasm function extent") end
+    end
+  elseif kind == 11 then
+    for i = 1, cur:count() do
+      cur.data.budget:row()
+      const mode = cur:word()
+      if mode == 2 and cur:word() ~= 0 then reject("unexpected Wasm memory index") end
+      if mode > 2 then reject("unsupported Wasm data segment mode") end
+      if mode ~= 1 then
+        if cur:byte() ~= 0x41 then reject("invalid Wasm data offset") end
+        cur:leb(32, true)
+        if cur:byte() ~= 11 then reject("unterminated Wasm data offset") end
+      end
+      self.segments[i] = Segment(cur:take(cur:word()), mode ~= 1, "")
+    end
+  elseif kind == 12 then self.declared_data = cur:word()
+  else return end
+  cur:finish()
+end
+
+local function Wasm:segment_info(image: Image, cur: Cursor)
+  if cur:count() ~= #self.segments then reject("Wasm segment-info count mismatch") end
+  for i = 1, #self.segments do
+    cur.data.budget:row()
+    const segment = self.segments[i]
+    const name, exponent, flags = cur:name(), cur:word(), cur:word()
+    segment.name = name
+    if exponent > 31 then reject("Wasm segment alignment exceeds target width") end
+    if name == ".titan.source" then reject("private metadata in a Wasm data segment") end
+    if name == ".titan.meta" then
+      if not segment.active or (flags & 2) ~= 0 or exponent ~= 0 then reject("invalid Wasm metadata segment") end
+      image:metadata(segment.body, false)
+    end
+  end
+  cur:finish()
+end
+
+local function Wasm:section(index: integer): WasmSection
+  if index >= #self.sections then reject("missing Wasm section reference") end
+  const target = self.sections[index + 1]
+  if target.name == ".titan.source" then reject("reference to private Wasm section") end
+  return target
+end
+
+local function Wasm:import_name(kind: integer, index: integer): string
+  local names = self.functions
+  if kind == 2 then names = self.globals elseif kind == 4 then names = self.tags elseif kind == 5 then names = self.tables end
+  if index >= #names then reject("invalid Wasm import symbol index") end
+  return names[index + 1]
+end
+
+local function Wasm:read_symbols(image: Image, cur: Cursor)
+  for i = 1, cur:count() do
+    cur.data.budget:row()
+    const kind, flags = cur:byte(), cur:word()
+    if kind > 5 or (flags & 3) == 3 then reject("invalid Wasm symbol kind or binding") end
+    const defined = (flags & 16) == 0
+    local name, attributes = "", ""
+    if kind == 3 then
+      name = self:section(cur:word()).name
+    elseif kind == 1 then
+      name = cur:name()
+      if defined then
+        local segment: Segment? = nil
+        if (flags & 512) == 0 then
+          const index = cur:word()
+          if index >= #self.segments then reject("invalid Wasm data symbol index") end
+          segment = self.segments[index + 1]
+        end
+        const start, size = cur:word(), cur:word()
+        if segment then segment.body:range(start, size) end
+        attributes = strings.pack("<s4I4I4", segment and segment.name or "", start, size)
+      end
+    else
+      const index = cur:word()
+      if defined or (flags & 64) ~= 0 then name = cur:name()
+      else name = self:import_name(kind, index) end
+      if kind == 0 and defined then
+        if index < #self.functions or index - #self.functions >= self.declared_functions then
+          reject("invalid Wasm function symbol")
+        end
+        image:symbol(name, (flags & 3) == 0)
+      end
+      attributes = strings.pack("<I4", index)
+    end
+    const label = strings.pack("<BI4s4", kind, flags, name) .. attributes
+    self.symbols[i] = label
+    if image.hash then token(image.hash, label) end
+  end
+  cur:finish()
+end
+
+local function Wasm:linking(image: Image, cur: Cursor)
+  if self.linked or cur:word() ~= 2 then reject("duplicate or unsupported Wasm linking section") end
+  self.linked = true
+  local symbols: Slice? = nil
+  local segments = false
+  while not cur:done() do
+    cur.data.budget:row()
+    const kind = cur:byte()
+    const data = cur:take(cur:word())
+    if image.hash then word(image.hash, kind) end
+    if kind == 8 then
+      if symbols then reject("duplicate Wasm symbol table") end
+      symbols = data
+    else
+      if kind == 5 then
+        if segments then reject("duplicate Wasm segment information") end
+        segments = true
+        self:segment_info(image, Cursor(data, 0))
+      end
+      image:data(data)
+    end
+  end
+  if not segments and #self.segments > 0 then reject("missing Wasm segment information") end
+  if symbols then self:read_symbols(image, Cursor(symbols, 0)) end
+end
+
+-- LLVM WasmRelocs.def ordinals, including the index-only relocations whose
+-- encoded operands have no addend. The width bounds the patched interval.
+local const widths: const {integer} = {5,5,4,5,5,4,5,5,4,4,5,5,5,4,10,10,8,10,10,8,5,5,8,4,10,10,4,8}
+local const addends: const {integer} = {0,0,0,32,32,32,0,0,32,32,0,32,0,0,64,64,64,64,0,0,0,32,64,32,0,64,0,64}
+
+local function Wasm:relocations(image: Image, cur: Cursor)
+  if not self.linked then reject("Wasm relocations precede the linking section") end
+  const target = self:section(cur:word())
+  if target.data.base == cur.data.base then reject("self-referential Wasm relocation section") end
+  if image.hash then token(image.hash, target.name) end
+  for _ = 1, cur:count() do
+    cur.data.budget:row()
+    const kind, offset, ref = cur:byte(), cur:word(), cur:word()
+    if kind >= #widths then reject("unsupported Wasm relocation") end
+    const width, bits = widths[kind + 1], addends[kind + 1]
+    target.data:range(offset, width)
+    const payload? = image.public_bytes
+    if payload and target.kind == 11 then
+      const start = target.data.base + offset
+      if start < payload.base + payload.size and start + width > payload.base then
+        reject("Wasm relocation targets metadata")
+      end
+    end
+    local addend = 0
+    if bits > 0 then addend = cur:leb(bits, true) end
+    if kind == 6 then
+      if ref >= self.types then reject("invalid Wasm type relocation") end
+    elseif ref >= #self.symbols then reject("invalid Wasm relocation symbol") end
+    if image.hash then
+      write(image.hash, strings.pack("<BI4i8", kind, offset, addend))
+      if kind == 6 then word(image.hash, ref) else token(image.hash, self.symbols[ref + 1]) end
+    end
+  end
+  cur:finish()
+end
+
+local function Wasm:target_features(cur: Cursor, expected: const {string})
+  if self.features then reject("duplicate Wasm feature section") end
+  self.features = true
+  const seen: {string: integer} = {}
+  const count = cur:count()
+  if count ~= #expected then reject("Wasm target feature count mismatch") end
+  for _ = 1, count do
+    cur.data.budget:row()
+    const prefix, name = cur:byte(), cur:name()
+    if (prefix ~= 43 and prefix ~= 45 and prefix ~= 61) or #name == 0 or seen[name] then
+      reject("invalid or duplicate Wasm feature")
+    end
+    if (name == "memory64" or name == "atomics") and prefix ~= 45 then reject("unsupported Wasm memory profile") end
+    seen[name] = prefix
+  end
+  for i = 1, #expected do
+    const feature = expected[i]
+    if #feature < 2 or seen[strings.sub(feature, 2)] ~= strings.byte(feature, 1) then
+      reject("Wasm target feature mismatch")
+    end
+  end
+  cur:finish()
+end
+
+local const order: const {integer} = {1,2,3,4,5,7,8,9,10,12,13,11,6}
+
+local function wasm(image: Image, target: targets.TargetSpec)
+  const file = image.file
+  if target.pointer_bits ~= 32 or target.triple ~= "wasm32-unknown-wasip1" or
+     file:u32(0) ~= 0x6d736100 or file:u32(4) ~= 1 then reject("invalid Wasm object header") end
+  image.relocatable = true
+  const plan = Wasm({}, {}, {}, {}, {}, {}, {}, nil, 0, 0, false, false)
+  const cur = Cursor(file, 8)
+  local previous, public_length = 0, file.size
+  while not cur:done() do
+    file.budget:row()
+    const start = cur.pos
+    const kind = cur:byte()
+    const section = Cursor(cur:take(cur:word()), 0)
+    local name = "#" .. kind
+    if kind == 0 then name = section:name()
+    elseif kind > #order or order[kind] <= previous or plan.linked then reject("invalid Wasm section order")
+    else previous = order[kind] end
+    const data = section:take(section.data.size - section.pos)
+    plan.sections[#plan.sections + 1] = WasmSection(kind, name, data)
+    if kind == 0 and name == ".titan.source" then
+      if not cur:done() then reject("Wasm private section is not last") end
+      image:metadata(data, true)
+      public_length = start
+    else
+      image:section(name, kind, 0, 1, data.size)
+      const body = Cursor(data, 0)
+      if kind ~= 0 then plan:standard(kind, body); image:data(data)
+      elseif name == "linking" then plan:linking(image, body)
+      elseif strings.sub(name, 1, 6) == "reloc." then plan:relocations(image, body)
+      elseif name == "dylink.0" or name == "dylink" or name == ".titan.meta" then
+        reject("invalid Wasm object custom section")
+      else
+        if name == "target_features" then plan:target_features(body, target.features) end
+        image:data(data)
+      end
+    end
+  end
+  if not plan.linked then reject("Wasm object has no linking section") end
+  if not plan.features and #target.features > 0 then reject("missing Wasm target features") end
+  if plan.declared_data and plan.declared_data ~= #plan.segments then reject("Wasm DATA count mismatch") end
+  image.rewrite = Rewrite.wasm(public_length)
+end
+
+local function uleb(n: integer): string
+  local result = ""
+  while n >= 128 do result = result .. strings.char((n & 127) | 128); n = n >> 7 end
+  return result .. strings.char(n)
+end
+
+local function emit_wasm(file: Slice, public_length: integer, source_record: string?): string
+  if not source_record then return file:part(0, public_length) end
+  const name = ".titan.source"
+  const header = "\0" .. uleb(1 + #name + #source_record) .. uleb(#name) .. name
+  if file.size > file_limit - #header - #source_record then reject("Wasm output exceeds byte limit") end
+  return file:copy() .. header .. source_record
+end

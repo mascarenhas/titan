@@ -1,0 +1,79 @@
+local test = import "test"
+local strings = import "string"
+local diagnostic = import "titan-compiler.diagnostic"
+local metadata = import "titan-compiler.metadata"
+local objects = import "titan-compiler.objects"
+local targets = import "titan-compiler.target"
+
+local record Running end
+function Running:cancelled(): boolean return false end
+
+local function wasm(): targets.TargetSpec
+  const runtime = targets.RuntimeLayout("5.5.1", "wasi", "", "c", "exnref", "static", {}, {})
+  return targets.TargetSpec(targets.SourceLabel.browser(), "wasm32-unknown-wasip1", "generic", {"+bulk-memory"},
+      "e-p:32:32", targets.ObjectFormat.wasm(), 32, 32, true, 3, targets.Profile.validation(), runtime, strings.rep("a", 32))
+end
+
+local function reject(bytes: string, reason: string, archive: boolean?)
+  case objects.lookup(bytes, "m", wasm(), Running(), metadata.reader(), archive)
+  when failed(issues) then
+    case issues[1].reason
+    when external(_, label, message) then
+      test.assert(label == "InvalidObject" and strings.find(message, reason) ~= nil,
+                  "expected " .. reason .. " in " .. message)
+    else raise "unexpected source location" end
+  else raise "accepted invalid object: " .. reason end
+end
+
+local const header = "\0asm\1\0\0\0"
+
+function test_leb_width_and_section_boundaries(_: test.Context)
+  reject(header .. "\1\128\128\128\128\128\0", "LEB exceeds")
+  reject(header .. "\1\128\128\128\128\16", "LEB overflow")
+  reject(header .. "\0\2\3x", "extent")
+  reject(header .. "\1\1\0\1\1\0", "section order")
+  reject(header .. "\1\1\0", "no linking section")
+  reject(header .. "\0\9\7linking\1", "unsupported Wasm linking")
+  reject(header .. "\0\9\7linking\2\0\14\13.titan.source", "empty Titan metadata")
+end
+
+local function member(name: string, size: string): string
+  return strings.format("%-16s%-12s%-6s%-6s%-8s%-10s", name, "0", "0", "0", "0", size) .. "`\n"
+end
+
+function test_archive_name_and_extent_rejections(_: test.Context)
+  const magic = "!<arch>\n"
+  reject("!<thin>\n", "container kind", true)
+  reject(magic .. member("mod.o/", "9999999999"), "decimal extent", true)
+  reject(magic .. member("mod.o/", "1"), "enclosing extent", true)
+  reject(magic .. member("/42", "2") .. "xx", "name offset", true)
+  reject(magic .. member("//", "6") .. "name/\n" .. member("/1", "2") .. "xx", "entry boundary", true)
+  reject(magic .. member("#1/8", "2") .. "xx", "enclosing extent", true)
+  reject(magic .. member("//", "1") .. "x\0", "padding", true)
+end
+
+function test_index_does_not_rescan_on_lookup(_: test.Context)
+  const job = metadata.Reader(8, 0, 4096, 8)
+  case objects.index("!<arch>\n", wasm(), Running(), job, true)
+  when ok(index) then
+    for i = 1, 8 do
+      case index:lookup("miss" .. i)
+      when ok(claim) then case claim when absent() then else raise "unexpected claim" end
+      else raise "lookup reread a carrier after the job's byte budget was exhausted" end
+    end
+  else raise "archive index failed" end
+end
+
+function test_job_budget_survives_candidate_misses(_: test.Context)
+  const job = metadata.Reader(8, 0, 4096, 8)
+  case objects.lookup("!<arch>\n", "m", wasm(), Running(), job, true)
+  when ok(claim) then
+    case claim when absent() then else raise "unexpected archive claim" end
+  else raise "empty archive was not a nonclaim" end
+  case objects.lookup("!<arch>\n", "m", wasm(), Running(), job, true)
+  when failed(issues) then
+    case issues[1].reason
+    when external(_, _, message) then test.assert(message == "protobuf: decode work limit exceeded")
+    else raise "unexpected source diagnostic" end
+  else raise "candidate lookup reset the job budget" end
+end
