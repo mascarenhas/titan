@@ -58,15 +58,12 @@ local function c_bytes(data: string): string
   return w:drain()
 end
 
-local function provider_c(section_attr: string, wire: string, extra_section: string?): string
+local function provider_c(section_attr: string, wire: string): string
   const w = strings.writer()
   defer w:close()
   w:write("const unsigned char titan_meta_bytes[] __attribute__((section(\"" .. section_attr .. "\"), aligned(1), used)) = {\n  ")
   w:write(c_bytes(wire))
   w:write("\n};\n")
-  if extra_section then
-    w:write("const unsigned char lto_marker[] __attribute__((section(\"" .. extra_section .. "\"), used)) = { 1, 2, 3, 4 };\n")
-  end
   const names: const {string} = {
     "pkg_mod_abi", "pkg_mod_abi_value", "pkg_mod_types", "pkg_mod_layouts",
     "pkg_mod_runtime", "pkg_mod_init", "pkg_mod_symbols", "luaopen_pkg_mod",
@@ -108,10 +105,14 @@ function test_real_clang_elf_fat_lto_and_bitcode_rejection(_: test.Context)
   const c_path = path.join(dir, "elf_fat.c")
   const o_path = path.join(dir, "elf_fat.o")
   const bc_path = path.join(dir, "elf_bc.o")
-  fs.write_file(c_path, provider_c(".titan.meta", wire, ".gnu.lto_.symtab"))
+  fs.write_file(c_path, provider_c(".titan.meta", wire))
   const cc = proc.clang_bin()
-  run_cmd(cc, {"-target", "x86_64-unknown-linux-gnu", "-c", "-O2", "-ffreestanding", c_path, "-o", o_path})
-  verify_object(fs.read_file(o_path), elf_t, macho_t)
+  -- Genuine Clang fat LTO object (-flto=full -ffat-lto-objects) embeds .llvm.lto alongside ELF .titan.meta.
+  run_cmd(cc, {"-target", "x86_64-unknown-linux-gnu", "-c", "-O2", "-flto=full", "-ffat-lto-objects",
+               "-ffreestanding", c_path, "-o", o_path})
+  const fat_bytes = fs.read_file(o_path)
+  test.assert(strings.find(fat_bytes, ".llvm.lto") ~= nil, "expected .llvm.lto section in fat LTO object")
+  verify_object(fat_bytes, elf_t, macho_t)
 
   -- Pure LLVM bitcode (-flto=thin) has no ELF container and must be rejected explicitly.
   run_cmd(cc, {"-target", "x86_64-unknown-linux-gnu", "-c", "-O2", "-flto=thin", "-ffreestanding", c_path, "-o", bc_path})
@@ -131,14 +132,14 @@ function test_real_clang_windows_coff_and_macos_macho_without_sdk(_: test.Contex
   -- Real Clang x86_64 Windows COFF object without any Windows SDK headers.
   const coff_c = path.join(dir, "win.c")
   const coff_o = path.join(dir, "win.o")
-  fs.write_file(coff_c, provider_c(".ttmeta", make_wire(coff_t), nil))
+  fs.write_file(coff_c, provider_c(".ttmeta", make_wire(coff_t)))
   run_cmd(cc, {"-target", "x86_64-w64-mingw32", "-c", "-O2", "-ffreestanding", coff_c, "-o", coff_o})
   verify_object(fs.read_file(coff_o), coff_t, elf_t)
 
   -- Real Clang arm64 macOS Mach-O object without any macOS SDK headers.
   const macho_c = path.join(dir, "mac.c")
   const macho_o = path.join(dir, "mac.o")
-  fs.write_file(macho_c, provider_c("__TEXT,__titanmeta", make_wire(macho_t), nil))
+  fs.write_file(macho_c, provider_c("__TEXT,__titanmeta", make_wire(macho_t)))
   run_cmd(cc, {"-target", "arm64-apple-darwin", "-c", "-O2", "-ffreestanding", macho_c, "-o", macho_o})
   verify_object(fs.read_file(macho_o), macho_t, elf_t)
 end

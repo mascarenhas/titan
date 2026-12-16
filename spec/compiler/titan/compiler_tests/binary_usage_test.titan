@@ -238,8 +238,8 @@ function test_callback_free_initializer_calls_independent_of_default_authority(_
   for i = 1, #cases do
     const consumer = check_module("consumer", "local p = import \"provider\"\n" .. cases[i],
                                   {checker.Imported.public(provider)})
-    const _, lit = record_req(consumer, "provider", "Item")
-    test.assert(not lit and has_callable(consumer, "provider", "Item.new"), cases[i])
+    const has_item, lit = record_req(consumer, "provider", "Item")
+    test.assert(has_item and not lit and has_callable(consumer, "provider", "Item.new"), cases[i])
   end
 end
 
@@ -349,8 +349,8 @@ record Plain number: integer end
 record Own number: integer end
 function Own:read(): integer return seed or 0 end
 local held = p.Holder(]] .. cases[i] .. ")", {checker.Imported.public(provider)})
-    const _, lit = record_req(consumer, "provider", "Holder")
-    test.assert(not lit, "unexpected literal requirement for: " .. cases[i])
+    const has_holder, lit = record_req(consumer, "provider", "Holder")
+    test.assert(has_holder and not lit, "unexpected literal requirement for: " .. cases[i])
   end
 end
 
@@ -362,8 +362,8 @@ local seed: integer?
 local factory = function(): p.Holder
   return p.Holder(function(): integer return seed or 0 end)
 end]], {checker.Imported.public(provider)})
-  const _, lit = record_req(consumer, "provider", "Holder")
-  test.assert(not lit)
+  const has_holder, lit = record_req(consumer, "provider", "Holder")
+  test.assert(has_holder and not lit)
 end
 
 function test_spread_callable_facts_only_for_delivered_arguments(_: test.Context)
@@ -393,9 +393,14 @@ record Outer item: Scalar end]], {}))
   for i = 1, #dropped do
     const consumer = check_module("consumer", "local p = import \"provider\"\nlocal seed: integer?\n" .. dropped[i],
                                   {checker.Imported.public(scalar_provider)})
-    const _, scalar_lit = record_req(consumer, "provider", "Scalar")
-    const _, outer_lit = record_req(consumer, "provider", "Outer")
-    test.assert(not scalar_lit and not outer_lit, dropped[i])
+    const has_scalar, scalar_lit = record_req(consumer, "provider", "Scalar")
+    const has_outer, outer_lit = record_req(consumer, "provider", "Outer")
+    test.assert(has_callable(consumer, "provider", "Scalar.new") and not scalar_lit, dropped[i])
+    if i == 5 then
+      test.assert(has_outer and not outer_lit and has_callable(consumer, "provider", "Outer.new"), dropped[i])
+    else
+      test.assert(has_scalar and not has_outer, dropped[i])
+    end
   end
 end
 
@@ -416,8 +421,8 @@ factory: function(): p.Item = function(): p.Item return p.Item(1) end
 item: p.Item?
 function make(): p.Item return p.Item.new(2) end
 do item = p.Item{number = 3} end]], {checker.Imported.public(provider)})
-  const _, lit = record_req(consumer, "provider", "Item")
-  test.assert(not lit and has_callable(consumer, "provider", "Item.new"))
+  const has_item, lit = record_req(consumer, "provider", "Item")
+  test.assert(has_item and not lit and has_callable(consumer, "provider", "Item.new"))
 end
 
 function test_implicit_interface_conversion_tracks_concrete_methods(_: test.Context)

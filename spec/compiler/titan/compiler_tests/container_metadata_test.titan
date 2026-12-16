@@ -347,6 +347,7 @@ local record CoffOpts
   const sym_count: integer?
   const stem: string?
   const omit_symbols: boolean?
+  const force_strtab: boolean?
 end
 
 local function coff_object(payload: string?, opts: CoffOpts): string
@@ -367,7 +368,7 @@ local function coff_object(payload: string?, opts: CoffOpts): string
   end
 
   local meta_raw_name = opts.meta_name or ".ttmeta"
-  if #meta_raw_name > 8 and strings.sub(meta_raw_name, 1, 1) ~= "/" then
+  if (opts.force_strtab == true or #meta_raw_name > 8) and strings.sub(meta_raw_name, 1, 1) ~= "/" then
     const off = add_str(meta_raw_name)
     meta_raw_name = "/" .. off
   end
@@ -485,6 +486,7 @@ local record WasmOpts
   const reloc_target: integer?
   const reloc_offset: integer?
   const reloc_type: integer?
+  const addend: string?
   const all_imports: boolean?
   const extra_segments: boolean?
   const raw_features: string?
@@ -637,7 +639,7 @@ local function wasm_object(payload: string?, opts: WasmOpts): string
     rel:write(uleb(1, pad))
     const rtype = opts.reloc_type or 5 -- R_WASM_MEMORY_ADDR_I32 (has addend)
     rel:write(strings.char(rtype) .. uleb(opts.reloc_offset or meta_data_off, pad) .. uleb(0, pad))
-    if rtype == 5 then rel:write("\0") end
+    if rtype == 5 or rtype == 16 then rel:write(opts.addend or "\0") end
     out:write(wasm_custom("reloc.DATA", rel:drain(), pad))
   end
 
@@ -812,7 +814,9 @@ function test_coff_long_section_names_and_relocation_overflow(_: test.Context)
   const coff_t = coff_spec()
   const wire = public_envelope(coff_t, "pkg.mod")
   expect_public(coff_object(wire, CoffOpts {}), "pkg.mod", coff_t)
-  -- Long COFF section name via /offset string table entry (.rodata.long.section > 8 bytes exercises Coff:name /offset).
+  -- COFF /offset string-table indirection: extract public .ttmeta resolved through /4,
+  -- and confirm a long non-Titan section (.rodata.long.section > 8 bytes) yields clean absence.
+  expect_public(coff_object(wire, CoffOpts {force_strtab = true}), "pkg.mod", coff_t)
   const long_sect = coff_object("non-titan", CoffOpts {meta_name = ".rodata.long.section", omit_symbols = true})
   expect_absent(long_sect, "pkg.mod", coff_t)
   -- Relocation overflow table (IMAGE_SCN_LNK_NRELOC_OVFL with count = 0x10000) in ordinary .text object.
@@ -871,42 +875,59 @@ function test_wasm_padded_leb_imports_segments_symbols_and_rejections(_: test.Co
     expect_public(obj, "pkg.mod", wasm_t)
   end
   -- Reject linking v1, dylink.0, GOT.mem/GOT.func, memory64, shared memory, segment-info/DATACOUNT
-  -- mismatch, duplicate/passive/TLS/misaligned .titan.meta, relocations, bad features, bitcode.
-  const bad_cases: const {WasmOpts} = {
-    WasmOpts {linking_version = 1},
-    WasmOpts {dylink = true},
-    WasmOpts {got_import = "GOT.mem"},
-    WasmOpts {got_import = "GOT.func"},
-    WasmOpts {mem_flags = 4},
-    WasmOpts {seg_offset_op = 0x42},
-    WasmOpts {mem_flags = 2},
-    WasmOpts {mem_flags = 3, mem_max = 2},
-    WasmOpts {bad_seg_info_count = 2},
-    WasmOpts {bad_datacount = 2},
-    WasmOpts {duplicate_meta = true},
-    WasmOpts {seg_mode = 1},
-    WasmOpts {seg_mode = 2},
-    WasmOpts {seg_mode = 3},
-    WasmOpts {seg_flags = 2},
-    WasmOpts {seg_align = 2},
-    WasmOpts {reloc_meta = true},
-    WasmOpts {reloc_target = 99},
-    WasmOpts {reloc_offset = 9999},
-    WasmOpts {reloc_type = 99},
-    WasmOpts {features = {"+bulk-memory", "-bulk-memory"}},
-    WasmOpts {features = {"+bulk-memory", "+bulk-memory"}},
-    WasmOpts {features = {"+bulk-memory +sign-ext"}},
-    WasmOpts {features = {"+a\0b"}},
-    WasmOpts {omit_features = true},
-    WasmOpts {features = {"+sign-ext"}},
-  }
-  for i = 1, #bad_cases do
-    case objects.lookup(wasm_object(wire, bad_cases[i]), "pkg.mod", wasm_t, running, metadata.reader())
-    when failed() then
-    else raise "Wasm accepted malformed case #" .. i end
+  -- mismatch, duplicate/passive/TLS/misaligned .titan.meta, relocations, bad features, bitcode,
+  -- asserting each specific diagnostic fragment.
+  const expect_wasm_fail = function(opts: WasmOpts, fragment: string)
+    expect_fail(objects.lookup(wasm_object(wire, opts), "pkg.mod", wasm_t, running, metadata.reader()), fragment)
   end
+  expect_wasm_fail(WasmOpts {linking_version = 1}, "linking section")
+  expect_wasm_fail(WasmOpts {dylink = true}, "invalid Wasm object custom section")
+  expect_wasm_fail(WasmOpts {got_import = "GOT.mem"}, "GOT import")
+  expect_wasm_fail(WasmOpts {got_import = "GOT.func"}, "GOT import")
+  expect_wasm_fail(WasmOpts {mem_flags = 4}, "limits or memory model")
+  expect_wasm_fail(WasmOpts {seg_offset_op = 0x42}, "data offset")
+  expect_wasm_fail(WasmOpts {mem_flags = 2}, "limits or memory model")
+  expect_wasm_fail(WasmOpts {mem_flags = 3, mem_max = 2}, "limits or memory model")
+  expect_wasm_fail(WasmOpts {bad_seg_info_count = 2}, "segment-info count mismatch")
+  expect_wasm_fail(WasmOpts {bad_datacount = 2}, "DATA count mismatch")
+  expect_wasm_fail(WasmOpts {duplicate_meta = true}, "duplicate")
+  expect_wasm_fail(WasmOpts {seg_mode = 1}, "metadata segment")
+  expect_wasm_fail(WasmOpts {seg_mode = 2}, "memory index")
+  expect_wasm_fail(WasmOpts {seg_mode = 3}, "data segment mode")
+  expect_wasm_fail(WasmOpts {seg_flags = 2}, "metadata segment")
+  expect_wasm_fail(WasmOpts {seg_align = 2}, "metadata segment")
+  expect_wasm_fail(WasmOpts {reloc_meta = true}, "relocation targets metadata")
+  expect_wasm_fail(WasmOpts {reloc_target = 99}, "missing Wasm section")
+  expect_wasm_fail(WasmOpts {reloc_offset = 9999}, "extent")
+  expect_wasm_fail(WasmOpts {reloc_type = 99}, "unsupported Wasm relocation")
+  expect_wasm_fail(WasmOpts {features = {"+bulk-memory", "-bulk-memory"}}, "invalid or duplicate Wasm feature")
+  expect_wasm_fail(WasmOpts {features = {"+bulk-memory", "+bulk-memory"}}, "invalid or duplicate Wasm feature")
+  expect_wasm_fail(WasmOpts {features = {"+bulk-memory +sign-ext"}}, "target feature mismatch")
+  expect_wasm_fail(WasmOpts {features = {"+a\0b"}}, "target feature mismatch")
+  expect_wasm_fail(WasmOpts {omit_features = true}, "feature")
+  expect_wasm_fail(WasmOpts {features = {"+sign-ext"}}, "feature")
   expect_fail(objects.lookup("BC\192\222bitcode", "pkg.mod", wasm_t, running, metadata.reader()), "Wasm")
   expect_fail(objects.lookup("\222\192\023\011bitcode", "pkg.mod", wasm_t, running, metadata.reader()), "Wasm")
+
+  -- Signed i32 (reloc_type=5) and i64 (reloc_type=16) relocation addends:
+  -- valid padded min/max (5-byte / 10-byte) plus invalid sign extension, over-width, and truncation.
+  const object_with_addend = function(kind: integer, val: string): string
+    return wasm_object(wire, WasmOpts {extra_segments = true, reloc_type = kind, reloc_offset = 6, addend = val})
+  end
+  for i = 1, 2 do
+    const kind = i == 1 and 5 or 16
+    const k = i == 1 and 4 or 9
+    const pad_zero = strings.rep("\128", k)
+    expect_public(object_with_addend(kind, pad_zero .. "\0"), "pkg.mod", wasm_t)
+    expect_public(object_with_addend(kind, strings.rep("\255", k) .. "\127"), "pkg.mod", wasm_t)
+    expect_fail(objects.lookup(object_with_addend(kind, pad_zero .. (i == 1 and "\8" or "\1")),
+                               "pkg.mod", wasm_t, running, metadata.reader()), "extension")
+    expect_fail(objects.lookup(object_with_addend(kind, pad_zero .. "\128\0"),
+                               "pkg.mod", wasm_t, running, metadata.reader()), "exceeds width")
+    expect_fail(objects.lookup(object_with_addend(kind, "\128"),
+                               "pkg.mod", wasm_t, running, metadata.reader()), "extent")
+  end
+
   -- Mixed archive rejections: ELF+Wasm, mismatched features, duplicate logical keys, bitcode member.
   const w1 = wasm_object(wire, WasmOpts {})
   const w2 = wasm_object(other_wire, WasmOpts {stem = "pkg_other"})
@@ -920,15 +941,28 @@ function test_wasm_padded_leb_imports_segments_symbols_and_rejections(_: test.Co
                              "pkg.mod", wasm_t, running, metadata.reader(), true), "duplicate")
   expect_fail(objects.lookup(make_archive({ar_member("a.o/", w1), ar_member("lto.o/", "BC\192\222payload")}),
                              "pkg.mod", wasm_t, running, metadata.reader(), true), "Wasm")
-  -- Non-threaded mixed archive with standalone -shared-mem succeeds in either order; +atomics fails.
+
+  -- Non-threaded mixed archive with standalone -shared-mem succeeds in either order;
+  -- +atomics, =atomics, -atomics, +shared-mem, and =shared-mem are rejected;
+  -- marker-only {"-shared-mem"} vs empty {} target features succeed symmetrically in both directions.
   const w_sjlj = wasm_object(wire, WasmOpts {features = {"+bulk-memory", "+sign-ext", "-shared-mem"}})
   expect_public(make_archive({ar_member("sjlj.o/", w_sjlj), ar_member("plain.o/", w2)}),
                 "pkg.mod", wasm_t, true)
   expect_public(make_archive({ar_member("plain.o/", w2), ar_member("sjlj.o/", w_sjlj)}),
                 "pkg.other", wasm_t, true)
-  const w_atomics = wasm_object(wire, WasmOpts {features = {"+bulk-memory", "+sign-ext", "+atomics"}})
-  expect_fail(objects.lookup(make_archive({ar_member("atom.o/", w_atomics), ar_member("plain.o/", w2)}),
-                             "pkg.mod", wasm_t, running, metadata.reader(), true), "memory profile")
+  const bad_mem_feats: const {string} = {"+atomics", "=atomics", "-atomics", "+shared-mem", "=shared-mem"}
+  for i = 1, #bad_mem_feats do
+    const w_bad = wasm_object(wire, WasmOpts {features = {"+bulk-memory", "+sign-ext", bad_mem_feats[i]}})
+    expect_fail(objects.lookup(make_archive({ar_member("bad.o/", w_bad), ar_member("plain.o/", w2)}),
+                               "pkg.mod", wasm_t, running, metadata.reader(), true), "memory profile")
+  end
+  const empty_t = spec_for(targets.ObjectFormat.wasm(), {})
+  const marker_only_t = spec_for(targets.ObjectFormat.wasm(), {"-shared-mem"})
+  const wire_empty = public_envelope(empty_t, "pkg.mod")
+  const wire_marker = public_envelope(marker_only_t, "pkg.mod")
+  expect_public(wasm_object(wire_empty, WasmOpts {features = {"-shared-mem"}}), "pkg.mod", empty_t)
+  expect_public(wasm_object(wire_marker, WasmOpts {features = {}}), "pkg.mod", marker_only_t)
+  expect_public(wasm_object(wire_marker, WasmOpts {features = {"-shared-mem"}}), "pkg.mod", marker_only_t)
 end
 
 function test_regular_archives_names_indices_and_rejections(_: test.Context)
@@ -960,15 +994,25 @@ function test_regular_archives_names_indices_and_rejections(_: test.Context)
   idx_members[#idx_members + 1] = ar_member("mod.o/", mod_elf)
   expect_public(make_archive(idx_members as const {string}), "pkg.mod", elf_t, true)
 
-  -- Keeps duplicate leaf names in support archives.
-  const dup_leaf = make_archive({ar_member("same.o/", plain_elf), ar_member("same.o/", plain_elf)})
+  -- Keeps duplicate leaf names in exact physical order with distinct bytes so a swap is observable.
+  const plain_elf_a = elf_object("alpha-member", ElfOpts {meta_name = ".rodata.alpha", omit_symbols = true})
+  const plain_elf_b = elf_object("beta-member-longer", ElfOpts {meta_name = ".rodata.beta", omit_symbols = true})
+  test.assert(plain_elf_a ~= plain_elf_b)
+  const dup_leaf = make_archive({ar_member("same.o/", plain_elf_a), ar_member("same.o/", plain_elf_b)})
   const plan: const {backend.ObjectFile} = {
-    backend.ObjectFile("a/same.o", plain_elf),
-    backend.ObjectFile("b/same.o", plain_elf),
+    backend.ObjectFile("a/same.o", plain_elf_a),
+    backend.ObjectFile("b/same.o", plain_elf_b),
+  }
+  const swapped_plan: const {backend.ObjectFile} = {
+    backend.ObjectFile("a/same.o", plain_elf_b),
+    backend.ObjectFile("b/same.o", plain_elf_a),
   }
   const rep = ok(objects.check_provider({backend.ObjectFile("dup.a", dup_leaf)}, elf_t,
                                         metadata.reader(), running, objects.ProviderPolicy.support(), plan))
   test.assert(#rep.modules == 0)
+  expect_fail(objects.check_provider({backend.ObjectFile("dup.a", dup_leaf)}, elf_t,
+                                     metadata.reader(), running, objects.ProviderPolicy.support(), swapped_plan),
+              "mismatch")
 
   -- Inspects ordinary COFF members without accepting import objects.
   const coff_wire = public_envelope(coff_t, "pkg.mod")
@@ -1169,10 +1213,39 @@ function test_source_metadata_cycles_layouts_and_envelopes(_: test.Context)
     const sealed = ok(objects.seal(set, src_rec, sp, pv))
     -- Sealed object with private metadata is rejected by public lookup.
     expect_fail(objects.lookup(sealed.primary.bytes, "pkg.mod", sp, running, metadata.reader()), "private metadata")
-    -- Restoring source metadata succeeds and preserves private owners, generics, C type, and inherited headers.
+    -- Restoring source metadata succeeds and preserves private owners, generic binder/parameter sharing,
+    -- C tag pointer reference, layouts, and inherited headers.
     const restored = ok(objects.restore(sealed, "pkg.mod", sp, metadata.reader(), running))
     test.assert(restored.view.name == "pkg.mod" and restored.source_record.recipe == recipe)
     test.assert(#restored.source_record.private_entries == 3 and #restored.view.layouts == 1)
+    case restored.source_record.private_entries[1]
+    when record_type(owner, _, literal) then
+      test.assert(owner:same(hidden_owner) and not literal)
+    else raise "expected restored private record_type Hidden" end
+    case restored.source_record.private_entries[2]
+    when func(sym) then
+      test.assert(sym.name == "secret" and sym.scheme ~= nil and sym.scheme:same(secret_scheme))
+      test.assert(#sym.declared.inputs == 1 and #sym.declared.results == 1)
+      test.assert(sym.declared.inputs[1]:same(sym.declared.results[1]))
+      case sym.declared.inputs[1]
+      when parameter(b, ord) then test.assert(b:same(secret_binder) and ord == 0)
+      else raise "expected shared generic type parameter on restored private func" end
+    else raise "expected restored private generic func secret" end
+    case restored.source_record.private_entries[3]
+    when variable(vname, vty, is_const) then
+      test.assert(vname == "head" and not is_const)
+      case vty
+      when foreign(ct) then
+        case ct
+        when pointer(pt) then
+          case pt
+          when tag(orig, kind) then
+            test.assert(orig.name == "Node" and orig.relative_path == "node.h")
+            case kind when c_struct() then else raise "expected c_struct tag" end
+          else raise "expected C tag pointee" end
+        else raise "expected C pointer" end
+      else raise "expected foreign variable type" end
+    else raise "expected restored private variable head" end
     const got_hdrs? = restored.source_record.inherited_headers
     test.assert(got_hdrs ~= nil and #got_hdrs == 1 and got_hdrs[1].spelling == "node.h" and got_hdrs[1].quoted)
     -- Stripping for link restores a clean public object accepted by lookup.
