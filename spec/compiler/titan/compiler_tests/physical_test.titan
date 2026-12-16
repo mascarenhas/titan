@@ -2,6 +2,7 @@ local test = import "test"
 local strings = import "string"
 local abi = import "titan-compiler.abi"
 local checker = import "titan-compiler.checker"
+local cmodel = import "titan-compiler.cmodel"
 local diagnostic = import "titan-compiler.diagnostic"
 local lower = import "titan-compiler.lower"
 local parser = import "titan-compiler.parser"
@@ -454,4 +455,223 @@ function multi_exit(flag: boolean): integer
 end
 ]]), active)).ir
   ok(verifier.physical(assign_ir, active))
+
+  -- B3: a raising defer inside an enclosing try/loop must not let cleanup_clears
+  -- follow outer failure -> catch -> loop-header cell_new(x, nil) back edges.
+  const nested_catch_cell_ir = ok(physical.lower(semantic([[
+local function may_fail(flag: boolean)
+  if flag then raise "boom" end
+end
+function run(flag: boolean): integer
+  local n = 0
+  for i = 1, 2 do
+    local x: integer
+    local f: (function (): integer)?
+    do
+      do
+        defer may_fail(flag)
+        x = 7
+        f = function (): integer return x end
+      end
+      n = n + x + (f as function (): integer)()
+    catch
+      n = n + 1
+    end
+  end
+  return n
+end
+]]), active)).ir
+  ok(verifier.physical(nested_catch_cell_ir, active))
+end
+
+local function expect_verify_error(ir: tir.TirModule, expected_label: string)
+  case verifier.physical(ir, active)
+  when failed(issues) then
+    test.assert(#issues >= 1)
+    case issues[1].reason
+    when located(problem) then test.assert(problem.label == expected_label, problem.label)
+    when external(_, label) then test.assert(label == expected_label, label)
+    end
+  else raise "expected verifier rejection " .. expected_label
+  end
+end
+
+function test_dispatch_soundness_rejects_duplicate_arm_union_and_post_save_clear(_: test.Context)
+  const runtime = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf",
+      {target.Scalar("int", 32, 4, 3, true), target.Scalar("lua_Integer", 64, 8, 5, true)},
+      {target.RecordLayout("UValue", 16, 8, {}), target.RecordLayout("TValue", 16, 8, {})})
+  const spec = target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), runtime,
+      strings.rep("s", 32))
+  const file = source.SourceFile("forged.titan", "/src/forged.titan", "function f() end", 1)
+  const span = source.Span(file, 1, 1)
+  const int_t = types.Type.integer()
+  const bool_t = types.Type.boolean()
+  const val_t = types.Type.value()
+  const str_t = types.Type.string()
+  const ptr_r = abi.Rep.pointer()
+  const i64_r = abi.Rep.i64()
+  const i32_r = abi.Rep.i32()
+  const box_r = abi.Rep.boxed()
+  const col_r = abi.Rep.collectable()
+  const state_t = types.Type.foreign(cmodel.CType.pointer(cmodel.CType.void_type()))
+  const view = types.InterfaceSnapshot("forged", spec.abi_key, {}, {}, {}, {}, {})
+
+  -- B1: two dispatch arms sharing the same tir.Edge where only one initializes h.
+  const run_b1 = function(init_both: boolean): tir.TirModule
+    const sig = types.Signature({bool_t, int_t}, nil, {int_t}, nil)
+    const sym = types.Callable("forged", nil, "b1", {"flag", "x"}, nil, sig, sig, nil)
+    const b_entry, b_body, b_init, b_uninit = tir.Block(span), tir.Block(span), tir.Block(span), tir.Block(span)
+    const b_fail, b_abnd, b_clean, b_join = tir.Block(span), tir.Block(span), tir.Block(span), tir.Block(span)
+    const b_prop, b_unw = tir.Block(span), tir.Block(span)
+    const h = tir.Home(int_t, tir.HomeKind.stable_local(), span)
+    const fh = tir.Home(bool_t, tir.HomeKind.stable_local(), span)
+    const xh = tir.Home(int_t, tir.HomeKind.stable_local(), span)
+    const err_h = tir.Home(val_t, tir.HomeKind.root_slot(), span)
+    const tb_h = tir.Home(str_t, tir.HomeKind.root_slot(), span)
+    const reg = tir.Region(nil, nil, b_clean, {h, fh, xh})
+    const act_fall = tir.Action.fallthrough()
+    const act_brk = tir.Action.break_loop()
+    const act_prop = tir.Action.propagate(err_h, tb_h)
+    const act_unw = tir.Action.unwind()
+
+    const s0 = tir.Def(state_t, ptr_r, span)
+    const m0 = tir.Def(val_t, col_r, span)
+    const c0 = tir.Def(val_t, col_r, span)
+    const flag = tir.Def(bool_t, i32_r, span)
+    const x = tir.Def(int_t, i64_r, span)
+    const bf = tir.Def(bool_t, i32_r, span)
+    const bx = tir.Def(int_t, i64_r, span)
+    const err_out = tir.Def(val_t, box_r, span)
+    const tb_out = tir.Def(str_t, col_r, span)
+    const err_p = tir.Def(val_t, box_r, span)
+    const tb_p = tir.Def(str_t, col_r, span)
+    const loaded = tir.Def(int_t, i64_r, span)
+    const e_join = tir.Edge(b_join, {})
+
+    b_entry:seal(tir.Body({s0, m0, c0, flag, x}, {
+      tir.Inst({}, tir.Op.store(fh, flag), span),
+      tir.Inst({}, tir.Op.store(xh, x), span),
+    }, tir.Term.invoke(
+      tir.Op.protect(reg, b_body), tir.ExitEdge({}, tir.Edge(b_body, {})),
+      tir.ExitEdge({err_out, tb_out}, tir.Edge(b_fail, {err_out, tb_out})), tir.Edge(b_abnd, {}), span)))
+    b_body:seal(tir.Body({}, {
+      tir.Inst({bf}, tir.Op.load(fh), span),
+      tir.Inst({bx}, tir.Op.load(xh), span),
+    }, tir.Term.branch(bf, tir.Edge(b_init, {}), tir.Edge(b_uninit, {})), reg))
+    b_init:seal(tir.Body({}, {
+      tir.Inst({}, tir.Op.store(h, bx), span),
+      tir.Inst({}, tir.Op.save_exit(reg, act_fall), span),
+    }, tir.Term.leave(reg, tir.Edge(b_clean, {})), reg))
+    const uninit_ops: {tir.Inst} = {}
+    if init_both then uninit_ops[#uninit_ops + 1] = tir.Inst({}, tir.Op.store(h, bx), span) end
+    uninit_ops[#uninit_ops + 1] = tir.Inst({}, tir.Op.save_exit(reg, act_brk), span)
+    b_uninit:seal(tir.Body({}, uninit_ops as const {tir.Inst}, tir.Term.leave(reg, tir.Edge(b_clean, {})), reg))
+    b_fail:seal(tir.Body({err_p, tb_p}, {
+      tir.Inst({}, tir.Op.store(err_h, err_p), span),
+      tir.Inst({}, tir.Op.store(tb_h, tb_p), span),
+      tir.Inst({}, tir.Op.save_exit(reg, act_prop), span),
+    }, tir.Term.jump(tir.Edge(b_clean, {})), nil))
+    b_abnd:seal(tir.Body({}, {
+      tir.Inst({}, tir.Op.save_exit(reg, act_unw), span),
+    }, tir.Term.jump(tir.Edge(b_clean, {})), nil))
+    b_clean:seal(tir.Body({}, {
+      tir.Inst({}, tir.Op.resume_exit(reg), span),
+    }, tir.Term.dispatch(reg, {
+      tir.Resume(act_fall, e_join),
+      tir.Resume(act_brk, e_join),
+      tir.Resume(act_prop, tir.Edge(b_prop, {})),
+      tir.Resume(act_unw, tir.Edge(b_unw, {})),
+    }), nil))
+    b_join:seal(tir.Body({}, {
+      tir.Inst({loaded}, tir.Op.load(h), span),
+    }, tir.Term.ret({loaded}), nil))
+    const pe, pt = tir.Def(val_t, box_r, span), tir.Def(str_t, col_r, span)
+    b_prop:seal(tir.Body({}, {
+      tir.Inst({pe}, tir.Op.load(err_h), span),
+      tir.Inst({pt}, tir.Op.load(tb_h), span),
+    }, tir.Term.propagate(pe, pt), nil))
+    b_unw:seal(tir.Body({}, {}, tir.Term.unwind(), nil))
+
+    const fn = tir.Func(sym, tir.Role.body(), abi.signature(sym, spec), b_entry,
+      {b_entry, b_body, b_init, b_uninit, b_fail, b_abnd, b_clean, b_join, b_prop, b_unw},
+      {h, fh, xh, err_h, tb_h}, {reg})
+    return tir.TirModule("forged", spec, tir.Phase.physical(), view, {}, {fn}, nil, {}, {}, {}, {}, {}, {})
+  end
+  ok(verifier.physical(run_b1(true), active))
+  expect_verify_error(run_b1(false), "UninitializedHome")
+
+  -- B2: root_clear(h) executed AFTER save_exit(reg, act) in the same block must
+  -- drop h before entering cleanup (both fallthrough and return_saved actions).
+  const run_b2 = function(clear_after: boolean, use_return_saved: boolean): tir.TirModule
+    const sig = types.Signature({str_t}, nil, {str_t}, nil)
+    const sym = types.Callable("forged", nil, "b2", {"v"}, nil, sig, sig, nil)
+    const b_entry, b_body, b_fail, b_abnd = tir.Block(span), tir.Block(span), tir.Block(span), tir.Block(span)
+    const b_clean, b_join, b_prop, b_unw = tir.Block(span), tir.Block(span), tir.Block(span), tir.Block(span)
+    const vh = tir.Home(str_t, tir.HomeKind.root_slot(), span)
+    const h = tir.Home(str_t, tir.HomeKind.root_slot(), span)
+    const err_h = tir.Home(val_t, tir.HomeKind.root_slot(), span)
+    const tb_h = tir.Home(str_t, tir.HomeKind.root_slot(), span)
+    const reg = tir.Region(nil, nil, b_clean, {vh, h})
+    const act = use_return_saved and tir.Action.return_saved({h}, nil) or tir.Action.fallthrough()
+    const act_prop = tir.Action.propagate(err_h, tb_h)
+    const act_unw = tir.Action.unwind()
+
+    const s0 = tir.Def(state_t, ptr_r, span)
+    const m0 = tir.Def(val_t, col_r, span)
+    const c0 = tir.Def(val_t, col_r, span)
+    const v = tir.Def(str_t, col_r, span)
+    const bv = tir.Def(str_t, col_r, span)
+    const err_out = tir.Def(val_t, box_r, span)
+    const tb_out = tir.Def(str_t, col_r, span)
+    const err_p = tir.Def(val_t, box_r, span)
+    const tb_p = tir.Def(str_t, col_r, span)
+    const loaded = tir.Def(str_t, col_r, span)
+
+    b_entry:seal(tir.Body({s0, m0, c0, v}, {
+      tir.Inst({}, tir.Op.store(vh, v), span),
+    }, tir.Term.invoke(
+      tir.Op.protect(reg, b_body), tir.ExitEdge({}, tir.Edge(b_body, {})),
+      tir.ExitEdge({err_out, tb_out}, tir.Edge(b_fail, {err_out, tb_out})), tir.Edge(b_abnd, {}), span)))
+    const body_ops: {tir.Inst} = {
+      tir.Inst({bv}, tir.Op.load(vh), span),
+      tir.Inst({}, tir.Op.store(h, bv), span),
+      tir.Inst({}, tir.Op.save_exit(reg, act), span),
+    }
+    if clear_after then body_ops[#body_ops + 1] = tir.Inst({}, tir.Op.root_clear(h), span) end
+    b_body:seal(tir.Body({}, body_ops as const {tir.Inst}, tir.Term.leave(reg, tir.Edge(b_clean, {})), reg))
+    b_fail:seal(tir.Body({err_p, tb_p}, {
+      tir.Inst({}, tir.Op.store(err_h, err_p), span),
+      tir.Inst({}, tir.Op.store(tb_h, tb_p), span),
+      tir.Inst({}, tir.Op.save_exit(reg, act_prop), span),
+    }, tir.Term.jump(tir.Edge(b_clean, {})), nil))
+    b_abnd:seal(tir.Body({}, {
+      tir.Inst({}, tir.Op.save_exit(reg, act_unw), span),
+    }, tir.Term.jump(tir.Edge(b_clean, {})), nil))
+    b_clean:seal(tir.Body({}, {
+      tir.Inst({}, tir.Op.resume_exit(reg), span),
+    }, tir.Term.dispatch(reg, {
+      tir.Resume(act, tir.Edge(b_join, {})),
+      tir.Resume(act_prop, tir.Edge(b_prop, {})),
+      tir.Resume(act_unw, tir.Edge(b_unw, {})),
+    }), nil))
+    b_join:seal(tir.Body({}, {
+      tir.Inst({loaded}, tir.Op.load(h), span),
+    }, tir.Term.ret({loaded}), nil))
+    const pe, pt = tir.Def(val_t, box_r, span), tir.Def(str_t, col_r, span)
+    b_prop:seal(tir.Body({}, {
+      tir.Inst({pe}, tir.Op.load(err_h), span),
+      tir.Inst({pt}, tir.Op.load(tb_h), span),
+    }, tir.Term.propagate(pe, pt), nil))
+    b_unw:seal(tir.Body({}, {}, tir.Term.unwind(), nil))
+
+    const fn = tir.Func(sym, tir.Role.body(), abi.signature(sym, spec), b_entry,
+      {b_entry, b_body, b_fail, b_abnd, b_clean, b_join, b_prop, b_unw},
+      {vh, h, err_h, tb_h}, {reg})
+    return tir.TirModule("forged", spec, tir.Phase.physical(), view, {}, {fn}, nil, {}, {}, {}, {}, {}, {})
+  end
+  ok(verifier.physical(run_b2(false, false), active))
+  ok(verifier.physical(run_b2(false, true), active))
+  expect_verify_error(run_b2(true, false), "UninitializedHome")
+  expect_verify_error(run_b2(true, true), "UninitializedHome")
 end
