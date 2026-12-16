@@ -34,6 +34,13 @@ function publicEnvelope(object) {
 }
 const source = readFileSync('spec/backend/fixture.titan');
 const consumer = Buffer.from(`local calc = import "fixture"
+function decode(token: calc.Token): integer
+  case token
+  when label(text,n) then return n + #text
+  when lit(n) then return n
+  when empty() then return 0
+  else return 9 end
+end
 function increment(n: integer): integer return n + 1 end
 function score(c: calc.Cell): integer return c.count end
 function main(args: {string}): integer
@@ -41,7 +48,16 @@ function main(args: {string}): integer
   local cell = calc.Cell("def", 2)
   local copy: calc.Cell = { text = cell.text, count = hidden.count }
   cell.count = score(copy)
-  return increment(calc.adjust(cell.count)) + #calc.label(copy) - #hidden.text
+  local n = decode(calc.Token.label("abc", 5))
+  local secret = decode(calc.Token.make(30))
+  local instance = calc.Offset.fixed()
+  local bound = instance:add
+  instance:tune(1)
+  local method = bound(0)
+  local generic = calc.identity(calc.Crate(19):get())
+  local wrapper:calc.View = calc.Row("other", 6)
+  local read = wrapper:read
+  return increment(calc.adjust(cell.count)) + #calc.label(copy) - #hidden.text + n + secret + method + generic + read(7) - 86
 end
 `);
 const word = n => { const b = Buffer.alloc(4); b.writeUInt32LE(n); return b; };
@@ -173,6 +189,11 @@ export async function checkEmission(native, image, worker, buildPack) {
       assert.deepEqual(browserResult, result, 'different native/Node object, IR, launcher or key');
       const { object, launcher, ir, identity } = transcript(result);
       assert.match(ir, /!DISubprogram\(name: "fixture.adjust"/);
+      assert.match(ir, /!DISubprogram\(name: "fixture\.View\.read", linkageName: "[^"]+View\.read_titan"/);
+      assert.match(ir, /call .*@titan_interface_method\(/);
+      assert.match(ir, /call .*@titan_interface_witness\(/);
+      assert.match(ir, /call .*@titan_transfer_restore_bound\(/);
+      assert.match(ir, /call .*@titan_transfer_restore_adapter\(/);
       assert.match(ir, /!DISubprogram\(name: "fixture\.ordered", linkageName: "[^"]+_titan__protected_2"/);
       assert.match(ir, /define internal .*@".*ordered_titan__protected_1".*\(ptr/);
       assert.match(ir, /"disable-tail-calls"="true"/);
@@ -187,7 +208,7 @@ export async function checkEmission(native, image, worker, buildPack) {
       writeFileSync(provider, object);
       writeFileSync(main, launcher);
       writeFileSync(join(dir, 'fixture.ll'), ir);
-      const dwarf = execFileSync('llvm-dwarfdump', ['--debug-info', '--debug-line', provider]).toString();
+      const dwarf = execFileSync('llvm-dwarfdump', ['--debug-info', '--debug-line', provider], {maxBuffer}).toString();
       assert.match(dwarf, /fixture\.titan/);
       assert.match(dwarf, /fixture\.adjust/);
       assert.match(dwarf, /ordered_titan__protected_2/);
@@ -210,6 +231,7 @@ export async function checkEmission(native, image, worker, buildPack) {
       const final = readFileSync(join(dir, label === 'linux' ? 'program' : 'program.wasm'));
       assert(!final.includes(consumerWire.marker), 'program retained the consumer metadata');
       console.log(`${label} ${profile}: ${object.length} B ${hash(object)}; native/Node parity, DWARF, Lua/strict, ` +
+                  'union tags, Interface snapshots and dispatch, generic guards and callable transfer, ' +
                   'protected returns, OOM, replacement, abandonment, binary import and section GC');
     }
   }

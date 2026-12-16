@@ -13,6 +13,67 @@ local const condition = abi.Rep.i1()
 local const address = types.Type.foreign(cmodel.CType.pointer(cmodel.CType.void_type()))
 local const object = types.Type.value()
 
+local record Shape
+  const scheme: types.Scheme?
+  const fields: const {types.Field}
+end
+
+local record Owners
+  const declarations: {string: Shape}
+  const calls: {string: types.Callable}
+end
+
+local function coordinate(owner: types.Owner): string
+  return owner.module .. "\0" .. owner.name
+end
+
+local function Owners:add(entries: const {types.Export})
+  for i = 1, #entries do
+    case entries[i]
+    when record_type(id, fields, _, _, scheme) then
+      self.declarations[coordinate(id)] = Shape(scheme, abi.storage_fields(fields, scheme))
+    when union_type(id, _, _, scheme) then self.declarations[coordinate(id)] = Shape(scheme, {})
+    when interface_type(id, fields, _, scheme) then
+      self.declarations[coordinate(id)] = Shape(scheme, abi.storage_fields(fields, scheme))
+    end
+  end
+end
+
+local function collect(ir: tir.TirModule): Owners
+  const owners = Owners({}, {})
+  owners:add(ir.declared.exports)
+  owners:add(ir.local_entries)
+  for i = 1, #ir.functions do
+    const fn = ir.functions[i].symbol
+    owners.calls[fn.module .. "\0" .. fn:qualified_name()] = fn
+  end
+  for i = 1, #ir.requirements do
+    case ir.requirements[i]
+    when record_shape(id, fields, _, scheme) then
+      owners.declarations[coordinate(id)] = Shape(scheme, abi.storage_fields(fields, scheme))
+    when union_shape(id, _, _, scheme) then owners.declarations[coordinate(id)] = Shape(scheme, {})
+    when interface_shape(id, fields, _, scheme) then
+      owners.declarations[coordinate(id)] = Shape(scheme, abi.storage_fields(fields, scheme))
+    when callable(fn) then owners.calls[fn.module .. "\0" .. fn:qualified_name()] = fn
+    end
+  end
+  owners:add(ir.source_shapes)
+  return owners
+end
+
+-- Guards inserted at an erased boundary may split an originally straight-line
+-- block. Only explicit block parameters cross that edge.
+local record Segment
+  block: tir.Block
+  parameters: const {tir.Def}
+  code: {tir.Inst}
+  const scope: tir.Region?
+end
+
+local function Segment:finish(term: tir.Term)
+  self.block:seal(tir.Body(self.parameters, self.code as const {tir.Inst}, term, self.scope))
+end
+
 local record Graph
   const blocks: {tir.Block: tir.Block}
   const defs: {tir.Def: tir.Def}
@@ -24,10 +85,30 @@ local record Graph
   const storage: {tir.Home: tir.Home}
   const regions: {tir.Region: tir.Region}
   const actions: {tir.Action: tir.Action}
+  const owners: Owners
+  const scheme: types.Scheme?
+  const member_scheme: types.Scheme?
+  const erased: {types.Type: types.Type}
+  const added: {tir.Block}
+  const landings: {tir.Region: tir.Block}
+  propagate: tir.Block?
 end
 
 local function unsupported(span: source.Span, what: string): diagnostic.Diagnostic
   return diagnostic.Diagnostic(span, "PhysicalLowering", "no physical lowering for " .. what)
+end
+
+local function Graph:erase(ty: types.Type): types.Type
+  const known? = self.erased[ty]
+  if known then return known end
+  const result = types.erase(ty, self.scheme, self.member_scheme)
+  self.erased[ty] = result
+  return result
+end
+
+local function Graph:definition(def: tir.Def, rep: abi.Rep?): tir.Def
+  const ty = self:erase(def.ty)
+  return tir.Def(ty, rep or abi.parameter(ty), def.span)
 end
 
 local function check_entry(fn: tir.Func, sig: abi.Signature)
@@ -37,13 +118,12 @@ local function check_entry(fn: tir.Func, sig: abi.Signature)
   else raise unsupported(fn.entry.span, "this entry role")
   end
   const shape = fn.symbol.erased
-  if shape.vararg or shape.flex or (#shape.results > 0 and sig.result == nil) then
-    raise unsupported(fn.entry.span, "variadic or indirect result transport")
-  end
-  for i = 2, #shape.results do
+  if shape.vararg or shape.flex then raise unsupported(fn.entry.span, "variadic or flexible transport") end
+  local first = 2
+  if not sig.result then first = 1 end
+  for i = first, #shape.results do
     case abi.parameter(shape.results[i])
-    when boxed() then raise unsupported(fn.entry.span, "boxed secondary result transport")
-    when pointer() then raise unsupported(fn.entry.span, "aggregate secondary result transport")
+    when pointer() then raise unsupported(fn.entry.span, "indirect aggregate result transport")
     end
   end
 end
@@ -64,6 +144,12 @@ local function output_rep(op: tir.Op, span: source.Span): abi.Rep?
   when store() then
   when save_exit() then
   when resume_exit() then
+  when global_read() then
+  when instantiate() then
+  when case_part() then
+  when type_test() then
+  when c_bytes() then
+  when adjust() then
   when field_read() then
   when field_write() then
   when string_length() then
@@ -87,7 +173,7 @@ end
 local function Graph:produced(exit: tir.ExitEdge)
   for i = 1, #exit.produced do
     const def = exit.produced[i]
-    self.defs[def] = tir.Def(def.ty, abi.parameter(def.ty), def.span)
+    self.defs[def] = self:definition(def)
   end
 end
 
@@ -95,14 +181,21 @@ local function Graph:declare(block: tir.Block, body: tir.Body)
   self.blocks[block] = tir.Block(block.span)
   for i = 1, #body.parameters do
     const param = body.parameters[i]
-    self.defs[param] = tir.Def(param.ty, abi.parameter(param.ty), param.span)
+    self.defs[param] = self:definition(param)
   end
   for i = 1, #body.instructions do
     const inst = body.instructions[i]
     const rep? = output_rep(inst.op, inst.span)
     for j = 1, #inst.outputs do
       const def = inst.outputs[j]
-      self.defs[def] = tir.Def(def.ty, rep or abi.parameter(def.ty), def.span)
+      local ty: types.Type?
+      case inst.op
+      when global_read(module, name) then
+        const known? = self.owners.calls[module .. "\0" .. name]
+        if known then ty = types.Type.callable(known.erased) end
+      end
+      if ty then self.defs[def] = tir.Def(ty, abi.parameter(ty), def.span)
+      else self.defs[def] = self:definition(def, rep) end
     end
   end
   case body.terminator
@@ -110,14 +203,20 @@ local function Graph:declare(block: tir.Block, body: tir.Body)
     case op
     when direct(symbol) then
       const shape = symbol.erased
-      if shape.vararg or shape.flex or
-         (#shape.results > 0 and abi.signature(symbol, self.target).result == nil) then
-        raise unsupported(span, "variadic or indirect call result transport")
+      if shape.vararg or shape.flex then
+        raise unsupported(span, "variadic or flexible call result transport")
       end
-    when protect() then
+    when protect(region) then self.landings[region] = failure.continuation.target
+    when instantiate() then
     when from_foreign() then
     when raw_call() then
     when foreign() then
+    when alloc_variant() then
+    when bound_method() then
+    when indirect() then
+    when type_test() then
+    when c_bytes() then
+    when adjust() then
     when alloc_record() then
     when alloc_map() then
     when map_init() then
@@ -143,14 +242,15 @@ local function Graph:prepare(fn: tir.Func): const {tir.Region}
   for i = 1, #fn.homes do
     const old = fn.homes[i]
     local kind = old.kind
+    const ty = self:erase(old.ty)
     case old.kind
     when recovery_field() then
-      case abi.parameter(old.ty)
+      case abi.parameter(ty)
       when boxed() then kind = tir.HomeKind.root_slot()
       when collectable() then kind = tir.HomeKind.root_slot()
       else kind = tir.HomeKind.stable_local() end
     end
-    const home = tir.Home(old.ty, kind, old.span)
+    const home = tir.Home(ty, kind, old.span)
     self.storage[old], self.homes[i] = home, home
   end
   const regions: {tir.Region} = {}
@@ -162,6 +262,7 @@ local function Graph:prepare(fn: tir.Func): const {tir.Region}
     if old.cleanup then cleanup = self.blocks[old.cleanup] end
     const region = tir.Region(parent, handler, cleanup, self:home_list(old:live_homes()))
     self.regions[old], regions[i] = region, region
+    self.landings[region] = self.blocks[self.landings[old]]
   end
   return regions as const {tir.Region}
 end
@@ -179,9 +280,59 @@ local function Graph:action(original: tir.Action): tir.Action
   return action
 end
 
+-- A closed generic callable uses the application at the adjustment site,
+-- not a guessed signature on the function's defining closure. Component
+-- directions are fixed by the declared -> erased relationship.
+local function relay_component(from: types.Type, to: types.Type): types.Adjustment
+  if from:same(to) then return types.Adjustment.scalar(types.Conversion.identity()) end
+  case from when value() then return types.Adjustment.scalar(types.Conversion.strict(to)) end
+  case to when value() then return types.Adjustment.scalar(types.Conversion.wrap(to)) end
+  case from
+  when callable(source_sig) then
+    case to
+    when callable(target_sig) then return types.Adjustment.callable(relay_plan(source_sig, target_sig))
+    end
+  end
+  return types.Adjustment.view(to)
+end
+
+local function relay_slots(source_types: const {types.Type}, target_types: const {types.Type}): const {types.AdapterAction}
+  const actions: {types.AdapterAction} = {}
+  for i = 1, #source_types do
+    actions[i] = types.AdapterAction.slot(i, relay_component(source_types[i], target_types[i]))
+  end
+  return actions as const {types.AdapterAction}
+end
+
+local function relay_plan(source_sig: types.Signature, target_sig: types.Signature): types.CallableAdapter
+  const incoming = relay_slots(target_sig.inputs, source_sig.inputs)
+  const outgoing = relay_slots(source_sig.results, target_sig.results)
+  return types.CallableAdapter(source_sig, target_sig, incoming, outgoing)
+end
+
 local function Graph:operation(op: tir.Op): tir.Op
   case op
   when constant() then return op
+  when global_read() then return op
+  when instantiate(input, app) then
+    const adjusted = types.erase_signature(app.applied, self.scheme, self.member_scheme)
+    if app.erased:same(app.applied) then
+      return tir.Op.convert(self.defs[input], types.Conversion.identity())
+    end
+    const plan = types.Adjustment.callable(relay_plan(app.erased, adjusted))
+    return tir.Op.adjust(self.defs[input], types.Type.callable(adjusted), plan)
+  when case_part(subject, variant, part) then return tir.Op.case_part(self.defs[subject], variant, part)
+  when bound_method(receiver, method) then return tir.Op.bound_method(self.defs[receiver], method)
+  when adjust(input, ty, plan) then
+    const actual, expected = self.defs[input], self:erase(ty)
+    case plan
+    when view() then
+      if actual.ty:same(expected) then return tir.Op.convert(actual, types.Conversion.identity()) end
+      return tir.Op.adjust(actual, expected, types.Adjustment.view(expected))
+    end
+    return tir.Op.adjust(actual, expected, plan)
+  when type_test(input, ty, plan) then return tir.Op.type_test(self.defs[input], self:erase(ty), plan)
+  when c_bytes(input, count, test) then return tir.Op.c_bytes(self.defs[input], count and self.defs[count], test)
   when c_constant() then return op
   when c_cast(input, ct) then return tir.Op.c_cast(self.defs[input], ct)
   when raw_address() then return op
@@ -205,7 +356,14 @@ local function Graph:operation(op: tir.Op): tir.Op
   when string_length(input) then return tir.Op.string_length(self.defs[input])
   when number_text(input) then return tir.Op.number_text(self.defs[input])
   when alloc_map() then return op
-  when convert(input, plan) then return tir.Op.convert(self.defs[input], plan)
+  when convert(input, plan) then
+    local next_plan = plan
+    case plan
+    when strict(ty) then next_plan = types.Conversion.strict(self:erase(ty))
+    when dynamic(ty) then next_plan = types.Conversion.dynamic(self:erase(ty))
+    when wrap(ty) then next_plan = types.Conversion.wrap(self:erase(ty))
+    end
+    return tir.Op.convert(self.defs[input], next_plan)
   else raise "undeclared physical operation"
   end
 end
@@ -238,14 +396,108 @@ local function Graph:exit(exit: tir.ExitEdge, instructions: {tir.Inst}): tir.Exi
   return tir.ExitEdge(produced as const {tir.Def}, self:edge(exit.continuation, instructions))
 end
 
-local function Graph:invoke(op: tir.Op, instructions: {tir.Inst}, span: source.Span): tir.Op
+local function Graph:extra(span: source.Span): tir.Block
+  const next = tir.Block(span)
+  self.added[#self.added + 1] = next
+  return next
+end
+
+local function physical_def(ty: types.Type, span: source.Span): tir.Def
+  return tir.Def(ty, abi.parameter(ty), span)
+end
+
+local function Graph:failure(scope: tir.Region?, span: source.Span): tir.ExitEdge
+  const text = types.Type.string()
+  local landing: tir.Block
+  if scope then landing = self.landings[scope]
+  else
+    if not self.propagate then
+      const error_value, trace = physical_def(object, span), physical_def(text, span)
+      const sink = self:extra(span)
+      sink:seal(tir.Body({error_value, trace}, {}, tir.Term.propagate(error_value, trace)))
+      self.propagate = sink
+    end
+    landing = self.propagate
+  end
+  const produced: const {tir.Def} = {physical_def(object, span), physical_def(text, span)}
+  return tir.ExitEdge(produced, tir.Edge(landing, produced))
+end
+
+local function projection(input: tir.Def, output: tir.Def, span: source.Span): tir.Op
+  case output.ty
+  when value() then return tir.Op.convert(input, types.Conversion.wrap(object))
+  end
+  case input.ty
+  when value() then return tir.Op.convert(input, types.Conversion.strict(output.ty))
+  end
+  raise unsupported(span, "erased projection " .. input.ty:display() .. " to " .. output.ty:display())
+end
+
+local function Graph:project(segment: Segment, input: tir.Def, output: tir.Def, span: source.Span, selected: tir.Op?): tir.Def
+  const op = selected or projection(input, output, span)
+  if tir.effects(op).raises then
+    const next = self:extra(span)
+    const produced = physical_def(output.ty, span)
+    const normal = tir.ExitEdge({produced}, tir.Edge(next, {produced}))
+    segment:finish(tir.Term.invoke(op, normal, self:failure(segment.scope, span), nil, span))
+    segment.block, segment.parameters, segment.code = next, {output}, {}
+  else segment.code[#segment.code + 1] = tir.Inst({output}, op, span) end
+  self:publish(output, segment.code)
+  return output
+end
+
+local function Graph:adapt(segment: Segment, input: tir.Def, expected: types.Type, span: source.Span): tir.Def
+  if input.ty:same(expected) then return input end
+  return self:project(segment, input, physical_def(expected, span), span)
+end
+
+-- Use the checked application to recover the precise witness pair before
+-- erasure. Two instantiations of the same owners can have different adapters.
+local function Graph:argument(segment: Segment, actual: tir.Def, symbol: types.Callable,
+                              app: types.Application?, index: integer, span: source.Span): tir.Def
+  const expected = symbol.erased.inputs[index]
+  if actual.ty:same(expected) then return actual end
+  if app then
+    case symbol.declared.inputs[index]
+    when parameter(binder, ordinal) then
+      local scope: types.Scheme?
+      if symbol.owner then scope = self.owners.declarations[coordinate(symbol.owner)].scheme end
+      local declaration? = symbol.scheme
+      if not declaration or not binder:same(declaration.binder) then declaration = scope end
+      const bound? = declaration.parameters[ordinal + 1].constraint
+      if bound then
+        local target_type = bound
+        if scope then target_type = types.instantiate(scope, app.owner_args):rewrite(target_type) end
+        if symbol.scheme then target_type = types.instantiate(symbol.scheme, app.function_args):rewrite(target_type) end
+        case actual.ty
+        when nominal() then
+          const step = types.Adjustment.wrapper(app.applied.inputs[index], target_type)
+          return self:project(segment, actual, physical_def(expected, span), span,
+                              tir.Op.adjust(actual, expected, step))
+        end
+      end
+    end
+  end
+  return self:adapt(segment, actual, expected, span)
+end
+
+local function Graph:invoke(op: tir.Op, segment: Segment, span: source.Span): tir.Op
+  local instructions = segment.code
   case op
   when raw_call(raw, actuals) then return tir.Op.raw_call(raw, self:transfer(actuals, instructions))
   when foreign(adapter, pointer, actuals) then
     local callee: tir.Def?
     if pointer then callee = self.defs[pointer] end
     return tir.Op.foreign(adapter, callee, self:transfer(actuals, instructions))
-  when direct(symbol, receiver, arguments) then
+  when indirect(callee, signature, inputs, request) then
+    return tir.Op.indirect(self.defs[callee], signature, self:transfer(inputs, instructions), request)
+  when direct(symbol, receiver, arguments, application) then
+    const values: {tir.Def} = {}
+    for i = 1, #arguments do
+      const actual = self:pass(arguments[i], segment.code)
+      values[i] = self:argument(segment, actual, symbol, application, i, arguments[i].span)
+    end
+    instructions = segment.code
     const signature = abi.signature(symbol, self.target)
     local owner: tir.Def = self.owner
     if symbol.module ~= self.module then
@@ -256,16 +508,22 @@ local function Graph:invoke(op: tir.Op, instructions: {tir.Inst}, span: source.S
     instructions[#instructions + 1] = tir.Inst({closure}, tir.Op.null_closure(), span)
     const args: {tir.Def} = {self.state, owner, closure}
     if receiver then args[4] = self.defs[receiver] end
-    const values = self:transfer(arguments, instructions)
     for i = 1, #values do args[#args + 1] = values[i] end
-    for i = 2, #symbol.erased.results do
+    for i = signature.result and 2 or 1, #symbol.erased.results do
       const output = tir.Def(address, abi.Rep.pointer(), span)
       const placement = tir.Op.result_address(i, symbol.erased.results[i])
       instructions[#instructions + 1] = tir.Inst({output}, placement, span)
       args[#args + 1] = output
     end
     return tir.Op.native_call(symbol, signature, args as const {tir.Def})
-  when alloc_record(owner, fields) then return tir.Op.alloc_record(owner, self:transfer(fields, instructions))
+  when alloc_record(owner, fields) then
+    const storage = self.owners.declarations[coordinate(owner)].fields
+    const args: {tir.Def} = {}
+    for i = 1, #fields do
+      args[i] = self:adapt(segment, self:pass(fields[i], segment.code), storage[i].ty, fields[i].span)
+    end
+    return tir.Op.alloc_record(owner, args as const {tir.Def})
+  when alloc_variant(owner, variant, parts) then return tir.Op.alloc_variant(owner, variant, self:transfer(parts, instructions))
   when concat(parts) then return tir.Op.concat(self:transfer(parts, instructions))
   when map_init(owner, key, input) then
     return tir.Op.map_init(self.defs[owner], self:pass(key, instructions), self:pass(input, instructions))
@@ -275,19 +533,54 @@ local function Graph:invoke(op: tir.Op, instructions: {tir.Inst}, span: source.S
   else return self:operation(op) end
 end
 
-local function Graph:terminator(term: tir.Term, instructions: {tir.Inst}): tir.Term
+local function Graph:normal(op: tir.Op, exit: tir.ExitEdge, segment: Segment, span: source.Span): tir.ExitEdge
+  local expected: (const {types.Type})?
+  case op when native_call(symbol) then expected = symbol.erased.results end
+  if not expected then return self:exit(exit, segment.code) end
+  local split = false
+  for i = 1, #expected do
+    if not expected[i]:same(self.defs[exit.produced[i]].ty) then split = true; break end
+  end
+  if not split then return self:exit(exit, segment.code) end
+  const start = self:extra(span)
+  const produced: {tir.Def}, parameters: {tir.Def} = {}, {}
+  const code: {tir.Inst} = {}
+  for i = 1, #expected do
+    produced[i], parameters[i] = physical_def(expected[i], span), physical_def(expected[i], span)
+    self:publish(parameters[i], code)
+  end
+  const continuation = Segment(start, parameters as const {tir.Def}, code, segment.scope)
+  for i = 1, #expected do
+    const source_result = exit.produced[i]
+    self.defs[source_result] = self:adapt(continuation, parameters[i], self.defs[source_result].ty, span)
+  end
+  continuation:finish(tir.Term.jump(self:edge(exit.continuation, continuation.code)))
+  const results = produced as const {tir.Def}
+  return tir.ExitEdge(results, tir.Edge(start, results))
+end
+
+local function Graph:terminator(term: tir.Term, segment: Segment): tir.Term
+  local instructions = segment.code
   case term
   when jump(edge) then return tir.Term.jump(self:edge(edge, instructions))
+  when select_variant(subject, choices, otherwise) then
+    const arms: {tir.Choice} = {}
+    for i = 1, #choices do
+      const choice = choices[i]
+      arms[i] = tir.Choice(choice.variant, self:edge(choice.target, instructions))
+    end
+    return tir.Term.select_variant(self.defs[subject], arms as const {tir.Choice}, self:edge(otherwise, instructions))
   when branch(input, yes, no) then
     const positive = self:edge(yes, instructions)
     const negative = self:edge(no, instructions)
     return tir.Term.branch(self.defs[input], positive, negative)
   when invoke(op, normal, failure, abandon, span) then
-    const lowered = self:invoke(op, instructions, span)
+    const lowered = self:invoke(op, segment, span)
+    instructions = segment.code
     local errors: tir.ExitEdge?, unwind: tir.Edge?
     if failure then errors = self:exit(failure, instructions) end
     if abandon then unwind = self:edge(abandon, instructions) end
-    return tir.Term.invoke(lowered, self:exit(normal, instructions), errors, unwind, span)
+    return tir.Term.invoke(lowered, self:normal(lowered, normal, segment, span), errors, unwind, span)
   when leave(region, edge) then return tir.Term.leave(self.regions[region], self:edge(edge, instructions))
   when dispatch(region, arms) then
     const mapped: {tir.Resume} = {}
@@ -323,7 +616,16 @@ local function Graph:publish(input: tir.Def, instructions: {tir.Inst})
   instructions[#instructions + 1] = tir.Inst({}, tir.Op.root_publish(slot, input), input.span)
 end
 
-local function Graph:append(inst: tir.Inst, instructions: {tir.Inst})
+local function Graph:stored_type(subject: tir.Def, field: types.Field): types.Type
+  case subject.ty
+  when nominal(id) then
+    const shape = self.owners.declarations[coordinate(id)]
+    return types.erase(field.ty, shape.scheme, nil)
+  else raise unsupported(subject.span, "nonnominal field receiver") end
+end
+
+local function Graph:append(inst: tir.Inst, segment: Segment)
+  local instructions = segment.code
   const outputs: {tir.Def} = {}
   for i = 1, #inst.outputs do outputs[i] = self.defs[inst.outputs[i]] end
   local op: tir.Op
@@ -334,8 +636,30 @@ local function Graph:append(inst: tir.Inst, instructions: {tir.Inst})
     case physical.kind
     when root_slot() then op = tir.Op.root_publish(physical, item)
     else op = tir.Op.store(physical, item) end
+  when field_read(owner, field) then
+    op = self:operation(inst.op)
+    const ty = self:stored_type(owner, field)
+    if not outputs[1].ty:same(ty) then
+      const raw = physical_def(ty, inst.span)
+      instructions[#instructions + 1] = tir.Inst({raw}, op, inst.span)
+      self:publish(raw, instructions)
+      self:project(segment, raw, outputs[1], inst.span)
+      return
+    end
+  when case_part(_, variant, part) then
+    op = self:operation(inst.op)
+    const ty = variant.constructor.erased.inputs[part.logical_index + 1]
+    if not outputs[1].ty:same(ty) then
+      const raw = physical_def(ty, inst.span)
+      instructions[#instructions + 1] = tir.Inst({raw}, op, inst.span)
+      self:publish(raw, instructions)
+      self:project(segment, raw, outputs[1], inst.span)
+      return
+    end
   when field_write(owner, field, input) then
-    op = tir.Op.field_write(self.defs[owner], field, self:pass(input, instructions))
+    const stored = self:adapt(segment, self:pass(input, instructions), self:stored_type(owner, field), inst.span)
+    instructions = segment.code
+    op = tir.Op.field_write(self.defs[owner], field, stored)
   when convert(input, plan) then
     case plan
     when wrap() then op = tir.Op.convert(self:pass(input, instructions), plan)
@@ -345,8 +669,8 @@ local function Graph:append(inst: tir.Inst, instructions: {tir.Inst})
   end
   instructions[#instructions + 1] = tir.Inst(outputs as const {tir.Def}, op, inst.span)
   case op
-  when field_write(owner, field, input) then
-    if abi.traced(field.ty) then
+  when field_write(owner, _, input) then
+    if abi.traced(input.ty) then
       instructions[#instructions + 1] = tir.Inst({}, tir.Op.barrier(owner, input, tir.Barrier.backward()), inst.span)
     end
   end
@@ -370,14 +694,15 @@ local function Graph:seal(block: tir.Block, entry: tir.Block, sig: abi.Signature
     when propagate() then
     else for i = 1, #parameters do self:publish(parameters[i], instructions) end end
   end
-  for i = 1, #body.instructions do self:append(body.instructions[i], instructions) end
-  const term = self:terminator(body.terminator, instructions)
   local scope: tir.Region?
   if body.scope then scope = self.regions[body.scope] end
-  self.blocks[block]:seal(tir.Body(parameters as const {tir.Def}, instructions as const {tir.Inst}, term, scope))
+  const segment = Segment(self.blocks[block], parameters as const {tir.Def}, instructions, scope)
+  for i = 1, #body.instructions do self:append(body.instructions[i], segment) end
+  const term = self:terminator(body.terminator, segment)
+  segment:finish(term)
 end
 
-local function lower_function(fn: tir.Func, destination: target.TargetSpec, cancel: diagnostic.Cancel): tir.Func?
+local function lower_function(fn: tir.Func, destination: target.TargetSpec, owners: Owners, cancel: diagnostic.Cancel): tir.Func?
   local sig: abi.Signature
   local state: tir.Def?, owner: tir.Def?
   case fn.role
@@ -387,7 +712,10 @@ local function lower_function(fn: tir.Func, destination: target.TargetSpec, canc
     state, owner = tir.Def(address, sig.parameters[1], fn.entry.span), tir.Def(object, sig.parameters[2], fn.entry.span)
   end
   check_entry(fn, sig)
-  const graph = Graph({}, {}, destination, fn.symbol.module, state, owner, {}, {}, {}, {})
+  local scheme: types.Scheme?
+  if fn.symbol.owner then scheme = owners.declarations[coordinate(fn.symbol.owner)].scheme end
+  const graph = Graph({}, {}, destination, fn.symbol.module, state, owner, {}, {}, {}, {}, owners, scheme,
+                      fn.symbol.scheme, {}, {}, {}, nil)
   const blocks: {tir.Block} = {}
   for i = 1, #fn.blocks do
     if cancel:cancelled() then return nil end
@@ -400,6 +728,7 @@ local function lower_function(fn: tir.Func, destination: target.TargetSpec, canc
     if cancel:cancelled() then return nil end
     graph:seal(fn.blocks[i], fn.entry, sig)
   end
+  for i = 1, #graph.added do blocks[#blocks + 1] = graph.added[i] end
   return tir.Func(fn.symbol, fn.role, sig, graph.blocks[fn.entry], blocks as const {tir.Block},
                   graph.homes as const {tir.Home}, regions)
 end
@@ -411,28 +740,43 @@ local function planned(ir: tir.TirModule, functions: const {tir.Func}): tir.TirM
   const original = ir.declared
   for i = 1, #original.exports do
     case original.exports[i]
-    when record_type(owner, fields) then
-      visible[#visible + 1] = abi.layout(owner, fields, ir.target, nil, ir.c_declarations)
-      prefixes[owner.name] = fields
+    when record_type(owner, fields, _, _, scheme) then
+      const projection = abi.storage_fields(fields, scheme)
+      visible[#visible + 1] = abi.layout(owner, projection, ir.target, nil, ir.c_declarations)
+      prefixes[owner.name] = projection
     end
   end
   for i = 1, #ir.local_entries do
     case ir.local_entries[i]
-    when record_type(owner, fields) then
-      private[#private + 1] = abi.layout(owner, fields, ir.target, prefixes[owner.name], ir.c_declarations)
+    when record_type(owner, fields, _, _, scheme) then
+      private[#private + 1] = abi.layout(owner, abi.storage_fields(fields, scheme), ir.target, prefixes[owner.name], ir.c_declarations)
+    end
+  end
+  const projections: {string: const {types.Field}} = {}
+  for i = 1, #ir.requirements do
+    case ir.requirements[i]
+    when record_shape(owner, fields, _, scheme) then projections[coordinate(owner)] = abi.storage_fields(fields, scheme)
+    end
+  end
+  for i = 1, #ir.source_shapes do
+    case ir.source_shapes[i]
+    when record_type(owner, fields, _, _, scheme) then
+      const key = coordinate(owner)
+      imported[#imported + 1] = abi.layout(owner, abi.storage_fields(fields, scheme), ir.target, projections[key], ir.c_declarations)
+      present[key] = true
     end
   end
   for i = 1, #ir.imported_layouts do
     const layout = ir.imported_layouts[i]
-    imported[i] = layout
-    present[layout.owner.module .. "\0" .. layout.owner.name] = true
+    const key = layout.owner.module .. "\0" .. layout.owner.name
+    if not present[key] then imported[#imported + 1], present[key] = layout, true end
   end
   for i = 1, #ir.requirements do
     case ir.requirements[i]
-    when record_shape(owner, fields) then
-      const key = owner.module .. "\0" .. owner.name
+    when record_shape(owner) then
+      const key = coordinate(owner)
       if not present[key] then
-        imported[#imported + 1] = abi.layout(owner, fields, ir.target, nil, ir.c_declarations)
+        imported[#imported + 1] = abi.layout(owner, projections[key], ir.target, nil, ir.c_declarations)
         present[key] = true
       end
     end
@@ -441,7 +785,7 @@ local function planned(ir: tir.TirModule, functions: const {tir.Func}): tir.TirM
                                        visible as const {types.Layout}, original.obligations, original.docs)
   return tir.TirModule(ir.name, ir.target, tir.Phase.physical(), view, ir.requirements, functions,
                        ir.environment, ir.adapters, ir.local_entries, imported as const {types.Layout},
-                       private as const {types.Layout}, ir.c_declarations)
+                       private as const {types.Layout}, ir.c_declarations, ir.source_shapes, ir.witnesses, ir.method_sites)
 end
 
 function lower(ir: tir.TirModule, cancel: diagnostic.Cancel): diagnostic.Result<|verifier.VerifiedModule|>
@@ -451,8 +795,9 @@ function lower(ir: tir.TirModule, cancel: diagnostic.Cancel): diagnostic.Result<
   when ok() then
   end
   const functions: {tir.Func} = {}
+  const owners = collect(ir)
   for i = 1, #ir.functions do
-    const fn? = lower_function(ir.functions[i], ir.target, cancel)
+    const fn? = lower_function(ir.functions[i], ir.target, owners, cancel)
     if not fn then return diagnostic.Result.cancelled() end
     functions[i] = fn
   end

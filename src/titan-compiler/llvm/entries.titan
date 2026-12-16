@@ -96,11 +96,20 @@ local function Wrapper:input(ty: types.Type, index: integer, module: integer): i
   when map() then self:tag(index, 5, "table"); return image:pointer(self:argument(index), 0)
   when nominal(id) then
     self:tag(index, 7, ty:display())
+    case id.kind
+    when interface_type() then
+      const value = image:copy(state, self:argument(index))
+      return image:helper(abi.Helper.interface_argument(), {state, value, image:metatable(module, id)})
+    end
     const object = image:pointer(self:argument(index), 0)
     const metatable = image:pointer(object, image:field("Udata", "metatable"))
     self:check(image:binary(eq, metatable, image:metatable(module, id)), index, ty:display())
     return object
   when value() then return image:copy(state, self:argument(index))
+  when callable(signature) then
+    const value = image:copy(state, self:argument(index))
+    image:helper(abi.Helper.callable_mode(), {state, value, image:call_type(signature).key})
+    return value
   when option() then
     const value = image:copy(state, self:argument(index))
     return image:checked(self.fn, state, module, ty, value, self.span, self.scope)
@@ -149,33 +158,44 @@ end
 
 local function Image:wrapper(entry: Entry, display: string, payload: integer, strict: boolean)
   const fn = strict and entry.strict or entry.lua
-  const span = entry.ir.entry.span
+  const span = entry.span
   const scope = self:subprogram(fn, span, display .. (strict and "_titanentry_strict" or "_titanentry_lua"))
   self:start(fn)
   self:location(scope, span)
   const state = self:parameter(fn, 0)
   const wrapper = Wrapper(self, fn, state, span, scope, strict)
   const carrier = wrapper:carrier(entry, payload)
-  const shape = entry.ir.symbol.erased
+  local receiver: types.Type?
+  if not entry.bound then receiver = entry.symbol.receiver end
+  self:stack_call(wrapper, carrier, entry.native, receiver, entry.symbol.erased)
+end
+
+local function Image:stack_call(wrapper: Wrapper, carrier: integer, native: Function, receiver: types.Type?,
+                                shape: types.Signature)
   if shape.vararg or shape.flex then
-    raise located(span, "unsupported Lua entry result or argument tail")
+    raise located(wrapper.span, "unsupported Lua entry result or argument tail")
   end
-  const hidden = flag(strict)
+  const state, hidden = wrapper.state, flag(wrapper.strict)
+  const count = #shape.inputs + flag(receiver ~= nil)
   const previous = self:external("titan_entry_begin", self.size_type, {ptr, i32, i32},
-                                 {state, self:int(#shape.inputs), self:int(hidden)})
+                                 {state, self:int(count), self:int(hidden)})
   const module = self:pointer(carrier, self:field("CClosure", "upvalue") + self:field("TValue", "value_"))
   const args = {state, module, carrier}
-  for i = 1, #shape.inputs do args[3 + i] = wrapper:input(shape.inputs[i], i + hidden, module) end
+  if receiver then args[4] = wrapper:input(receiver, 1 + hidden, module) end
+  for i = 1, #shape.inputs do
+    args[#args + 1] = wrapper:input(shape.inputs[i], i + hidden + flag(receiver ~= nil), module)
+  end
+  const first = native.result == void and 1 or 2
   if #shape.results > 1 then
     -- No stack growth or allocation once a native result is unrooted.
     self:external("luaL_checkstack", void, {ptr, i32, ptr}, {state, self:int(#shape.results), self:c_string("returning results")})
-    for i = 2, #shape.results do args[#args + 1] = self:result_slot(shape.results[i]) end
   end
-  const result = self:call(entry.native, args as const {integer})
-  if #shape.results > 0 then wrapper:output(shape.results[1], result) end
-  for i = 2, #shape.results do
+  for i = first, #shape.results do args[#args + 1] = self:result_slot(shape.results[i]) end
+  const result = self:call(native, args as const {integer})
+  if first == 2 then wrapper:output(shape.results[1], result) end
+  for i = first, #shape.results do
     const ty = shape.results[i]
-    wrapper:output(ty, self:load_result(args[#shape.inputs + i + 2], ty))
+    wrapper:output(ty, self:load_result(args[#args - #shape.results + i], ty))
   end
   const errfunc = self:offset(state, self:field("lua_State", "errfunc"))
   self:command(20, strings.pack("<I4I4I4", errfunc, previous, self.pointer_bytes))

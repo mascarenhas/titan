@@ -33,6 +33,27 @@ union Helper
   value_error()
   record_install()
   record_bind()
+  union_install()
+  union_bind()
+  nominal_member()
+  interface_install()
+  bind_metatable()
+  interface_argument()
+  interface_witness()
+  interface_method()
+  interface_coerce()
+  bind_method()
+  checked_callable()
+  callable_mode()
+  adjust_callable()
+  adapter_source()
+  project_adapter()
+  restore_adapter()
+  lua_call()
+  project_bound()
+  restore_bound()
+  project_empty()
+  restore_empty()
   projection_load()
   trace_function()
   recovery_keys()
@@ -110,6 +131,27 @@ function Helper:effects(): Effects
   when value_error() then return poll
   when record_install() then return installation
   when record_bind() then return poll
+  when union_install() then return installation
+  when union_bind() then return poll
+  when nominal_member() then return poll
+  when interface_install() then return installation
+  when bind_metatable() then return poll
+  when interface_argument() then return poll
+  when interface_witness() then return installation
+  when interface_method() then return poll
+  when interface_coerce() then return poll
+  when bind_method() then return installation
+  when checked_callable() then return poll
+  when callable_mode() then return poll
+  when adjust_callable() then return installation
+  when adapter_source() then return poll
+  when project_adapter() then return poll
+  when restore_adapter() then return installation
+  when lua_call() then return lookup
+  when project_bound() then return poll
+  when restore_bound() then return installation
+  when project_empty() then return poll
+  when restore_empty() then return installation
   when projection_load() then return poll
   when trace_function() then return poll
   when recovery_keys() then return text
@@ -142,6 +184,27 @@ function Helper:symbol(): string
   when value_error() then return "titan_value_error"
   when record_install() then return "titan_value_record"
   when record_bind() then return "titan_bind_record"
+  when union_install() then return "titan_value_union"
+  when union_bind() then return "titan_bind_union"
+  when nominal_member() then return "titan_value_member"
+  when interface_install() then return "titan_value_interface"
+  when bind_metatable() then return "titan_bind_metatable"
+  when interface_argument() then return "titan_interface_argument"
+  when interface_witness() then return "titan_interface_witness"
+  when interface_method() then return "titan_interface_method"
+  when interface_coerce() then return "titan_interface_coerce"
+  when bind_method() then return "titan_bind_method"
+  when checked_callable() then return "titan_checked_callable"
+  when callable_mode() then return "titan_callable_mode"
+  when adjust_callable() then return "titan_adjust_callable"
+  when adapter_source() then return "titan_adapter_source"
+  when project_adapter() then return "titan_transfer_project_adapter"
+  when restore_adapter() then return "titan_transfer_restore_adapter"
+  when lua_call() then return "titan_lua_call"
+  when project_bound() then return "titan_transfer_project_bound"
+  when restore_bound() then return "titan_transfer_restore_bound"
+  when project_empty() then return "titan_transfer_project_empty"
+  when restore_empty() then return "titan_transfer_restore_empty"
   when projection_load() then return "titan_projection_load"
   when trace_function() then return "titan_trace_function"
   when recovery_keys() then return "titan_recovery_keys"
@@ -176,6 +239,26 @@ local const value_failure = Signature({pointer, boxed, pointer, pointer, i32, i3
 local const value_error = Signature({pointer, pointer}, nil)
 local const record_install = Signature({pointer, collectable, pointer, i32, i32, i32, i32}, nil)
 local const record_bind = Signature({pointer, collectable, i32, collectable, pointer}, nil)
+local const union_install = Signature({pointer, collectable, pointer, i32, i32, i32}, nil)
+local const nominal_member = Signature({pointer, collectable, i32, pointer, i32, i32}, nil)
+local const interface_install = Signature({pointer, collectable, pointer, i32, pointer, i32}, nil)
+local const bind_metatable = Signature({pointer, collectable, i32, collectable, pointer, i32}, nil)
+local const interface_argument = Signature({pointer, boxed, collectable}, collectable)
+local const interface_witness = Signature({pointer, collectable, collectable, collectable, i32, i32, pointer, pointer}, nil)
+local const interface_method = Signature({pointer, collectable, collectable, i32, i32, i32}, pointer)
+local const interface_coerce = Signature({pointer, boxed, collectable, i32, pointer}, i32)
+local const bind_method = Signature({pointer, collectable, collectable, pointer, boxed}, nil)
+local const checked_callable = Signature({pointer, boxed, pointer}, collectable)
+local const mode = Signature({pointer, boxed, pointer}, i32)
+local const adjust_callable = Signature({pointer, collectable, boxed, pointer, pointer, boxed}, nil)
+local const adapter_source = Signature({pointer, collectable, pointer}, collectable)
+local const project_adapter = Signature({pointer, collectable}, nil)
+local const restore_adapter = Signature({pointer, collectable, i32, pointer, pointer, pointer, pointer}, nil)
+local const lua_call = Signature({pointer, boxed, pointer, i32, i32, i32}, offset)
+local const project_bound = Signature({pointer, collectable, pointer, pointer, pointer, pointer, i32, pointer}, nil)
+local const restore_bound = Signature({pointer, collectable, i32, pointer, pointer, pointer, pointer, i32, pointer}, nil)
+local const project_empty = Signature({pointer, collectable, pointer}, nil)
+local const restore_empty = Signature({pointer, collectable, pointer, pointer, pointer, pointer}, nil)
 local const projection_load = Signature({pointer, boxed, i32, i32, pointer}, nil)
 local const trace_function = Signature({pointer, pointer, pointer, pointer, pointer}, nil)
 local const recovery_raise = Signature({pointer, boxed, collectable}, nil)
@@ -208,6 +291,27 @@ local function Helper:signature(target: targets.TargetSpec): Signature
   when value_error() then return value_error
   when record_install() then return record_install
   when record_bind() then return record_bind
+  when union_install() then return union_install
+  when union_bind() then return record_bind
+  when nominal_member() then return nominal_member
+  when interface_install() then return interface_install
+  when bind_metatable() then return bind_metatable
+  when interface_argument() then return interface_argument
+  when interface_witness() then return interface_witness
+  when interface_method() then return interface_method
+  when interface_coerce() then return interface_coerce
+  when bind_method() then return bind_method
+  when checked_callable() then return checked_callable
+  when callable_mode() then return mode
+  when adjust_callable() then return adjust_callable
+  when adapter_source() then return adapter_source
+  when project_adapter() then return project_adapter
+  when restore_adapter() then return restore_adapter
+  when lua_call() then return lua_call
+  when project_bound() then return project_bound
+  when restore_bound() then return restore_bound
+  when project_empty() then return project_empty
+  when restore_empty() then return restore_empty
   when projection_load() then return projection_load
   when trace_function() then return trace_function
   when recovery_keys() then return unwind_close

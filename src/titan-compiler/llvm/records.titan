@@ -4,6 +4,7 @@ local record RecordPlan
   const owner: types.Owner
   const fields: const {types.Field}
   const storage: {integer: types.Storage}
+  const types: {integer: types.Type}
   const layout: types.Layout
   const visible: const {types.Field}
   const constructible: boolean
@@ -22,11 +23,15 @@ end
 local function Image:record_plan(id: types.Owner, fields: const {types.Field}, layouts: const {types.Layout},
                                  visible: const {types.Field}?, constructible: boolean, slot: integer): RecordPlan
   const storage: {integer: types.Storage} = {}
+  const carriers: {integer: types.Type} = {}
   for i = 1, #layouts do
     const layout = layouts[i]
     if id:same(layout.owner) then
-      for j = 1, #fields do storage[fields[j].logical_index] = layout.fields[j] end
-      const plan = RecordPlan(id, fields, storage, layout, visible or {}, constructible, visible ~= nil, false,
+      for j = 1, #fields do
+        const field = fields[j]
+        storage[field.logical_index], carriers[field.logical_index] = layout.fields[j], field.ty
+      end
+      const plan = RecordPlan(id, fields, storage, carriers, layout, visible or {}, constructible, visible ~= nil, false,
                               slot, slot + 1, -1, 0)
       self.records[record_name(id)] = plan
       return plan
@@ -40,15 +45,15 @@ local function Image:plans(ir: tir.TirModule, slot: integer): (const {RecordPlan
   const constructible: {string: boolean} = {}
   for i = 1, #ir.declared.exports do
     case ir.declared.exports[i]
-    when record_type(id, fields, literal) then
-      public_fields[id.name], constructible[id.name] = fields, literal
+    when record_type(id, fields, literal, _, scheme) then
+      public_fields[id.name], constructible[id.name] = abi.storage_fields(fields, scheme), literal
     end
   end
   const plans: {RecordPlan} = {}
   for i = 1, #ir.local_entries do
     case ir.local_entries[i]
-    when record_type(id, fields) then
-      const plan = self:record_plan(id, fields, ir.local_layouts, public_fields[id.name],
+    when record_type(id, fields, _, _, scheme) then
+      const plan = self:record_plan(id, abi.storage_fields(fields, scheme), ir.local_layouts, public_fields[id.name],
                                     constructible[id.name] or false, slot + #plans * 2)
       plans[#plans + 1] = plan
     end
@@ -57,24 +62,40 @@ local function Image:plans(ir: tir.TirModule, slot: integer): (const {RecordPlan
   -- authority. All-public records are complete in the interface itself.
   for i = 1, #ir.declared.exports do
     case ir.declared.exports[i]
-    when record_type(id, fields, literal) then
+    when record_type(id, _, literal) then
       if not self.records[record_name(id)] then
+        const fields = public_fields[id.name]
         plans[#plans + 1] = self:record_plan(id, fields, ir.declared.layouts, fields, literal, slot + #plans * 2)
       end
     end
   end
   const imported_records: {RecordPlan} = {}
+  const complete: {string: const {types.Field}} = {}
+  for i = 1, #ir.source_shapes do
+    case ir.source_shapes[i]
+    when record_type(id, fields, _, _, scheme) then complete[record_name(id)] = abi.storage_fields(fields, scheme)
+    end
+  end
   for i = 1, #ir.requirements do
     case ir.requirements[i]
-    when record_shape(id, fields, literal) then
+    when record_shape(id, members, literal, scheme) then
+      const fields = abi.storage_fields(members, scheme)
       const offset = slot + #plans * 2 + #imported_records
-      imported_records[#imported_records + 1] = self:record_plan(id, fields, ir.imported_layouts, fields, literal, offset)
+      imported_records[#imported_records + 1] = self:record_plan(id, complete[record_name(id)] or fields,
+          ir.imported_layouts, fields, literal, offset)
     end
   end
   return plans as const {RecordPlan}, imported_records as const {RecordPlan}
 end
 
 local function Image:metatable(module: integer, id: types.Owner): integer
+  case id.kind
+  when interface_type() then return self:object_at(module, self.interfaces[record_name(id)].metatable)
+  when union_type() then
+    const union_plan = self.unions[record_name(id)]
+    union_plan.required = true
+    return self:object_at(module, union_plan.metatable)
+  end
   const plan = self.records[record_name(id)]
   plan.required = true
   return self:object_at(module, plan.metatable)
@@ -82,7 +103,9 @@ end
 
 local function Image:field_storage(ty: types.Type, field: types.Field): types.Storage
   case ty
-  when nominal(id) then return self.records[record_name(id)].storage[field.logical_index]
+  when nominal(id) then
+    case id.kind when interface_type() then return types.Storage.traced(2 + field.logical_index) end
+    return self.records[record_name(id)].storage[field.logical_index]
   else raise Failure("LLVMLayout", "missing nominal field receiver") end
 end
 

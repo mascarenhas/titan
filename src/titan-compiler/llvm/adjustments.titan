@@ -1,0 +1,156 @@
+-- A checked assignment may disappear at erasure, but the two directions
+-- through value are not interchangeable. This never does type inference.
+local function Image:component(fn: Function, state: integer, module: integer, from: types.Type, to: types.Type,
+                              input: integer, plan: types.Adjustment?, span: source.Span?): integer
+  if plan then
+    case plan
+    when wrapper(actual, expected) then return self:wrap_interface(state, module, input, actual, expected)
+    when callable(adapter) then
+      if adapter.source:same(adapter.target) then return input end
+      return self:adjust_callable(state, module, input, adapter, span)
+    when optional(absent, wrap, inner) then
+      if from ~= from:required() then
+        const kind = self:external("titan_value_kind", i32, {ptr}, {input})
+        const missing, present, done = self:block(fn), self:block(fn), self:block(fn)
+        const result = self:result_slot(to)
+        self:branch(self:binary(eq, kind, self:int(1)), missing, present)
+        self:position(missing)
+        case absent
+        when require_present() then
+          self:helper(abi.Helper.value_error(), {state, self:c_string("expected a present value")})
+          self:command(25, "")
+        when keep_nil() then self:external("titan_value_nil", void, {ptr}, {result}); self:jump(done)
+        when map_absent(step) then
+          const value = self:component(fn, state, module, types.Type.nil_type(), to, self:int(0), types.Adjustment.scalar(step))
+          self:store_result(state, result, to, value)
+          self:jump(done)
+        end
+        self:position(present)
+        const value = self:component(fn, state, module, from:required(), to:required(), self:unbox(from:required(), input), inner)
+        if wrap then self:box(state, result, to:required(), value) else self:store_result(state, result, to, value) end
+        self:jump(done)
+        self:position(done)
+        return self:load_result(result, to)
+      end
+      const value = self:component(fn, state, module, from, to:required(), input, inner)
+      return wrap and self:boxed(state, to:required(), value) or value
+    when view() then return input
+    when scalar(step) then
+      case step
+      when int_to_float() then return self:cast(sitofp, input, f64)
+      when wrap() then return self:boxed(state, from, input)
+      when test() then return self:external("titan_value_truth", i32, {ptr}, {self:boxed(state, from, input)})
+      when present() then return self:checked(fn, state, module, to, input)
+      when strict() then return self:checked(fn, state, module, to, input)
+      when dynamic() then return self:checked(fn, state, module, to, input)
+      when identity() then
+      else raise Failure("LLVMAdjustment", "unsupported scalar boundary") end
+    else raise Failure("LLVMAdjustment", "unsupported component adjustment") end
+  end
+  if from:same(to) then return input end
+  case to when value() then return self:boxed(state, from, input) end
+  case from when value() then return self:checked(fn, state, module, to, input) end
+  raise Failure("LLVMAdjustment", "no carrier projection from " .. from:display() .. " to " .. to:display())
+end
+
+local function Image:adapter_component(fn: Function, state: integer, module: integer, index: integer,
+                                      sources: const {types.Type}, target: types.Type, inputs: {integer},
+                                      actions: (const {types.AdapterAction})?): integer
+  if actions then
+    case actions[index]
+    when slot(at, plan) then return self:component(fn, state, module, sources[at], target, inputs[at], plan)
+    when fill_nil() then
+      case target
+      when nil_type() then return self:int(0)
+      when foreign() then return self:none()
+      else return self:boxed(state, types.Type.nil_type(), self:int(0)) end
+    else raise Failure("LLVMAdjustment", "invalid fixed adapter action") end
+  end
+  return self:component(fn, state, module, sources[index], target, inputs[index], nil)
+end
+
+local function Image:method_adapter(fn: Function, mapping: types.MethodMapping)
+  self:adaptation(fn, mapping.source.erased, mapping.target.erased, mapping.adapter, mapping.source, nil)
+end
+
+local function Image:adaptation(fn: Function, source_sig: types.Signature, target: types.Signature,
+                               adapter: types.CallableAdapter?, method: types.Callable?, relay: Relay?)
+  self:start(fn)
+  const state, module = self:parameter(fn, 0), self:parameter(fn, 1)
+  if relay then self:location(relay.scope, relay.span) end
+  if target.vararg or target.flex or source_sig.vararg or source_sig.flex then
+    raise Failure("LLVMAdjustment", "open method adapter")
+  end
+  const base = self:helper(abi.Helper.values_open(),
+                          {state, self:int(#source_sig.inputs + #source_sig.results + #target.results)})
+  const actuals: {integer} = {}
+  const hidden = method and 4 or 3
+  for i = 1, #target.inputs do actuals[i] = self:parameter(fn, i + hidden - 1) end
+  local source_fn: Function, pointer: integer?
+  const args = {state, module, self:none()}
+  if method then
+    const source_name = body_name(method)
+    if method.module == self.name then source_fn = self.declarations[source_name]
+    else
+      source_fn = self:native(source_name, abi.signature(method, self.spec), imported)
+      args[2] = self:pointer(module, self.modules[method.module])
+      const binding = self:pointer(module, self.payload_offset + self.bindings[source_name])
+      pointer = self:pointer(binding, self:field("TitanRuntimeMember", "native"))
+    end
+    args[4] = self:parameter(fn, 3)
+  else
+    const source_type = self:call_type(source_sig)
+    const closure = self:helper(abi.Helper.adapter_source(), {state, self:parameter(fn, 2), source_type.key})
+    const data = self:field("TValue", "value_")
+    source_fn = source_type.witness
+    args[2], args[3] = self:pointer(closure, self:upvalue(0) + data), closure
+    pointer = self:pointer(closure, self:upvalue(2) + data)
+  end
+  for i = 1, #source_sig.inputs do
+    const ty = source_sig.inputs[i]
+    const value = self:adapter_component(fn, state, module, i, target.inputs, ty, actuals, adapter and adapter.inputs)
+    self:box(state, self:root_at(state, base, i - 1), ty, value)
+    args[#args + 1] = value
+  end
+  const first = source_fn.result == void and 1 or 2
+  for i = first, #source_sig.results do args[#args + 1] = self:result_slot(source_sig.results[i]) end
+  if relay then self:location(relay.scope, relay.span) end
+  const call = self:call(source_fn, args as const {integer}, pointer)
+  const produced: {integer} = {}
+  if first == 2 then produced[1] = call end
+  for i = first, #source_sig.results do
+    produced[i] = self:load_result(args[#args - #source_sig.results + i], source_sig.results[i])
+  end
+  for i = 1, #source_sig.results do
+    self:box(state, self:root_at(state, base, #source_sig.inputs + i - 1), source_sig.results[i], produced[i])
+  end
+  local direct: integer?
+  for i = 1, #target.results do
+    const ty = target.results[i]
+    const value = self:adapter_component(fn, state, module, i, source_sig.results, ty, produced, adapter and adapter.outputs)
+    const index = #source_sig.inputs + #source_sig.results + i - 1
+    self:box(state, self:root_at(state, base, index), ty, value)
+    if i == 1 and fn.result ~= void then direct = value
+    else self:store_result(state, self:parameter(fn, #fn.params - #target.results + i - 1), ty, value) end
+  end
+  self:external("titan_values_close", void, {ptr, self.size_type}, {state, base})
+  self:ret(direct)
+end
+
+local function Flow:predicate(input: tir.Def, target: types.Type, plan: types.Adjustment): integer
+  const image, value = self.image, self.values[input]
+  case plan when wrapper() then return image:int(1) end
+  case target when value() then return image:int(1) end
+  const boxed = image:boxed(self.state, input.ty, value)
+  case target
+  when nominal(owner) then
+    const expected = image:metatable(self.values[self.owner], owner)
+    case owner.kind
+    when interface_type() then
+      return image:helper(abi.Helper.interface_coerce(), {self.state, boxed, expected, image:int(1), image:none()})
+    end
+    return image:external("titan_matches_nominal", i32, {ptr, ptr}, {boxed, expected})
+  end
+  const kind = image:external("titan_value_kind", i32, {ptr}, {boxed})
+  return image:cast(zext, image:binary(eq, kind, image:int(type_id(target))), i32)
+end

@@ -145,11 +145,10 @@ end
 
 --- Physical order is independent of caller demand. Use only the erased shape;
 -- source names and generic arguments still belong to the semantic callable.
-function signature(symbol: types.Callable, target: targets.TargetSpec): Signature
+function callable_signature(shape: types.Signature, receiver: types.Type?, target: targets.TargetSpec): Signature
   if target.abi_revision ~= 3 then raise "expected an ABI 3 destination" end
-  const shape = symbol.erased
   const params = {pointer, collectable, collectable} -- L, module, closure or null
-  if symbol.receiver then params[#params + 1] = parameter(symbol.receiver) end
+  if receiver then params[#params + 1] = parameter(receiver) end
   for i = 1, #shape.inputs do params[#params + 1] = parameter(shape.inputs[i]) end
   if shape.vararg then
     params[#params + 1] = pointer
@@ -166,4 +165,8 @@ function signature(symbol: types.Callable, target: targets.TargetSpec): Signatur
     params[#params + 1] = i32
   end
   return Signature(params as const {Rep}, result)
+end
+
+function signature(symbol: types.Callable, target: targets.TargetSpec): Signature
+  return callable_signature(symbol.erased, symbol.receiver, target)
 end

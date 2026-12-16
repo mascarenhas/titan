@@ -18,6 +18,7 @@ local record Activation
   const ir: tir.Func
   const raw: boolean
   const alignment: integer
+  const results: const {integer}
   const regions: {tir.Region: Outline}
   const cleanups: {tir.Block: Outline}
   const actions: {tir.Action: integer}
@@ -55,18 +56,38 @@ local function Image:result_alignment(ty: types.Type): integer
 end
 
 local function Image:result_slot(ty: types.Type): integer
-  const rep = self:carrier(abi.parameter(ty))
+  const carrier = abi.parameter(ty)
+  case carrier when boxed() then return self:snapshot() end
+  const rep = self:carrier(carrier)
   local size = 8
   if rep == ptr then size = self.pointer_bytes elseif rep == i32 then size = 4 end
   return self:storage(size, self:result_alignment(ty))
 end
 
 local function Image:load_result(address: integer, ty: types.Type): integer
-  return self:load(address, self:carrier(abi.parameter(ty)), self:result_alignment(ty))
+  const carrier = abi.parameter(ty)
+  case carrier when boxed() then return address end
+  return self:load(address, self:carrier(carrier), self:result_alignment(ty))
+end
+
+local function Image:store_result(state: integer, address: integer, ty: types.Type, value: integer)
+  case abi.parameter(ty)
+  when boxed() then self:external("titan_value_copy", void, {ptr, ptr, ptr}, {state, address, value})
+  else self:store(address, value, self:result_alignment(ty)) end
 end
 
 local function activation(image: Image, ir: tir.Func, fn: Function): Activation
-  const start = 32 + #ir.symbol.erased.results * 8
+  local start = 32
+  const result_offsets: {integer} = {}
+  if #ir.regions > 0 then
+    for i = 1, #ir.symbol.erased.results do
+      result_offsets[i] = start
+      case abi.parameter(ir.symbol.erased.results[i])
+      when boxed() then start = start + image.spec.runtime_layout:structure("TValue").size
+      else start = start + 8 end
+      start = (start + 7) & -8
+    end
+  end
   local bytes = start + #ir.regions * 8
   -- Scratch Map/record slot, and (only for protected functions) two landing
   -- roots and the three interned keys required by titan_protect_snapshot.
@@ -93,7 +114,7 @@ local function activation(image: Image, ir: tir.Func, fn: Function): Activation
     else raise located(home.span, "unsupported frame home") end
   end
   if #ir.regions == 0 and bytes == start then bytes = 0 end
-  const frame = Activation(ir, raw, align, {}, {}, {}, slots, locals, bytes, depth)
+  const frame = Activation(ir, raw, align, result_offsets as const {integer}, {}, {}, {}, slots, locals, bytes, depth)
   if #ir.regions == 0 then return frame end
   const entries: {tir.Region: tir.Block} = {}
   for i = 1, #ir.blocks do
@@ -218,7 +239,7 @@ local function Flow:route(): integer
 end
 
 local function Flow:result(index: integer): integer
-  return self.image:offset(self.environment, 32 + 8 * (index - 1))
+  return self.image:offset(self.environment, self.frame.results[index])
 end
 
 -- Returns from a catch-only body cross the callback boundary in the shared
@@ -230,18 +251,19 @@ local function Flow:finish(values: const {integer})
     if #values > 0 then image:store_c(image:parameter(self.fn, 0), image:c_object(c_type_of(results[1])), values[1], nil) end
     image:ret()
   elseif self.outline then
-    for i = 1, #values do image:store(self:result(i), values[i], image:result_alignment(results[i])) end
+    for i = 1, #values do image:store_result(self.state, self:result(i), results[i], values[i]) end
     image:store(self:route(), image:int(0), 4)
     image:ret()
   else
     const params = self.frame.ir.entry:body().parameters
-    for i = 2, #values do
-      image:store(self.values[params[#params - #values + i]], values[i], image:result_alignment(results[i]))
+    const first = self.fn.result == void and 1 or 2
+    for i = first, #values do
+      image:store_result(self.state, self.values[params[#params - #values + i]], results[i], values[i])
     end
     if self.base ~= 0 then
       image:external("titan_values_close", void, {ptr, image.size_type}, {self.state, self.base})
     end
-    if #values == 0 then image:ret() else image:ret(values[1]) end
+    if self.fn.result == void then image:ret() else image:ret(values[1]) end
   end
 end
 

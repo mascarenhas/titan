@@ -1,5 +1,6 @@
 local test = import "test"
 local strings = import "string"
+local abi = import "titan-compiler.abi"
 local checker = import "titan-compiler.checker"
 local diagnostic = import "titan-compiler.diagnostic"
 local lower = import "titan-compiler.lower"
@@ -30,6 +31,7 @@ end
 local function semantic(bytes: string, imports: const {checker.Imported}): tir.TirModule
   const facts = target.RuntimeLayout("Lua", "glibc", "", "sysv", "dwarf", "elf", {
     target.Scalar("int", 32, 4, 3, true), target.Scalar("lua_Integer", 64, 8, 5, true),
+    target.Scalar("unsigned int", 32, 4, 3, false),
     target.Scalar("lua_Number", 64, 8, 2, nil),
   }, {target.RecordLayout("UValue", 16, 8, {})})
   const spec = target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
@@ -71,6 +73,90 @@ end]], {})
     end
   end
   test.assert(barriers == 1)
+end
+
+function test_closed_erased_call(_: test.Context)
+  const before = semantic([[function id<|T|>(x:T):T return x end
+function use(): integer return id<|integer|>(7) end]], {})
+  const ir = take(physical.lower(before, active)).ir
+  const id, use = ir.functions[1], ir.functions[2]
+  const params = id.entry:body().parameters
+  test.assert(#params == 5 and not id.signature.result)
+  test.assert(params[4].rep:same(abi.Rep.boxed()) and params[5].rep:same(abi.Rep.pointer()))
+  const entry = use.entry:body()
+  case entry.terminator
+  when invoke(op, normal) then
+    case op
+    when native_call(_, convention, args) then
+      test.assert(convention:same(id.signature) and args[4].ty:same(types.Type.value()))
+      const last = entry.instructions[#entry.instructions]
+      case last.op
+      when result_address(ordinal, ty) then
+        test.assert(ordinal == 1 and ty:same(types.Type.value()) and last.outputs[1] == args[5])
+      else raise "missing out destination" end
+    else raise "missing erased native call" end
+    const projection = normal.continuation.target:body()
+    case projection.instructions[1].op
+    when root_publish(_, value) then test.assert(value == projection.parameters[1])
+    else raise "projection is not rooted" end
+    case projection.terminator
+    when invoke(guard, projected, failure) then
+      case guard when convert(value, plan) then
+        test.assert(value == projection.parameters[1] and failure ~= nil)
+        case plan when strict(ty) then test.assert(ty:same(types.Type.integer()))
+        else raise "wrong projection" end
+      else raise "type guard skipped" end
+      test.assert(projected.produced[1].rep:same(abi.Rep.i64()))
+    else raise "typed use without a checked result" end
+  else raise "missing generic call" end
+end
+
+function test_erased_variant_case_guard(_: test.Context)
+  const before = semantic([[union Result<|T|> ok(T) local hidden() empty() end
+function read(v:Result<|integer|>):integer
+  case v when ok(item) then return item when empty() then return 0 else return 9 end
+end]], {})
+  const ir = take(physical.lower(before, active)).ir
+  const entry = ir.functions[4].entry:body()
+  case entry.terminator
+  when select_variant(subject, choices, otherwise) then
+    test.assert(#choices == 2 and choices[1].variant.tag == 0 and choices[2].variant.tag == 1)
+    test.assert(choices[1].target.target ~= otherwise.target)
+    const ok = choices[1].target.target:body()
+    case ok.instructions[1].op
+    when case_part(receiver, variant, part) then
+      test.assert(receiver == subject and variant == choices[1].variant and part == variant.parts[1])
+      test.assert(ok.instructions[1].outputs[1].ty:same(types.Type.value()))
+    else raise "lost payload evidence" end
+    case ok.terminator
+    when invoke(guard) then
+      case guard when convert(_, plan) then
+        case plan when strict(target_type) then test.assert(target_type:same(types.Type.integer()))
+        else raise "lost projected type" end
+      else raise "payload not checked" end
+    else raise "payload read omitted strict guard" end
+  else raise "case dispatch lost" end
+end
+
+function test_method_and_witness_evidence(_: test.Context)
+  const before = semantic([[interface Reader function get():integer end
+record Box const n:integer end
+function Box:get():integer return self.n end
+function convert(x:Box):Reader return x end
+function call(x:Reader):integer return x:get() end]], {})
+  const ir = take(physical.lower(before, active)).ir
+  test.assert(#ir.method_sites == 1 and ir.method_sites[1].span:text() == "get")
+  test.assert(ir.method_sites[1] == before.method_sites[1])
+  test.assert(#ir.witnesses == 1 and ir.witnesses[1] == before.witnesses[1])
+  const method = ir.functions[2].entry:body()
+  test.assert(#method.parameters == 4 and method.parameters[4].rep:same(abi.Rep.collectable()))
+  const call = ir.functions[4].entry:body()
+  case call.terminator
+  when invoke(op) then
+    case op when native_call(symbol, _, args) then
+      test.assert(symbol == ir.method_sites[1].method and args[4] == call.parameters[4])
+    else raise "missing checked Interface dispatch" end
+  else raise "missing Interface call" end
 end
 
 function test_layout_guarded_import(_: test.Context)

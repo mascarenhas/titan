@@ -1,0 +1,241 @@
+-- Interface declarations have no public state slot. The owner alone builds
+-- their protected metatable and method entries. Each casting module owns the
+-- exact checked implementation vectors and the snapshot factories it emits.
+local record InterfacePlan
+  const owner: types.Owner
+  const fields: const {types.Field}
+  const methods: const {types.Callable}
+  const ordinals: {string: integer}
+  const entries: {Entry}
+  metatable: integer
+end
+
+local record Pair
+  const witness: types.Witness
+  const concrete: types.Owner
+  const target: InterfacePlan
+  const create: Function
+  const entries: integer
+  const adapters: {integer: Function}
+end
+
+local function owner_of(ty: types.Type): types.Owner
+  case ty when nominal(id) then return id else raise Failure("LLVMType", "missing nominal owner") end
+end
+
+local function interface_plan(owner: types.Owner, fields: const {types.Field}, methods: const {types.Callable},
+                              scheme: types.Scheme?): InterfacePlan
+  const plan = InterfacePlan(owner, abi.storage_fields(fields, scheme), methods, {}, {}, -1)
+  for i = 1, #methods do plan.ordinals[methods[i].name] = i - 1 end
+  return plan
+end
+
+local function Image:plan_interfaces(ir: tir.TirModule, prefix: string, closures: {Entry}, traced: {Entry})
+  const sites: {types.Callable: source.Span} = {}
+  for i = 1, #ir.method_sites do
+    const site = ir.method_sites[i]
+    sites[site.method] = site.span
+  end
+  for i = 1, #ir.declared.exports do
+    case ir.declared.exports[i]
+    when interface_type(owner, fields, methods, scheme) then
+      const plan = interface_plan(owner, fields, methods, scheme)
+      self.interfaces[record_name(owner)] = plan
+      self.interface_order[#self.interface_order + 1] = plan
+      for j = 1, #methods do
+        const method = methods[j]
+        const span? = sites[method]
+        if not span then raise Failure("LLVMInterface", "missing source site for " .. method:qualified_name()) end
+        const stem = prefix .. "\226\132\179_" .. method:qualified_name()
+        const native = self:native(body_name(method), abi.signature(method, self.spec), internal)
+        const lua = self:declare(stem .. "_titanentry_lua", internal, i32, {ptr}, uwtable | noinline | nomerge)
+        const strict = self:declare(stem .. "_titanentry_strict", internal, i32, {ptr}, uwtable | noinline | nomerge)
+        const key = self:global(self:counted(abi.callable_key(method)), stem .. "_key", self.pointer_bytes)
+        const entry = Entry(method, span, native, lua, strict, key)
+        plan.entries[j], closures[#closures + 1], traced[#traced + 1] = entry, entry, entry
+        self.closures[method:qualified_name()] = #closures - 1
+      end
+    end
+  end
+  for i = 1, #ir.requirements do
+    case ir.requirements[i]
+    when interface_shape(owner, fields, methods, scheme) then
+      const key = record_name(owner)
+      if not self.interfaces[key] then
+        const plan = interface_plan(owner, fields, methods, scheme)
+        self.interfaces[key], self.interface_order[#self.interface_order + 1] = plan, plan
+      end
+    end
+  end
+end
+
+local function mt_name(owner: types.Owner): string
+  return "titan.mt." .. record_name(owner)
+end
+
+local function Image:interface_slots(first: integer, symbols: {Symbol}): integer
+  for i = 1, #self.interface_order do
+    const plan = self.interface_order[i]
+    plan.metatable = first + i - 1
+    if plan.owner.module == self.name then
+      const name = mt_name(plan.owner)
+      const ordinal = self:global(self:int(plan.metatable), name, 4)
+      symbols[#symbols + 1] = Symbol(name, ordinal)
+    end
+  end
+  return first + #self.interface_order
+end
+
+local function Image:initialize_interfaces(state: integer, module: integer)
+  for i = 1, #self.interface_order do
+    const plan = self.interface_order[i]
+    if plan.owner.module == self.name then
+      const names: {integer} = {}
+      for j = 1, #plan.fields do names[j] = self:c_string(plan.fields[j].name) end
+      const fields = self:array(names as const {integer}, ".titan.interface.fields." .. i)
+      self:helper(abi.Helper.interface_install(), {state, module, self:c_string(record_name(plan.owner)),
+                                                   self:int(plan.metatable), fields, self:int(#names)})
+    else
+      const owner = self:pointer(module, self.modules[plan.owner.module])
+      self:helper(abi.Helper.bind_metatable(), {state, module, self:int(plan.metatable), owner,
+                                               self:c_string(mt_name(plan.owner)), self:int(5)})
+    end
+  end
+end
+
+local function Image:invoke_interface(symbol: types.Callable, module: integer, args: {integer}): integer
+  const id = symbol.owner
+  const plan = self.interfaces[record_name(id)]
+  const ordinal = plan.ordinals[symbol.name]
+  const object = args[4]
+  const method = self:helper(abi.Helper.interface_method(), {args[1], object, self:metatable(module, id),
+      self:int(#plan.fields), self:int(#plan.methods), self:int(ordinal)})
+  args[2], args[3], args[4] = self:object_at(object, 0), self:none(), self:object_at(object, 1)
+  local fn: Function
+  if id.module == self.name then fn = plan.entries[ordinal + 1].native
+  else fn = self:native(body_name(symbol), abi.signature(symbol, self.spec), imported) end
+  return self:call(fn, args as const {integer}, method)
+end
+
+local function Image:emit_interfaces(payload: integer)
+  for i = 1, #self.interface_order do
+    const plan = self.interface_order[i]
+    for j = 1, #plan.entries do
+      const entry = plan.entries[j]
+      const name = record_name(plan.owner) .. "." .. entry.symbol.name
+      const scope = self:subprogram(entry.native, entry.span, name)
+      self:start(entry.native)
+      self:location(scope, entry.span)
+      const args: {integer} = {}
+      for k = 1, #entry.native.params do args[k] = self:parameter(entry.native, k - 1) end
+      self:ret(self:invoke_interface(entry.symbol, args[2], args))
+      self:wrapper(entry, name, payload, false)
+      self:wrapper(entry, name, payload, true)
+    end
+  end
+end
+
+local function Image:plan_witnesses(ir: tir.TirModule)
+  for i = 1, #ir.witnesses do
+    const witness = ir.witnesses[i]
+    const actual, expected = owner_of(witness.concrete), owner_of(witness.interface_type)
+    const target = self.interfaces[record_name(expected)]
+    -- Registration itself uses the concrete metatable, even if no source
+    -- operation projects that nominal directly in the casting module.
+    case actual.kind
+    when record_type() then self.records[record_name(actual)].required = true
+    when union_type() then self.unions[record_name(actual)].required = true
+    else raise Failure("LLVMInterface", "witness has no concrete owner") end
+    const stem = ".titan.pair." .. i
+    const create = self:declare(stem .. ".create", internal, void, {ptr, ptr, ptr, ptr}, uwtable)
+    const methods: {integer}, adapters: {integer: Function} = {}, {}
+    for j = 1, #witness.methods do
+      const mapping = witness.methods[j]
+      if mapping.direct and mapping.source.erased:same(mapping.target.erased) then
+        methods[j] = self:address(self.declarations[body_name(mapping.source)])
+      else
+        const fn = self:native(stem .. ".method." .. j, abi.signature(mapping.target, self.spec), internal)
+        methods[j], adapters[j] = self:address(fn), fn
+      end
+    end
+    const entries = self:array(methods as const {integer}, stem .. ".methods")
+    self.pairs[i] = Pair(witness, actual, target, create, entries, adapters)
+  end
+end
+
+local function Image:pair(source_type: types.Type, target: types.Type): Pair
+  for i = 1, #self.pairs do
+    const pair = self.pairs[i]
+    const witness = pair.witness
+    if witness.concrete:same(source_type) and witness.interface_type:same(target) then return pair end
+  end
+  raise Failure("LLVMInterface", "missing checked witness: " .. source_type:display() .. " to " .. target:display())
+end
+
+local function Image:register_witnesses(state: integer, module: integer)
+  for i = 1, #self.pairs do
+    const pair = self.pairs[i]
+    self:helper(abi.Helper.interface_witness(), {state, module, self:metatable(module, pair.concrete),
+        self:metatable(module, pair.target.owner), self:int(#pair.witness.fields), self:int(#pair.witness.methods),
+        pair.entries, self:address(pair.create)})
+  end
+end
+
+local function Image:root_at(state: integer, base: integer, depth: integer): integer
+  local offset = base
+  if depth > 0 then
+    offset = self:binary(add, base, self:size(depth * self.spec.runtime_layout:structure("StackValue").size))
+  end
+  return self:external("titan_value_slot", ptr, {ptr, self.size_type}, {state, offset})
+end
+
+local function Image:wrap_interface(state: integer, module: integer, source_value: integer,
+                                   from: types.Type, to: types.Type): integer
+  const pair = self:pair(from, to)
+  const result = self:snapshot()
+  self:call(pair.create, {state, module, source_value, result})
+  return self:unbox(to, result)
+end
+
+local function Image:factory(pair: Pair)
+  const fn = pair.create
+  self:start(fn)
+  const state, module, concrete, output = self:parameter(fn, 0), self:parameter(fn, 1), self:parameter(fn, 2), self:parameter(fn, 3)
+  const n = #pair.witness.fields
+  const base = self:helper(abi.Helper.values_open(), {state, self:int(n + 1)})
+  for i = 1, n do
+    const item = pair.witness.fields[i]
+    const plan = self.records[record_name(pair.concrete)]
+    const where = plan.storage[item.source.logical_index]
+    const field = plan.types[item.source.logical_index]
+    const input = self:read_field(state, concrete, where, field)
+    const dest = pair.target.fields[i].ty
+    const value = self:component(fn, state, module, field, dest, input, item.adjustment)
+    self:box(state, self:root_at(state, base, i), dest, value)
+  end
+  const methods = #pair.witness.methods * self.pointer_bytes
+  const object = self:helper(abi.Helper.new_nominal(), {state, self:size(methods), self:int(2 + n),
+      self:metatable(module, pair.target.owner), base, self:int(0), self:int(-1)})
+  self:external("titan_value_userdata", void, {ptr, ptr, ptr}, {state, self:offset(object, self:uv(0)), module})
+  self:external("titan_value_userdata", void, {ptr, ptr, ptr}, {state, self:offset(object, self:uv(1)), concrete})
+  for i = 1, n do
+    self:external("titan_value_copy", void, {ptr, ptr, ptr},
+                  {state, self:offset(object, self:uv(i + 1)), self:root_at(state, base, i)})
+  end
+  if methods > 0 then self:copy_bytes(self:payload(object, 0), pair.entries, methods) end
+  self:helper(abi.Helper.gc_poll(), {state})
+  self:external("titan_value_userdata", void, {ptr, ptr, ptr}, {state, output, object})
+  self:external("titan_values_close", void, {ptr, self.size_type}, {state, base})
+  self:ret()
+end
+
+local function Image:emit_witnesses()
+  for i = 1, #self.pairs do
+    const pair = self.pairs[i]
+    self:factory(pair)
+    for j = 1, #pair.witness.methods do
+      const fn? = pair.adapters[j]
+      if fn then self:method_adapter(fn, pair.witness.methods[j]) end
+    end
+  end
+end

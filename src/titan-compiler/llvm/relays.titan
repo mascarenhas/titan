@@ -1,0 +1,57 @@
+-- A realized adapter preserves the source's genuine Lua entry. The target
+-- native signature and strict relay are owned by the adapting module, with
+-- the actual source closure as the manifest's single immediate capture.
+local record Relay
+  const plan: types.CallableAdapter
+  const span: source.Span
+  const native: Function
+  const scope: integer
+  const strict: Function
+  const restore: Function
+  const key: integer
+end
+
+local function Image:adjust_callable(state: integer, module: integer, input: integer,
+                                     plan: types.CallableAdapter, span: source.Span?): integer
+  local relay? = self.adjustments[plan]
+  if not relay then
+    if not span then raise Failure("LLVMAdapter", "missing callable adjustment site") end
+    const name = mangle(self.name) .. "_adjust_" .. (#self.relays + 1)
+    const shape = abi.callable_signature(plan.target, nil, self.spec)
+    const native = self:native(name, shape, internal)
+    const scope = self:subprogram(native, span, name)
+    const strict = self:declare(name .. "_titanentry_strict", internal, i32, {ptr}, uwtable | noinline | nomerge)
+    const restore = self:declare(name .. "_restore", internal, void, {ptr, ptr, i32}, uwtable)
+    const key = self:call_type(plan.target).key
+    relay = Relay(plan, span, native, scope, strict, restore, key)
+    self.adjustments[plan], self.relays[#self.relays + 1] = relay, relay
+  end
+  const result = self:snapshot()
+  self:helper(abi.Helper.adjust_callable(), {state, module, input, self:call_type(plan.source).key,
+                                            self:address(relay.restore), result})
+  return result
+end
+
+local function Image:relay_entry(relay: Relay, payload: integer): integer
+  const native, strict = self:address(relay.native), self:address(relay.strict)
+  const plan = relay.plan
+  self:adaptation(relay.native, plan.source, plan.target, plan, nil, relay)
+  const scope = self:subprogram(relay.strict, relay.span, relay.strict.name)
+  self:start(relay.strict)
+  self:location(scope, relay.span)
+  const state = self:parameter(relay.strict, 0)
+  const wrapper = Wrapper(self, relay.strict, state, relay.span, scope, true)
+  const carrier = self:external("titan_strict_adapter_carrier", ptr, {ptr, ptr, ptr, self.size_type},
+                                {state, native, strict, self:size(payload)})
+  self:stack_call(wrapper, carrier, relay.native, nil, plan.target)
+  const project = self:declare(relay.native.name .. "_project", internal, void, {ptr, ptr}, uwtable)
+  self:start(project)
+  self:helper(abi.Helper.project_adapter(), {self:parameter(project, 0), self:parameter(project, 1)})
+  self:ret()
+  const restore = relay.restore
+  self:start(restore)
+  self:helper(abi.Helper.restore_adapter(), {self:parameter(restore, 0), self:parameter(restore, 1),
+        self:parameter(restore, 2), self:call_type(plan.source).key, relay.key, native, strict})
+  self:ret()
+  return self:structure({native, strict, self:int(1), self:address(project), self:address(restore), self:none(), relay.key})
+end

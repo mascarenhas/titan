@@ -81,7 +81,20 @@ end
 
 local function Image:checked(fn: Function, state: integer, module: integer, ty: types.Type,
                              value: integer, span: source.Span?, scope: integer?): integer
-  case ty when value() then return value end
+  case ty
+  when value() then return value
+  when callable(sig) then
+    self:helper(abi.Helper.callable_mode(), {state, value, self:call_type(sig).key})
+    return value
+  when nominal(owner) then
+    case owner.kind
+    when interface_type() then
+      const out = self:snapshot()
+      const ok = self:helper(abi.Helper.interface_coerce(), {state, value, self:metatable(module, owner), self:int(0), out})
+      self:require(fn, self:binary(ne, ok, self:int(0)), state, value, ty:display(), span, scope)
+      return self:unbox(ty, out)
+    end
+  end
   const actual = self:external("titan_value_kind", i32, {ptr}, {value})
   local done: integer?
   local expected = ty
@@ -167,14 +180,23 @@ local function Flow:managed(inst: tir.Inst): integer
       return image:external("titan_value_truth", i32, {ptr}, {boxed})
     when present() then return image:checked(self.fn, state, module, inst.outputs[1].ty, values[input], inst.span, self.body_scope)
     when strict() then return image:checked(self.fn, state, module, inst.outputs[1].ty, values[input], inst.span, self.body_scope)
+    when dynamic() then return image:checked(self.fn, state, module, inst.outputs[1].ty, values[input], inst.span, self.body_scope)
     end
+  when adjust(input, ty, plan) then
+    return image:component(self.fn, state, module, input.ty, ty, values[input], plan, inst.span)
+  when type_test(input, ty, plan) then return self:predicate(input, ty, plan)
   when alloc_record(owner, fields) then return self:allocate(owner, fields)
+  when alloc_variant(owner, variant, parts) then return self:allocate_variant(owner, variant, parts)
+  when case_part(subject, variant, part) then
+    const layout = image:variant_layout(variant.constructor.owner, variant)
+    const ty = variant.constructor.erased.inputs[part.logical_index + 1]
+    return image:read_field(state, values[subject], layout.fields[part.logical_index + 1], ty)
   when field_read(owner, field) then
     const storage = image:field_storage(owner.ty, field)
-    return image:read_field(state, values[owner], storage, field.ty)
+    return image:read_field(state, values[owner], storage, inst.outputs[1].ty)
   when field_write(owner, field, input) then
     const storage = image:field_storage(owner.ty, field)
-    image:write_field(state, values[owner], storage, field.ty, values[input])
+    image:write_field(state, values[owner], storage, input.ty, values[input])
     return 0
   when barrier(owner, input) then
     return image:external("titan_value_barrier", void, {ptr, ptr, ptr},

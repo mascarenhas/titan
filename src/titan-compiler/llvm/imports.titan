@@ -7,11 +7,17 @@ local record Import
   const bindings: integer
 end
 
+local function global_key(module: string, name: string): string
+  return module .. "\0" .. name
+end
+
 local function requirement(item: types.Requirement): (string, string, integer, integer)
   case item
   when callable(symbol) then return symbol.module, qualified(symbol), 1, 0
   when variable(owner, name, _, immutable) then return owner, name, 2, flag(immutable)
   when record_shape(owner, _, literal) then return owner.module, owner.name, 3, flag(literal) * 2
+  when union_shape(owner) then return owner.module, owner.name, 6, 0
+  when interface_shape(owner) then return owner.module, owner.name, 7, 0
   when alias(owner, name) then return owner, name, 4, 0
   end
 end
@@ -44,12 +50,23 @@ local function Image:import_plan(ir: tir.TirModule, first_slot: integer): (const
           const item = group[j]
           const _, member, kind, flags = requirement(item)
           case item
-          when callable(symbol) then self.bindings[body_name(symbol)] = payload
+          when callable(symbol) then
+            self.bindings[body_name(symbol)] = payload
+            self.bindings[global_key(symbol.module, member)] = payload
           when record_shape(id) then self.bindings[record_name(id)] = payload
+          when union_shape(id) then self.bindings[record_name(id)] = payload
           end
-          items[j] = self:structure({self:c_string(member), self:counted(abi.requirement_key(item)), self:int(kind),
-                                     self:int(flags), self:none()})
+          items[#items + 1] = self:structure({self:c_string(member), self:counted(abi.requirement_key(item)),
+                                             self:int(kind), self:int(flags), self:none()})
           payload = payload + self.pointer_bytes
+          case item
+          when union_shape(_, _, total) then
+            if total ~= nil then
+              items[#items + 1] = self:structure({self:c_string(member), self:counted(abi.closed_count_key(total)),
+                                                 self:int(8), self:int(0), self:none()})
+              payload = payload + self.pointer_bytes
+            end
+          end
         end
       end
       const prefix = mangle(name) .. "_"

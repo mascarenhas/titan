@@ -114,6 +114,8 @@ local function Flow:declare(entry: tir.Block, cancel: diagnostic.Cancel): boolea
           when map_get() then self.reserve = true
           when alloc_map() then self.reserve = true
           when alloc_record() then self.reserve = true
+          when alloc_variant() then self.reserve = true
+          when bound_method() then self.reserve = true
           when number_text() then self.reserve = true
           when concat() then self.reserve = true
           end
@@ -168,6 +170,23 @@ local function Flow:operation(inst: tir.Inst): integer
       const pool = image:object_at(values[self.owner], image.pool_slot)
       return image:object_at(pool, image.pool[text])
     end
+  when global_read(module, name) then
+    const owner = values[self.owner]
+    if module == image.name then return image:copy(self.state, image:offset(owner, image:uv(image.closures[name]))) end
+    const provider = image:pointer(owner, image.modules[module])
+    const binding = image:pointer(owner, image.payload_offset + image.bindings[global_key(module, name)])
+    const index = image:load(image:offset(binding, image:field("TitanRuntimeMember", "slot")), i32, 4)
+    const stride = image.spec.runtime_layout:structure("UValue").size
+    const field = image:binary(gep, image:offset(provider, image:uv(0)), image:binary(37, index, image:int(stride)))
+    return image:copy(self.state, field)
+  when bound_method(receiver, method) then
+    const result = image:snapshot()
+    local module = values[self.owner]
+    if method.module ~= image.name then module = image:pointer(module, image.modules[method.module]) end
+    image:helper(abi.Helper.bind_method(),
+                 {self.state, module, values[receiver], image:c_string(bound_restore_name(method)), result})
+    return result
+  when indirect(callee, signature, args) then return self:indirect(callee, signature, args, inst.outputs)
   when mul_wrap(a, b) then return image:binary(37, values[a], values[b])
   when raw_address(raw) then return image:raw_address(raw)
   when address(home) then return self:local_address(home)
@@ -213,6 +232,10 @@ local function Flow:operation(inst: tir.Inst): integer
     const args: {integer} = {}
     for i = 1, #inputs do args[i] = values[inputs[i]] end
     local target: Function, address: integer?
+    if symbol.owner then
+      case symbol.owner.kind
+      when interface_type() then return image:invoke_interface(symbol, self.values[self.owner], args) end
+    end
     if symbol.module == image.name then target = image.declarations[name]
     else
       -- The type witness supplies only the LLVM signature. Read the address
@@ -243,6 +266,16 @@ local function Flow:exit(block: tir.Block, term: tir.Term)
   const image, current = self.image, self.image.current
   case term
   when jump(edge) then image:jump(self:edge(current, edge))
+  when select_variant(subject, choices, otherwise) then
+    const tag = image:load(image:payload(self.values[subject], 0), i32, 4)
+    for i = 1, #choices do
+      const choice = choices[i]
+      const next_arm = image:block(self.fn)
+      image:branch(image:binary(eq, tag, image:int(choice.variant.tag)), self:edge(image.current, choice.target), next_arm)
+      image:position(next_arm)
+      image:location(self.body_scope, block.span)
+    end
+    image:jump(self:edge(image.current, otherwise))
   when branch(test, yes, no) then
     local predicate = self.values[test]
     if image:carrier(test.rep) == i32 then predicate = image:binary(ne, predicate, image:int(0)) end
@@ -262,8 +295,8 @@ local function Flow:exit(block: tir.Block, term: tir.Term)
       const result = self:operation(tir.Inst(normal.produced, op, span))
       if #normal.produced > 0 then self.values[normal.produced[1]] = result end
       case op
-      when native_call(_, _, args) then
-        for i = 2, #normal.produced do
+      when native_call(_, signature, args) then
+        for i = signature.result and 2 or 1, #normal.produced do
           const slot = self.values[args[#args - #normal.produced + i]]
           const output = normal.produced[i]
           self.values[output] = image:load_result(slot, output.ty)

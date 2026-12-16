@@ -159,6 +159,166 @@ function guarded_map(c: Cell, input: {string: integer}): integer
   end
 end
 
+union Token
+  local hidden(integer)
+  lit(integer)
+  local marker()
+  label(text: string, n: integer)
+  empty()
+end
+
+union Other
+  lit(integer)
+end
+
+function Token:score(k: integer): integer
+  case self
+  when lit(n) then return n + k
+  when label(text, n) then return #text + n + k
+  when empty() then return k
+  when marker() then return 100
+  when hidden(n) then return n
+  end
+end
+
+function Token.make(n: integer): Token return Token.hidden(n) end
+
+function reorder(n: integer, text: string): integer
+  local t = Token.label { n=n, text=text }
+  local x: integer
+  case t
+  when empty() then x = 3
+  when lit(v) then x = v
+  when label{a=n, name=text} then x = a + #name
+  else x = 9 end
+  return x
+end
+
+record Offset
+  local delta: integer
+end
+
+function Offset.new(seed: integer): Offset return {delta=seed + 1} end
+function Offset:add(n: integer): integer return self.delta + n end
+function Offset.fixed(): Offset return Offset(41) end
+
+function measure(n: integer): integer
+  return Offset{seed=n}:add{n=5}
+end
+
+function Offset:tune(n: integer)
+  self.delta = self.delta + n
+end
+
+function captured(n: integer): integer
+  local object = Offset(n)
+  local action = object:add
+  object:tune(2)
+  return action(3)
+end
+
+function exported(n: integer): function(integer): integer
+  local object = Offset(n)
+  return object:add
+end
+
+function call_action(action: function(integer): integer, n: integer): integer
+  return action(n)
+end
+
+record Crate<|T|>
+  item: T
+end
+
+function Crate:get(): T return self.item end
+function identity<|T|>(item: T): T return item end
+
+union MaybeValue<|T|>
+  some(item: T)
+  none()
+end
+
+function generic_int(n: integer): integer
+  return identity<|integer|>(Crate(n):get())
+end
+
+function generic_text(text: string): string
+  local c = Crate<|string|>(text)
+  return c.item
+end
+
+function generic_item(v: MaybeValue<|integer|>): integer
+  case v
+  when some(item) then return item
+  when none() then return 0
+  end
+end
+
+function generic_guard(v: Crate<|integer|>): integer
+  do return v:get() catch return 97 end
+end
+
+interface Read<|T|>
+  function get(): T
+end
+
+function unwrap<|T,C:Read<|T|>|>(input:C): T
+  return input:get()
+end
+
+function constrained(n: integer): integer
+  return unwrap(Crate(n))
+end
+
+interface View
+  n: float
+  function read(i: integer): integer
+  label: string
+  function exact(): string
+end
+
+record Row
+  const label: string
+  const n: integer
+end
+
+function Row:exact(): string return self.label end
+function Row:read(key: value): value return key end
+function view(r: Row): View return r end
+function call_view(v: View): integer return v:read{ i=3 } end
+function read_view(v: View): float return v.n end
+function is_view(v: value): boolean return v is View end
+function bound_view(v: View): integer
+  local fn = v:read
+  return fn(17)
+end
+function ignore(action: function(integer): (integer, string))
+  action(7)
+end
+function first(action: function(integer): (integer, string)): integer
+  return (action(7))
+end
+function deferred<|T|>(c: Cell, x: T): T
+  defer record_exit(c, "erased")
+  return x
+end
+function keep(c: Cell, text: string): string return deferred(c, text) end
+
+function apply_identity(n: integer): integer
+  local action: function(integer): integer = identity
+  return action(n)
+end
+
+function apply_loose(n: integer): integer
+  local action = identity
+  return action(n)
+end
+
+function as_int(): function(integer): integer
+  local action: function(integer): integer = identity
+  return action
+end
+
 function main(args: {string}): integer
   return 63
 end

@@ -31,21 +31,25 @@ static int consume(lua_State *L) {
     const TitanRuntimeModule *view = fixture_runtime();
     CHECK(!strcmp(view->name, "fixture") && view->abi_key.len == 32);
     const TitanRuntimeMember *adjust_member = NULL;
-    CHECK(view->schema_count == 3);
+    CHECK(view->schema_count == 6);
     CHECK(!strcmp(view->schemas[0].name, "fixture.Cell"));
-    CHECK(!strcmp(view->schemas[1].name, "fixture.Maybe"));
-    CHECK(!strcmp(view->schemas[2].name, "fixture.Secret"));
+    CHECK(!strcmp(view->schemas[1].name, "fixture.Crate"));
+    CHECK(!strcmp(view->schemas[2].name, "fixture.Maybe"));
+    CHECK(!strcmp(view->schemas[3].name, "fixture.Offset"));
+    CHECK(!strcmp(view->schemas[4].name, "fixture.Row"));
+    CHECK(!strcmp(view->schemas[5].name, "fixture.Secret"));
     CHECK(view->schemas[0].field_count == 2 && view->schemas[0].construct);
     CHECK(view->schemas[0].fields[0].type->kind == TITAN_TYPE_STRING);
     CHECK(view->schemas[0].fields[1].type->kind == TITAN_TYPE_INTEGER);
-    CHECK(view->schemas[1].fields[0].type->kind == TITAN_TYPE_OPTION);
-    CHECK(view->schemas[2].field_count == 2 && view->schemas[2].declared_field_count == 3);
-    CHECK(view->schemas[2].fields[0].logical_index == 1 && !view->schemas[2].construct);
+    CHECK(view->schemas[2].fields[0].type->kind == TITAN_TYPE_OPTION);
+    CHECK(view->schemas[3].field_count == 0 && !view->schemas[3].construct);
+    CHECK(view->schemas[5].field_count == 2 && view->schemas[5].declared_field_count == 3);
+    CHECK(view->schemas[5].fields[0].logical_index == 1 && !view->schemas[5].construct);
     for (size_t i = 0; i < view->member_count; i++) {
         const TitanRuntimeMember *member = view->members + i;
         if (!strcmp(member->name, "adjust")) adjust_member = member;
         if (!strcmp(member->name, "Cell")) CHECK(member->schema == view->schemas);
-        if (!strcmp(member->name, "Secret")) CHECK(member->schema == view->schemas + 2);
+        if (!strcmp(member->name, "Secret")) CHECK(member->schema == view->schemas + 5);
     }
     CHECK(adjust_member && adjust_member->callable_key && adjust_member->callable_key->len > 4);
     CHECK(adjust_member->slot < view->member_count && adjust_member->kind == TITAN_RUNTIME_FUNCTION);
@@ -76,6 +80,44 @@ static int consume(lua_State *L) {
     static const char script[] =
         "local f = require('fixture')\n"
         "assert(f == require('fixture'))\n"
+        "local lit, label, empty = f.Token.lit(21), f.Token.label('abcd',33), f.Token.empty()\n"
+        "assert(lit:score(7)==28 and label:score(2)==39 and empty:score(13)==13)\n"
+        "assert(f.Token.hidden==nil and f.Token.marker==nil and f.Token.make(80):score(1)==80)\n"
+        "assert(f.reorder(3,'abcd')==7 and f.measure(10)==16)\n"
+        "assert(f.captured(20)==26)\n"
+        "assert(f.generic_int(53)==53 and f.generic_text('generic')=='generic')\n"
+        "local box = f.Crate(5); assert(box:get()==5 and f.generic_guard(box)==5)\n"
+        "box.item = 'polluted'; assert(box:get()=='polluted' and f.generic_guard(box)==97)\n"
+        "assert(f.generic_item(f.MaybeValue.some(8))==8 and f.generic_item(f.MaybeValue.none())==0)\n"
+        "assert(not pcall(f.generic_item, f.MaybeValue.some('bad')))\n"
+        "local action = f.exported(21); collectgarbage('collect')\n"
+        "assert(action(5)==27 and f.call_action(action,7)==29)\n"
+        "assert(f.call_action(function(x) return x+1 end,4)==5)\n"
+        "assert(f.call_action(function(x) collectgarbage('collect'); return x+1.0 end,4)==5)\n"
+        "assert(not pcall(f.call_action, function() return '5' end,4))\n"
+        "assert(not pcall(f.call_action, {}, 4))\n"
+        "local _,strict=debug.getupvalue(action,6); assert(strict(action,10)==32)\n"
+        "local wrong = f.exported(1); debug.setupvalue(wrong,5,f.Token.empty())\n"
+        "assert(not pcall(wrong,3))\n"
+        "assert(f.constrained(54)==54)\n"
+        "local row=f.Row('hello',19); local w=f.view(row); collectgarbage('collect')\n"
+        "assert(not pcall(function() return f.View end) and not pcall(function() return f.Read end))\n"
+        "assert(w.n==19.0 and math.type(w.n)=='float' and w.label=='hello')\n"
+        "assert(f.apply_identity(11)==11 and f.apply_loose(9)==9)\n"
+        "assert(f.call_action(f.identity,9)==9)\n"
+        "local relay = f.as_int(); assert(relay(7)==7 and relay('unchanged')=='unchanged')\n"
+        "local _,trail = debug.getupvalue(relay,6); assert(trail(relay,12)==12)\n"
+        "assert(not pcall(trail,relay,'wrong'))\n"
+        "assert(w:read(6)==6 and w:exact()=='hello' and f.call_view(w)==3 and f.call_view(row)==3)\n"
+        "assert(f.bound_view(w)==17 and f.read_view(w)==19.0 and f.is_view(row) and f.is_view(w))\n"
+        "assert(not f.is_view(lit) and not pcall(f.call_view,lit) and not pcall(function() w.n=7.0 end))\n"
+        "f.ignore(function(n) assert(n==7) end); assert(f.first(function(n) return n+3, {} end)==10)\n"
+        "local notes=f.Cell('',0); assert(f.keep(notes,'item')=='item' and notes.text=='erased')\n"
+        "assert(f.Offset(3):add(9)==13 and f.Offset.new(10):add(1)==12 and f.Offset.fixed():add(0)==42)\n"
+        "assert(not pcall(function() f.Token.lit='bad' end) and not pcall(function() lit.score=false end))\n"
+        "assert(not pcall(function() return label.text end) and not pcall(function() return f.Offset(1).delta end))\n"
+        "assert(not pcall(lit.score, f.Other.lit(21), 7) and not pcall(f.Offset(1).add, lit, 1))\n"
+        "collectgarbage('collect'); assert(label:score(11)==48)\n"
         "local maybe = f.Maybe(nil, nil); assert(maybe.n == nil and maybe.s == nil)\n"
         "maybe.n, maybe.s = 1234, 'kept'; collectgarbage('collect'); assert(maybe.n == 1234 and maybe.s == 'kept')\n"
         "maybe.n, maybe.s = nil, nil; assert(maybe.n == nil and maybe.s == nil)\n"
@@ -160,6 +202,33 @@ static int consume(lua_State *L) {
 
 extern void check_protection(void);
 
+static const TitanTransferEntry *project(lua_State *L, const char *expression, int adapted) {
+    lua_settop(L, 0);
+    if (luaL_dostring(L, expression) != LUA_OK) return NULL;
+    TValue value = lua_totvalue(L, -1);
+    if (!ttisCclosure(&value)) return NULL;
+    CClosure *fn = clCvalue(&value);
+    const TitanTransferEntry *entry = titan_transfer_entry(L, fn);
+    if (entry->capture_count != 1 || (entry->coercive == NULL) != adapted ||
+        !entry->callable_key || !entry->native || !entry->strict) return NULL;
+    entry->project(L, fn);
+    if (lua_gettop(L) != 2) return NULL;
+    int expected = adapted ? LUA_TFUNCTION : LUA_TUSERDATA;
+    return lua_type(L, -1) == expected ? entry : NULL;
+}
+
+static int restore(lua_State *L, const TitanTransferEntry *token, const char *capture, int wanted) {
+    lua_settop(L, 0);
+    Udata *module = fixture_init(L);
+    const TitanTransferEntry *entry = titan_transfer_resolve(L, module, token);
+    CHECK(entry == token && luaL_dostring(L, capture) == LUA_OK);
+    entry->restore(L, module, 1);
+    CHECK(lua_gettop(L) == 2);
+    lua_pushinteger(L, 5);
+    CHECK(lua_pcall(L, 1, 1, 0) == LUA_OK && lua_tointeger(L, -1) == wanted);
+    return 0;
+}
+
 int check(void) {
     lua_State *a = luaL_newstate(), *b = luaL_newstate();
     CHECK(a && b);
@@ -168,8 +237,16 @@ int check(void) {
     int status = consume(a);
     if (!status) status = consume(b);
     if (!status) CHECK(fixture_init(a) != fixture_init(b));
-    lua_close(b);
+    const TitanTransferEntry *bound = NULL, *adapted = NULL;
+    if (!status) {
+        bound = project(a, "return require('fixture').exported(3)", 0);
+        adapted = project(a, "return require('fixture').as_int()", 1);
+        CHECK(bound && adapted && bound != adapted);
+    }
     lua_close(a);
+    if (!status) status = restore(b, bound, "return require('fixture').Offset(70)", 76);
+    if (!status) status = restore(b, adapted, "return require('fixture').identity", 5);
+    lua_close(b);
     if (!status) check_protection();
     return status;
 }

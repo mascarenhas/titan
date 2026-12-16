@@ -49,6 +49,16 @@ local record Image
   const modules: {string: integer}
   const bindings: {string: integer}
   const records: {string: RecordPlan}
+  const unions: {string: UnionPlan}
+  const variants: {types.Variant: types.Layout}
+  const call_types: {string: CallType}
+  const adjustments: {types.CallableAdapter: Relay}
+  const relays: {Relay}
+  const closures: {string: integer}
+  public_count: integer
+  const interfaces: {string: InterfacePlan}
+  const interface_order: {InterfacePlan}
+  const pairs: {Pair}
   const pool: {string: integer}
   c_declarations: const {cmodel.Declaration}
   const c_extents: {cmodel.CType: CObject}
@@ -72,7 +82,10 @@ local function Image.new(name: string, spec: targets.TargetSpec): Image
   const size_type = spec.pointer_bits == 32 and i32 or i64
   return { name = name, spec = spec, size_type = size_type, pointer_bytes = spec.pointer_bits // 8,
            out = strings.writer(), declarations = {}, addresses = {}, literals = {}, files = {},
-           modules = {}, bindings = {}, records = {}, pool = {}, pool_slot = -1, payload_offset = 0, current = 0,
+           modules = {}, bindings = {}, records = {}, unions = {}, variants = {}, call_types = {}, closures = {},
+           public_count = 0, interfaces = {}, interface_order = {}, pairs = {}, pool = {}, pool_slot = -1,
+           adjustments = {}, relays = {},
+           payload_offset = 0, current = 0,
            c_declarations = {}, c_extents = {}, raw_bindings = {}, raw_imports = {}, foreign_entries = {},
            functions = 0, blocks = 0, values = 0, nodes = 0, commands = 0, length = 0, null = 0 }
 end

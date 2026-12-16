@@ -1,0 +1,79 @@
+-- One pair of metatable and static slots per local union; importers retain
+-- a metatable only after validating the elected public shape. Variant layout
+-- and selection use the constructor's erased part types, never a max envelope.
+local record UnionPlan
+  const owner: types.Owner
+  const is_public: boolean
+  const metatable: integer
+  const statics: integer
+  required: boolean
+end
+
+local function Image:union_plans(ir: tir.TirModule, slot: integer): (const {UnionPlan}, const {UnionPlan})
+  const plans: {UnionPlan}, imports: {UnionPlan} = {}, {}
+  for i = 1, #ir.declared.exports do
+    case ir.declared.exports[i]
+    when union_type(id) then
+      const plan = UnionPlan(id, true, slot, slot + 1, false)
+      self.unions[record_name(id)], plans[#plans + 1] = plan, plan
+      slot = slot + 2
+    end
+  end
+  for i = 1, #ir.local_entries do
+    case ir.local_entries[i]
+    when union_type(id) then
+      const key = record_name(id)
+      if not self.unions[key] then
+        const plan = UnionPlan(id, false, slot, slot + 1, false)
+        self.unions[key], plans[#plans + 1] = plan, plan
+        slot = slot + 2
+      end
+    end
+  end
+  for i = 1, #ir.requirements do
+    case ir.requirements[i]
+    when union_shape(id) then
+      const plan = UnionPlan(id, true, slot, -1, false)
+      self.unions[record_name(id)], imports[#imports + 1] = plan, plan
+      slot = slot + 1
+    end
+  end
+  return plans as const {UnionPlan}, imports as const {UnionPlan}
+end
+
+local function Image:variant_layout(owner: types.Owner, variant: types.Variant): types.Layout
+  const cached? = self.variants[variant]
+  if cached then return cached end
+  local fields: {types.Field}?
+  const inputs = variant.constructor.erased.inputs
+  for i = 1, #variant.parts do
+    const field = variant.parts[i]
+    if inputs[i] ~= field.ty then
+      if not fields then
+        fields = {}
+        for j = 1, i - 1 do fields[j] = variant.parts[j] end
+      end
+      fields[i] = types.Field(field.name, inputs[i], field.is_const, field.logical_index)
+    elseif fields then fields[i] = field end
+  end
+  local physical = variant
+  if fields then
+    const updated = fields
+    physical = types.Variant(variant.name, variant.tag, updated as const {types.Field}, variant.constructor)
+  end
+  const layout = abi.variant_layout(owner, physical, self.spec, self.c_declarations)
+  self.variants[variant] = layout
+  return layout
+end
+
+local function Flow:allocate_variant(owner: types.Owner, variant: types.Variant, parts: const {tir.Def}): integer
+  const image = self.image
+  const layout = image:variant_layout(owner, variant)
+  const object = image:helper(abi.Helper.new_nominal(), {self.state, image:size(layout.size), image:int(layout.uv_count),
+      image:metatable(self.values[self.owner], owner), self.base, image:int(0), image:int(variant.tag)})
+  for i = 1, #parts do
+    image:write_field(self.state, object, layout.fields[i], parts[i].ty, self.values[parts[i]])
+  end
+  image:helper(abi.Helper.gc_poll(), {self.state})
+  return object
+end

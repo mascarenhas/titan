@@ -217,6 +217,12 @@ static int access_member(lua_State *L) {
     if (!ttisfulluserdata(&receiver) || !lua_getmetatable(L, 1) || !lua_rawequal(L, -1, lua_upvalueindex(3)))
         return luaL_error(L, "invalid receiver for '%s'", schema->name);
     lua_pop(L, 1);
+    if (!write) {
+        lua_rawgetp(L, lua_upvalueindex(3), TITAN_MT_MEMBERMAP);
+        lua_pushvalue(L, 2);
+        if (lua_rawget(L, -2) == LUA_TFUNCTION) return 1;
+        lua_pop(L, 2);
+    }
     for (size_t i = 0; i < schema->field_count; i++) {
         const TitanRuntimeField *field = &schema->fields[i];
         if (strlen(field->name) != length || memcmp(name, field->name, length)) continue;
@@ -232,12 +238,157 @@ static int access_member(lua_State *L) {
     return luaL_error(L, "field '%s' does not exist in '%s'", name, schema->name);
 }
 
+static int constructor_return(lua_State *L, int status, lua_KContext ctx) {
+    (void)status;
+    (void)ctx;
+    return lua_gettop(L);
+}
+
 static int construct_record(lua_State *L) {
     int n = lua_gettop(L);
     lua_pushvalue(L, lua_upvalueindex(1));
     lua_replace(L, 1);
-    lua_call(L, n - 1, 1);
-    return 1;
+    lua_callk(L, n - 1, LUA_MULTRET, 0, constructor_return);
+    return lua_gettop(L);
+}
+
+static int readonly_namespace(lua_State *L) {
+    return luaL_error(L, "cannot assign a member of a Titan static namespace");
+}
+
+/* Store methods on the instance metatable and statics behind a read-only
+ * namespace proxy. An existing static is as immutable as an absent one. */
+static void finish_nominal(lua_State *L, Udata *module, int metatable, int statics, int constructor) {
+    int mt = lua_gettop(L);
+    int owner = mt - 1;
+    lua_newtable(L);
+    lua_rawsetp(L, mt, TITAN_MT_MEMBERMAP);
+    lua_newtable(L);
+    int proxy = lua_gettop(L);
+    lua_newtable(L);
+    lua_pushliteral(L, "Titan static namespace");
+    lua_setfield(L, -2, "__metatable");
+    lua_pushvalue(L, mt);
+    lua_rawsetp(L, -2, TITAN_MT_STATICS);
+    lua_newtable(L);
+    lua_setfield(L, -2, "__index");
+    lua_pushcfunction(L, readonly_namespace);
+    lua_setfield(L, -2, "__newindex");
+    if (constructor >= 0) {
+        titan_value_push(L, &module->uv[constructor].uv);
+        lua_pushcclosure(L, construct_record, 1);
+        lua_setfield(L, -2, "__call");
+    }
+    lua_setmetatable(L, proxy);
+    lua_pushvalue(L, proxy);
+    lua_rawsetp(L, mt, TITAN_MT_STATICS);
+    lua_setiuservalue(L, owner, statics + 1);
+    lua_setiuservalue(L, owner, metatable + 1);
+}
+
+int titan_matches_nominal(const TValue *value, Table *expected) {
+    return ttisfulluserdata(value) && uvalue(value)->metatable == expected;
+}
+
+/* A claimed Titan closure must authenticate against its owner's roster
+ * before either the raw call or the trailing strict entry can be selected.
+ * No closure-supplied tag pointer is dereferenced during classification. */
+int titan_callable_mode(lua_State *L, const TValue *value, const TitanStringConst *key) {
+    if (!ttisfunction(value)) return luaL_error(L, "expected a function");
+    if (!ttisCclosure(value)) return 0;
+    CClosure *fn = clCvalue(value);
+    if (fn->nupvalues < 4 || !ttislightuserdata(&fn->upvalue[3]) ||
+        pvalue(&fn->upvalue[3]) != TITAN_BRAND) return 0;
+    return titan_callable_matches(L, fn, key) ? 1 : 2;
+}
+
+void titan_adjust_callable(lua_State *L, Udata *module, const TValue *input,
+                           const TitanStringConst *source_key,
+                           void (*restore)(lua_State *, Udata *, int), TValue *out) {
+    if (titan_callable_mode(L, input, source_key) != 1) {
+        setobj(L, out, input);
+        return;
+    }
+    luaL_checkstack(L, 2, "adjusting a callable");
+    ptrdiff_t top = savestack(L, L->top.p);
+    titan_value_push(L, input);
+    restore(L, module, -1);
+    setobj(L, out, s2v(L->top.p - 1));
+    L->top.p = restorestack(L, top);
+}
+
+CClosure *titan_adapter_source(lua_State *L, CClosure *adapter, const TitanStringConst *source_key) {
+    if (adapter->nupvalues < 6) luaL_error(L, "invalid adjusted closure");
+    return titan_checked_callable(L, &adapter->upvalue[adapter->nupvalues - 2], source_key);
+}
+
+ptrdiff_t titan_lua_call(lua_State *L, const TValue *value, const TValue *inputs,
+                         int nargs, int wanted, int mode) {
+    luaL_checkstack(L, nargs + wanted + 2, "calling a Lua function");
+    ptrdiff_t base = savestack(L, L->top.p);
+    if (mode == 2) {
+        CClosure *fn = clCvalue(value);
+        titan_value_push(L, &fn->upvalue[fn->nupvalues - 1]);
+    }
+    titan_value_push(L, value);
+    for (int i = 0; i < nargs; ++i) titan_value_push(L, &inputs[i]);
+    luaD_callnoyield(L, restorestack(L, base), wanted);
+    return base;
+}
+
+void titan_lua_result(lua_State *L, ptrdiff_t offset, int expected, int mode, TValue *out) {
+    const TValue *input = s2v(restorestack(L, offset));
+    if (mode == 0) {
+        if (expected == TITAN_TYPE_BOOLEAN) {
+            titan_value_boolean(out, !l_isfalse(input));
+            return;
+        }
+        if (expected == TITAN_TYPE_FLOAT && ttisinteger(input)) {
+            setfltvalue(out, (lua_Number)ivalue(input));
+            return;
+        }
+        if (expected == TITAN_TYPE_INTEGER && ttisfloat(input)) {
+            lua_Integer n;
+            if (luaV_tointegerns(input, &n, F2Ieq)) {
+                setivalue(out, n);
+                return;
+            }
+        }
+    }
+    setobj(L, out, input);
+}
+
+/* The capture belongs to the actual declaring module, even when a different
+ * image performed the extraction. The owning resolver supplies the same
+ * restore callback recorded in that image's immutable transfer manifest. */
+void titan_bind_method(lua_State *L, Udata *module, Udata *self, const char *symbol, TValue *out) {
+    typedef void (*Restore)(lua_State *, Udata *, int);
+    TitanModuleSymbols resolve = ((TitanModuleData *)getudatamem(module))->symbols;
+    Restore restore = titan_cast_func(Restore, resolve(symbol));
+    if (!restore) luaL_error(L, "missing bound method '%s'", symbol);
+    luaL_checkstack(L, 2, "binding a Titan method");
+    ptrdiff_t top = savestack(L, L->top.p);
+    setuvalue(L, s2v(L->top.p), self);
+    L->top.p++;
+    restore(L, module, -1);
+    setobj(L, out, s2v(L->top.p - 1));
+    L->top.p = restorestack(L, top);
+}
+
+void titan_value_member(lua_State *L, Udata *module, int metatable, const char *name,
+                        int closure, int method) {
+    int top = lua_gettop(L);
+    luaL_checkstack(L, 5, "installing a Titan member");
+    titan_value_push(L, &module->uv[metatable].uv);
+    if (method) lua_rawgetp(L, -1, TITAN_MT_MEMBERMAP);
+    else {
+        lua_rawgetp(L, -1, TITAN_MT_STATICS);
+        lua_getmetatable(L, -1);
+        lua_getfield(L, -1, "__index");
+    }
+    titan_value_push(L, &module->uv[closure].uv);
+    lua_setfield(L, -2, name);
+    lua_settop(L, top);
 }
 
 void titan_value_record(lua_State *L, Udata *module, const TitanRuntimeSchema *schema,
@@ -272,25 +423,126 @@ void titan_value_record(lua_State *L, Udata *module, const TitanRuntimeSchema *s
     TValue table = lua_totvalue(L, mt);
     lua_pushstring(L, schema->name);
     lua_rawsetp(L, LUA_REGISTRYINDEX, hvalue(&table));
-    lua_newtable(L);
-    int methods = lua_gettop(L);
-    lua_newtable(L);
-    lua_pushliteral(L, "Titan record statics");
-    lua_setfield(L, -2, "__metatable");
-    lua_pushvalue(L, mt);
-    lua_rawsetp(L, -2, TITAN_MT_STATICS);
-    if (constructor >= 0) {
-        titan_value_push(L, &module->uv[constructor].uv);
-        lua_setfield(L, methods, "new");
-        titan_value_push(L, &module->uv[constructor].uv);
-        lua_pushcclosure(L, construct_record, 1);
-        lua_setfield(L, -2, "__call");
+    finish_nominal(L, module, metatable, statics, constructor);
+}
+
+static int union_member(lua_State *L) {
+    const char *type = lua_tostring(L, lua_upvalueindex(2));
+    if (lua_type(L, 1) != LUA_TUSERDATA || !lua_getmetatable(L, 1) ||
+        !lua_rawequal(L, -1, lua_upvalueindex(1)))
+        return luaL_error(L, "invalid receiver for '%s'", type);
+    lua_pop(L, 1);
+    if (lua_gettop(L) == 3)
+        return luaL_error(L, "cannot assign member '%s' in union '%s'", luaL_checkstring(L, 2), type);
+    lua_rawgetp(L, lua_upvalueindex(1), TITAN_MT_MEMBERMAP);
+    lua_pushvalue(L, 2);
+    if (lua_rawget(L, -2) == LUA_TFUNCTION) return 1;
+    return luaL_error(L, "member '%s' not found in union '%s'", luaL_checkstring(L, 2), type);
+}
+
+static int interface_member(lua_State *L) {
+    const char *type = lua_tostring(L, lua_upvalueindex(2));
+    if (lua_type(L, 1) != LUA_TUSERDATA || !lua_getmetatable(L, 1) ||
+        !lua_rawequal(L, -1, lua_upvalueindex(1)))
+        return luaL_error(L, "invalid receiver for '%s'", type);
+    lua_pop(L, 1);
+    if (lua_gettop(L) == 3) return luaL_error(L, "cannot assign a member of '%s'", type);
+    lua_rawgetp(L, lua_upvalueindex(1), TITAN_MT_MEMBERMAP);
+    lua_pushvalue(L, 2);
+    if (lua_rawget(L, -2) == LUA_TFUNCTION) return 1;
+    if (lua_isinteger(L, -1)) {
+        int slot = (int)lua_tointeger(L, -1);
+        if (lua_getiuservalue(L, 1, slot) == LUA_TNONE) return luaL_error(L, "invalid Interface wrapper");
+        return 1;
     }
-    lua_setmetatable(L, methods);
+    return luaL_error(L, "member '%s' not found in interface '%s'", luaL_checkstring(L, 2), type);
+}
+
+void titan_value_interface(lua_State *L, Udata *module, const char *name, int slot,
+                           const char *const *fields, int count) {
+    luaL_checkstack(L, 7, "installing a Titan Interface");
+    int owner = lua_gettop(L);
+    lua_newtable(L);
+    int mt = lua_gettop(L);
+    titan_pushmodule(L, module);
+    lua_rawsetp(L, mt, TITAN_MT_MOD);
+    lua_pushinteger(L, TITAN_INTERFACE);
+    lua_rawsetp(L, mt, TITAN_BRAND);
+    lua_pushstring(L, name);
+    lua_rawsetp(L, mt, TITAN_MT_TYPE);
+    lua_pushfstring(L, "Titan interface %s", name);
+    lua_setfield(L, mt, "__metatable");
+    lua_createtable(L, 0, count);
+    for (int i = 0; i < count; ++i) {
+        lua_pushinteger(L, i + 3);
+        lua_setfield(L, -2, fields[i]);
+    }
+    lua_rawsetp(L, mt, TITAN_MT_MEMBERMAP);
+    lua_pushvalue(L, mt);
+    lua_pushstring(L, name);
+    lua_pushcclosure(L, interface_member, 2);
     lua_pushvalue(L, -1);
-    lua_rawsetp(L, mt, TITAN_MT_STATICS);
-    lua_setiuservalue(L, owner, statics + 1);
-    lua_setiuservalue(L, owner, metatable + 1);
+    lua_setfield(L, mt, "__index");
+    lua_setfield(L, mt, "__newindex");
+    lua_pushstring(L, name);
+    lua_rawsetp(L, LUA_REGISTRYINDEX, lua_topointer(L, mt));
+    lua_setiuservalue(L, owner, slot + 1);
+}
+
+/* A checked owner resolver supplies only the local ordinal. Neither the
+ * ordinal nor the stateful metatable is part of its public interface. */
+void titan_bind_metatable(lua_State *L, Udata *consumer, int slot, Udata *owner,
+                          const char *symbol, int brand) {
+    TitanModuleSymbols resolve = ((TitanModuleData *)getudatamem(owner))->symbols;
+    const uint32_t *where = resolve(symbol);
+    if (!where || *where >= owner->nuvalue || !ttistable(&owner->uv[*where].uv))
+        luaL_error(L, "missing nominal capability '%s'", symbol);
+    TValue *table = &owner->uv[*where].uv;
+    Table *mt = hvalue(table);
+    TValue key, result;
+    setpvalue(&key, TITAN_BRAND);
+    if (tagisempty(luaH_get(mt, &key, &result)) || !ttisinteger(&result) || ivalue(&result) != brand)
+        luaL_error(L, "wrong nominal kind for '%s'", symbol);
+    setpvalue(&key, TITAN_MT_MOD);
+    if (tagisempty(luaH_get(mt, &key, &result)) || !ttisfulluserdata(&result) || uvalue(&result) != owner)
+        luaL_error(L, "wrong nominal owner for '%s'", symbol);
+    setobj(L, &consumer->uv[slot].uv, table);
+    luaC_barrierback(L, obj2gco(consumer), table);
+}
+
+Udata *titan_interface_argument(lua_State *L, const TValue *input, Table *expected) {
+    TValue out;
+    luaL_checkstack(L, 1, "anchoring an Interface argument");
+    if (!titan_interface_coerce(L, input, expected, 0, &out))
+        luaL_error(L, "expected a compatible Interface receiver");
+    titan_value_push(L, &out);
+    return uvalue(&out);
+}
+
+void titan_value_union(lua_State *L, Udata *module, const char *name, int metatable, int statics, int visible) {
+    luaL_checkstack(L, 8, "installing a Titan union");
+    int owner = lua_gettop(L);
+    lua_newtable(L);
+    int mt = lua_gettop(L);
+    lua_pushvalue(L, owner);
+    lua_rawsetp(L, mt, TITAN_MT_MOD);
+    lua_pushinteger(L, TITAN_UNION);
+    lua_rawsetp(L, mt, TITAN_BRAND);
+    lua_pushstring(L, name);
+    lua_rawsetp(L, mt, TITAN_MT_TYPE);
+    lua_pushboolean(L, visible);
+    lua_rawsetp(L, mt, TITAN_MT_PUBLIC);
+    lua_pushfstring(L, "Titan union %s", name);
+    lua_setfield(L, mt, "__metatable");
+    lua_pushvalue(L, mt);
+    lua_pushstring(L, name);
+    lua_pushcclosure(L, union_member, 2);
+    lua_pushvalue(L, -1);
+    lua_setfield(L, mt, "__index");
+    lua_setfield(L, mt, "__newindex");
+    lua_pushstring(L, name);
+    lua_rawsetp(L, LUA_REGISTRYINDEX, lua_topointer(L, mt));
+    finish_nominal(L, module, metatable, statics, -1);
 }
 
 /* Called only for operations needing the metatable, after the runtime has
@@ -309,6 +561,25 @@ void titan_bind_record(lua_State *L, Udata *consumer, int slot, Udata *owner,
     if (tagisempty(luaH_get(hvalue(&result), &key, &id)) ||
         !ttislightuserdata(&id) || pvalue(&id) != member->schema)
         luaL_error(L, "invalid record metatable for '%s'", member->name);
+    setobj(L, &consumer->uv[slot].uv, &result);
+    luaC_barrierback(L, obj2gco(consumer), &result);
+}
+
+void titan_bind_union(lua_State *L, Udata *consumer, int slot, Udata *owner, const TitanRuntimeMember *member) {
+    if (member->kind != TITAN_RUNTIME_UNION || member->slot >= owner->nuvalue)
+        luaL_error(L, "missing union capability for '%s'", member->name);
+    const TValue *statics = &owner->uv[member->slot].uv;
+    Table *mt = ttistable(statics) ? hvalue(statics)->metatable : NULL;
+    TValue key, result, type;
+    setpvalue(&key, TITAN_MT_STATICS);
+    if (!mt || tagisempty(luaH_get(mt, &key, &result)) || !ttistable(&result))
+        luaL_error(L, "missing union metatable for '%s'", member->name);
+    setpvalue(&key, TITAN_BRAND);
+    if (tagisempty(luaH_get(hvalue(&result), &key, &type)) || !ttisinteger(&type) || ivalue(&type) != TITAN_UNION)
+        luaL_error(L, "invalid union metatable for '%s'", member->name);
+    setpvalue(&key, TITAN_MT_MOD);
+    if (tagisempty(luaH_get(hvalue(&result), &key, &type)) || !ttisfulluserdata(&type) || uvalue(&type) != owner)
+        luaL_error(L, "wrong union owner for '%s'", member->name);
     setobj(L, &consumer->uv[slot].uv, &result);
     luaC_barrierback(L, obj2gco(consumer), &result);
 }

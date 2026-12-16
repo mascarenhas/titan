@@ -56,6 +56,28 @@ TITAN_RUNTIME_FUNC void titan_map_store(lua_State *L, Table *table, const TValue
     const TValue *value, int raw);
 TITAN_RUNTIME_FUNC void titan_value_record(lua_State *L, Udata *module, const TitanRuntimeSchema *schema,
     int metatable, int statics, int constructor, int visible);
+TITAN_RUNTIME_FUNC int titan_matches_nominal(const TValue *value, Table *expected);
+TITAN_RUNTIME_FUNC int titan_callable_mode(lua_State *L, const TValue *value, const TitanStringConst *key);
+TITAN_RUNTIME_FUNC void titan_adjust_callable(lua_State *L, Udata *module, const TValue *input,
+    const TitanStringConst *source_key, void (*restore)(lua_State *, Udata *, int), TValue *out);
+TITAN_RUNTIME_FUNC CClosure *titan_adapter_source(lua_State *L, CClosure *adapter,
+    const TitanStringConst *source_key);
+TITAN_RUNTIME_FUNC ptrdiff_t titan_lua_call(lua_State *L, const TValue *value, const TValue *inputs,
+    int nargs, int wanted, int mode);
+TITAN_RUNTIME_FUNC void titan_lua_result(lua_State *L, ptrdiff_t offset, int expected, int mode, TValue *out);
+TITAN_RUNTIME_FUNC void titan_bind_method(lua_State *L, Udata *module, Udata *self,
+    const char *symbol, TValue *out);
+TITAN_RUNTIME_FUNC void titan_value_interface(lua_State *L, Udata *module, const char *name,
+    int slot, const char *const *fields, int count);
+TITAN_RUNTIME_FUNC void titan_bind_metatable(lua_State *L, Udata *consumer, int slot,
+    Udata *owner, const char *symbol, int brand);
+TITAN_RUNTIME_FUNC Udata *titan_interface_argument(lua_State *L, const TValue *input, Table *expected);
+TITAN_RUNTIME_FUNC void titan_value_union(lua_State *L, Udata *module, const char *name,
+    int metatable, int statics, int visible);
+TITAN_RUNTIME_FUNC void titan_value_member(lua_State *L, Udata *module, int metatable,
+    const char *name, int closure, int method);
+TITAN_RUNTIME_FUNC void titan_bind_union(lua_State *L, Udata *consumer, int slot, Udata *owner,
+    const TitanRuntimeMember *member);
 TITAN_RUNTIME_FUNC void titan_projection_load(lua_State *L, const TValue *source, int arity, int index, TValue *out);
 TITAN_RUNTIME_FUNC void titan_trace_function(lua_State *L, const char *symbol, const char *name,
     lua_CFunction coercive, lua_CFunction strict);

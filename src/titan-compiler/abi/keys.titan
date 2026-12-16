@@ -186,17 +186,18 @@ local function Keys:id(ty: types.Type?): integer
 end
 
 --- Exact native-call shape: no module name, slot, parameter spelling, or code address.
-function callable_key(symbol: types.Callable): string
+function function_key(shape: types.Signature, ty: types.Type?): string
   const rows = strings.writer()
   defer rows:close()
   const keys = Keys(rows, {}, {}, {}, 0)
-  local ty? = symbol.receiver
-  if ty then
-    case ty when nominal(owner, args) then if #args > 0 then ty = types.Type.nominal(owner, {}) end end
-  end
+  if ty then ty = types.erase(ty, nil, nil) end
   const receiver = keys:id(ty)
-  const root = strings.pack("<I4", receiver) .. keys:shape(symbol.erased)
+  const root = strings.pack("<I4", receiver) .. keys:shape(shape)
   return keys:finish("F", root)
+end
+
+function callable_key(symbol: types.Callable): string
+  return function_key(symbol.erased, symbol.receiver)
 end
 
 -- Compatibility includes declaration parameter names even though a first-class
