@@ -12,13 +12,14 @@ local record Pool
   const ids: {string: integer}
   const owners: {Shell}
   const shells: {string: Shell}
-  const visited: {types.Type: boolean}
-  const visited_c: {cmodel.CType: boolean}
+  const heights: {types.Type: integer}
+  const c_heights: {cmodel.CType: integer}
+  const scope: Owners
   bytes: integer
 end
 
-local function new_pool(): Pool
-  return Pool({}, {}, {}, {}, {}, {}, 0)
+local function new_pool(scope: Owners): Pool
+  return Pool({}, {}, {}, {}, {}, {}, scope, 0)
 end
 
 local function Pool:add(text: string)
@@ -39,6 +40,8 @@ end
 
 local function Pool:add_owner(owner: types.Owner?, arity: integer?)
   if owner == nil then return end
+  identifier(owner.module, true)
+  identifier(owner.name, false)
   const key = owner_key(owner)
   const old? = self.shells[key]
   if old then
@@ -49,6 +52,7 @@ local function Pool:add_owner(owner: types.Owner?, arity: integer?)
     end
     return
   end
+  self.scope:check(owner)
   self:add(owner.module)
   self:add(owner.name)
   const shell = Shell(owner, arity, 0)
@@ -63,50 +67,71 @@ local function Pool:origin(origin: cmodel.Origin)
   self:add(origin.name)
 end
 
-local function Pool:foreign_type(ty: cmodel.CType, depth: integer)
+-- A subtree first visited on a short path can exceed the limit on another
+-- path. Cache its full height, with zero denoting an in-progress node.
+local function reuse(height: integer, depth: integer): integer
+  if height == 0 then invalid("recursive metadata type reference") end
+  if height > max_height - depth + 1 then invalid("metadata type depth exceeded") end
+  return height
+end
+
+local function taller(a: integer, b: integer): integer
+  if a > b then return a end
+  return b
+end
+
+local function Pool:foreign_type(ty: cmodel.CType, depth: integer): integer
   if depth > max_height then invalid("metadata type depth exceeded") end
-  if self.visited_c[ty] then return end
-  self.visited_c[ty] = true
+  const cached? = self.c_heights[ty]
+  if cached then return reuse(cached, depth) end
+  self.c_heights[ty] = 0
+  local child = 0
   case ty
   when tag(origin) then self:origin(origin)
   when typedef(origin, base) then
     self:origin(origin)
-    self:foreign_type(base, depth + 1)
-  when pointer(pointee) then self:foreign_type(pointee, depth + 1)
-  when qualified(base) then self:foreign_type(base, depth + 1)
-  when array(element) then self:foreign_type(element, depth + 1)
+    child = self:foreign_type(base, depth + 1)
+  when pointer(pointee) then child = self:foreign_type(pointee, depth + 1)
+  when qualified(base) then child = self:foreign_type(base, depth + 1)
+  when array(element) then child = self:foreign_type(element, depth + 1)
   when function_type(proto) then
     self:add_list(proto.names)
     self:add_list(proto.attributes)
-    for i = 1, #proto.inputs do self:foreign_type(proto.inputs[i], depth + 1) end
-    self:foreign_type(proto.result, depth + 1)
+    for i = 1, #proto.inputs do child = taller(child, self:foreign_type(proto.inputs[i], depth + 1)) end
+    child = taller(child, self:foreign_type(proto.result, depth + 1))
   end
+  self.c_heights[ty] = child + 1
+  return child + 1
 end
 
-local function Pool:signature(sig: types.Signature, depth: integer)
-  for i = 1, #sig.inputs do self:visit(sig.inputs[i], depth + 1) end
-  self:visit(sig.vararg, depth + 1)
-  for i = 1, #sig.results do self:visit(sig.results[i], depth + 1) end
-  self:visit(sig.flex, depth + 1)
+local function Pool:signature(sig: types.Signature, depth: integer): integer
+  local child = 0
+  for i = 1, #sig.inputs do child = taller(child, self:visit(sig.inputs[i], depth + 1)) end
+  child = taller(child, self:visit(sig.vararg, depth + 1))
+  for i = 1, #sig.results do child = taller(child, self:visit(sig.results[i], depth + 1)) end
+  return taller(child, self:visit(sig.flex, depth + 1)) + 1
 end
 
-local function Pool:visit(ty: types.Type?, depth: integer)
-  if ty == nil then return end
+local function Pool:visit(ty: types.Type?, depth: integer): integer
+  if ty == nil then return 0 end
   if depth > max_height then invalid("metadata type depth exceeded") end
-  if self.visited[ty] then return end
-  self.visited[ty] = true
+  const cached? = self.heights[ty]
+  if cached then return reuse(cached, depth) end
+  self.heights[ty] = 0
+  local height = 1
   case ty
-  when option(base) then self:visit(base, depth + 1)
-  when array(_, element) then self:visit(element, depth + 1)
+  when option(base) then height = self:visit(base, depth + 1) + 1
+  when array(_, element) then height = self:visit(element, depth + 1) + 1
   when map(key, element) then
-    self:visit(key, depth + 1)
-    self:visit(element, depth + 1)
-  when callable(sig) then self:signature(sig, depth)
+    height = taller(self:visit(key, depth + 1), self:visit(element, depth + 1)) + 1
+  when callable(sig) then height = self:signature(sig, depth)
   when nominal(owner, arguments) then
     self:add_owner(owner, #arguments)
-    for i = 1, #arguments do self:visit(arguments[i], depth + 1) end
-  when foreign(ct) then self:foreign_type(ct, depth + 1)
+    for i = 1, #arguments do height = taller(height, self:visit(arguments[i], depth + 1) + 1) end
+  when foreign(ct) then height = self:foreign_type(ct, depth + 1) + 1
   end
+  self.heights[ty] = height
+  return height
 end
 
 local function Pool:symbol(symbol: types.Callable)

@@ -289,6 +289,52 @@ function test_qualification_arity_and_graph_sharing(_: test.Context)
   else raise "lost callable" end
 end
 
+function test_shared_depth_is_checked_on_every_path(_: test.Context)
+  -- The second root reaches the memoized three-row subtree through 62
+  -- ancestors. Each path to a shared leaf must obey the same height limit.
+  const leaf = types.Type.array(types.Qualifier.view(), types.Type.option(types.Type.integer()))
+  local deep = leaf
+  for _ = 1, 61 do deep = types.Type.array(types.Qualifier.view(), deep) end
+  const first = types.Export.alias("First", leaf)
+  const allowed = read(encoded(snapshot({first, types.Export.alias("Second", deep)})))
+  test.assert(allowed.exports[2]:name() == "Second")
+  const overflow = types.Export.alias("Overflow", types.Type.option(deep))
+  reject(metadata.encode_public(snapshot({first, overflow}), destination()), "type depth")
+  reject(metadata.encode_public(snapshot({overflow, first}), destination()), "type depth")
+
+  const base = c.CType.pointer(c.CType.integer(3, 32, true))
+  local ptr = base
+  for _ = 1, 62 do ptr = c.CType.pointer(ptr) end
+  const small = types.Export.alias("A", types.Type.foreign(base))
+  const large = types.Export.alias("B", types.Type.foreign(ptr))
+  reject(metadata.encode_public(snapshot({small, large}), destination()), "type depth")
+end
+
+function test_producer_requires_explicit_owner_and_unique_constructor(_: test.Context)
+  const local_owner = types.Owner("m", "Missing", types.OwnerKind.record_type())
+  const detached = types.Export.alias("Detached", types.Type.nominal(local_owner, {}))
+  reject(metadata.encode_public(snapshot({detached}), destination()), "missing nominal definition")
+  const foreign_owner = types.Owner("other", "Item", types.OwnerKind.record_type())
+  const other = types.Export.alias("Other", types.Type.nominal(foreign_owner, {}))
+  reject(metadata.encode_public(snapshot({other}), destination()), "no declared dependency")
+  const digest = sha256.digest("public")
+  const reserved = types.InterfaceSnapshot("titan", destination().abi_key, {}, {}, {}, {}, {})
+  reject(metadata.encode_public(reserved, destination()), "invalid metadata name")
+  const private_view = metadata.SourceRecord("m", digest, {metadata.Input("titan/ffi.h", digest)}, {},
+                                              {detached}, {}, {})
+  const bytes = ok(metadata.encode_source(private_view, destination(), digest, digest))
+  const checked = ok(metadata.read_source(bytes, "m", destination(), digest, digest, metadata.reader(), After(nil)))
+  test.assert(checked.sources[1].path == "titan/ffi.h")
+  const undeclared = metadata.SourceRecord("m", digest, {}, {}, {other}, {}, {})
+  reject(metadata.encode_source(undeclared, destination(), digest, digest), "no declared dependency")
+  const entry = node_view("").exports[1]
+  case entry
+  when record_type(_, _, _, ctor) then
+    const collision = metadata.SourceRecord("m", digest, {}, {}, {entry, types.Export.func(ctor)}, {}, {})
+    reject(metadata.encode_source(collision, destination(), digest, digest), "duplicate metadata declaration")
+  else raise "expected a record constructor" end
+end
+
 function test_foreign_origin_and_private_recipes(_: test.Context)
   const origin = c.Origin(strings.rep("K", 32) .. "pack:1", "lib/item.h", c.Namespace.tag(), "file", "Item")
   const tag = c.CType.tag(origin, c.TagKind.c_struct(), true)

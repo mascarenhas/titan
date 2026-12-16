@@ -91,7 +91,15 @@ bisects overlong pages at the midpoint, lower half first, and rejects a
 single oversized row. A record is limited to 256 MiB, its directory to
 1 MiB, each of at most 8,192 pages to 128 KiB, and its string pool to
 64 MiB. The graph admits at most one million rows, four million reference
-edges and 64 levels of structural types. Reads share a [metered job
+edges and 64 levels of structural types. The writer memoizes subtree
+heights, not just visited nodes, so sharing a deep subtree cannot make an
+overlong path valid. Both writer and reader resolve each owner against
+the declarations and dependencies. Private collaborators can refer to
+their own module's public declarations. The reserved module name `titan`
+and terminal `.titan` restriction apply to logical names, not to headers
+or physical library prefixes.
+
+Reads share a [metered job
 budget](protobuf-library.md#metered-compiler-input) for framing, wire
 processing and graph construction. Cancellation checks run during hashing,
 between pages, and through long validation walks. No read serializes a page

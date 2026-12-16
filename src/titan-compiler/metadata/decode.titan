@@ -124,26 +124,10 @@ local function read_pages(bytes: string, directory: Directory, offset: integer, 
   return rows
 end
 
-local function Tables:check_owners(name: string, public: boolean)
-  const modules: {string: boolean} = {}
-  for i = 1, #self.imports do modules[self.imports[i].name] = true end
-  for i = 1, #self.dependencies do modules[self.dependencies[i].name] = true end
-  for i = 1, #self.obligations do modules[self.obligations[i]] = true end
-  const definitions: {string: types.Owner} = {}
-  for i = 1, #self.entries do
-    case self.entries[i]
-    when record_type(owner) then definitions[owner.name] = owner
-    end
-  end
+local function Tables:check_owners(scope: Owners)
   for i = 1, #self.graph.owners do
     if i % 128 == 1 then checkpoint(self.graph.cancel) end
-    const owner = self.graph.owners[i]
-    if owner.module == name then
-      -- The public declaration may supply a source collaborator's owner.
-      const declaration? = definitions[owner.name]
-      if public and not declaration then invalid("missing nominal definition") end
-      if declaration and not owner:same(declaration) then invalid("nominal definition mismatch") end
-    elseif not modules[owner.module] then invalid("owner has no declared dependency") end
+    scope:check(self.graph.owners[i])
   end
 end
 
@@ -154,8 +138,7 @@ local function decode_public(bytes: string, name: string, target: targets.Target
   const view = types.InterfaceSnapshot(name, directory.abi_key, rows.entries as const {types.Export},
       rows.imports as const {types.Import}, rows.layouts as const {types.Layout},
       rows.obligations as const {string}, rows.docs as const {types.NamedDoc})
-  validate_public(view, target, cancel)
-  rows:check_owners(name, true)
+  rows:check_owners(validate_public(view, target, cancel))
   -- Recompute the compatibility projection, not the wire bytes. It must agree
   -- with declarations even for a file with a freshly recomputed checksum.
   const expected = project_inventory(view, cancel)
@@ -182,8 +165,7 @@ local function decode_source(bytes: string, name: string, target: targets.Target
   const item = SourceRecord(name, rows.recipe, rows.sources as const {Input},
                             rows.dependencies as const {Dependency}, rows.entries as const {types.Export},
                             rows.headers as const {cmodel.Observation}, rows.companions as const {Input})
-  rows:check_owners(name, false)
-  validate_source(item, cancel)
+  rows:check_owners(validate_source(item, cancel))
   checkpoint(cancel)
   return item
 end

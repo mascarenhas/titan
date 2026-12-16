@@ -18,7 +18,9 @@ local function identifier(text: string, module: boolean)
       invalid("invalid metadata name")
     end
   end
-  if start or (module and strings.sub(text, -6) == ".titan") then invalid("invalid metadata name") end
+  if start or (module and (text == "titan" or strings.sub(text, -6) == ".titan")) then
+    invalid("invalid metadata name")
+  end
 end
 
 local function file_name(path: string)
@@ -93,6 +95,11 @@ local function check_declarations(module: string, items: const {types.Export},
       name = exposed(symbol)
     when record_type(owner, fields, literal, ctor) then
       check_record(module, owner, fields, literal, ctor)
+      if ctor then
+        const member = exposed(ctor)
+        if named[member] then invalid("duplicate metadata declaration") end
+        named[member] = item
+      end
     end
     if named[name] then invalid("duplicate metadata declaration") end
     named[name] = item
@@ -126,9 +133,36 @@ local function fits_layout(layout: types.Layout, target: targets.TargetSpec, fie
   end
 end
 
+-- Both the writer's shell pool and the reader's completed DAG must resolve
+-- owners against the same declarations and explicit module dependencies.
+local record Owners
+  const module: string
+  const public: boolean
+  const entries: {string: types.Export}
+  const dependencies: {string: boolean}
+end
+
+local function Owners:check(owner: types.Owner)
+  if owner.module ~= self.module then
+    if not self.dependencies[owner.module] then invalid("owner has no declared dependency") end
+    return
+  end
+  const entry? = self.entries[owner.name]
+  if entry then
+    case entry
+    when record_type(declared) then
+      if not owner:same(declared) then invalid("nominal definition mismatch") end
+      return
+    end
+  end
+  -- A private source collaborator may refer to a public owner.
+  if self.public then invalid("missing nominal definition") end
+end
+
 local function validate_public(view: types.InterfaceSnapshot, target: targets.TargetSpec,
-                               cancel: diagnostic.Cancel?)
+                               cancel: diagnostic.Cancel?): Owners
   const named = check_declarations(view.name, view.exports, cancel)
+  const modules: {string: boolean} = {}
   const layouts: {string: boolean} = {}
   for i = 1, #view.layouts do
     if i % 128 == 1 then checkpoint(cancel) end
@@ -148,11 +182,13 @@ local function validate_public(view: types.InterfaceSnapshot, target: targets.Ta
     if i % 128 == 1 then checkpoint(cancel) end
     identifier(view.imports[i].name, true)
     if view.imports[i].name == view.name then invalid("self import") end
+    modules[view.imports[i].name] = true
   end
   for i = 1, #view.obligations do
     if i % 128 == 1 then checkpoint(cancel) end
     identifier(view.obligations[i], true)
     if view.obligations[i] == view.name then invalid("self dependency") end
+    modules[view.obligations[i]] = true
   end
   const docs: {string: boolean} = {}
   for i = 1, #view.docs do
@@ -161,6 +197,7 @@ local function validate_public(view: types.InterfaceSnapshot, target: targets.Ta
     if #key == 0 or docs[key] then invalid("invalid documentation key") end
     docs[key] = true
   end
+  return Owners(view.name, true, named, modules)
 end
 
 local function check_inputs(items: const {Input}, cancel: diagnostic.Cancel?)
@@ -175,9 +212,10 @@ local function check_inputs(items: const {Input}, cancel: diagnostic.Cancel?)
   end
 end
 
-local function validate_source(item: SourceRecord, cancel: diagnostic.Cancel?)
+local function validate_source(item: SourceRecord, cancel: diagnostic.Cancel?): Owners
   valid_digest(item.recipe)
-  check_declarations(item.name, item.private_entries, cancel)
+  const named = check_declarations(item.name, item.private_entries, cancel)
+  const modules: {string: boolean} = {}
   check_inputs(item.sources, cancel)
   check_inputs(item.companions, cancel)
   for i = 1, #item.dependencies do
@@ -185,6 +223,7 @@ local function validate_source(item: SourceRecord, cancel: diagnostic.Cancel?)
     const dep = item.dependencies[i]
     identifier(dep.name, true)
     if dep.name == item.name then invalid("self dependency") end
+    modules[dep.name] = true
     valid_digest(dep.interface_digest)
     valid_digest(dep.copies_digest)
     valid_digest(dep.requires_digest)
@@ -198,4 +237,5 @@ local function validate_source(item: SourceRecord, cancel: diagnostic.Cancel?)
       valid_digest(observation.digest)
     elseif observation.digest then invalid("digest without a resolved header") end
   end
+  return Owners(item.name, false, named, modules)
 end
