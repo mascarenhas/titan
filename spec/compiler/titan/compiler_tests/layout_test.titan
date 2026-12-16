@@ -13,7 +13,7 @@ local function destination(pointer: integer): target.TargetSpec
     target.Scalar("unsigned int", 32, 4, 3, false),
     target.Scalar("size_t", pointer, pointer // 8, 4, false), target.Scalar("lua_Integer", 64, 8, 5, true),
     target.Scalar("lua_Number", 64, 8, 2, nil), target.Scalar("long double", 128, 16, 3, nil),
-  }, {target.RecordLayout("UValue", 16, 8, {})})
+  }, {target.RecordLayout("UValue", 16, 8, {}), target.RecordLayout("TValue", 16, 8, {})})
   return target.TargetSpec(target.SourceLabel.browser(), "wasm32-unknown-wasip1", "generic", {}, "e-p:32:32",
       target.ObjectFormat.wasm(), pointer, 32, true, 3, target.Profile.validation(), facts, strings.rep("k", 32))
 end
@@ -81,6 +81,11 @@ function test_declaring_scheme_selects_storage(_: test.Context)
   const constrained = abi.storage_fields(declaration, types.Scheme(binder, {types.Parameter("T", iface)}))
   test.assert(constrained[1].ty:same(types.Type.nominal(reader, {})))
   test.assert(abi.storage_fields(constrained, nil) == constrained)
+  const applied = types.Type.map(types.Type.string(), iface)
+  const concrete: const {types.Field} = {types.Field("callbacks", applied, false, 0)}
+  const storage = abi.storage_fields(concrete, nil)
+  test.assert(storage[1].ty:same(types.Type.map(types.Type.string(),types.Type.nominal(reader, {}))))
+  test.assert(concrete[1].ty == applied and not storage[1].ty:same(applied))
 end
 
 function test_active_variant_header_and_parts(_: test.Context)
@@ -113,6 +118,12 @@ local function rejected(ty: types.Type)
 end
 
 function test_reject_unproven_storage(_: test.Context)
+  const lua = c.Origin(strings.rep("h",32) .. "pack:0","lobject.h",c.Namespace.tag(),"file","TValue")
+  const tv = c.CType.tag(lua,c.TagKind.c_struct(),true)
+  const storage = c.CType.array(tv, 3)
+  const bytes, align = abi.allocated_storage(storage,destination(32),{})
+  test.assert(bytes == 48 and align == 8)
+  rejected(types.Type.foreign(storage))
   rejected(types.Type.foreign(c.CType.floating(c.FloatKind.long_double())))
   const origin = c.Origin("include", "foo.h", c.Namespace.tag(), "file", "Unknown")
   rejected(types.Type.foreign(c.CType.tag(origin, c.TagKind.c_struct(), true)))

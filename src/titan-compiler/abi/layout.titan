@@ -30,7 +30,7 @@ local record Plan
   alignment: integer
 end
 
-local function Plan:c_extent(ty: c.CType, depth: integer): Extent?
+local function Plan:c_extent(ty: c.CType, depth: integer, borrowed: boolean?): Extent?
   if depth > 128 then raise LayoutError("recursive or overly nested C storage") end
   const base = c.normalized(ty)
   case base
@@ -52,17 +52,21 @@ local function Plan:c_extent(ty: c.CType, depth: integer): Extent?
     when long_double() then return scalar_extent(self.facts, "long double")
     end
   when pointer(pointee) then
-    if lua_struct(c.normalized(pointee), "Udata") then return nil end
+    if not borrowed and lua_struct(c.normalized(pointee), "Udata") then return nil end
     return scalar_extent(self.facts, "size_t")
   when array(element, count) then
     if count == nil then return scalar_extent(self.facts, "size_t") end
-    const item? = self:c_extent(element, depth + 1)
+    const item? = self:c_extent(element, depth + 1, borrowed)
     if not item then raise LayoutError("C array contains a traced member") end
     if count < 1 or count > self.limit // item.size then raise LayoutError("invalid fixed C array size") end
     return Extent(count * item.size, item.alignment)
   when tag(origin, _, complete, _, carrier) then
     if carrier then return self:c_extent(carrier:ty(), depth + 1) end
-    if lua_struct(base, "TValue") then return nil end
+    if lua_struct(base, "TValue") then
+      if not borrowed then return nil end
+      const tvalue = self.facts:structure("TValue")
+      return Extent(tvalue.size, tvalue.alignment)
+    end
     if not complete then raise LayoutError("incomplete C type: " .. origin.name) end
     for i = 1, #self.declarations do
       const decl = self.declarations[i]
@@ -70,7 +74,7 @@ local function Plan:c_extent(ty: c.CType, depth: integer): Extent?
       if layout and base:same(c.normalized(decl.ty)) then
         for j = 1, layout:physical_count() do
           const field = layout.fields[j]
-          if field.is_flexible or not self:c_extent(field.ty, depth + 1) then
+          if field.is_flexible or not self:c_extent(field.ty, depth + 1, borrowed) then
             raise LayoutError("C aggregate contains a flexible or traced member: " .. field.name)
           end
         end
@@ -93,6 +97,17 @@ function c_storage(ty: c.CType, target: targets.TargetSpec,
   const plan = Plan(target.runtime_layout, declarations, limit, {}, 0, 0, 1)
   const extent? = plan:c_extent(ty, 0)
   if not extent then raise LayoutError("C snapshot carries an untracked Lua object") end
+  return extent.size, extent.alignment
+end
+
+--- Allocated foreign storage may borrow pinned Lua declarations (for
+-- example, C callback slots rooted separately by the browser module). It
+-- is not a Titan nominal payload, and never supplies roots of its own.
+function allocated_storage(ty: c.CType, target: targets.TargetSpec,
+                           declarations: const {c.Declaration}): (integer, integer)
+  const limit = target.pointer_bits == 32 and 0xffffffff or 0x7fffffffffffffff
+  const plan = Plan(target.runtime_layout, declarations, limit, {}, 0, 0, 1)
+  const extent = plan:c_extent(ty, 0, true)
   return extent.size, extent.alignment
 end
 
@@ -156,13 +171,21 @@ end
 --- Physical storage erases parameters under the declaring owner, never
 -- under the importing caller's application of it.
 function storage_fields(fields: const {types.Field}, scheme: types.Scheme?): const {types.Field}
-  if not scheme then return fields end
-  const result: {types.Field} = {}
+  local result: {types.Field}?
   for i = 1, #fields do
     const field = fields[i]
-    result[i] = types.Field(field.name, types.erase(field.ty, scheme, nil), field.is_const, field.logical_index)
+    const ty = types.erase(field.ty, scheme, nil)
+    if ty ~= field.ty then
+      if not result then
+        result = {}
+        for j = 1, i - 1 do result[j] = fields[j] end
+      end
+      result[i] = types.Field(field.name, ty, field.is_const, field.logical_index)
+    elseif result then result[i] = field end
   end
-  return result as const {types.Field}
+  if not result then return fields end
+  const changed = result
+  return changed as const {types.Field}
 end
 
 --- A union instance has the exact extent of the active variant. Its unsigned
