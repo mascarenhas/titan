@@ -25,6 +25,23 @@ typedef struct titan_clang_adapter {
     size_t extra_count;
 } titan_clang_adapter;
 
+typedef enum titan_clang_namespace {
+    TITAN_CLANG_ORDINARY, TITAN_CLANG_TAG, TITAN_CLANG_MACRO
+} titan_clang_namespace;
+
+typedef struct titan_clang_question {
+    const char *name;
+    titan_clang_namespace space;
+} titan_clang_question;
+
+/* Presence requests observations even for a header-only (zero-name) query. */
+typedef struct titan_clang_batch {
+    const char *const *roots;
+    size_t root_count;
+    const titan_clang_question *questions;
+    size_t question_count;
+} titan_clang_batch;
+
 /* A logical C translation unit. The caller supplies the Clang executable path
  * for resource discovery and the pack's ordered flags, headers and defines.
  * The source may contain NULs; all other input strings are NUL-terminated. */
@@ -38,6 +55,7 @@ typedef struct titan_clang_request {
     size_t arg_count;
     const char *const *types; /* file-scope typedefs or record tags, in order */
     size_t type_count;
+    const titan_clang_batch *batch;
     const titan_clang_adapter *adapters;
     size_t adapter_count;
     /* Native-only LLVMModuleRef, borrowed for the call. Required for adapters.
@@ -78,6 +96,9 @@ typedef struct titan_clang_result {
     int little_endian;
     const titan_clang_layout *types;
     size_t type_count;
+    const char *answer; /* detached declaration and observation stream */
+    size_t answer_length;
+    size_t failed_question; /* one-based; zero denotes the environment */
     const char *error;
     struct titan_clang_storage *storage;
 } titan_clang_result;

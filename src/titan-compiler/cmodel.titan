@@ -1,0 +1,129 @@
+--- Detached C declarations. A tag reference ends recursion through C records;
+-- a tag and a typedef with the same spelling retain distinct origins.
+local diagnostic = import "titan-compiler.diagnostic"
+local source = import "titan-compiler.source"
+local targets = import "titan-compiler.target"
+
+--- origin is the physical source file owning this directive, not a lookup key.
+record Header
+  const origin: string
+  const spelling: string
+  const quoted: boolean
+end
+
+--- key identifies the ordered logical root map, including each package role
+-- and its target ABI. It never includes the physical paths below.
+record Environment
+  const module: string
+  const headers: const {Header}
+  const defines: const {string}
+  const include_roots: const {string}
+  const key: string
+end
+
+union Namespace
+  ordinary()
+  tag()
+  macro()
+end
+
+record Origin
+  const root: string
+  const relative_path: string
+  const namespace: Namespace
+  const scope: string
+  const name: string
+end
+
+union TagKind
+  c_struct()
+  c_union()
+  c_enum()
+end
+
+union FloatKind
+  f32()
+  f64()
+  long_double()
+end
+
+union CallConv
+  c()
+  stdcall()
+  fastcall()
+  vectorcall()
+  win64()
+  sysv64()
+end
+
+union CType
+  void_type()
+  c_bool()
+  integer(rank: integer, bits: integer, signed: boolean)
+  floating(format: FloatKind)
+  pointer(pointee: CType)
+  qualified(base: CType, is_const: boolean, is_volatile: boolean)
+  array(element: CType, count: integer?)
+  tag(origin: Origin, kind: TagKind, complete: boolean)
+  typedef(origin: Origin, base: CType)
+  function_type(Prototype)
+end
+
+record Prototype
+  const inputs: const {CType}
+  const names: const {string}
+  const result: CType
+  const variadic: boolean
+  const convention: CallConv
+  const attributes: const {string}
+end
+
+record CField
+  const name: string
+  const ty: CType
+  const bit_offset: integer
+  const bit_width: integer?
+  const alignment: integer
+  const is_flexible: boolean
+end
+
+record CRecordLayout
+  const size: integer
+  const alignment: integer
+  const fields: const {CField}
+end
+
+record Declaration
+  const origin: Origin
+  const ty: CType
+  const layout: CRecordLayout?
+  const constant_bits: string?
+end
+
+record Query
+  const name: string
+  const namespace: Namespace
+  const span: source.Span
+end
+
+record Observation
+  const candidate: string
+  const resolved: string?
+  const digest: string?
+end
+
+record Answer
+  const declarations: const {Declaration}
+  const observations: const {Observation}
+end
+
+interface Queries
+  function resolve(target: targets.TargetSpec, environment: Environment,
+                   questions: const {Query}, cancel: diagnostic.Cancel): diagnostic.Result<|Answer|>
+  function close()
+end
+
+union Adapter
+  forward(symbol: string, callee: Origin?, prototype: Prototype, extras: const {CType})
+  reverse(symbol: string, implementation: string, prototype: Prototype)
+end

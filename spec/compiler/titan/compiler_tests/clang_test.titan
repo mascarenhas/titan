@@ -1,0 +1,242 @@
+-- Run with scripts/check_clang_bridge.mjs: both executables use the same
+-- worker, target descriptions and on-disk header tree.
+local test = import "test"
+local os = import "os"
+local strings = import "string"
+local clang = import "titan-compiler.clang"
+local c = import "titan-compiler.cmodel"
+local diagnostic = import "titan-compiler.diagnostic"
+local source = import "titan-compiler.source"
+local target = import "titan-compiler.target"
+
+local record Cancel
+  remaining: integer?
+end
+
+function Cancel:cancelled(): boolean
+  if self.remaining == nil then return false end
+  if self.remaining == 0 then return true end
+  self.remaining = self.remaining - 1
+  return false
+end
+
+local function config(name: string): string
+  const data? = os.getenv("TITAN_QUERY_" .. name)
+  if data == nil then raise "missing C query fixture setting: " .. name end
+  return data
+end
+
+local function pack(browser: boolean): target.TargetPack
+  const label = browser and target.SourceLabel.browser() or target.SourceLabel.linux()
+  const triple = browser and "wasm32-unknown-wasip1" or "x86_64-unknown-linux-gnu"
+  const format = browser and target.ObjectFormat.wasm() or target.ObjectFormat.elf()
+  const layout = config(browser and "WASM_LAYOUT" or "LINUX_LAYOUT")
+  const bits = browser and 32 or 64
+  const runtime = target.RuntimeLayout("lua-5.5.1", browser and "wasi" or "glibc", "", "c",
+                                      browser and "exnref" or "dwarf", browser and "static" or "elf", {}, {})
+  const spec = target.TargetSpec(label, triple, "generic", {}, layout, format, bits, bits, true, 3,
+                                target.Profile.validation(), runtime, strings.rep(browser and "W" or "L", 32))
+  return target.TargetPack(spec, config("ROOT"), "", {}, {"FROM_PACK=4"}, {}, {}, {}, {}, strings.rep("\0k", 16))
+end
+
+local function service(p: target.TargetPack): c.Queries
+  const tools = target.Toolchain(config("DRIVER"), config("WORKER"), "", "", "", config("RESOURCES"), config("VERSION"))
+  return clang.open(p, tools)
+end
+
+local function environment(): c.Environment
+  const root = config("ROOT")
+  return c.Environment("fixture", {c.Header(root .. "/source.titan", "model.h", false)}, {"FROM_ENV=7"},
+                       {root .. "/first", root .. "/second"}, strings.rep("E", 32))
+end
+
+local function query(name: string, namespace: c.Namespace): c.Query
+  const file = source.SourceFile("query.titan", "/query.titan", name, 1)
+  return c.Query(name, namespace, source.Span(file, 1, #name + 1))
+end
+
+local function get(result: diagnostic.Result<|c.Answer|>): c.Answer
+  case result
+  when ok(answer) then return answer
+  when cancelled() then raise "unexpected cancellation"
+  when failed(issues) then
+    case issues[1].reason
+    when located(problem) then raise problem:format()
+    when external(_, _, message) then raise message
+    end
+  end
+end
+
+local function check_count(t: c.CType, bits: integer)
+  case t
+  when typedef(origin, base) then
+    test.assert(origin.name == "Count" and origin.relative_path == "model.h")
+    case base
+    when integer(rank, width, signed) then test.assert(rank == 4 and width == bits and not signed)
+    else raise "expected an unsigned long"
+    end
+  else raise "lost Count typedef"
+  end
+end
+
+local function inspect(p: target.TargetPack)
+  const client = service(p)
+  defer client:close()
+  const questions: const {c.Query} = {
+    query("Node", c.Namespace.tag()), query("Node", c.Namespace.ordinary()),
+    query("dispatch", c.Namespace.ordinary()), query("Callback", c.Namespace.ordinary()),
+    query("NEGATIVE", c.Namespace.ordinary()), query("COMPUTED", c.Namespace.macro()),
+    query("SCALE", c.Namespace.macro()), query("Choice", c.Namespace.ordinary()),
+  }
+  const answer = get(client:resolve(p.spec, environment(), questions, Cancel(nil)))
+  client:close() -- all data below outlives the Clang TU and client
+  const decls = answer.declarations
+  test.assert(#decls == #questions)
+  case decls[1].ty
+  when tag(origin, kind, complete) then
+    test.assert(complete and origin.root == strings.rep("E", 32) .. "include:1" and origin.relative_path == "model.h")
+    case kind when c_struct() then else raise "struct tag lost" end
+  else raise "wrong tag namespace"
+  end
+  case decls[2].ty when typedef(origin) then test.assert(origin.name == "Node")
+  else raise "wrong typedef namespace" end
+  const layout = decls[1].layout
+  test.assert(layout.size == (p.spec.pointer_bits == 32 and 8 or 16))
+  test.assert(layout.alignment == p.spec.pointer_bits // 8)
+  const fields = layout.fields
+  test.assert(#fields == 5 and fields[1].alignment == 2 and fields[1].bit_width == nil)
+  test.assert(fields[2].bit_offset == 16 and fields[2].bit_width == 3)
+  test.assert(fields[3].bit_offset == 19 and fields[3].bit_width == 5)
+  test.assert(fields[4].name == "next" and fields[5].is_flexible)
+  case fields[5].ty when array(_, count) then test.assert(count == nil)
+  else raise "flexible array became a pointer" end
+  case decls[3].ty
+  when function_type(proto) then
+    test.assert(proto.variadic and #proto.inputs == 3 and proto.names[2] == "size")
+    test.assert(#proto.attributes == 1 and strings.find(proto.attributes[1], "warn_unused_result") ~= nil)
+    check_count(proto.inputs[2], p.spec.long_bits)
+    case proto.inputs[1]
+    when pointer(pointee) then
+      case pointee when qualified(_, immutable, volatile) then test.assert(immutable and not volatile)
+      else raise "lost pointee qualifier" end
+    else raise "lost pointer" end
+    case proto.inputs[3] when c_bool() then else raise "_Bool treated as a byte" end
+  else raise "lost prototype"
+  end
+  case decls[4].ty
+  when typedef(_, base) then
+    case base when pointer(fn) then
+      case fn when function_type(proto) then check_count(proto.result, p.spec.long_bits)
+      else raise "lost callback prototype" end
+    else raise "lost callback pointer" end
+  else raise "lost callback typedef" end
+  test.assert(decls[5].constant_bits == strings.pack("<i4", -5))
+  test.assert(decls[6].constant_bits == strings.pack("<I4", 42))
+  test.assert(decls[7].constant_bits == strings.pack("<f", 1.25))
+  const union_layout = decls[8].layout
+  test.assert(union_layout.fields[1].bit_offset == 0 and union_layout.fields[2].bit_offset == 0)
+  local missed, found = false, false
+  for i = 1, #answer.observations do
+    const item = answer.observations[i]
+    if item.candidate == config("ROOT") .. "/first/choice.h" then
+      test.assert(not found and item.resolved == nil and item.digest == nil)
+      missed = true
+    elseif item.candidate == config("ROOT") .. "/second/choice.h" then
+      test.assert(missed and item.resolved == item.candidate and #item.digest == 32)
+      found = true
+    end
+  end
+  test.assert(missed and found, "incomplete ordered include search")
+end
+
+function test_linux_c_environment(_: test.Context) inspect(pack(false)) end
+function test_wasm_c_environment(_: test.Context) inspect(pack(true)) end
+
+function test_rejection_and_recovery(_: test.Context)
+  const p = pack(false)
+  const client = service(p)
+  defer client:close()
+  const env = environment()
+  const known = query("dispatch", c.Namespace.ordinary())
+  const missing = query("Absent", c.Namespace.ordinary())
+  case client:resolve(p.spec, env, {known, missing}, Cancel(nil))
+  when failed(issues) then
+    case issues[1].reason
+    when located(problem) then test.assert(problem.span == missing.span and problem.label == "CQueryRejected")
+    else raise "worker failure instead of normal rejection" end
+  else raise "accepted unknown declaration" end
+  case client:resolve(p.spec, env, {query("BUMP", c.Namespace.macro())}, Cancel(nil))
+  when failed() then
+  else raise "accepted function-like macro" end
+  const answer = get(client:resolve(p.spec, env, {known}, Cancel(nil)))
+  test.assert(answer.declarations[1].origin.name == "dispatch")
+end
+
+function test_header_only_query(_: test.Context)
+  const p = pack(false)
+  const client = service(p)
+  defer client:close()
+  const answer = get(client:resolve(p.spec, environment(), {}, Cancel(nil)))
+  test.assert(#answer.declarations == 0)
+  for i = 1, #answer.observations do
+    const item = answer.observations[i]
+    if item.candidate == config("ROOT") .. "/second/choice.h" and item.resolved then
+      const actual = strings.writer()
+      defer actual:close()
+      for j = 1, #item.digest do
+        const b = strings.byte(item.digest, j)
+        actual:write(strings.format("%02x", b))
+      end
+      test.assert(actual:drain() == config("CHOICE_SHA256"))
+      return
+    end
+  end
+  raise "empty query lost header observations"
+end
+
+function test_quoted_header_owner(_: test.Context)
+  const p = pack(false)
+  const client = service(p)
+  defer client:close()
+  const root = config("ROOT")
+  const question = query("FROM_HEADER", c.Namespace.macro())
+  const local_header = c.Header(root .. "/owner/source.titan", "choice.h", true)
+  const fallback = c.Header(root .. "/first/source.titan", "choice.h", true)
+  const key = strings.rep("R", 32)
+  const local_env = c.Environment("app", {local_header}, {}, {root .. "/second"}, key)
+  const other_env = c.Environment("app", {fallback}, {}, {root .. "/second"}, key)
+  const local_answer = get(client:resolve(p.spec, local_env, {question}, Cancel(nil)))
+  const other = get(client:resolve(p.spec, other_env, {question}, Cancel(nil)))
+  test.assert(local_answer.declarations[1].constant_bits == strings.pack("<i4", 77))
+  test.assert(local_answer.declarations[1].origin.root == key .. "source:1")
+  test.assert(other.declarations[1].constant_bits == strings.pack("<i4", 31))
+  for i = 1, #other.observations do
+    const item = other.observations[i]
+    if item.candidate == root .. "/first/choice.h" and item.resolved == nil then return end
+  end
+  raise "missing negative source-relative observation"
+end
+
+function test_query_lifetime(_: test.Context)
+  const p = pack(false)
+  const client = service(p)
+  defer client:close()
+  const env = environment()
+  const questions: const {c.Query} = {query("dispatch", c.Namespace.ordinary())}
+  for i = 0, 1 do
+    case client:resolve(p.spec, env, questions, Cancel(i))
+    when cancelled() then
+    else raise "cancelled query published an answer" end
+  end
+  case client:resolve(pack(true).spec, env, questions, Cancel(nil))
+  when failed(issues) then
+    case issues[1].reason when external(_, label) then test.assert(label == "ClangTarget")
+    else raise "mismatch failed as a source error" end
+  else raise "accepted different destination" end
+  client:close()
+  case client:resolve(p.spec, env, questions, Cancel(nil))
+  when failed(issues) then
+    case issues[1].reason when external(_, label) then test.assert(label == "ClangClosed")
+    else raise "closed client failed as a source error" end
+  else raise "closed client accepted work" end
+end

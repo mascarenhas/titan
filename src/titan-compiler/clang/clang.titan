@@ -1,0 +1,66 @@
+--- Batched target C queries. Opening a session does not start a worker or
+-- load Clang into the compiler provider. Each request owns its reply bytes.
+local strings = import "string"
+local cmodel = import "titan-compiler.cmodel"
+local diagnostic = import "titan-compiler.diagnostic"
+local source = import "titan-compiler.source"
+local targets = import "titan-compiler.target"
+
+local const limit = 16 * 1024 * 1024
+
+local record Failure
+  const label: string
+  const message: string
+end
+
+local record Client
+  const pack: targets.TargetPack
+  const tools: targets.Toolchain
+  serial: integer
+  closed: boolean
+end
+
+local record Job
+  const frame: string
+  const identity: string
+  const roots: const {string}
+end
+
+function open(pack: targets.TargetPack, tools: targets.Toolchain): cmodel.Queries
+  return Client(pack, tools, 0, false)
+end
+
+function Client:close()
+  self.closed = true
+end
+
+local function failure(reason: diagnostic.Reason): diagnostic.Result<|cmodel.Answer|>
+  const issue = diagnostic.Issue(diagnostic.Stage.foreign(), diagnostic.Severity.error(), reason)
+  return diagnostic.Result.failed({issue})
+end
+
+local function rejected(span: source.Span, message: string): diagnostic.Result<|cmodel.Answer|>
+  return failure(diagnostic.Reason.located(diagnostic.Diagnostic(span, "CQueryRejected", message)))
+end
+
+function Client:resolve(target: targets.TargetSpec, environment: cmodel.Environment,
+                        questions: const {cmodel.Query}, cancel: diagnostic.Cancel): diagnostic.Result<|cmodel.Answer|>
+  if self.closed then
+    return failure(diagnostic.Reason.external(nil, "ClangClosed", "C query service is closed"))
+  end
+  if cancel:cancelled() then return diagnostic.Result.cancelled() end
+  if target.abi_key ~= self.pack.spec.abi_key or target.triple ~= self.pack.spec.triple or
+     target.data_layout ~= self.pack.spec.data_layout then
+    return failure(diagnostic.Reason.external(nil, "ClangTarget", "C query target differs from the selected pack"))
+  end
+  self.serial = (self.serial + 1) & 0xffffffff
+  const job = self:encode(environment, questions)
+  const reply? = exchange(self.tools.bridge, job.frame, cancel)
+  if reply == nil or cancel:cancelled() then return diagnostic.Result.cancelled() end
+  return decode(job, reply, questions)
+catch
+  if not (error is Failure) then raise end
+  if cancel:cancelled() then return diagnostic.Result.cancelled() end
+  const problem: Failure = error
+  return failure(diagnostic.Reason.external(self.tools.bridge, problem.label, problem.message))
+end

@@ -1,0 +1,16 @@
+local browser = import "browser"
+
+-- The runner pins the executable; the Wasm program cannot select a host path.
+local function exchange(_: string, frame: string, _: diagnostic.Cancel): string?
+  const query = browser.binding("compiler.clang")
+  defer query:close()
+  case query:call(browser.BrowserValue.is_bytes(frame))
+  when is_bytes(reply) then return reply
+  else raise Failure("ClangProtocol", "expected a binary C query reply")
+  end
+catch
+  if not (error is browser.BrowserError) then raise end
+  const problem: browser.BrowserError = error
+  defer problem:close()
+  raise Failure("ClangWorker", problem.message)
+end

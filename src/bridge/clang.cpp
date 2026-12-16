@@ -1,4 +1,5 @@
 #include "clang.h"
+#include "query.hpp"
 #include <clang/AST/ASTContext.h>
 #include <clang/AST/Decl.h>
 #include <clang/AST/RecordLayout.h>
@@ -25,6 +26,7 @@ using namespace clang;
 struct titan_clang_storage {
     llvm::BumpPtrAllocator arena;
     llvm::StringSaver strings{arena};
+    titan_bridge::QueryState queries;
     std::string error;
 
     template<class T> T *array(size_t count) {
@@ -313,6 +315,7 @@ public:
         }
         out.types = layouts;
         out.type_count = request.type_count;
+        if (request.batch && !storage.queries.answer(ci, request, out, storage.error)) return;
         if (!request.adapter_count) return;
         Adapter adapter(ci, storage.error);
         for (size_t i = 0; i < request.adapter_count; i++) {
@@ -334,6 +337,7 @@ public:
         : request(request), out(out) {}
 
     std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance &ci, llvm::StringRef file) override {
+        if (request.batch) out.storage->queries.enter(ci);
         if (!request.adapter_count) return std::make_unique<Consumer>(ci, nullptr, request, out);
         auto &dest = *llvm::unwrap(request.destination);
         auto code = CreateLLVMCodeGen(ci, file, dest.getContext());
@@ -374,7 +378,8 @@ bool run(const titan_clang_request &request, titan_clang_result &out) {
     fs->pushOverlay(input); // Set the overlay's working directory before mapping relative paths.
     auto source = llvm::StringRef(request.source, request.source_length);
     input->addFile(request.filename, 0, llvm::MemoryBuffer::getMemBufferCopy(source, request.filename));
-    auto files = llvm::makeIntrusiveRefCnt<FileManager>(FileSystemOptions{}, fs);
+    auto observed = request.batch ? out.storage->queries.watch(fs, request) : fs;
+    auto files = llvm::makeIntrusiveRefCnt<FileManager>(FileSystemOptions{}, observed);
     std::vector<std::string> args{request.driver, "-fsyntax-only", "-fno-caret-diagnostics",
                                   "-x", "c", "-std=c99", "-target", request.triple};
     for (size_t i = 0; i < request.arg_count; i++) args.emplace_back(request.args[i]);
