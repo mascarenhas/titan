@@ -160,6 +160,7 @@ local function Frame:constructor_access(symbol: Symbol, span: source.Span, write
       if module == self.state.module.name and self.frontier and self.state.defs.overrides[owner.name] then
         self.state:problem(span, "InitializerDependency", "module variable initializer cannot reference this module's variables, functions, or methods")
       end
+      if item:scheme() then self.state:require_entry(module, item) end
       self.state:require_entry(module, types.Export.func(ctor))
       const ty = types.Type.callable(ctor.declared)
       self.state:fact(span, symbol, ty)

@@ -722,6 +722,32 @@ function by_forward():string return Crate<|string|>("hello"):get() end]])
   reject("function f<|T,U|>(a:T):U return a end", "TypeMismatch")
 end
 
+function test_generic_constructor_shape_requirement(_: test.Context)
+  const lib = library([[record Box<|T|> local hidden:integer const item:T end
+function Box.new(item:T):Box<|T|> return {hidden=1,item=item} end]])
+  const rich = lib:source_view()
+  const make = "function f() local box = p.Box<|integer|>(9) end"
+  const plain = checked(consumer("local p=import 'utils' " .. make, rich))
+  const full = checked(consumer("local p=import 'utils.titan' " .. make, rich))
+  test.assert(#plain:source_shapes() == 0 and #full:source_shapes() == 1)
+  const consumers = {plain, full}
+  for i = 1, #consumers do
+    const rows = consumers[i].requirements
+    test.assert(#rows == 2)
+    case rows[1]
+    when record_shape(owner, fields, literal_allowed, scheme) then
+      test.assert(owner.name == "Box" and #fields == 1 and fields[1].logical_index == 1 and not literal_allowed)
+      test.assert(scheme.binder.owner:same(owner) and scheme.binder.arity == 1)
+    else raise "imported generic call lost its owner scheme" end
+    case rows[2]
+    when callable(ctor) then test.assert(ctor:qualified_name() == "Box.new")
+    else raise "constructor does not require literal permission" end
+  end
+  case full:source_shapes()[1]
+  when record_type(_, fields) then test.assert(#fields == 2 and fields[1].name == "hidden")
+  else raise "lost full private layout" end
+end
+
 function test_inference_order_and_reference(_: test.Context)
   const module = program([[function pick<|T|>(left:T,right:T):T return left end
 function id<|T|>(x:T):T return x end

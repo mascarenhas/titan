@@ -116,11 +116,16 @@ local function State:require_entry(module: string, item: types.Export, literal: 
   if module == self.module.name then return end
   case item
   when union_type(owner) then
-    -- A trusted source view may name private variants. A public runtime
-    -- compatibility row must never contain those names.
+    -- Direct source authority can supply additional private members in
+    -- source_shapes(). Never widen the runtime compatibility row with them.
     const public? = self.owners[owner_key(owner)]
     if not public then return end
     item = public
+  when record_type(owner) then
+    const public? = self.owners[owner_key(owner)]
+    if not public then return end
+    item = public
+    case public when record_type(_, _, allowed) then literal = literal == true and allowed end
   end
   const key = module .. "\0" .. item:name()
   const previous? = self.required[key]
