@@ -186,8 +186,9 @@ local function same_prototype(a: Prototype, b: Prototype): boolean
   return true
 end
 
--- Collect just the qualifiers at this level; do not move them across a pointer.
-local function normalized(ty: CType): (CType, boolean, boolean)
+--- Strip aliases, returning the base and its const and volatile qualifiers.
+-- Do not move qualifiers across a pointer.
+function normalized(ty: CType): (CType, boolean, boolean)
   local immutable, volatile = false, false
   while true do
     case ty

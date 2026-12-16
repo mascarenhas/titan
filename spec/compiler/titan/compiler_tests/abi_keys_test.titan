@@ -1,0 +1,80 @@
+local test = import "test"
+local abi = import "titan-compiler.abi"
+local c = import "titan-compiler.cmodel"
+local types = import "titan-compiler.types"
+
+local function entry(name: string, receiver: types.Type?, sig: types.Signature): types.Callable
+  return types.Callable("m", nil, "f", {name}, receiver, sig, sig)
+end
+
+local function variable(ty: types.Type): string
+  return abi.export_key(types.Export.variable("v", ty, false))
+end
+
+function test_binary_callable_and_declaration_keys(_: test.Context)
+  const int = types.Type.integer()
+  const sig = types.Signature({int}, nil, {int}, nil)
+  const a = entry("amount", nil, sig)
+  const b = entry("x", nil, types.Signature({types.Type.integer()}, nil, {types.Type.integer()}, nil))
+  const zero = "\0\0\0\0"
+  const one = "\1\0\0\0"
+  -- One interned integer row, no receiver, one fixed input and one result.
+  const golden = "TAK\1F" .. one .. one .. "i" .. zero .. one .. one .. zero .. one .. one .. zero
+  test.assert(abi.callable_key(a) == golden and abi.callable_key(b) == golden)
+  test.assert(abi.export_key(types.Export.func(a)) ~= abi.requirement_key(types.Requirement.callable(b)))
+  test.assert(abi.export_key(types.Export.func(a)) == abi.requirement_key(types.Requirement.callable(a)))
+  test.assert(abi.callable_key(entry("amount", types.Type.string(), sig)) ~= golden)
+  const tail_in = types.Signature({int}, int, {int}, nil)
+  const tail_out = types.Signature({int}, nil, {int}, int)
+  test.assert(abi.callable_key(entry("x", nil, tail_in)) ~= golden)
+  test.assert(abi.callable_key(entry("x", nil, tail_out)) ~= golden)
+  test.assert(abi.callable_key(entry("x", nil, tail_in)) ~= abi.callable_key(entry("x", nil, tail_out)))
+end
+
+function test_projection_ignores_private_gaps(_: test.Context)
+  const owner = types.Owner("m", "Cell", types.OwnerKind.record_type())
+  const tag = types.Field("tag", types.Type.integer(), true, 0)
+  const old = types.Field("name", types.Type.string(), false, 1)
+  const moved = types.Field("name", types.Type.string(), false, 4)
+  const changed = types.Field("name", types.Type.string(), true, 4)
+  const want = abi.requirement_key(types.Requirement.record_shape(owner, {tag, old}, false))
+  test.assert(abi.export_key(types.Export.record_type(owner, {tag, moved}, true, nil)) == want)
+  test.assert(abi.export_key(types.Export.record_type(owner, {moved, tag}, true, nil)) ~= want)
+  test.assert(abi.export_key(types.Export.record_type(owner, {tag, changed}, true, nil)) ~= want)
+end
+
+function test_nested_qualified_owner_identity(_: test.Context)
+  const a = types.Owner("one", "Value", types.OwnerKind.record_type())
+  const b = types.Owner("two", "Value", types.OwnerKind.record_type())
+  const left = types.Type.nominal(a, {types.Type.integer()})
+  const right = types.Type.nominal(b, {types.Type.integer()})
+  const view = types.Type.array(types.Qualifier.view(), left)
+  const other = types.Type.array(types.Qualifier.view(), right)
+  const immutable = types.Type.array(types.Qualifier.immutable(), left)
+  const key = abi.requirement_key(types.Requirement.variable("m", "v", view, false))
+  test.assert(variable(view) == key and variable(other) ~= key and variable(immutable) ~= key)
+  test.assert(abi.export_key(types.Export.alias("T", left)) == abi.requirement_key(types.Requirement.alias("m", "T", left)))
+  test.assert(abi.export_key(types.Export.alias("T", right)) ~= abi.requirement_key(types.Requirement.alias("m", "T", left)))
+end
+
+function test_foreign_key_normalization(_: test.Context)
+  const origin = c.Origin("p\0q", "a.h", c.Namespace.ordinary(), "file", "Word")
+  const word = c.CType.integer(4, 64, false)
+  const alias = c.CType.typedef(origin, c.CType.qualified(word, true, false))
+  const input = c.CType.pointer(c.CType.qualified(alias, false, true))
+  const same = c.CType.pointer(c.CType.qualified(word, true, true))
+  const moved = c.CType.qualified(c.CType.pointer(word), true, true)
+  test.assert(variable(types.Type.foreign(input)) == variable(types.Type.foreign(same)))
+  test.assert(variable(types.Type.foreign(input)) ~= variable(types.Type.foreign(moved)))
+  const tag1 = c.CType.tag(c.Origin("p\0q", "a.h", c.Namespace.tag(), "file", "X"), c.TagKind.c_struct(), false)
+  const tag2 = c.CType.tag(c.Origin("p\0r", "a.h", c.Namespace.tag(), "file", "X"), c.TagKind.c_struct(), false)
+  test.assert(variable(types.Type.foreign(tag1)) ~= variable(types.Type.foreign(tag2)))
+end
+
+function test_shared_type_graph(_: test.Context)
+  local ty = types.Type.integer()
+  for _ = 1, 20 do ty = types.Type.map(ty, ty) end
+  -- A tree expansion has more than a million leaves; the key has 21 rows.
+  const key = variable(ty)
+  test.assert(#key < 300 and key == abi.requirement_key(types.Requirement.variable("m", "v", ty, false)))
+end

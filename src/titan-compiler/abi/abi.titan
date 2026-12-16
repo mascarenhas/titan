@@ -61,16 +61,6 @@ function Signature:same(other: Signature): boolean
   return a:same(b)
 end
 
-local function unqualified(ty: c.CType): c.CType
-  while true do
-    case ty
-    when qualified(base) then ty = base
-    when typedef(_, base) then ty = base
-    else return ty
-    end
-  end
-end
-
 -- Clang origins carry a 32-byte logical root-map key followed by the role.
 -- A user's unrelated struct with the same name is not a Lua GC carrier.
 local function lua_struct(ty: c.CType, name: string): boolean
@@ -88,7 +78,7 @@ end
 -- Second result: first result travels indirectly through a fresh destination.
 -- A pointer argument may instead be an ordinary direct C pointer.
 local function foreign_carrier(ty: c.CType): (Rep, boolean)
-  const base = unqualified(ty)
+  const base = c.normalized(ty)
   case base
   when c_bool() then return i32, false
   when integer(_, bits) then
@@ -101,7 +91,7 @@ local function foreign_carrier(ty: c.CType): (Rep, boolean)
     when long_double() then return pointer, true
     end
   when pointer(pointee) then
-    if lua_struct(unqualified(pointee), "Udata") then return collectable, false end
+    if lua_struct(c.normalized(pointee), "Udata") then return collectable, false end
     return pointer, false
   when tag() then
     if lua_struct(base, "TValue") then return boxed, true end
@@ -116,7 +106,7 @@ end
 local function native_option(ty: types.Type): boolean
   case ty
   when foreign(ct) then
-    case unqualified(ct)
+    case c.normalized(ct)
     when c_bool() then return true
     when integer() then return true
     when floating() then return true

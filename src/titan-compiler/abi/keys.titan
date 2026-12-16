@@ -1,0 +1,215 @@
+-- Counted, opaque equality keys. The runtime compares length and bytes only.
+-- Intern children before parents in declaration order. Memoizing input nodes
+-- bounds shared DAG traversal; interning structural rows makes allocation and
+-- sharing choices invisible in the resulting key. Zero denotes an absent type.
+local record Keys
+  const rows: strings.StringWriter
+  const ids: {string: integer}
+  const titan: {types.Type: integer}
+  const foreign_types: {c.CType: integer}
+  count: integer
+end
+
+local function Keys:intern(row: string): integer
+  const id? = self.ids[row]
+  if id then return id end
+  self.count = self.count + 1
+  self.ids[row] = self.count
+  self.rows:write(strings.pack("<s4", row))
+  return self.count
+end
+
+local function Keys:finish(kind: string, root: string): string
+  -- TAK version is independent of the object and compiler-metadata formats.
+  return "TAK\1" .. kind .. strings.pack("<I4", self.count) .. self.rows:drain() .. root
+end
+
+local function owner_id(kind: types.OwnerKind): integer
+  case kind
+  when record_type() then return 1
+  when union_type() then return 2
+  when interface_type() then return 3
+  end
+end
+
+local function qualifier_id(qualifier: types.Qualifier): integer
+  case qualifier
+  when mutable() then return 0
+  when immutable() then return 1
+  when view() then return 2
+  end
+end
+
+local function convention_id(convention: c.CallConv): integer
+  case convention
+  when c() then return 0
+  when stdcall() then return 1
+  when fastcall() then return 2
+  when vectorcall() then return 3
+  when win64() then return 4
+  when sysv64() then return 5
+  end
+end
+
+local function tag_id(kind: c.TagKind): integer
+  case kind
+  when c_struct() then return 1
+  when c_union() then return 2
+  when c_enum() then return 3
+  end
+end
+
+local function namespace_id(space: c.Namespace): integer
+  case space
+  when ordinary() then return 1
+  when tag() then return 2
+  when macro() then return 3
+  end
+end
+
+local function Keys:c_shape(ty: c.CType): string
+  case ty
+  when void_type() then return "v"
+  when c_bool() then return "b"
+  when integer(rank, bits, signed) then return "i" .. strings.pack("<I4I4B", rank, bits, signed and 1 or 0)
+  when floating(format) then
+    case format
+    when f32() then return "f"
+    when f64() then return "d"
+    when long_double() then return "l"
+    end
+  when pointer(pointee) then return "p" .. strings.pack("<I4", self:c_id(pointee))
+  when array(element, count) then return "a" .. strings.pack("<I4i8", self:c_id(element), count or -1)
+  when tag(origin, kind) then
+    return "t" .. strings.pack("<BBs4s4s4s4", tag_id(kind), namespace_id(origin.namespace),
+                               origin.root, origin.relative_path, origin.scope, origin.name)
+  when function_type(proto) then
+    const out = strings.writer()
+    defer out:close()
+    out:write("F" .. strings.pack("<BBI4", convention_id(proto.convention), proto.variadic and 1 or 0, #proto.inputs))
+    for i = 1, #proto.inputs do out:write(strings.pack("<I4", self:c_id(proto.inputs[i]))) end
+    out:write(strings.pack("<I4I4", self:c_id(proto.result), #proto.attributes))
+    for i = 1, #proto.attributes do out:write(strings.pack("<s4", proto.attributes[i])) end
+    return out:drain()
+  else raise "expected normalized C type"
+  end
+end
+
+local function Keys:c_id(ty: c.CType): integer
+  const cached? = self.foreign_types[ty]
+  if cached then return cached end
+  const base, immutable, volatile = c.normalized(ty)
+  const flags = (immutable and 1 or 0) + (volatile and 2 or 0)
+  const id = self:intern("C" .. strings.char(flags) .. self:c_shape(base))
+  self.foreign_types[ty] = id
+  return id
+end
+
+local function Keys:list(out: strings.StringWriter, values: const {types.Type})
+  out:write(strings.pack("<I4", #values))
+  for i = 1, #values do out:write(strings.pack("<I4", self:id(values[i]))) end
+end
+
+local function Keys:shape(sig: types.Signature): string
+  const out = strings.writer()
+  defer out:close()
+  self:list(out, sig.inputs)
+  out:write(strings.pack("<I4", self:id(sig.vararg)))
+  self:list(out, sig.results)
+  out:write(strings.pack("<I4", self:id(sig.flex)))
+  return out:drain()
+end
+
+local function Keys:row(ty: types.Type): string
+  case ty
+  when nil_type() then return "n"
+  when boolean() then return "b"
+  when integer() then return "i"
+  when float() then return "f"
+  when string() then return "s"
+  when value() then return "v"
+  when option(base) then return "?" .. strings.pack("<I4", self:id(base))
+  when array(q, element) then return "a" .. strings.pack("<BI4", qualifier_id(q), self:id(element))
+  when map(key, element) then
+    const key_id = self:id(key)
+    return "m" .. strings.pack("<I4I4", key_id, self:id(element))
+  when callable(sig) then return "F" .. self:shape(sig)
+  when nominal(owner, args) then
+    const out = strings.writer()
+    defer out:close()
+    out:write("N" .. strings.pack("<Bs4s4", owner_id(owner.kind), owner.module, owner.name))
+    self:list(out, args)
+    return out:drain()
+  when foreign(ct) then return "x" .. strings.pack("<I4", self:c_id(ct))
+  end
+end
+
+local function Keys:id(ty: types.Type?): integer
+  if ty == nil then return 0 end
+  const cached? = self.titan[ty]
+  if cached then return cached end
+  const id = self:intern(self:row(ty))
+  self.titan[ty] = id
+  return id
+end
+
+--- Exact native-call shape: no module name, slot, parameter spelling, or code address.
+function callable_key(symbol: types.Callable): string
+  const rows = strings.writer()
+  defer rows:close()
+  const keys = Keys(rows, {}, {}, {}, 0)
+  const receiver = keys:id(symbol.receiver)
+  const root = strings.pack("<I4", receiver) .. keys:shape(symbol.erased)
+  return keys:finish("F", root)
+end
+
+-- Compatibility includes declaration parameter names even though a first-class
+-- call carries no named-argument authority.
+local function declaration_key(symbol: types.Callable): string
+  const out = strings.writer()
+  defer out:close()
+  out:write("TAK\1D" .. strings.pack("<s4I4", callable_key(symbol), #symbol.names))
+  for i = 1, #symbol.names do out:write(strings.pack("<s4", symbol.names[i])) end
+  return out:drain()
+end
+
+local function type_key(kind: string, ty: types.Type): string
+  const rows = strings.writer()
+  defer rows:close()
+  const keys = Keys(rows, {}, {}, {}, 0)
+  const id = keys:id(ty)
+  return keys:finish(kind, strings.pack("<I4", id))
+end
+
+local function record_key(fields: const {types.Field}): string
+  const rows = strings.writer()
+  defer rows:close()
+  const keys = Keys(rows, {}, {}, {}, 0)
+  const shape = strings.writer()
+  defer shape:close()
+  shape:write(strings.pack("<I4", #fields))
+  for i = 1, #fields do
+    const field = fields[i]
+    shape:write(strings.pack("<s4BI4", field.name, field.is_const and 1 or 0, keys:id(field.ty)))
+  end
+  return keys:finish("R", shape:drain())
+end
+
+--- The runtime row separately checks exposed name, member kind, and flags.
+function export_key(item: types.Export): string
+  case item
+  when func(symbol) then return declaration_key(symbol)
+  when variable(_, ty) then return type_key("V", ty)
+  when record_type(_, fields) then return record_key(fields)
+  when alias(_, ty) then return type_key("A", ty)
+  end
+end
+
+function requirement_key(item: types.Requirement): string
+  case item
+  when callable(symbol) then return declaration_key(symbol)
+  when variable(_, _, ty) then return type_key("V", ty)
+  when record_shape(_, fields) then return record_key(fields)
+  when alias(_, _, ty) then return type_key("A", ty)
+  end
+end
