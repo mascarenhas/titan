@@ -122,14 +122,27 @@ local function category_matches(a: cmodel.CValue, b: cmodel.CValue): boolean
   return false
 end
 
+local function same_c_origin(a: cmodel.Origin, b: cmodel.Origin): boolean
+  if a == b then return true end
+  if a.name ~= b.name or a.relative_path ~= b.relative_path or a.scope ~= b.scope or a.root ~= b.root then return false end
+  case a.namespace
+  when ordinary() then case b.namespace when ordinary() then return true end
+  when macro() then case b.namespace when macro() then return true end
+  when tag() then case b.namespace when tag() then return true end
+  end
+  return false
+end
+
+local function same_macro(a: cmodel.Macro?, b: cmodel.Macro?): boolean
+  return a == b or (a ~= nil and b ~= nil and a.digest == b.digest and same_c_origin(a.origin, b.origin))
+end
+
 local function same_fact(a: cmodel.Declaration, b: cmodel.Declaration): boolean
   if a == b then return true end
-  const x, y = a.origin, b.origin
-  if x.name ~= y.name or x.relative_path ~= y.relative_path or x.scope ~= y.scope or x.root ~= y.root or
-     not a.ty:same(b.ty) or not a.category or not b.category or not category_matches(a.category, b.category) or
-     a.constant_bits ~= b.constant_bits then return false end
-  if a.macro or b.macro then return a.macro ~= nil and b.macro ~= nil and a.macro.digest == b.macro.digest end
-  return true
+  if not same_c_origin(a.origin, b.origin) or not a.ty:same(b.ty) or not a.category or not b.category or
+     not category_matches(a.category, b.category) or a.constant_bits ~= b.constant_bits then return false end
+  if (a.enum_owner == nil) ~= (b.enum_owner == nil) or (a.enum_owner and not a.enum_owner:same(b.enum_owner)) then return false end
+  return same_macro(a.macro, b.macro)
 end
 
 local function Graph:c_global(decl: cmodel.Declaration, address: boolean, outputs: const {tir.Def}, span: source.Span)

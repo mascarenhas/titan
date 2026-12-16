@@ -213,6 +213,8 @@ local function Graph:operation(op: tir.Op, outputs: const {tir.Def}, span: sourc
     if not can_borrow(owner.ty, target) then raise problem(span, "CBorrow", "incompatible owner for borrowed C view") end
     if physical_phase then ordinary_carrier(owner) end
     self:result(outputs, types.Type.foreign(target), span)
+  when inline_storage(payload, count, storage, previous, owner, variant) then
+    self:inline_storage(payload, count, storage, previous, owner, variant, single(outputs, span), span)
   when allocate_c(payload, count, storage) then self:allocation_plan(payload, count, storage, outputs, span)
   when c_storage(home, path) then
     self:home(home, false)
@@ -412,6 +414,7 @@ local function Graph:semantic_op(op: tir.Op, outputs: const {tir.Def}, span: sou
     const fields? = self.module.records[name]
     if not fields or #args ~= #fields then raise problem(span, "RecordShape", "unknown record shape or wrong field count") end
     dense(args, span)
+    self:placement(owner, nil, args, fields, span)
     const output = single(outputs, span)
     case output.ty
     when nominal(id, parameters) then

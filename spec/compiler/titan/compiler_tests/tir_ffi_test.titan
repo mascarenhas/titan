@@ -176,6 +176,185 @@ end]]).ordered[1])
   test.assert(entered == 1 and step == 1 and truth == 3 and arithmetic == 3 and comparisons == 3)
 end
 
+function test_inline_storage_in_lexical_order(_: test.Context)
+  const ir = verified(graph([[foreign import "invoke.h"
+record Bundle
+  const left:foreign int[]
+  const right:foreign double[]
+  marker:integer
+end
+record Row item:foreign Element end
+union Data data(items:foreign int[]) end
+function mark(n:integer):integer return n end
+function pair():Bundle
+  return Bundle.new {right=foreign double.new_array(mark(2)), marker=mark(3), left=foreign int.new_array(mark(1))}
+end
+function single():Data return Data.data(foreign int.new_array(0)) end
+function row():Row return Row {item=foreign Element.new()} end]]).ordered[1])
+  local pair: tir.Func?, single: tir.Func?, row: tir.Func?
+  for i = 1, #ir.functions do
+    const fn = ir.functions[i]
+    if fn.symbol.name == "pair" then pair = fn
+    elseif fn.symbol.name == "single" then single = fn
+    elseif fn.symbol.name == "row" then row = fn end
+  end
+  const right_call, first = invoked(pair.entry)
+  const right, second = invoked(first)
+  const marker, third = invoked(second)
+  const left_call, fourth = invoked(third)
+  const left, final = invoked(fourth)
+  case right_call when direct(fn) then test.assert(fn.name == "mark") else raise "missing first count" end
+  case marker when direct(fn) then test.assert(fn.name == "mark") else raise "missing marker" end
+  case left_call when direct(fn) then test.assert(fn.name == "mark") else raise "missing final count" end
+  case right
+  when inline_storage(_, count, storage, previous, owner, tag) then
+    test.assert(count == first:body().parameters[1] and previous == nil and owner.name == "Bundle" and not tag)
+    case storage when inline_tail(field) then test.assert(field.name == "right") else raise "missing right tail" end
+  else raise "right allocation was materialized eagerly" end
+  case left
+  when inline_storage(_, count, storage, previous) then
+    test.assert(count == fourth:body().parameters[1] and previous == second:body().parameters[1])
+    case storage when inline_tail(field) then test.assert(field.name == "left") else raise "missing left tail" end
+  else raise "lost second independent tail" end
+  case invoked(final)
+  when alloc_record(owner, values) then
+    test.assert(owner.name == "Bundle" and #values == 3)
+    test.assert(values[1] == final:body().parameters[1] and values[2] == second:body().parameters[1])
+    test.assert(values[3] == third:body().parameters[1])
+  else raise "no final combined record" end
+  const zero, union_alloc = invoked(single.entry)
+  case zero
+  when inline_storage(_, count, _, _, _, tag) then
+    test.assert(tag.name == "data" and count.span:text() == "0")
+  else raise "zero-length tail lost independent identity" end
+  case invoked(union_alloc) when alloc_variant(owner) then test.assert(owner.name == "Data")
+  else raise "expected a fused union variant" end
+  const object, write = invoked(row.entry)
+  case object
+  when inline_storage(_, count, storage) then
+    test.assert(count == nil)
+    case storage when inline_field(field) then test.assert(field.name == "item") else raise "not a fixed slot" end
+  else raise "eager aggregate allocation" end
+  case invoked(write) when alloc_record(owner) then test.assert(owner.name == "Row") else raise "missing record" end
+end
+
+function test_original_interior_owners_survive_reassignment(_: test.Context)
+  const ir = verified(graph([[foreign import "invoke.h"
+record Row native:foreign Element end
+function use(row:Row, items:owned int[], external:foreign *int):integer
+  local address:foreign *int=items[0]
+  local field:foreign *Element=row.native
+  local raw:foreign *int=external[1]
+  items=foreign int.new_array(4)
+  row=Row(foreign Element.new())
+  return (address[0] as integer)+(field.x as integer)+(raw[0] as integer)
+end]]).ordered[1])
+  const fn = ir.functions[2]
+  const args = fn.entry:body().parameters
+  local first, second = false, false
+  for i = 1, #fn.blocks do
+    const code = fn.blocks[i]:body().instructions
+    for j = 1, #code do
+      case code[j].op
+      when store(home, input) then
+        case home.kind when root_slot() then
+          test.assert(input ~= args[3])
+          if input == args[1] then first = true elseif input == args[2] then second = true end
+        end
+      end
+    end
+  end
+  test.assert(first and second)
+end
+
+function test_raw_automatic_extent_and_character_array(_: test.Context)
+  const ir = verified(graph([[foreign import "lua.h"
+foreign function rewrite(v:int):int
+  local buffer=foreign int.new_array(1)
+  buffer[0]=v
+  return buffer[0]
+end
+function macro():string return ffi.LUA_VERSION as string end
+function cast():string
+  local bytes=foreign unsigned char.new_array(4)
+  return (bytes as foreign const *char) as string(4)
+end]]).ordered[1])
+  local extent, macro, identity = false, false, false
+  for i = 1, #ir.functions do
+    for j = 1, #ir.functions[i].blocks do
+      const block = ir.functions[i].blocks[j]:body()
+      for k = 1, #block.instructions do
+        case block.instructions[k].op
+        when allocate_c(_, count, storage) then
+          case storage when automatic_array(n) then
+            if n == 1 then
+              case producer(ir.functions[i], count) when c_constant(c) then
+                case c when integer(v) then extent = v == n end
+              end
+            end
+          end
+        end
+      end
+      case block.terminator
+      when invoke(op) then
+        case op
+        when c_bytes(input, count) then
+          case producer(ir.functions[i], input)
+          when c_subarray(address, fields) then
+            case producer(ir.functions[i], address)
+            when c_global_address(decl) then
+              macro = decl.origin.name == "LUA_VERSION" and decl.macro ~= nil and #fields == 0 and not count
+            end
+          when borrow(source_value) then
+            case producer(ir.functions[i], source_value) when c_storage() then identity = count ~= nil end
+          end
+        end
+      end
+    end
+  end
+  test.assert(extent, "raw array did not use the checked C integer extent")
+  test.assert(macro, "character macro was not copied from its declared storage")
+  test.assert(identity, "counted copy lost the original fixed array")
+end
+
+function test_alias_and_enumerator_authority(_: test.Context)
+  const ir = verified(graph([[foreign import "invoke.h"
+local function read(p:foreign *Dated):integer
+  return (p.secs as integer) + (ffi.FLAG_ALIAS as integer)
+end]]).ordered[1])
+  const reject = function(alias: boolean, label: string)
+    const changed: {c.Declaration} = {}
+    for i = 1, #ir.c_declarations do
+      const decl = ir.c_declarations[i]
+      local layout?, owner? = decl.layout, decl.enum_owner
+      if alias and layout and layout:lookup("secs") then
+        const members: {c.CField} = {}
+        for j = 1, #layout.fields do
+          const field = layout.fields[j]
+          if field.name == "secs" and field.alias then
+            const other = c.Macro(field.alias.origin, strings.rep("x", 32))
+            members[j] = c.CField(field.name, field.ty, field.bit_offset, field.bit_width,
+                                  field.alignment, field.is_flexible, field.path, other)
+          else members[j] = field end
+        end
+        layout = c.CRecordLayout(layout.size, layout.alignment, members as const {c.CField})
+      elseif not alias and decl.origin.name == "FLAG_ALIAS" then owner = nil end
+      changed[i] = c.Declaration(decl.origin, decl.ty, layout, decl.constant_bits, decl.category, decl.macro, owner)
+    end
+    const bad = tir.TirModule(ir.name, ir.target, ir.phase, ir.declared, ir.requirements, ir.functions,
+                              ir.environment, ir.adapters, ir.local_entries, ir.imported_layouts, ir.local_layouts,
+                              changed as const {c.Declaration})
+    case verifier.semantic(bad, active)
+    when failed(issues) then
+      case issues[1].reason
+      when located(problem) then test.assert(problem.label == label, describe(issues[1]))
+      else raise describe(issues[1]) end
+    else raise "accepted a projection without its C declaration evidence" end
+  end
+  reject(true, "CField")
+  reject(false, "CDeclaration")
+end
+
 function test_lua_storage_bridges(_: test.Context)
   const ir = verified(graph([[foreign import "titan/ffi.h"
 local record Box
@@ -186,7 +365,7 @@ local foreign function peek(owner:*Udata):TValue
 end
 function access(v:value):value
   local state=L
-  local module=M
+  local module=M as foreign *Udata
   local t:foreign TValue=v
   return t
 end]]).ordered[1])

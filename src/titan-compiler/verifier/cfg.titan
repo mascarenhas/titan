@@ -30,6 +30,7 @@ local record Graph
   const homes: {tir.Home: boolean}
   const regions: {tir.Region: boolean}
   const order: {Node}
+  placements: {tir.Def: boolean}?
 end
 
 -- Declared types still live in static instruction evidence. No rigid
@@ -234,6 +235,7 @@ local function Cursor:use(def: tir.Def)
     end
     if not hidden then raise problem(def.span, "OutlineUse", "SSA value escaped its activation; use a shared home") end
   end
+  if self.graph.placements and self.graph.placements[def] ~= nil then self:inline_use(def, site) end
   if site.position > 0 and not site.exit then
     case site.node.body.instructions[site.position].op
     when c_reference() then self:reference_use(def)
@@ -313,6 +315,11 @@ local function Graph:verify(cancel: diagnostic.Cancel): boolean
     node.body.terminator:each_input(use)
     cursor.position = cursor.position + 1
     cursor:edges()
+  end
+  if self.placements then
+    for def, consumed in iteration.pairs(self.placements) do
+      if not consumed then raise problem(def.span, "InlineOrder", "preflight has no owning allocation") end
+    end
   end
   if #self.fn.regions > 0 then self:recovery() end
   self:storage()

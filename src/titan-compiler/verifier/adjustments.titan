@@ -39,7 +39,11 @@ end
 
 local function byte_source(ty: types.Type): boolean
   case ty
-  when foreign(raw) then case cmodel.normalized(raw) when pointer(base) then return character_buffer(base) end
+  when foreign(raw) then
+    case cmodel.normalized(raw)
+    when pointer(base) then return character_buffer(base)
+    when array(base) then return character_buffer(base)
+    end
   when owned(raw) then case cmodel.normalized(raw) when array(base) then return character_buffer(base) end
   end
   return false
@@ -168,6 +172,11 @@ local function Module:adjustment(from: types.Type, to: types.Type, plan: types.A
       when map() then case to when map() then return end
       when option() then case to when option() then return end
       when parameter() then case to when nominal() then return end
+      when nominal(owner, args) then
+        case to
+        when nominal(other, params) then
+          if owner:same(other) and self:comparable_owners(owner, args, params) then return end
+        end
       end
     end
   when callable(adapter) then
@@ -229,7 +238,8 @@ local function Module:adjustment(from: types.Type, to: types.Type, plan: types.A
       self:adjustment(a, b, inner, test_only, span)
       return
     end
-  when array_freeze() then
+  when array_freeze(in_place) then
+    if in_place and test_only then raise problem(span, "LinearFreeze", "predicates cannot consume Array ownership") end
     case from when array(q, item) then
       case q when mutable() then if to:same(types.Type.array(types.Qualifier.immutable(), item)) then return end end
     end

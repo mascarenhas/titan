@@ -16,7 +16,7 @@ local function numeric(ty: cmodel.CType): boolean
   when integer() then return true
   when plain_char() then return true
   when floating() then return true
-  when tag(_, kind) then case kind when c_enum() then return true else return false end
+  when tag(_, _, _, _, carrier) then return carrier ~= nil
   else return false end
 end
 
@@ -31,7 +31,20 @@ local function to_c(from: types.Type, to: cmodel.CType): boolean
   when plain_char() then return from:same(integer_type)
   when c_bool() then return from:same(boolean_type) or from:same(integer_type)
   when floating() then return from:same(float_type) or from:same(integer_type)
-  when pointer() then return from:same(nil_type)
+  when pointer(item) then
+    if from:same(nil_type) then return true end
+    case cmodel.normalized(item)
+    when void_type() then
+      case from
+      when nominal() then return true
+      when array() then return true
+      when map() then return true
+      when callable() then return true
+      end
+    end
+    return false
+  when array(_, size) then return not size and from:same(nil_type)
+  when tag(_, _, _, _, carrier) then return carrier ~= nil and from:same(integer_type)
   else return false end
 end
 
@@ -44,7 +57,7 @@ local function from_c(input: types.Type, target: types.Type): boolean
     when floating() then return target:same(float_type)
     when c_bool() then return target:same(boolean_type) or target:same(integer_type)
     when pointer() then return target:same(boolean_type)
-    when tag(_, kind) then case kind when c_enum() then return target:same(integer_type) end
+    when tag(_, _, _, _, carrier) then return carrier ~= nil and target:same(integer_type)
     end
   end
   return false
@@ -118,6 +131,7 @@ end
 
 local function field_matches(item: cmodel.CField, expected: cmodel.CField): boolean
   if item == expected then return true end
+  if not same_macro(item.alias, expected.alias) then return false end
   if item.name ~= expected.name or not item.ty:same(expected.ty) or item.bit_offset ~= expected.bit_offset or
      item.bit_width ~= expected.bit_width or item.alignment ~= expected.alignment or
      item.is_flexible ~= expected.is_flexible or #item.path ~= #expected.path then return false end
@@ -131,15 +145,27 @@ end
 
 local function Module:check_field(ty: types.Type, field: cmodel.CField, span: source.Span, writing: boolean)
   const layout = self:c_layout(ty, span, writing)
-  for i = 1, #layout.fields do
-    if field_matches(field, layout.fields[i]) then
-      const _, immutable = cmodel.normalized(field.ty)
-      if writing and immutable then raise problem(span, "ConstCField", "write to a const C member") end
-      if field.is_flexible then raise problem(span, "FlexibleMember", "field has no fixed extent") end
-      return
-    end
+  const selected? = layout:lookup(field.name)
+  if not selected or not field_matches(field, selected) then
+    raise problem(span, "CField", "C member does not match its selected declaration: " .. field.name)
   end
-  raise problem(span, "CField", "C member does not match its selected declaration: " .. field.name)
+  const _, immutable = cmodel.normalized(field.ty)
+  if writing and immutable then raise problem(span, "ConstCField", "write to a const C member") end
+  if field.is_flexible and writing then raise problem(span, "FlexibleMember", "cannot assign a flexible array as an object") end
+end
+
+-- Distinct source spellings may still name the same bytes. In particular,
+-- assigning either an enclosing record or an alternate arm of a promoted
+-- anonymous union conflicts with a previous nested member initialization.
+local function conflicting(a: cmodel.CField, b: cmodel.CField): boolean
+  if #a.path == 0 then return #b.path > 0 and b.path[1].name == a.name end
+  if #b.path == 0 then return a.path[1].name == b.name end
+  local i = 1
+  while i <= #a.path and i <= #b.path do
+    if a.path[i].ordinal ~= b.path[i].ordinal then return a.path[i].owner_union end
+    i = i + 1
+  end
+  return true
 end
 
 local function Graph:c_literal(layout: cmodel.CRecordLayout, items: const {tir.CInit}, output: tir.Def, span: source.Span)
@@ -166,6 +192,9 @@ local function Graph:c_literal(layout: cmodel.CRecordLayout, items: const {tir.C
     const field, input = items[i].field, items[i].input
     if seen[field.name] then raise problem(span, "DuplicateCField", "C field initialized twice") end
     self.module:check_field(output.ty, field, span, false)
+    for j = 1, i - 1 do
+      if conflicting(items[j].field, field) then raise problem(span, "UnionFields", "overlapping C member initializers") end
+    end
     seen[field.name] = true
     expect(input, c_value(field.ty))
     if self.module.physical then ordinary_carrier(input) end
@@ -312,6 +341,13 @@ local function raw_instruction(inst: tir.Inst)
   when c_global() then return
   when c_global_address() then return
   when c_reference() then return
+  when allocate_c(_, _, storage) then
+    case storage
+    when automatic_array() then return
+    when automatic_object() then return
+    when automatic_view() then return
+    end
+  when borrow(owner) then case owner.ty when foreign() then return end
   when c_field_address() then return
   when c_member() then return
   when record_field() then return

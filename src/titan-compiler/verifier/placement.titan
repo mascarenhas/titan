@@ -1,0 +1,119 @@
+-- An inline_storage is a layout cursor, not a C address. Only its selected
+-- successor preflight and the final owning allocation may consume it.
+local function inline_field(storage: types.CStorage, span: source.Span): (types.Field, boolean)
+  case storage
+  when inline_field(field) then return field, false
+  when inline_tail(field) then return field, true
+  else raise problem(span, "InlineStorage", "expected a checked nominal allocation plan") end
+end
+
+local function same_variant_site(a: types.Variant?, b: types.Variant?): boolean
+  if not a or not b then return a == b end
+  return same_variant(a, b)
+end
+
+local function Graph:inline_storage(payload: cmodel.CType, count: tir.Def?, storage: types.CStorage,
+                                    previous: tir.Def?, owner: types.Owner, variant: types.Variant?,
+                                    output: tir.Def, span: source.Span)
+  const field, tail = inline_field(storage, span)
+  if count and not integral(count.ty) then raise problem(span, "CExtent", "inline extent must be integral") end
+  if self.module.physical then
+    carrier(output, pointer_rep)
+    if count then ordinary_carrier(count) end
+  end
+  if previous then
+    const first? = self:allocation(previous)
+    if not first then raise problem(span, "InlineOrder", "missing preflight predecessor") end
+    case first
+    when inline_storage(_, _, _, _, old_owner, old_variant) then
+      if not old_owner:same(owner) or not same_variant_site(variant, old_variant) then
+        raise problem(span, "InlineOrder", "preflight belongs to a different allocation")
+      end
+    else raise problem(span, "InlineOrder", "preflight predecessor is not an allocation cursor") end
+  end
+  const expected = foreign_type(field.ty, span)
+  if not output.ty:same(field.ty) then raise problem(span, "InlineStorage", "preflight field type mismatch") end
+  if tail then
+    if not count or (not variant and not field.is_const) then
+      raise problem(span, "InlineStorage", "a mutable pointer or absent count cannot select a tail")
+    end
+    case cmodel.normalized(expected)
+    when pointer(item) then if item:same(payload) then return end
+    when array(item, extent) then if extent == nil and item:same(payload) then return end
+    end
+  else
+    case cmodel.normalized(expected)
+    when tag(_, kind, complete) then
+      case kind
+      when c_enum() then
+      else
+        if complete and not count and expected:same(payload) then
+          const layout = self.module:c_layout(field.ty, span, false)
+          const fields = layout:physical_count()
+          if fields == 0 or not layout.fields[fields].is_flexible then return end
+        end
+      end
+    when array(item, extent) then
+      if count and extent and item:same(payload) and self:literal_count(count) == extent then return end
+    end
+  end
+  raise problem(span, "InlineStorage", "fresh storage does not match the fixed member or trailing allocation")
+end
+
+-- Only a private continuation parameter can carry a cursor. A second
+-- argument or predecessor could otherwise hide it in an ordinary phi.
+local function Graph:placement_result(normal: tir.ExitEdge, span: source.Span)
+  const edge = normal.continuation
+  const dest = self.nodes[edge.target]
+  if #edge.arguments ~= 1 or edge.arguments[1] ~= normal.produced[1] or
+     #dest.incoming ~= 1 or #dest.body.parameters ~= 1 then
+    raise problem(span, "InlineEscape", "preflight requires its own continuation parameter")
+  end
+  if not self.placements then self.placements = {} end
+  self.placements[dest.body.parameters[1]] = false
+end
+
+local function Graph:placement(owner: types.Owner, variant: types.Variant?, values: const {tir.Def},
+                                fields: const {types.Field}, span: source.Span): boolean
+  if not self.placements then return false end
+  local heads = 0
+  local cursors: {tir.Def:boolean}?, previous: {tir.Def:boolean}?
+  for i = 1, #values do
+    const cursor = values[i]
+    if self.placements[cursor] ~= nil then
+      case self:allocation(cursor)
+      when inline_storage(_, _, storage, before, declared, tag) then
+        if not fields[i] or not declared:same(owner) or not same_variant_site(variant, tag) or
+           not same_field(inline_field(storage, span), fields[i]) then
+          raise problem(span, "InlineStorage", "cursor does not belong to this constructor slot")
+        end
+        if not cursors then cursors, previous = {}, {} end
+        if self.placements[cursor] or (before and previous[before]) then
+          raise problem(span, "InlineOrder", "placement cursor is reused or branched")
+        end
+        if before then previous[before] = true else heads = heads + 1 end
+        self.placements[cursor], cursors[cursor] = true, true
+      end
+    end
+  end
+  if not cursors then return false end
+  if heads ~= 1 then raise problem(span, "InlineOrder", "expected one construction cursor chain") end
+  for key in iteration.pairs(previous) do
+    if not cursors[key] then raise problem(span, "InlineOrder", "cursor escaped its original constructor") end
+  end
+  return true
+end
+
+local function Cursor:inline_use(def: tir.Def, site: Site)
+  if self.position == #self.node.body.instructions + 1 then
+    case self.node.body.terminator
+    when invoke(op) then
+      case op
+      when alloc_record() then return
+      when alloc_variant() then return
+      when inline_storage(_, count, _, previous) then if previous == def and count ~= def then return end
+      end
+    end
+  end
+  raise problem(site.node.block.span, "InlineEscape", "preflight descriptor used as an ordinary C value")
+end

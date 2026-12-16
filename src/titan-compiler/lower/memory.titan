@@ -10,6 +10,26 @@ local union CBase
   address(tir.Def)
 end
 
+-- Wire the *previous written fresh expression*, not the previous formal or
+-- field. Its checked cumulative size is input to this actual's overflow
+-- guard. A nested constructor has an independent local cursor in project().
+local function Builder:preflight(expr: checker.Expression, construction: checker.Construction,
+                                  previous: tir.Def?): tir.Def?
+  case expr.kind
+  when allocate_c(payload, count, storage) then
+    case storage when inline_field() then when inline_tail() then else return nil end
+    local n: tir.Def?
+    if count then n = self:expression(count) end
+    case construction
+    when record_type(owner) then
+      return self:define(tir.Op.inline_storage(payload, n, storage, previous, owner), expr.ty, expr.span)
+    when variant(owner, tag) then
+      return self:define(tir.Op.inline_storage(payload, n, storage, previous, owner, tag), expr.ty, expr.span)
+    end
+  end
+  return nil
+end
+
 local function Builder:release(mark: Anchor?, span: source.Span)
   while self.anchors ~= mark do
     const item = self.anchors

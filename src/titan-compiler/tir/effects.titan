@@ -123,6 +123,8 @@ function effects(op: Op): abi.Effects
     when foreign(ty) then
       case cmodel.normalized(ty)
       when integer(_, bits, signed) then if bits >= 64 and not signed then return guard end
+      when tag(_, _, _, _, carrier) then
+        if carrier and carrier.bits >= 64 and not carrier.signed then return guard end
       when floating(format) then case format when long_double() then return guard end
       end
     end
@@ -165,11 +167,13 @@ function effects(op: Op): abi.Effects
     case plan
     when view() then return pure
     when array_check() then return guard
+    when array_freeze(in_place) then return in_place and write or construction
     when unwrap() then return guard
     else return construction end
   when type_test() then return read
   when c_bytes(_, _, test_only) then return test_only and read or poll:effects()
   when borrow() then return read
+  when inline_storage() then return guard
   when allocate_c(_, _, storage) then
     case storage when owned() then return construction else return write end
   when c_storage() then return read

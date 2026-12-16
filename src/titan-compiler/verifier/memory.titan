@@ -28,7 +28,7 @@ local function can_borrow(owner: types.Type, target: cmodel.CType): boolean
     if base then return compatible_element(base, dest) end
   when foreign(storage) then
     case cmodel.normalized(storage)
-    when array(item) then return compatible_element(item, dest)
+    when array(item) then return compatible_element(item, dest) or pointer_conversion(cmodel.CType.pointer(item), target)
     end
   end
   return false
@@ -41,6 +41,7 @@ local function integral(ty: types.Type): boolean
     case cmodel.normalized(raw)
     when integer() then return true
     when plain_char() then return true
+    when tag(_, _, _, _, carrier) then return carrier ~= nil
     end
   end
   return false
@@ -132,6 +133,8 @@ end
 
 local function allocation_type(payload: cmodel.CType, storage: types.CStorage, ty: types.Type, count: tir.Def?): boolean
   case storage
+  when inline_field() then return false
+  when inline_tail() then return false
   when owned() then
     case ty
     when owned(raw) then
@@ -156,6 +159,16 @@ local function allocation_type(payload: cmodel.CType, storage: types.CStorage, t
   return false
 end
 
+local function Graph:literal_count(count: tir.Def): integer?
+  const op? = self:producer(count)
+  if not op then return nil end
+  case op
+  when constant(item) then case item when integer(n) then return n end
+  when c_constant(item) then case item when integer(n) then return n end
+  end
+  return nil
+end
+
 local function Graph:allocation_plan(payload: cmodel.CType, count: tir.Def?, storage: types.CStorage,
                                       outputs: const {tir.Def}, span: source.Span)
   const result = single(outputs, span)
@@ -167,11 +180,8 @@ local function Graph:allocation_plan(payload: cmodel.CType, count: tir.Def?, sto
   when automatic_array(n) then automatic = n
   when automatic_view(n) then automatic = n
   end
-  if automatic then
-    local declared: integer?
-    const op? = self:producer(count)
-    if op then case op when constant(item) then case item when integer(n) then declared = n end end end
-    if automatic ~= declared then raise problem(span, "CExtent", "automatic extent differs from its checked constant") end
+  if automatic and automatic ~= self:literal_count(count) then
+    raise problem(span, "CExtent", "automatic extent differs from its checked constant")
   end
   local aggregate, flexible = false, false
   case cmodel.normalized(payload)
@@ -184,7 +194,8 @@ local function Graph:allocation_plan(payload: cmodel.CType, count: tir.Def?, sto
       if not complete then raise problem(span, "CStorage", "incomplete C allocation") end
       const layout = self.module:c_layout(types.Type.foreign(payload), span, false)
       aggregate = true
-      flexible = #layout.fields > 0 and layout.fields[#layout.fields].is_flexible
+      const fields = layout:physical_count()
+      flexible = fields > 0 and layout.fields[fields].is_flexible
     end
   end
   case storage

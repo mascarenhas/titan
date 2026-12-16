@@ -169,13 +169,23 @@ local function Graph:allocate_variant(owner: types.Owner, variant: types.Variant
                                        output: tir.Def, span: source.Span)
   const shape = self.module:union_of(output.ty, span)
   self.module:variant(shape, variant, span)
-  if not owner:same(shape.owner) or owner.module ~= self.module.ir.name or
-     not same_callable(self.fn.symbol, variant.constructor) then
-    raise problem(span, "VariantConstructor", "variant allocation outside its declaring constructor")
+  if not owner:same(shape.owner) then raise problem(span, "VariantConstructor", "different union owner") end
+  const placing = self:placement(owner, variant, args, variant.parts, span)
+  if placing then
+    if #args ~= #variant.parts then raise problem(span, "VariantConstructor", "wrong constructor arity") end
+    case output.ty when nominal(_, actual) then
+      for i = 1, #args do
+        expect(args[i], self.module:member_type(variant.parts[i].ty, shape.scheme, actual, span))
+      end
+    end
+  else
+    if owner.module ~= self.module.ir.name or not same_callable(self.fn.symbol, variant.constructor) then
+      raise problem(span, "VariantConstructor", "variant allocation outside its declaring constructor")
+    end
+    const sig = self.module.physical and variant.constructor.erased or variant.constructor.declared
+    arguments(args, sig.inputs, span)
+    expect(output, sig.results[1])
   end
-  const sig = self.module.physical and variant.constructor.erased or variant.constructor.declared
-  arguments(args, sig.inputs, span)
-  expect(output, sig.results[1])
 end
 
 local function Graph:case_part(subject: tir.Def, variant: types.Variant, part: types.Field,

@@ -167,7 +167,14 @@ local function Printer:operation(op: Op): string
     when automatic_object() then return "allocate.c.object"
     when automatic_array(n) then return "allocate.c.array " .. n
     when automatic_view(n) then return "allocate.c.view " .. n
+    when inline_field() then return "invalid.unfused.field"
+    when inline_tail() then return "invalid.unfused.tail"
     end
+  when inline_storage(_, _, storage, _, owner) then
+    case storage
+    when inline_field(field) then return "preflight.field " .. owner.name .. "." .. field.name
+    when inline_tail(field) then return "preflight.tail " .. owner.name .. "." .. field.name
+    else return "invalid.inline.storage" end
   when c_storage(home) then return "storage.c h" .. self.homes[home]
   when c_subarray() then return "subarray.c"
   when c_index(_, _, _, bounds) then

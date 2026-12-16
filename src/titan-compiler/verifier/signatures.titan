@@ -149,6 +149,7 @@ local function Graph:terminator(node: Node)
     if not effect.raises and not effect.suspends then raise problem(origin, "PureInvoke", "operation has no nonlocal exit") end
     self:operation(op, normal.produced, origin, node.body.inline_frame)
     case op
+    when inline_storage() then self:placement_result(normal, origin)
     when scope_publish(place) then self:publication(node, place, normal, origin)
     when protect(region, entry) then
       if region.parent ~= node.body.scope or normal.continuation.target ~= entry or

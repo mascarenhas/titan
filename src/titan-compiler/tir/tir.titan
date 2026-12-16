@@ -395,6 +395,10 @@ union Op
   c_bytes(input: Def, count: Def?, test_only: boolean)
   borrow(owner: Def, target: cmodel.CType)
   allocate_c(payload: cmodel.CType, count: Def?, storage: types.CStorage)
+  -- Preflight only. This descriptor is confined to one construction; no C
+  -- object or raw backing is materialized before its final nominal owner.
+  inline_storage(payload: cmodel.CType, count: Def?, storage: types.CStorage, previous: Def?,
+                 owner: types.Owner, variant: types.Variant?)
   -- Fixed arrays retain the actual enclosing storage, never an aggregate copy.
   c_storage(home: Home, path: const {cmodel.CField})
   c_subarray(address: Def, path: const {cmodel.CField})

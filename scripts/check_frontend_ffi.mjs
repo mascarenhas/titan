@@ -22,11 +22,12 @@ const settings = {
 };
 const suite = mode ? 'compiler_tests.tir_ffi_test' : 'compiler_tests.checker_ffi_test';
 const cases = mode
-  ? ['aggregate_snapshot', 'aliased_recovery', 'automatic_and_counted_storage', 'borrowed_call_owners',
+  ? ['aggregate_snapshot', 'alias_and_enumerator_authority', 'aliased_recovery', 'automatic_and_counted_storage', 'borrowed_call_owners',
     'canonical_and_copied_entries', 'captured_const_address', 'checked_index_order', 'closed_catalog', 'headerless_entry',
-    'lua_storage_bridges',
+    'inline_storage_in_lexical_order', 'lua_storage_bridges',
     'mismatched_adapter_and_storage', 'no_hidden_state_in_raw_body', 'numeric_cast_modes',
-    'plain_character', 'projected_call_owners', 'promoted_storage', 'raw_numeric_loop', 'scope_adoption',
+    'original_interior_owners_survive_reassignment', 'plain_character', 'projected_call_owners', 'promoted_storage',
+    'raw_automatic_extent_and_character_array', 'raw_numeric_loop', 'scope_adoption',
     'stable_subobject_address', 'variadic_witness']
   : ['aggregate_plans', 'callback_and_aliases', 'character_identity', 'closed_completion', 'counter_calls',
     'foreign_diagnostics', 'qualified_storage', 'query_recovery', 'transitive_copies', 'variadic_and_layout_closure'];

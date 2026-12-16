@@ -47,6 +47,39 @@ function run(): Cell return { count = bump(1), text = "ok", count = bump(2) } en
   else raise "expected record literal allocation" end
 end
 
+local function escaped_cursor(duplicate: boolean, expose: boolean): diagnostic.Result<|tir.TirModule|>
+  const span = location()
+  const entry, next_block, failure = tir.Block(span), tir.Block(span), tir.Block(span)
+  const owner = types.Owner("app", "Buffer", types.OwnerKind.record_type())
+  const item = cmodel.CType.integer(3, 32, true)
+  const ty = types.Type.foreign(cmodel.CType.array(item, nil))
+  const field = types.Field("items", ty, true, 0)
+  const n, size = tir.Def(int, nil, span), tir.Def(ty, nil, span)
+  const first, second = tir.Def(ty, nil, span), tir.Def(ty, nil, span)
+  const err, trace = tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)
+  const raised, saved = tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)
+  const request = tir.Op.inline_storage(item, n, types.CStorage.inline_tail(field), nil, owner)
+  local normal = result_edge(next_block, {size})
+  const params = {first}
+  if duplicate then
+    normal = tir.ExitEdge({size}, tir.Edge(next_block, {size, size}))
+    params[2] = second
+  end
+  const invoke_check = tir.Term.invoke(request, normal, result_edge(failure, {err, trace}), nil, span)
+  entry:seal(tir.Body({}, {iconst(n, 3)}, invoke_check))
+  const code: {tir.Inst} = {}
+  if expose then code[1] = tir.Inst({}, tir.Op.keep_alive(duplicate and second or first), span) end
+  next_block:seal(tir.Body(params as const {tir.Def}, code as const {tir.Inst}, tir.Term.ret({})))
+  failure:seal(tir.Body({raised, saved}, {}, tir.Term.propagate(raised, saved)))
+  return semantic(scalar_symbol({}, {}), {entry, next_block, failure})
+end
+
+function test_preflight_cursor_cannot_escape_or_be_dropped(_: test.Context)
+  rejected(escaped_cursor(false, true), "InlineEscape")
+  rejected(escaped_cursor(true, true), "InlineEscape")
+  rejected(escaped_cursor(false, false), "InlineOrder")
+end
+
 function test_unpublished_private_field_evidence(_: test.Context)
   const ir = compile([[record Box local secret: integer text: string end
 function read(b: Box): integer return b.secret end]])

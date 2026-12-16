@@ -47,12 +47,17 @@ local function Builder:select_slots(slots: const {checker.Slot}, values: {tir.De
 end
 
 local function Builder:project(actuals: const {checker.Actual}, slots: const {checker.Slot}, span: source.Span,
-                                varargs: checker.Varargs?, element: types.Type?): (const {tir.Def}, tir.Home?)
+                                varargs: checker.Varargs?, element: types.Type?,
+                                construction: checker.Construction?): (const {tir.Def}, tir.Home?)
   const values: {tir.Def} = {}
   local projected: (const {tir.Def})?, rest: tir.Append?
+  local cursor: tir.Def?
   for i = 1, #actuals do
     const actual = actuals[i]
-    if i == #actuals then
+    const fresh? = construction and self:preflight(actual.expr, construction, cursor)
+    if fresh then
+      cursor, values[i] = fresh, fresh
+    elseif i == #actuals then
       projected, rest = self:flatten(actual.expr, nil, i, nil)
       if projected[1] then values[i] = self:adjust(projected[1], actual.conversion, actual.expr.span) end
     else
@@ -120,6 +125,14 @@ end
 
 local function Builder:produce(plan: checker.CallPlan, span: source.Span, inherit: tir.Home?,
                                 prefix: integer?): (const {tir.Def}, tir.Run?)
+  if plan.construction then
+    const values = self:project(plan.actuals, plan.slots, span, nil, nil, plan.construction)
+    const ty = plan.results.fixed[1]
+    case plan.construction
+    when record_type(owner) then return {self:define(tir.Op.alloc_record(owner, values), ty, span)}, nil
+    when variant(owner, tag) then return {self:define(tir.Op.alloc_variant(owner, tag, values), ty, span)}, nil
+    end
+  end
   const fixed = plan.results.fixed
   const request = plan.results.lua_request
   const output? = self:result_buffer(plan.results.tail, #fixed, request, span, inherit, prefix)
@@ -241,6 +254,9 @@ local function Builder:expression(expr: checker.Expression, anchor: checker.Bind
     return array, nil
   when adjust(inner, plan) then
     const input, run? = self:expression(inner)
+    case plan
+    when array_freeze() then plan = types.Adjustment.array_freeze(self.unit.checked:consumes_array(plan))
+    end
     return self:define(tir.Op.adjust(input, ty, plan), ty, span), run
   when type_test(inner, target, plan) then
     return self:define(tir.Op.type_test(self:expression(inner), target, plan), boolean_type, span), nil
@@ -250,7 +266,7 @@ local function Builder:expression(expr: checker.Expression, anchor: checker.Bind
     if count then n = self:expression(count) end
     return self:define(tir.Op.allocate_c(payload, n, storage), ty, span), nil
   when c_bytes(inner, count, test_only) then
-    const input = self:expression(inner)
+    const input = self:c_base(inner)
     local length: tir.Def?
     if count then length = self:expression(count) end
     const result = self:define(tir.Op.c_bytes(input, length, test_only), ty, span)
@@ -295,7 +311,7 @@ local function Builder:expression(expr: checker.Expression, anchor: checker.Bind
     return self:define(tir.Op.concat(strings), ty, span), nil
   when map(entries) then return self:map_literal(ty, entries, span), nil
   when record_literal(owner, actuals, slots) then
-    const fields = self:project(actuals, slots, span)
+    const fields = self:project(actuals, slots, span, nil, nil, checker.Construction.record_type(owner))
     return self:define(tir.Op.alloc_record(owner, fields), ty, span), nil
   when convert(inner, plan) then
     -- A C arithmetic operand can decay a fixed array implicitly. Comparing
