@@ -196,6 +196,10 @@ local function Image:initialize(init: Function, resolver: Function, view: intege
                                               self:int(i - 1), self:int(flag(symbol.receiver ~= nil))})
     end
   end
+  for i = 1, #self.writer_order do
+    const writer = self.writer_order[i]
+    self:helper(abi.Helper.array_writer(), {state, module, self:int(writer.slot), self:address(writer.fn)})
+  end
   if self.initializer then self:call(self.initializer, {state, module, self:none()}) end
   self:ret(self:external("titan_runtime_publish", ptr, {ptr, ptr, ptr}, {state, view, module}))
 end
@@ -272,6 +276,7 @@ local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagn
     end
   end
   slots = self:interface_slots(slots, symbols)
+  slots = self:array_writers(ir, slots)
   const pool = self:string_pool(ir, slots)
   if #pool > 0 then slots = slots + 1 end
   const imports, payload = self:import_plan(ir, slots)
@@ -328,6 +333,7 @@ local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagn
   const table = self:array(members as const {integer}, prefix .. "members")
   const init = self:declare(prefix .. "init", public, ptr, {ptr}, uwtable)
   const resolver = self:declare(prefix .. "symbols", public, ptr, {ptr})
+  self:array_writer_bodies(resolver)
   const manifest = self:manifest(name, prefix, payload, traced, symbols, resolver)
   symbols[#symbols + 1] = Symbol("__titan_transfer_manifest", manifest)
   const info = self:structure({name, self:counted(self.spec.abi_key), self:address(init), self:size(#members),

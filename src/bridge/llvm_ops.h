@@ -70,6 +70,11 @@ enum titan_llvm_op {
     TLB_FPTOSI,       /* output, double, integer type */
     TLB_FPTOUI,       /* output, double, integer type */
     TLB_SITO_F32,     /* output, integer, rounded once to float bits */
-    TLB_UITO_F32
+    TLB_UITO_F32,
+    TLB_FADD, TLB_FSUB, TLB_FMUL, TLB_FDIV, /* output, double lhs, double rhs */
+    TLB_FNEG,                         /* output, double operand */
+    TLB_AND, TLB_OR, TLB_XOR,         /* output, integer lhs, integer rhs */
+    TLB_ULT,                         /* output, unsigned integer lhs, rhs */
+    TLB_FEQ, TLB_FNE, TLB_FLT, TLB_FLE /* output, double lhs, rhs */
 };
 #endif

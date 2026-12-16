@@ -39,6 +39,9 @@ local function Image:component(fn: Function, state: integer, module: integer, fr
       end
       const value = self:component(fn, state, module, from, to:required(), input, inner, span)
       return wrap and self:boxed(state, to:required(), value) or value
+    when array_freeze() then return self:array_copy(state, input)
+    when array_check(q) then
+      return self:check_array(fn, state, self:boxed(state, from, input), q, span, nil)
     when view() then return input
     when scalar(step) then
       case step
@@ -197,6 +200,9 @@ local function Flow:predicate(input: tir.Def, target: types.Type, plan: types.Ad
     return image:cast(zext, image:binary(ne, receiver, image:none()), i32)
   end
   case target
+  when array(q) then
+    const array = image:external("titan_vector_backing", ptr, {ptr,ptr,i32}, {self.state,boxed,image:int(qualifier(q))})
+    return image:cast(zext,image:binary(ne,array,image:none()),i32)
   when callable() then return image:external("titan_value_is_callable", i32, {ptr}, {boxed})
   when nominal(owner) then
     const expected = image:metatable(self.values[self.owner], owner)

@@ -167,6 +167,153 @@ void titan_value_failure(lua_State *L, const TValue *value, const char *expected
 }
 void titan_value_error(lua_State *L, const char *message) { luaL_error(L, "%s", message); }
 
+lua_Integer titan_map_length(lua_State *L, Table *table, ptrdiff_t base,
+                              const char *file, int line, int column) {
+    if (checknoTM(table->metatable, TM_LEN)) return l_castU2S(luaH_getn(L, table));
+    TValue map;
+    sethvalue(L, &map, table);
+    luaV_objlen(L, restorestack(L, base), &map);
+    TValue *value = s2v(restorestack(L, base));
+    if (!ttisinteger(value)) titan_value_failure(L, value, "integer tag", file, line, column);
+    return ivalue(value);
+}
+
+int titan_map_equal(lua_State *L, const TValue *left, const TValue *right) {
+    if (luaV_rawequalobj(left, right)) return 1;
+    return ttistable(left) && ttistable(right) && luaV_equalobj(L, left, right);
+}
+
+int titan_value_equal(const TValue *left, const TValue *right) {
+    return luaV_rawequalobj(left, right);
+}
+
+int titan_string_order(lua_State *L, const TValue *left, const TValue *right, int relation) {
+    return relation == 1 ? luaV_lessthan(L, left, right) : luaV_lessequal(L, left, right);
+}
+
+int titan_c_long_double_compare(const void *a, const void *b, int relation) {
+    long double x, y;
+    memcpy(&x, a, sizeof x);
+    memcpy(&y, b, sizeof y);
+    if (!relation) return x == y;
+    return relation == 1 ? x < y : x <= y;
+}
+
+int titan_int_float(lua_Integer x, lua_Number y, int relation) {
+    if (!relation) return titan_eq_intfloat(x, y);
+    return relation == 1 ? titan_lt_intfloat(x, y) : titan_le_intfloat(x, y);
+}
+
+int titan_float_int(lua_Number x, lua_Integer y, int relation) {
+    if (!relation) return titan_eq_intfloat(y, x);
+    return relation == 1 ? titan_lt_floatint(x, y) : titan_le_floatint(x, y);
+}
+
+lua_Integer titan_integer_division(lua_State *L, lua_Integer x, lua_Integer y, int modulo, int line) {
+    if (!y) luaL_error(L, modulo ? "error at line %d, %% by zero" : "error at line %d, divide by zero", line);
+    return modulo ? luaV_mod(L, x, y) : luaV_idiv(L, x, y);
+}
+
+lua_Number titan_numeric_pow(lua_Number x, lua_Number y) { return luai_numpow(NULL, x, y); }
+
+int titan_integer_for(lua_State *L, lua_Integer first, lua_Integer limit, lua_Integer step,
+                      lua_Unsigned *remaining, const char *file, int line, int column) {
+    if (!step) luaL_error(L, "%s:%d:%d: 'for' step is zero", file, line, column);
+    lua_Unsigned start = l_castS2U(first), finish = l_castS2U(limit), stride = l_castS2U(step);
+    if (step > 0) {
+        *remaining = (finish - start) / stride;
+        return first <= limit;
+    }
+    *remaining = (start - finish) / (0u - stride);
+    return first >= limit;
+}
+
+int titan_float_in_range(lua_Number first, lua_Number limit, lua_Number step) {
+    return step > 0 ? first <= limit : first >= limit;
+}
+
+int titan_float_for(lua_State *L, lua_Number first, lua_Number limit, lua_Number step,
+                    const char *file, int line, int column) {
+    if (step == 0) luaL_error(L, "%s:%d:%d: 'for' step is zero", file, line, column);
+    return titan_float_in_range(first, limit, step);
+}
+
+Table *titan_vector_new(lua_State *L, Udata *owner, int slot, lua_Integer capacity, ptrdiff_t base) {
+    Table *mutable_mt, *const_mt;
+    titan_array_metatables(L, &mutable_mt, &const_mt);
+    if (l_castS2U(capacity) > TITAN_ARRAY_MAX_CAPACITY) luaL_error(L, "array index too large");
+    if (slot < 0) return titan_const_array_new(L, const_mt, l_castS2U(capacity), restorestack(L, base));
+    return titan_array_new(L, mutable_mt, l_castS2U(capacity), &owner->uv[slot].uv, restorestack(L, base));
+}
+
+Table *titan_vector_backing(lua_State *L, const TValue *boxed, int qualifier) {
+    Table *mutable_mt, *const_mt;
+    titan_array_cached_metatables(L, &mutable_mt, &const_mt);
+    if (qualifier == 0) return titan_array_try_backing(boxed, mutable_mt);
+    if (qualifier == 1) return titan_array_try_backing(boxed, const_mt);
+    return titan_array_try_backing_either(boxed, mutable_mt, const_mt);
+}
+
+Table *titan_vector_copy(lua_State *L, Table *source, TValue *out) {
+    Table *mutable_mt, *const_mt;
+    titan_array_cached_metatables(L, &mutable_mt, &const_mt);
+    luaL_checkstack(L, 1, "copying an Array");
+    ptrdiff_t saved = savestack(L, L->top.p);
+    setnilvalue(s2v(L->top.p)); L->top.p++;
+    Table *array = titan_array_shallow_copy(L, source, mutable_mt, const_mt, restorestack(L, saved));
+    titan_value_array(L, out, array);
+    L->top.p = restorestack(L, saved);
+    return array;
+}
+
+lua_Integer titan_array_count(Table *array) { return l_castU2S(titan_array_length(array)); }
+
+void titan_array_push_backing(lua_State *L, Table *array) {
+    sethvalue2s(L, L->top.p, array);
+    L->top.p++;
+}
+
+void titan_vector_writer(lua_State *L, Udata *owner, int slot, lua_CFunction writer) {
+    luaL_checkstack(L, 1, "installing an Array writer");
+    setuvalue(L, s2v(L->top.p), owner);
+    L->top.p++;
+    lua_pushcclosure(L, writer, 1);
+    setobj(L, &owner->uv[slot].uv, s2v(L->top.p - 1));
+    luaC_barrierback(L, obj2gco(owner), &owner->uv[slot].uv);
+    lua_pop(L, 1);
+}
+
+Udata *titan_vector_owner(lua_State *L, TitanModuleSymbols resolver) {
+    TValue value = lua_totvalue(L, lua_upvalueindex(1));
+    if (!ttisfulluserdata(&value) || uvalue(&value)->len < sizeof(TitanModuleData) ||
+        ((TitanModuleData *)getudatamem(uvalue(&value)))->symbols != resolver)
+        luaL_error(L, "invalid Titan Array writer owner");
+    return uvalue(&value);
+}
+
+void titan_vector_init(lua_State *L, Table *array, int index, const TValue *input) {
+    lua_assert(index >= 1 && (unsigned)index < array->asize);
+    obj2arr(array, (unsigned)index, input);
+    luaC_barrierback(L, obj2gco(array), input);
+    if (!ttisnil(input)) titan_array_set_length(array, (lua_Unsigned)index);
+}
+
+void titan_vector_read(lua_State *L, Table *array, lua_Integer index, TValue *result) {
+    titan_array_get(array, index, result);
+    if (ttistable(result)) {
+        Table *mutable_mt, *const_mt;
+        titan_array_cached_metatables(L, &mutable_mt, &const_mt);
+        Udata *proxy = titan_array_try_proxy_either(hvalue(result), mutable_mt, const_mt);
+        if (proxy) setuvalue(L, result, proxy);
+    }
+}
+
+void titan_vector_write(lua_State *L, Table *array, lua_Integer index, const TValue *input) {
+    luaL_checkstack(L, 1, "writing an Array");
+    titan_value_push(L, input);
+    titan_array_set_stack(L, array, index, -1);
+    lua_pop(L, 1);
+}
 lua_Integer titan_string_length(TString *value) { return (lua_Integer)tsslen(value); }
 TString *titan_integer_text(lua_State *L, lua_Integer value) { return _integer2str(L, value); }
 TString *titan_float_text(lua_State *L, lua_Number value) { return _float2str(L, value); }

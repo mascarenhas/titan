@@ -147,6 +147,13 @@ local function output_rep(op: tir.Op, span: source.Span): abi.Rep?
   when resume_exit() then
   when global_read() then
   when global_write() then
+  when arithmetic() then
+  when compare() then
+  when unary() then
+  when is_nil() then
+  when length() then
+  when array_init() then
+  when for_step() then
   when instantiate() then
   when case_part() then
   when type_test() then
@@ -230,6 +237,14 @@ local function Graph:declare(block: tir.Block, body: tir.Body)
         raise unsupported(span, "variadic or flexible call result transport")
       end
     when protect(region) then self.landings[region] = failure.continuation.target
+    when arithmetic() then
+    when compare() then
+    when length() then
+    when for_init() then
+    when alloc_array() then
+    when array_set() then
+    when array_get() then
+    when gc_poll() then
     when instantiate() then
     when from_foreign() then
     when raw_call() then
@@ -297,7 +312,7 @@ local function Graph:action(original: tir.Action): tir.Action
   case original
   when return_saved(values) then action = tir.Action.return_saved(self:home_list(values))
   when propagate(payload, trace) then action = tir.Action.propagate(self.storage[payload], self.storage[trace])
-  when break_to(edge) then action = tir.Action.break_to(self:edge(edge, {}))
+  when break_loop() then action = tir.Action.break_loop()
   end
   self.actions[original] = action
   return action
@@ -337,6 +352,16 @@ local function Graph:operation(op: tir.Op): tir.Op
   case op
   when constant() then return op
   when global_read() then return op
+  when length(item) then return tir.Op.length(self.defs[item])
+  when is_nil(value) then return tir.Op.is_nil(self.defs[value])
+  when arithmetic(kind, a, b) then return tir.Op.arithmetic(kind, self.defs[a], self.defs[b])
+  when compare(kind, a, b, mode) then return tir.Op.compare(kind, self.defs[a], self.defs[b], mode)
+  when unary(kind, value) then return tir.Op.unary(kind, self.defs[value])
+  when for_init(a, b, step, mode) then return tir.Op.for_init(self.defs[a], self.defs[b], self.defs[step], mode)
+  when for_step(a, b, step, count) then return tir.Op.for_step(self.defs[a], self.defs[b], self.defs[step], count and self.defs[count])
+  when alloc_array(ty, count) then return tir.Op.alloc_array(self:erase(ty), count)
+  when array_get(owner, key) then return tir.Op.array_get(self.defs[owner], self.defs[key])
+  when gc_poll() then return op
   when instantiate(input, app) then
     const adjusted = types.erase_signature(app.applied, self.scheme, self.member_scheme)
     if app.erased:same(adjusted) then
@@ -556,6 +581,7 @@ local function Graph:invoke(op: tir.Op, segment: Segment, span: source.Span): ti
   when concat(parts) then return tir.Op.concat(self:transfer(parts, instructions))
   when map_init(owner, key, input) then
     return tir.Op.map_init(self.defs[owner], self:pass(key, instructions), self:pass(input, instructions))
+  when array_set(owner, key, input) then return tir.Op.array_set(self.defs[owner], self.defs[key], self:pass(input, instructions))
   when map_get(owner, key) then return tir.Op.map_get(self.defs[owner], self:pass(key, instructions))
   when map_set(owner, key, input) then
     return tir.Op.map_set(self.defs[owner], self:pass(key, instructions), self:pass(input, instructions))
@@ -687,6 +713,11 @@ local function Graph:append(inst: tir.Inst, segment: Segment)
     end
   when global_write(module, name, input) then
     op = tir.Op.global_write(module, name, self:pass(input, instructions))
+  when array_init(owner, index, input) then
+    op = tir.Op.array_init(self.defs[owner], index, self:pass(input, instructions))
+  when compare(kind, a, b, mode) then
+    op = tir.Op.compare(kind, self:pass(a, instructions), self:pass(b, instructions), mode)
+  when unary(kind, value) then op = tir.Op.unary(kind, self:pass(value, instructions))
   when field_write(owner, field, input) then
     const stored = self:adapt(segment, self:pass(input, instructions), self:stored_type(owner, field), inst.span)
     instructions = segment.code

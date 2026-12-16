@@ -279,6 +279,11 @@ local function interface_key(owner: types.Owner, fields: const {types.Field}, me
   return keys:finish("I", out:drain())
 end
 
+--- Key for sharing lowerings that depend on an exact erased value type.
+function storage_key(ty: types.Type): string
+  return type_key("S", ty)
+end
+
 --- Only coverage-dependent consumers demand this additional no-slot row.
 function closed_count_key(total: integer): string
   return "TAK\1C" .. strings.pack("<I4I4", 0, total)

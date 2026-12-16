@@ -113,6 +113,9 @@ local function Flow:declare(entry: tir.Block, cancel: diagnostic.Cancel): boolea
           when map_init() then self.reserve = true
           when map_get() then self.reserve = true
           when alloc_map() then self.reserve = true
+          when alloc_array() then self.reserve = true
+          when array_set() then self.reserve = true
+          when length() then self.reserve = true
           when alloc_record() then self.reserve = true
           when alloc_variant() then self.reserve = true
           when bound_method() then self.reserve = true
@@ -188,6 +191,23 @@ local function Flow:operation(inst: tir.Inst): integer
     return result
   when indirect(callee, signature, args) then return self:indirect(callee, signature, args, inst.outputs)
   when mul_wrap(a, b) then return image:binary(37, values[a], values[b])
+  when arithmetic(kind, left, right) then return self:arithmetic(kind, left, right, inst.span)
+  when compare(kind, left, right, mode) then return self:compare(kind, left, right, mode)
+  when is_nil(input) then return self:is_nil(input)
+  when length(input) then return self:length(input, inst.span)
+  when unary(kind, input) then
+    case kind
+    when bit_not() then return image:binary(56, values[input], image:integer(-1))
+    when logical_not() then return image:binary(56, values[input], image:int(1))
+    when negate() then return image:unary(53, values[input])
+    end
+  when for_init(index, limit, step) then return self:for_init(index, limit, step, inst.outputs, inst.span)
+  when for_step(index, limit, step, count) then return self:for_step(index, limit, step, count, inst.outputs)
+  when gc_poll() then return image:helper(abi.Helper.gc_poll(), {self.state})
+  when alloc_array(ty, count) then return self:allocate_array(ty, count)
+  when array_get(owner, key) then return self:array_read(owner, values[key], inst.outputs[1].ty, inst.span)
+  when array_init(owner, index, input) then return self:array_init(owner, index, input)
+  when array_set(owner, key, input) then return self:array_store(owner, values[key], input)
   when raw_address(raw) then return image:raw_address(raw)
   when address(home) then return self:local_address(home)
   when c_write(home, path, input) then

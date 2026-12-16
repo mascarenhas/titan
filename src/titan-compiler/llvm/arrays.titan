@@ -1,0 +1,103 @@
+-- A mutable construction owns one barriered writer closure in its defining
+-- module. Native writes through another gradual view bypass that writer;
+-- reads check the type at the use, never the array's original element claim.
+local record Writer
+  const slot: integer
+  const fn: Function
+  const item: types.Type
+  const span: source.Span
+end
+
+local function qualifier(q: types.Qualifier): integer
+  case q when mutable() then return 0 when immutable() then return 1 when view() then return 2 end
+end
+
+local function Image:array_writers(ir: tir.TirModule, first: integer): integer
+  for i = 1, #ir.functions do
+    const blocks = ir.functions[i].blocks
+    for j = 1, #blocks do
+      case blocks[j]:body().terminator
+      when invoke(op, _, _, _, span) then
+        case op when alloc_array(ty) then
+          case ty when array(q, item) then
+            case q when mutable() then
+              const key = abi.storage_key(item)
+              if not self.writers[key] then
+                const slot = first + #self.writer_order
+                const fn = self:declare(".array.writer." .. slot, internal, i32, {ptr}, uwtable)
+                const writer = Writer(slot, fn, item, span)
+                self.writers[key], self.writer_order[#self.writer_order + 1] = writer, writer
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  return first + #self.writer_order
+end
+
+local function Image:array_writer_bodies(resolver: Function)
+  for i = 1, #self.writer_order do
+    const writer = self.writer_order[i]
+    const fn, ty, span = writer.fn, writer.item, writer.span
+    const scope = self:subprogram(fn, span, self.name .. ".Array writer")
+    self:start(fn)
+    self:location(scope, span)
+    const state = self:parameter(fn, 0)
+    const owner = self:helper(abi.Helper.array_owner(), {state, self:address(resolver)})
+    const wrapper = Wrapper(self, fn, state, span, scope, false)
+    const value = wrapper:input(ty, 1, owner)
+    case ty
+    when array() then self:external("titan_array_push_backing", void, {ptr,ptr}, {state,value})
+    else wrapper:output(ty, value) end
+    self:ret(self:int(1))
+  end
+end
+
+local function Flow:allocate_array(ty: types.Type, count: integer): integer
+  const image = self.image
+  local slot = -1
+  case ty
+  when array(q, item) then
+    case q when mutable() then slot = image.writers[abi.storage_key(item)].slot end
+  end
+  return image:helper(abi.Helper.array_new(), {self.state, self.values[self.owner], image:int(slot), image:integer(count), self.base})
+end
+
+local function Image:check_array(fn: Function, state: integer, value: integer, q: types.Qualifier,
+                                span: source.Span?, scope: integer?): integer
+  const array = self:external("titan_vector_backing", ptr, {ptr,ptr,i32}, {state,value,self:int(qualifier(q))})
+  self:require(fn, self:binary(ne,array,self:none()), state, value, "array", span, scope)
+  return array
+end
+
+local function Image:array_copy(state: integer, input: integer): integer
+  return self:helper(abi.Helper.array_copy(), {state,input,self:snapshot()})
+end
+
+local function Flow:array_read(owner: tir.Def, index: integer, ty: types.Type, span: source.Span): integer
+  const image, result = self.image, self.image:snapshot()
+  image:external("titan_vector_read", void, {ptr,ptr,i64,ptr}, {self.state,self.values[owner],index,result})
+  return image:checked(self.fn,self.state,self.values[self.owner],ty,result,span,self.body_scope)
+end
+
+local function Flow:array_input(input: tir.Def): integer
+  const image, raw = self.image, self.values[input]
+  case input.ty
+  when array() then
+    const item = image:snapshot()
+    image:external("titan_value_map", void, {ptr,ptr,ptr}, {self.state,item,raw})
+    return item
+  end
+  return image:boxed(self.state,input.ty,raw)
+end
+
+local function Flow:array_init(owner: tir.Def, index: integer, input: tir.Def): integer
+  return self.image:external("titan_vector_init", void, {ptr,ptr,i32,ptr},
+      {self.state,self.values[owner],self.image:int(index),self:array_input(input)})
+end
+
+local function Flow:array_store(owner: tir.Def, index: integer, input: tir.Def): integer
+  return self.image:helper(abi.Helper.array_write(), {self.state,self.values[owner],index,self:array_input(input)})
+end

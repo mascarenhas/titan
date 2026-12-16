@@ -73,6 +73,9 @@ local function Image:unbox(ty: types.Type, value: integer): integer
   case ty
   when nil_type() then return self:int(0)
   when boolean() then return self:external("titan_value_truth", i32, {ptr}, {value})
+  when array() then
+    const proxy = self:pointer(value, self:field("TValue", "value_"))
+    return self:object_at(proxy, 0)
   end
   const rep = abi.parameter(ty)
   case rep when boxed() then return value end
@@ -84,6 +87,7 @@ local function Image:checked(fn: Function, state: integer, module: integer, ty: 
                              value: integer, span: source.Span?, scope: integer?): integer
   case ty
   when value() then return value
+  when array(q) then return self:check_array(fn, state, value, q, span, scope)
   when option(base) then
     -- A present Interface can allocate a distinct wrapper; do not mutate
     -- the borrowed input (which may be an aliased local or an argument).

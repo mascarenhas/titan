@@ -22,6 +22,16 @@ union Helper
   unwind()
   new_nominal()
   map_lookup()
+  integer_division()
+  integer_for()
+  float_for()
+  map_length()
+  map_equal()
+  array_writer()
+  array_owner()
+  array_new()
+  array_copy()
+  array_write()
   gc_poll()
   values_open()
   map_new()
@@ -123,6 +133,16 @@ function Helper:effects(): Effects
   when unwind() then return cleanup
   when new_nominal() then return allocation
   when map_lookup() then return lookup
+  when integer_division() then return poll
+  when integer_for() then return poll
+  when float_for() then return poll
+  when map_length() then return lookup
+  when map_equal() then return lookup
+  when array_writer() then return installation
+  when array_owner() then return poll
+  when array_new() then return installation
+  when array_copy() then return installation
+  when array_write() then return poll
   when gc_poll() then return poll
   when values_open() then return poll
   when map_new() then return allocation
@@ -179,6 +199,16 @@ function Helper:symbol(): string
   when unwind() then return "titan_unwind"
   when new_nominal() then return "titan_new_nominal_udata"
   when map_lookup() then return "titan_map_lookup"
+  when integer_division() then return "titan_integer_division"
+  when integer_for() then return "titan_integer_for"
+  when float_for() then return "titan_float_for"
+  when map_length() then return "titan_map_length"
+  when map_equal() then return "titan_map_equal"
+  when array_writer() then return "titan_vector_writer"
+  when array_owner() then return "titan_vector_owner"
+  when array_new() then return "titan_vector_new"
+  when array_copy() then return "titan_vector_copy"
+  when array_write() then return "titan_vector_write"
   when gc_poll() then return "titan_gc_poll"
   when values_open() then return "titan_values_open"
   when map_new() then return "titan_map_new"
@@ -234,6 +264,16 @@ local const protect_snapshot = Signature({pointer, offset, i32, offset, offset,
 local const unwind_close = Signature({pointer, offset}, nil)
 local const state_only = Signature({pointer}, nil)
 local const map_lookup = Signature({pointer, collectable, offset}, nil)
+local const integer_division = Signature({pointer, i64, i64, i32, i32}, i64)
+local const integer_for = Signature({pointer, i64, i64, i64, pointer, pointer, i32, i32}, i32)
+local const float_for = Signature({pointer, f64, f64, f64, pointer, i32, i32}, i32)
+local const map_length = Signature({pointer, collectable, offset, pointer, i32, i32}, i64)
+local const map_equal = Signature({pointer, boxed, boxed}, i32)
+local const array_writer = Signature({pointer, collectable, i32, pointer}, nil)
+local const array_owner = Signature({pointer, pointer}, collectable)
+local const array_new = Signature({pointer, collectable, i32, i64, offset}, collectable)
+local const array_copy = Signature({pointer, collectable, boxed}, collectable)
+local const array_write = Signature({pointer, collectable, i64, boxed}, nil)
 local const nominal32 = Signature({pointer, i32, i32, collectable, offset, i32, i32}, collectable)
 local const nominal64 = Signature({pointer, i64, i32, collectable, offset, i32, i32}, collectable)
 
@@ -291,6 +331,16 @@ local function Helper:signature(target: targets.TargetSpec): Signature
     if target.pointer_bits == 64 then return nominal64 end
     raise "unsupported destination size_t"
   when map_lookup() then return map_lookup
+  when integer_division() then return integer_division
+  when integer_for() then return integer_for
+  when float_for() then return float_for
+  when map_length() then return map_length
+  when map_equal() then return map_equal
+  when array_writer() then return array_writer
+  when array_owner() then return array_owner
+  when array_new() then return array_new
+  when array_copy() then return array_copy
+  when array_write() then return array_write
   when gc_poll() then return state_only
   when values_open() then return values_open
   when map_new() then return map_new

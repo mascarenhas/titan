@@ -167,6 +167,10 @@ const layout = dataLayout(linux);
 const invalid = [
   ['opcode', module({ offset: op(255) }), /opcode/],
   ['hidden internal', module({ callback: op(1, words(2), field('adjust'), bytes(1, 16, i32, 0), words(0)) }), /function flags/],
+  ['float sum on pointers', module({ plus: op(49, words(11, 1, 2)) }), /floating operands/],
+  ['float minus on integer', module({ plus: op(53, words(11, 10)) }), /floating operand/],
+  ['unsigned comparison width', module({ plus: op(57, words(11, 3, 10)) }), /equal-width integer/],
+  ['unordered pointer compare', module({ plus: op(59, words(11, 9, 1)) }), /floating operands/],
   ['count', module({}, words(2, 5, 0xffffffff, 9)), /count/],
   ['parameter', module({ a: param(1, 4) }), /parameter/],
   ['repeated value', module({ b: param(1, 1) }), /parameter/],

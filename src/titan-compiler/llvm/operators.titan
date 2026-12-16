@@ -1,0 +1,205 @@
+-- The numeric loop counter is a remaining unsigned trip count in i64 bits.
+-- No signed-overflow flags or poison-bearing integer division/shift reach LLVM.
+local function Image:integer(n: integer): integer
+  return self:constant(i64, strings.pack("<i8", n))
+end
+
+local function Flow:arithmetic(op: tir.Arithmetic, a: tir.Def, b: tir.Def, span: source.Span): integer
+  const image, x, y = self.image, self.values[a], self.values[b]
+  case op
+  when add() then return image:binary(49, x, y)
+  when sub() then return image:binary(50, x, y)
+  when mul() then return image:binary(51, x, y)
+  when div() then return image:binary(52, x, y)
+  when bit_and() then return image:binary(54, x, y)
+  when bit_or() then return image:binary(55, x, y)
+  when bit_xor() then return image:binary(56, x, y)
+  when shl() then return image:external("luaV_shiftl", i64, {i64,i64}, {x,y})
+  when shr() then return image:external("luaV_shiftl", i64, {i64,i64}, {x,image:binary(sub,image:integer(0),y)})
+  when pow() then return image:external("titan_numeric_pow", f64, {f64,f64}, {x,y})
+  when idiv() then
+    case a.ty when float() then return image:external("floor", f64, {f64}, {image:binary(52,x,y)}) end
+  when mod() then
+    case a.ty when float() then return image:external("luaV_modf", f64, {ptr,f64,f64}, {self.state,x,y}) end
+  end
+  const line = span:line_column()
+  local modulo = false
+  case op when mod() then modulo = true end
+  return image:helper(abi.Helper.integer_division(), {self.state, x, y, image:int(flag(modulo)), image:int(line)})
+end
+
+local function Flow:is_nil(input: tir.Def): integer
+  const image, value = self.image, self.values[input]
+  case input.ty
+  when nil_type() then return image:int(1)
+  when foreign() then return image:cast(zext, image:binary(eq, value, image:none()), i32)
+  end
+  const kind = image:external("titan_value_kind", i32, {ptr}, {value})
+  return image:cast(zext, image:binary(eq, kind, image:int(1)), i32)
+end
+
+local function predicate(op: tir.Predicate): (integer, boolean, boolean)
+  -- Reverse the operands for > and >=, never negate a float comparison:
+  -- unordered inputs compare false in every ordered relation.
+  case op
+  when eq() then return 0, false, false
+  when ne() then return 0, false, true
+  when lt() then return 1, false, false
+  when le() then return 2, false, false
+  when gt() then return 1, true, false
+  when ge() then return 2, true, false
+  end
+end
+
+local function Image:integer_compare(relation: integer, a: integer, b: integer, unsigned: boolean): integer
+  if relation == 0 then return self:binary(eq,a,b) end
+  const op = unsigned and 57 or slt
+  if relation == 1 then return self:binary(op,a,b) end
+  return self:binary(eq, self:binary(op,b,a), self:constant(i1,"\0"))
+end
+
+-- Apply integer promotions before the common type selection. Scalar input
+-- carriers are already sign- or zero-extended to at least 32 bits.
+local function c_operand(ty: types.Type): (integer, boolean, integer)
+  case ty
+  when integer() then return 64, true, 0
+  when float() then return 0, true, 2
+  when foreign(ct) then
+    case cmodel.normalized(ct)
+    when c_bool() then return 32, true, 0
+    when plain_char() then return 32, true, 0
+    when integer(_, bits, signed) then return bits < 32 and 32 or bits, signed or bits < 32, 0
+    when floating(kind) then
+      case kind when f32() then return 0, true, 1 when f64() then return 0, true, 2 else return 0, true, 3 end
+    when pointer() then return 0, false, 0
+    when array() then return 0, false, 0
+    end
+  end
+  raise Failure("LLVMConversion", "incomparable scalar: " .. ty:display())
+end
+
+local function Image:common_float(input: integer, bits: integer, signed: boolean, kind: integer, precision: integer): integer
+  if kind == 3 then return input end
+  if kind == 1 then input = self:unary(43, input)
+  elseif kind == 0 then
+    if precision == 1 then return self:unary(43, self:unary(signed and 47 or 48, input)) end
+    if precision == 3 then
+      const scalar = self.spec.runtime_layout:scalar("long double")
+      const out = self:storage(scalar.bits // 8, scalar.alignment)
+      if bits < 64 then input = self:cast(signed and sext or zext, input, i64) end
+      self:external("titan_c_integer_to_long_double", void, {ptr,i64,i32}, {out,input,self:int(flag(signed))})
+      return out
+    elseif signed then return self:cast(sitofp, input, f64)
+    else return self:unary(44, input) end
+  end
+  if precision == 3 then
+    const scalar = self.spec.runtime_layout:scalar("long double")
+    const out = self:storage(scalar.bits // 8, scalar.alignment)
+    self:external("titan_c_to_long_double", void, {ptr,f64}, {out,input})
+    return out
+  end
+  return input
+end
+
+local function Flow:foreign_comparison(a: tir.Def, b: tir.Def, relation: integer): integer
+  const image = self.image
+  local x, y = self.values[a], self.values[b]
+  const aw, ax, af = c_operand(a.ty)
+  const bw, bx, bf = c_operand(b.ty)
+  const precision = af > bf and af or bf
+  if precision > 0 then
+    x, y = image:common_float(x,aw,ax,af,precision), image:common_float(y,bw,bx,bf,precision)
+    if precision == 3 then
+      return image:external("titan_c_long_double_compare", i32, {ptr,ptr,i32}, {x,y,image:int(relation)})
+    end
+    return image:cast(zext, image:binary(relation == 0 and 58 or relation + 59, x, y), i32)
+  end
+  if aw < bw then x = image:cast(ax and sext or zext, x, i64) end
+  if bw < aw then y = image:cast(bx and sext or zext, y, i64) end
+  const unsigned = (aw >= bw and not ax) or (bw >= aw and not bx)
+  return image:cast(zext, image:integer_compare(relation,x,y,unsigned), i32)
+end
+
+local function Flow:compare(op: tir.Predicate, a: tir.Def, b: tir.Def, mode: types.Comparison): integer
+  const image = self.image
+  const relation, swap, invert = predicate(op)
+  if swap then a, b = b, a end
+  const x, y = self.values[a], self.values[b]
+  local result: integer?
+  if not a.ty:accepts_nil() and not b.ty:accepts_nil() then
+    case mode
+    when numeric() then
+      case a.ty
+      when integer() then
+        case b.ty
+        when integer() then result = image:cast(zext, image:integer_compare(relation, x, y, false), i32)
+        else result = image:external("titan_int_float", i32, {i64,f64,i32}, {x,y,image:int(relation)}) end
+      else
+        case b.ty
+        when float() then result = image:cast(zext, image:binary(relation == 0 and 58 or relation + 59, x, y), i32)
+        else result = image:external("titan_float_int", i32, {f64,i64,i32}, {x,y,image:int(relation)}) end
+      end
+    when foreign() then result = self:foreign_comparison(a, b, relation)
+    end
+  end
+  if not result then
+    case mode
+    when foreign() then result = self:foreign_comparison(a, b, relation)
+    else
+      const left, right = image:boxed(self.state,a.ty,x), image:boxed(self.state,b.ty,y)
+      case mode
+      when map() then result = image:helper(abi.Helper.map_equal(), {self.state,left,right})
+      else
+        if relation == 0 then result = image:external("titan_value_equal", i32, {ptr,ptr}, {left,right})
+        else result = image:external("titan_string_order", i32, {ptr,ptr,ptr,i32}, {self.state,left,right,image:int(relation)}) end
+      end
+    end
+  end
+  if invert then return image:binary(56,result,image:int(1)) end
+  return result
+end
+
+local function Flow:for_init(index: tir.Def, limit: tir.Def, step: tir.Def, outputs: const {tir.Def},
+                             span: source.Span): integer
+  const image, from, stop, by = self.image, self.values[index], self.values[limit], self.values[step]
+  const line, column = span:line_column()
+  const file = image:c_string(span.file.display_path)
+  case index.ty
+  when integer() then
+    const slot = image:storage(8,8)
+    const active = image:helper(abi.Helper.integer_for(), {self.state,from,stop,by,slot,file,image:int(line),image:int(column)})
+    self.values[outputs[2]] = image:load(slot,i64,8)
+    return active
+  else
+    return image:helper(abi.Helper.float_for(), {self.state,from,stop,by,file,image:int(line),image:int(column)})
+  end
+end
+
+local function Flow:for_step(index: tir.Def, limit: tir.Def, step: tir.Def, count: tir.Def?,
+                             outputs: const {tir.Def}): integer
+  const image, cursor, by = self.image, self.values[index], self.values[step]
+  if count then
+    const remaining = self.values[count]
+    self.values[outputs[2]] = image:binary(add, cursor, by)
+    self.values[outputs[3]] = image:binary(sub, remaining, image:integer(1))
+    return image:cast(zext, image:binary(ne, remaining, image:integer(0)), i32)
+  end
+  const advanced = image:binary(49, cursor, by)
+  self.values[outputs[2]] = advanced
+  return image:external("titan_float_in_range", i32, {f64,f64,f64}, {advanced,self.values[limit],by})
+end
+
+local function Flow:length(owner: tir.Def, span: source.Span): integer
+  const image, value = self.image, self.values[owner]
+  case owner.ty
+  when map() then
+    const line, column = span:line_column()
+    return image:helper(abi.Helper.map_length(), {self.state, value, self.base,
+      image:c_string(span.file.display_path), image:int(line), image:int(column)})
+  when array() then return image:external("titan_array_count", i64, {ptr}, {value})
+  when foreign(raw) then
+    case cmodel.normalized(raw) when array(_, n) then if n then return image:integer(n) end end
+  when owned() then return image:external("titan_owned_count", i64, {ptr}, {value})
+  end
+  raise located(span, "missing checked collection extent")
+end

@@ -54,6 +54,32 @@ TITAN_RUNTIME_FUNC TString *titan_float_text(lua_State *L, lua_Number value);
 TITAN_RUNTIME_FUNC TString *titan_string_concat(lua_State *L, TString *const *parts, size_t count);
 TITAN_RUNTIME_FUNC void titan_map_store(lua_State *L, Table *table, const TValue *key,
     const TValue *value, int raw);
+TITAN_RUNTIME_FUNC lua_Integer titan_map_length(lua_State *L, Table *table, ptrdiff_t base,
+    const char *file, int line, int column);
+TITAN_RUNTIME_FUNC int titan_map_equal(lua_State *L, const TValue *left, const TValue *right);
+TITAN_RUNTIME_FUNC int titan_value_equal(const TValue *left, const TValue *right);
+TITAN_RUNTIME_FUNC int titan_string_order(lua_State *L, const TValue *left, const TValue *right, int relation);
+TITAN_RUNTIME_FUNC int titan_int_float(lua_Integer x, lua_Number y, int relation);
+TITAN_RUNTIME_FUNC int titan_c_long_double_compare(const void *a, const void *b, int relation);
+TITAN_RUNTIME_FUNC int titan_float_int(lua_Number x, lua_Integer y, int relation);
+TITAN_RUNTIME_FUNC lua_Integer titan_integer_division(lua_State *L, lua_Integer x, lua_Integer y,
+    int modulo, int line);
+TITAN_RUNTIME_FUNC lua_Number titan_numeric_pow(lua_Number x, lua_Number y);
+TITAN_RUNTIME_FUNC int titan_integer_for(lua_State *L, lua_Integer first, lua_Integer limit,
+    lua_Integer step, lua_Unsigned *remaining, const char *file, int line, int column);
+TITAN_RUNTIME_FUNC int titan_float_for(lua_State *L, lua_Number first, lua_Number limit,
+    lua_Number step, const char *file, int line, int column);
+TITAN_RUNTIME_FUNC int titan_float_in_range(lua_Number first, lua_Number limit, lua_Number step);
+TITAN_RUNTIME_FUNC Table *titan_vector_new(lua_State *L, Udata *owner, int slot, lua_Integer capacity, ptrdiff_t base);
+TITAN_RUNTIME_FUNC Table *titan_vector_copy(lua_State *L, Table *source, TValue *out);
+TITAN_RUNTIME_FUNC Table *titan_vector_backing(lua_State *L, const TValue *boxed, int qualifier);
+TITAN_RUNTIME_FUNC lua_Integer titan_array_count(Table *array);
+TITAN_RUNTIME_FUNC void titan_array_push_backing(lua_State *L, Table *array);
+TITAN_RUNTIME_FUNC void titan_vector_writer(lua_State *L, Udata *owner, int slot, lua_CFunction writer);
+TITAN_RUNTIME_FUNC Udata *titan_vector_owner(lua_State *L, TitanModuleSymbols resolver);
+TITAN_RUNTIME_FUNC void titan_vector_init(lua_State *L, Table *array, int index, const TValue *input);
+TITAN_RUNTIME_FUNC void titan_vector_read(lua_State *L, Table *array, lua_Integer index, TValue *result);
+TITAN_RUNTIME_FUNC void titan_vector_write(lua_State *L, Table *array, lua_Integer index, const TValue *input);
 TITAN_RUNTIME_FUNC void titan_value_record(lua_State *L, Udata *module, const TitanRuntimeSchema *schema,
     int metatable, int statics, int constructor, int visible);
 TITAN_RUNTIME_FUNC Udata *titan_source_import(lua_State *L, const TitanRuntimeImport *edge,

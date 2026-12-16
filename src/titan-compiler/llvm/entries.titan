@@ -126,14 +126,9 @@ local function Wrapper:input(ty: types.Type, index: integer, module: integer): i
       end
     end
     return image:checked(self.fn, state, module, ty, value, self.span, self.scope)
-  when array(qualifier) then
-    case qualifier when mutable() then else raise located(self.span, "unsupported array qualifier at entry") end
-    self:tag(index, 7, "array")
-    const metatable = image:external("titan_array_metatable", ptr, {ptr}, {state})
-    const proxy = image:pointer(self:argument(index), 0)
-    const actual = image:pointer(proxy, image:field("Udata", "metatable"))
-    self:check(image:binary(eq, actual, metatable), index, "array")
-    return image:pointer(proxy, image:field("Udata", "uv") + image:field("UValue", "uv") + image:field("TValue", "value_"))
+  when array(q) then
+    const input = image:copy(state, self:argument(index))
+    return image:check_array(self.fn, state, input, q, self.span, self.scope)
   else raise located(self.span, "unsupported input boundary: " .. ty:display())
   end
 end

@@ -56,6 +56,8 @@ local record Image
   const adjustments: {types.CallableAdapter: Relay}
   const relays: {Relay}
   const closures: {string: integer}
+  const writers: {string: Writer}
+  const writer_order: {Writer}
   const variables: {string: integer}
   const variable_types: {string: types.Type}
   initializer: Function?
@@ -88,7 +90,7 @@ local function Image.new(name: string, spec: targets.TargetSpec): Image
            out = strings.writer(), declarations = {}, addresses = {}, literals = {}, files = {},
            modules = {}, bindings = {}, records = {}, unions = {}, variants = {}, call_types = {}, closures = {},
            public_count = 0, interfaces = {}, interface_order = {}, pairs = {}, pool = {}, pool_slot = -1,
-           variables = {}, variable_types = {},
+           variables = {}, variable_types = {}, writers = {}, writer_order = {},
            adjustments = {}, relays = {},
            payload_offset = 0, current = 0,
            c_declarations = {}, c_extents = {}, raw_bindings = {}, raw_imports = {}, foreign_entries = {},

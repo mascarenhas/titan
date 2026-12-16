@@ -400,6 +400,78 @@ function cast_back(input: View?): Row return input as Row end
 function matches(input: View?): boolean return input is Row end
 function wrong_owner(input: View?): boolean return input is Other end
 
+function count_numeric(first: integer, last: integer, step: integer): integer
+  local count = 0
+  for i = first, last, step do
+    count = count + 1
+    if count >= 8 then break end
+  end
+  return count
+end
+
+function float_loop(first: float, last: float, step: float): float
+  local sum = 0.0
+  for i = first, last, step do sum = sum + i end
+  return sum
+end
+
+function spin(n: integer): integer
+  local x = 0
+  while x < n do x = x + 1 end
+  repeat
+    x = x - 1
+    defer x = x - 2
+  until x <= 4
+  return x
+end
+
+function pending(c: Cell): integer
+  while true do
+    defer c.text = c.text .. "!"
+    c.count = c.count + 1
+    if c.count > 6 then break end
+  end
+  return c.count
+end
+
+function divide(x:integer, y:integer):(integer, integer)
+  return x // y, x % y
+end
+
+function bits(x:integer, n:integer):(integer, integer, integer, integer)
+  return x << n, x >> n, (x & n) | (x ~ n), ~x
+end
+
+function mixed(x:integer,y:float):(boolean,boolean,boolean,boolean,boolean,boolean)
+  return x==y, x~=y, x<y, x<=y, x>y, x>=y
+end
+
+function numeric(x:float,y:float):(float,float,float,float,float,float)
+  return (-x+y)*y, x/y, x%y, x//y, x^y, -(x-y)
+end
+
+function cmp(a:string,b:string):(boolean,boolean,boolean)
+  return a == b, a < b, a >= b
+end
+
+function map_equal(m: {integer:integer}, v:value):boolean return m == v end
+function dynamic_equal(m:value,v:value):boolean return m == v end
+function border(m:{integer:integer}):integer return #m end
+
+function make(n: integer): {integer} return {n, n+1, n+2} end
+function read(a:{integer}, i:integer):integer return a[i] or 0 end
+function write(a:{integer}, i:integer, n:integer?):integer
+  a[i] = n
+  return #a
+end
+function frozen(a:{integer}):const {integer} return a as const {integer} end
+function view_size(a:const? {integer}):integer return #a end
+function is_mutable(a:const? {integer}):boolean return a is {integer} end
+function is_const(a:const? {integer}):boolean return a is const {integer} end
+function array_as_value(a:{integer}):value return a end
+function contaminate(a:{value}) a[1] = "wrong" end
+function nested(a:{integer}):{{integer}} return {a} end
+
 function main(args: {string}): integer
   return 63
 end
