@@ -1636,6 +1636,21 @@ local type WideArray = {foreign Wide}
 local type WideMap = {string: WideArray}
 local type WideFunction = function (WideMap): integer
 ]])})
+  -- source_import_local_visibility/453_2
+  out:module([[local provider = import "source_alias_provider.titan"
+function inspect(): integer
+    local items: provider.WideArray = {}
+    return #items
+end
+]],
+             [[test.titan:3:27: type error: C enum type 'foreign Wide' has no compiler-selected carrier whose full range fits in lua_Integer
+test.titan:4:13: type error: variable 'items' not declared
+]], {Provider("source_alias_provider", [[foreign import "semantics.h"
+foreign type Wide = source_alias_wide_enum
+local type WideArray = {foreign Wide}
+local type WideMap = {string: WideArray}
+local type WideFunction = function (WideMap): integer
+]])})
   -- source_import_local_visibility/497_1
   out:module([[local provider =
     import "source_probe_input_provider.titan"
@@ -1802,5 +1817,82 @@ function c_tvalue(v: value): boolean
 end
 ]],
              [[]], nil)
+  if out.text ~= "" then raise out.text end
+end
+
+-- A C enum value crosses into Titan through lua_Integer: every use of an
+-- enum type whose compiler-selected carrier is wider is refused, as is a C
+-- call or object read producing one, while an alias declaration, a pointer
+-- and a fitting enumerator of such an enum stay available.
+function test_wide_enum_carriers(_: test.Context)
+  const out = Mismatches("")
+  const wide = 'foreign import "wide.h"\n'
+  const carrier = "has no compiler-selected carrier whose full range fits in lua_Integer"
+  out:module(wide .. [[
+local function safe(): integer return ffi.ffi_safe_take(ffi.FFI_SAFE_HIGH) as integer end
+local function wide_zero(): integer return ffi.FFI_WIDE_ZERO as integer end
+local function named_zero(): integer return ffi.FFI_NAMED_WIDE_ZERO as integer end
+local function object_value(): integer return ffi.ffi_enum_object as integer end
+local function address_only(): integer
+  local callback: foreign ffi_wide_callback = ffi.ffi_wide_result
+  local returned_callback = ffi.ffi_wide_pointer()
+  return 1
+end
+]], "", nil)
+  out:module(wide .. [[
+local function high(): integer return ffi.FFI_WIDE_HIGH as integer end
+local function named_high(): integer return ffi.FFI_NAMED_WIDE_HIGH as integer end
+local function wide_value(): integer return ffi.ffi_wide_take(ffi.FFI_WIDE_ZERO) as integer end
+local function address_call(): integer
+  local callback: foreign ffi_wide_callback = ffi.ffi_wide_result
+  return callback() as integer
+end
+local function pointer_call(): integer
+  local callback = ffi.ffi_wide_pointer()
+  return callback() as integer
+end
+]], "test.titan:2:43: type error: C enumerator 'FFI_WIDE_HIGH' is outside the range of lua_Integer\n" ..
+    "test.titan:3:49: type error: C enumerator 'FFI_NAMED_WIDE_HIGH' is outside the range of lua_Integer\n" ..
+    "test.titan:4:62: type error: C enum type 'foreign ffi_wide_enum' " .. carrier .. "\n" ..
+    "test.titan:7:18: type error: C enum type 'foreign ffi_wide_enum' " .. carrier .. "\n" ..
+    "test.titan:11:18: type error: C enum type 'foreign ffi_wide_enum' " .. carrier .. "\n", nil)
+  const alias = wide .. "foreign type Wide = ffi_pointer_wide_enum\n"
+  out:module(alias .. [[
+foreign type DirectWidePointer = *ffi_pointer_wide_enum
+foreign type AliasWidePointer = *Wide
+local type OptionalWide = (foreign Wide)?
+local type ArrayWide = {foreign Wide}
+local type MapWide = {string: foreign Wide}
+local type FunctionWide = function (foreign Wide): integer
+local function f(p: foreign *Wide): integer return 1 end
+]], "", nil)
+  out:module(alias .. [[
+local type Composite = {foreign Wide}
+function f(): integer
+  local items: Composite = { ffi.FFI_PTR_ZERO }
+  return #items
+end
+]], "test.titan:5:16: type error: C enum type 'foreign Wide' " .. carrier .. "\n" ..
+    "test.titan:6:11: type error: variable 'items' not declared\n", nil)
+  out:module(alias .. [[
+local type OptionalWide = (foreign Wide)?
+function f(): integer
+  local item: OptionalWide = nil
+  return 1
+end
+]], "test.titan:5:15: type error: C enum type 'foreign Wide' " .. carrier .. "\n", nil)
+  out:module(alias .. [[
+function f(): integer
+  local item: foreign Wide = ffi.FFI_PTR_ZERO
+  return item as integer
+end
+local function p(x: foreign Wide): integer return 1 end
+local function r(): {foreign Wide} return {} end
+local function g(v: value): boolean return v is foreign Wide end
+]], "test.titan:7:21: type error: C enum type 'foreign Wide' " .. carrier .. "\n" ..
+    "test.titan:8:22: type error: C enum type 'foreign Wide' " .. carrier .. "\n" ..
+    "test.titan:4:15: type error: C enum type 'foreign Wide' " .. carrier .. "\n" ..
+    "test.titan:5:10: type error: variable 'item' not declared\n" ..
+    "test.titan:9:49: type error: C enum type 'foreign Wide' " .. carrier .. "\n", nil)
   if out.text ~= "" then raise out.text end
 end

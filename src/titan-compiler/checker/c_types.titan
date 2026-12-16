@@ -106,6 +106,7 @@ local function State:c_annotation(written: syntax.TypeSyntax, object: syntax.Ide
       return nil
     end
   end
+  if not self.defs.declaring and not self:c_carriers(ty, written.span) then return nil end
   return types.Type.foreign(ty)
 end
 

@@ -229,6 +229,7 @@ end
 local function Frame:c_call(span: source.Span, callee: Callee, proto: cmodel.Prototype, name: string,
                             args: const {syntax.Expr}, named: (const {syntax.NamedArgument})?,
                             opener: source.Span, demand: integer): Expression?
+  if not self.raw and not self.state:c_carriers(cmodel.CType.function_type(proto), opener) then return nil end
   const actuals: {Actual}, slots: {Slot} = {}, {}
   if named then
     case callee

@@ -108,5 +108,10 @@ local function Frame:c_value(name: syntax.Identifier, write: boolean): Access?
   if write and not writable then
     self.state:problem(name.span, "ReadonlyCValue", "cannot assign to foreign variable '" .. name.text .. "'")
   end
+  if not self.raw then
+    if decl.enum_owner then
+      if not self.state:enumerator(decl, name.span) then return nil end
+    elseif not self.state:c_carriers(decl.ty, name.span) then return nil end
+  end
   return Access(PlacePlan.c_value(decl), types.Type.foreign(unqualified(decl.ty)), nil)
 end

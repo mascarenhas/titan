@@ -22,19 +22,21 @@ local record Proof
   const owner: cmodel.CType?
 end
 
+local function decl_proof(decl: cmodel.Declaration): Proof?
+  const data? = decl.constant_bits
+  const integral? = integral_traits(decl.ty)
+  if not data or not integral or #data > 8 then return nil end
+  local bits = 0
+  for i = #data, 1, -1 do bits = (bits << 8) | strings.byte(data, i) end
+  const negative = integral.signed and #data > 0 and strings.byte(data, #data) >= 128
+  if negative and #data < 8 then bits = bits | (-1 << (#data * 8)) end
+  return Proof(decl.origin.name, bits, negative, decl.enum_owner)
+end
+
 local function c_proof(expr: Expression): Proof?
   case expr.kind
   when read(place) then
-    case place when c_value(decl) then
-      const data? = decl.constant_bits
-      const integral? = integral_traits(decl.ty)
-      if not data or not integral or #data > 8 then return nil end
-      local bits = 0
-      for i = #data, 1, -1 do bits = (bits << 8) | strings.byte(data, i) end
-      const negative = integral.signed and #data > 0 and strings.byte(data, #data) >= 128
-      if negative and #data < 8 then bits = bits | (-1 << (#data * 8)) end
-      return Proof(decl.origin.name, bits, negative, decl.enum_owner)
-    end
+    case place when c_value(decl) then return decl_proof(decl) end
   when convert(input, plan) then
     -- Only implicit promotions of the written operand preserve the proof.
     if input.span == expr.span then case plan when foreign() then return c_proof(input) end end
@@ -77,4 +79,59 @@ local function State:constant_sink(expr: Expression, to: types.Type, context: st
   end
   if expr.ty:same(to) then return expr end
   return Expression(to, expr.span, ExpressionKind.convert(expr, types.Conversion.foreign(target)))
+end
+
+-- A C enum value crosses into Titan through lua_Integer, so the carrier the
+-- compiler selected for the enum must fit there.
+local function State:carrier_fits(carrier: cmodel.CInteger, at: source.Span): boolean
+  const lua? = integral_traits(self:c_builtin("lua_Integer", at))
+  if not lua then return false end
+  if carrier.signed then return lua.signed and carrier.bits <= lua.bits end
+  return carrier.bits < lua.bits or (not lua.signed and carrier.bits <= lua.bits)
+end
+
+-- Every enum a C value type carries must fit. A pointer only names its
+-- pointee and an aggregate keeps its members in C.
+local function State:c_carriers(raw: cmodel.CType, at: source.Span): boolean
+  case cmodel.normalized(raw)
+  when array(item) then return self:c_carriers(item, at)
+  when function_type(proto) then
+    for i = 1, #proto.inputs do if not self:c_carriers(proto.inputs[i], at) then return false end end
+    return self:c_carriers(proto.result, at)
+  end
+  const carrier? = enum_carrier(raw)
+  if carrier and not self:carrier_fits(carrier, at) then
+    self:problem(at, "EnumCarrier", "C enum type '" .. types.Type.foreign(raw):display() ..
+                 "' has no compiler-selected carrier whose full range fits in lua_Integer")
+    return false
+  end
+  return true
+end
+
+local function State:carriers(ty: types.Type, at: source.Span): boolean
+  case ty
+  when foreign(raw) then return self:c_carriers(raw, at)
+  when option(inner) then return self:carriers(inner, at)
+  when array(_, item) then return self:carriers(item, at)
+  when map(key, item) then return self:carriers(key, at) and self:carriers(item, at)
+  when callable(sig) then
+    for i = 1, #sig.inputs do if not self:carriers(sig.inputs[i], at) then return false end end
+    for i = 1, #sig.results do if not self:carriers(sig.results[i], at) then return false end end
+    return (not sig.vararg or self:carriers(sig.vararg, at)) and (not sig.flex or self:carriers(sig.flex, at))
+  when nominal(_, args) then
+    for i = 1, #args do if not self:carriers(args[i], at) then return false end end
+  end
+  return true
+end
+
+-- An enumerator is a constant: it crosses into Titan when its own value
+-- fits lua_Integer, even if its enum's carrier does not.
+local function State:enumerator(decl: cmodel.Declaration, at: source.Span): boolean
+  const proof? = decl_proof(decl)
+  const lua? = integral_traits(self:c_builtin("lua_Integer", at))
+  if proof and lua and not proof_fits(proof, lua, nil) then
+    self:problem(at, "EnumeratorRange", "C enumerator '" .. decl.origin.name .. "' is outside the range of lua_Integer")
+    return false
+  end
+  return true
 end

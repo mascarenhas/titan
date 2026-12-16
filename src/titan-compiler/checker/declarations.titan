@@ -40,13 +40,15 @@ local record Definitions
   public_shapes: {string: types.Export}?
   ready: boolean
   forwarding: boolean
+  -- An alias declaration names C types without carrying their values.
+  declaring: boolean
 end
 
 local function definitions(): Definitions
   return {
     type_decls = {}, aliases = {}, parameters = {}, scopes = {}, symbols = {}, origins = {},
     overrides = {}, members = {}, private_members = {}, method_spans = {}, current = nil,
-    pending = {}, exported = {}, ready = false, forwarding = false,
+    pending = {}, exported = {}, ready = false, forwarding = false, declaring = false,
   }
 end
 
@@ -73,6 +75,8 @@ local function State:type_alias(alias: Alias): types.Type?
   const saved? = self.defs.current
   self.defs.current = nil
   const saved_forwarding = self.defs.forwarding
+  const saved_declaring = self.defs.declaring
+  self.defs.declaring = true
   case alias.target.kind
   when named() then self.defs.forwarding = true
   when qualified() then self.defs.forwarding = true
@@ -80,6 +84,7 @@ local function State:type_alias(alias: Alias): types.Type?
   end
   const target? = self:resolve(alias.target)
   self.defs.forwarding = saved_forwarding
+  self.defs.declaring = saved_declaring
   self.defs.current = saved
   alias.resolving, alias.complete = false, true
   if target then
@@ -379,6 +384,7 @@ local function State:alias_application(id: syntax.Identifier, target: types.Type
     self:problem(id.span, "ClosedAlias", "type alias '" .. id.text .. "' is not a generic type constructor")
     return nil
   end
+  if not self.defs.declaring and not self:carriers(target, id.span) then return nil end
   return target
 end
 

@@ -49,7 +49,7 @@ An imported C environment populates two separate namespaces—values under `ffi.
 
 - **Functions:** Prototypes and header-defined `static` or `inline` functions become callable `ffi.<name>` members, including C variadic functions like `printf` and `snprintf`.
 - **Variables and arrays:** `extern` C variables and arrays are readable via `ffi.<name>`. Direct assignment to a foreign variable name (`ffi.x = 1`) is rejected; write through an array index, pointer, or struct field (or a C setter).
-- **Enum constants and object-like macros:** Top-level enum constants and recognized object-like `#define` macros appear as `ffi.<name>`.
+- **Enum constants and object-like macros:** Top-level enum constants and recognized object-like `#define` macros appear as `ffi.<name>`. An enumerator whose value does not fit `lua_Integer` is rejected where it is used. An enum type whose compiler-selected carrier has values outside `lua_Integer` (for example, the unsigned 64-bit carrier of an enum holding `0x8000000000000000ULL`) is rejected as a local, parameter, result, element, or C call operand; pointers to it and alias declarations that are never used as values remain valid, and its enumerators that fit stay usable.
 - **Types:** Typedef names and named file-scope `struct`/`union` tags appear in the foreign type namespace.
 
 Because C value and type namespaces are distinct, a header that declares both a `struct stat` and a function `stat(...)` works cleanly: `ffi.stat(...)` calls the function, while `foreign stat.new()` and `foreign stat.sizeof` refer to the struct tag. Member selectors and foreign type names accept reserved Titan keywords, so C fields or functions named `type`, `when`, `repeat`, or `interface` remain usable as `ffi.type` or `obj.repeat`.
