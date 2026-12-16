@@ -218,23 +218,29 @@ function callable_key(symbol: types.Callable): string
   return function_key(symbol.erased, symbol.receiver)
 end
 
--- Compatibility includes declaration parameter names even though a first-class
--- call carries no named-argument authority.
-local function Keys:declaration(out: strings.StringWriter, symbol: types.Callable)
-  out:write(self:scheme(symbol.scheme))
-  out:write(strings.pack("<I4", self:id(symbol.receiver)))
-  out:write(self:shape(symbol.declared))
+-- Runtime compatibility compares erased signatures and formal value parameter
+-- names; declared keys additionally bind schemes and un-erased signatures for
+-- private/public source-record projection checks.
+local function Keys:declaration(out: strings.StringWriter, symbol: types.Callable, declared: boolean)
+  if declared then
+    out:write(self:scheme(symbol.scheme))
+    out:write(strings.pack("<I4", self:id(symbol.receiver)))
+    out:write(self:shape(symbol.declared))
+  else
+    const receiver? = symbol.receiver and types.erase(symbol.receiver, nil, nil)
+    out:write(strings.pack("<I4", self:id(receiver)))
+  end
   out:write(self:shape(symbol.erased))
   out:write(strings.pack("<I4", #symbol.names))
   for i = 1, #symbol.names do out:write(strings.pack("<s4", symbol.names[i])) end
 end
 
-local function declaration_key(symbol: types.Callable): string
+local function declaration_key(symbol: types.Callable, declared: boolean): string
   const rows, out = strings.writer(), strings.writer()
   defer rows:close()
   defer out:close()
   const keys = Keys(rows, {}, {}, {}, 0)
-  keys:declaration(out, symbol)
+  keys:declaration(out, symbol, declared)
   return keys:finish("D", out:drain())
 end
 
@@ -256,53 +262,56 @@ local function type_key(kind: string, ty: types.Type): string
   return keys:finish(kind, strings.pack("<I4", id))
 end
 
-local function Keys:fields(out: strings.StringWriter, fields: const {types.Field})
+local function Keys:fields(out: strings.StringWriter, fields: const {types.Field},
+                           erase_fields: boolean, scheme: types.Scheme?)
   out:write(strings.pack("<I4", #fields))
   for i = 1, #fields do
     const field = fields[i]
-    out:write(strings.pack("<s4BI4", field.name, field.is_const and 1 or 0, self:id(field.ty)))
+    const ty = erase_fields and types.erase(field.ty, scheme, nil) or field.ty
+    out:write(strings.pack("<s4BI4", field.name, field.is_const and 1 or 0, self:id(ty)))
   end
 end
 
-local function record_key(fields: const {types.Field}, scheme: types.Scheme?): string
+local function record_key(fields: const {types.Field}, scheme: types.Scheme?, declared: boolean): string
   const rows, out = strings.writer(), strings.writer()
   defer rows:close()
   defer out:close()
   const keys = Keys(rows, {}, {}, {}, 0)
-  out:write(keys:scheme(scheme))
-  keys:fields(out, fields)
+  if declared then out:write(keys:scheme(scheme)) end
+  keys:fields(out, fields, not declared, scheme)
   return keys:finish("R", out:drain())
 end
 
-local function union_key(owner: types.Owner, variants: const {types.Variant}, scheme: types.Scheme?): string
+local function union_key(owner: types.Owner, variants: const {types.Variant},
+                         scheme: types.Scheme?, declared: boolean): string
   const rows, out = strings.writer(), strings.writer()
   defer rows:close()
   defer out:close()
   const keys = Keys(rows, {}, {}, {}, 0)
   out:write(owner_key(owner))
-  out:write(keys:scheme(scheme))
+  if declared then out:write(keys:scheme(scheme)) end
   out:write(strings.pack("<I4", #variants))
   for i = 1, #variants do
     const variant = variants[i]
     out:write(strings.pack("<s4I4", variant.name, variant.tag))
-    keys:fields(out, variant.parts)
+    keys:fields(out, variant.parts, not declared, scheme)
   end
   return keys:finish("U", out:drain())
 end
 
 local function interface_key(owner: types.Owner, fields: const {types.Field}, methods: const {types.Callable},
-                            scheme: types.Scheme?): string
+                             scheme: types.Scheme?, declared: boolean): string
   const rows, out = strings.writer(), strings.writer()
   defer rows:close()
   defer out:close()
   const keys = Keys(rows, {}, {}, {}, 0)
   out:write(owner_key(owner))
-  out:write(keys:scheme(scheme))
-  keys:fields(out, fields)
+  if declared then out:write(keys:scheme(scheme)) end
+  keys:fields(out, fields, not declared, scheme)
   out:write(strings.pack("<I4", #methods))
   for i = 1, #methods do
     out:write(strings.pack("<s4", methods[i].name))
-    keys:declaration(out, methods[i])
+    keys:declaration(out, methods[i], declared)
   end
   return keys:finish("I", out:drain())
 end
@@ -328,27 +337,38 @@ local function raw_declaration(entry: types.RawEntry): string
   return "TAK\1D" .. out:drain()
 end
 
---- The runtime row separately checks exposed name, member kind, and flags.
-function export_key(item: types.Export): string
+local function export_key_with(item: types.Export, declared: boolean): string
   case item
-  when func(symbol) then return declaration_key(symbol)
+  when func(symbol) then return declaration_key(symbol, declared)
   when raw(symbol) then return raw_declaration(symbol)
-  when variable(_, ty) then return type_key("V", ty)
-  when record_type(_, fields, _, _, scheme) then return record_key(fields, scheme)
-  when union_type(owner, variants, _, scheme) then return union_key(owner, variants, scheme)
-  when interface_type(owner, fields, methods, scheme) then return interface_key(owner, fields, methods, scheme)
-  when alias(_, ty) then return type_key("A", ty)
+  when variable(_, ty) then return type_key("V", declared and ty or types.erase(ty, nil, nil))
+  when record_type(_, fields, _, _, scheme) then return record_key(fields, scheme, declared)
+  when union_type(owner, variants, _, scheme) then return union_key(owner, variants, scheme, declared)
+  when interface_type(owner, fields, methods, scheme) then return interface_key(owner, fields, methods, scheme, declared)
+  when alias(_, ty) then return type_key("A", declared and ty or types.erase(ty, nil, nil))
   end
+end
+
+--- Erased runtime compatibility key. The runtime row separately checks
+-- exposed name, member kind, and flags.
+function export_key(item: types.Export): string
+  return export_key_with(item, false)
+end
+
+--- Strict declared equality key retaining generic schemes, constraints, and
+-- un-erased declarations for private/public source-record projection checks.
+function declared_export_key(item: types.Export): string
+  return export_key_with(item, true)
 end
 
 function requirement_key(item: types.Requirement): string
   case item
-  when callable(symbol) then return declaration_key(symbol)
+  when callable(symbol) then return declaration_key(symbol, false)
   when raw(symbol) then return raw_declaration(symbol)
-  when variable(_, _, ty) then return type_key("V", ty)
-  when record_shape(_, fields, _, scheme) then return record_key(fields, scheme)
-  when union_shape(owner, variants, _, scheme) then return union_key(owner, variants, scheme)
-  when interface_shape(owner, fields, methods, scheme) then return interface_key(owner, fields, methods, scheme)
-  when alias(_, _, ty) then return type_key("A", ty)
+  when variable(_, _, ty) then return type_key("V", types.erase(ty, nil, nil))
+  when record_shape(_, fields, _, scheme) then return record_key(fields, scheme, false)
+  when union_shape(owner, variants, _, scheme) then return union_key(owner, variants, scheme, false)
+  when interface_shape(owner, fields, methods, scheme) then return interface_key(owner, fields, methods, scheme, false)
+  when alias(_, _, ty) then return type_key("A", types.erase(ty, nil, nil))
   end
 end

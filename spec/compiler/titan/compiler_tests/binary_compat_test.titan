@@ -172,6 +172,12 @@ function test_generic_erasure_and_snapshot_immutability(_: test.Context)
   const before = ok(metadata.encode_public(snap, destination()))
   const plain_erased = func("identity", {types.Type.value(), types.Type.nominal(box, {})},
                             {types.Type.value()}, {"item", "box"})
+  const renamed_erased = func("identity", {types.Type.value(), types.Type.nominal(box, {})},
+                              {types.Type.value()}, {"value_arg", "box"})
+  accept(snapshot({box_export, view_export, types.Export.func(plain_erased)}),
+         {types.Requirement.callable(generic_id)})
+  reject_req(snapshot({box_export, view_export, types.Export.func(renamed_erased)}),
+             {types.Requirement.callable(generic_id)}, "functions.identity")
   test.assert(abi.callable_key(generic_id) == abi.callable_key(plain_erased))
   const constrained_scheme = types.Scheme(fn_binder, {types.Parameter("T", view_ty)})
   const constrained_erased = types.Signature({view_ty, types.Type.nominal(box, {})}, nil, {view_ty}, nil)

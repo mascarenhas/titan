@@ -548,8 +548,8 @@ function test_rigid_receiver_forwarding_and_phantom_owner(_: test.Context)
   const single = types.Scheme(types.Binder("m", phantom, types.BinderKind.nominal(), "Empty", 1),
                               {types.Parameter("T", nil)})
   const golden = encoded(snapshot({types.Export.record_type(phantom, {}, false, nil, single)}))
-  test.assert(#golden == 327 and hex(sha256.digest(golden)) ==
-              "0495b55f064b713baa207f5a97d1a6725289c46909ed3190417dd929cc86eb32")
+  test.assert(#golden == 287 and hex(sha256.digest(golden)) ==
+              "47592473046c475f87fb342e88ecbe55e120641158d6a90fa19a6d02753434ee")
   const view = snapshot({types.Export.func(method), types.Export.alias("OtherBox", receiver), entry, box})
   const bytes = encoded(view)
   const restored = read(bytes)
@@ -562,6 +562,20 @@ function test_rigid_receiver_forwarding_and_phantom_owner(_: test.Context)
   else raise "missing generic method" end
   const renamed = generic_box("V")
   test.assert(abi.export_key(renamed) == abi.export_key(box))
+  test.assert(abi.declared_export_key(renamed) == abi.declared_export_key(box))
+  const plain_box_sig = types.Signature({v}, nil, {types.Type.nominal(owner, {})}, nil)
+  const plain_box_ctor = types.Callable("m", owner, "new", {"item"}, nil, plain_box_sig, plain_box_sig)
+  const plain_box = types.Export.record_type(owner, {types.Field("item", v, true, 0)}, true, plain_box_ctor)
+  test.assert(abi.export_key(plain_box) == abi.export_key(box))
+  test.assert(abi.declared_export_key(plain_box) ~= abi.declared_export_key(box))
+  -- Private/public source pairing uses declared_export_key so a mismatched
+  -- scheme on the private record projection is still rejected.
+  const pair_d = sha256.digest("box-pair")
+  const box_pub_view = read(encoded(snapshot({box})))
+  const wrong_src = ok(metadata.encode_source(metadata.SourceRecord("m", pair_d, {}, {}, {plain_box}, {}, {}),
+                                              destination(), pair_d, pair_d))
+  reject(metadata.read_source(wrong_src, "m", destination(), pair_d, pair_d, metadata.reader(), After(nil),
+                              box_pub_view), "private record projection")
   const missing = types.Export.alias("Bad", types.Type.nominal(phantom, {}))
   reject(metadata.encode_public(snapshot({entry, missing}), destination()), "arity")
   const crossed = types.Export.alias("Wrong", types.Type.nominal(phantom, {t}))

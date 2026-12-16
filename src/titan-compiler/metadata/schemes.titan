@@ -326,9 +326,11 @@ local function paired_record(public: types.Export, owner: types.Owner, fields: c
       selected[i] = fields[index]
     end
     const projected = types.Export.record_type(owner, selected as const {types.Field}, constructible, ctor, scheme)
-    if abi.export_key(projected) ~= abi.export_key(public) then invalid("inconsistent private record projection") end
-    if constructor and (not ctor or abi.export_key(types.Export.func(ctor)) ~=
-                                    abi.export_key(types.Export.func(constructor))) then
+    if abi.declared_export_key(projected) ~= abi.declared_export_key(public) then
+      invalid("inconsistent private record projection")
+    end
+    if constructor and (not ctor or abi.declared_export_key(types.Export.func(ctor)) ~=
+                                    abi.declared_export_key(types.Export.func(constructor))) then
       invalid("inconsistent private record constructor")
     end
   else invalid("private record projection has wrong owner") end
@@ -348,7 +350,9 @@ local function paired_union(public: types.Export, owner: types.Owner, variants: 
       else invalid("unordered private union tags") end
     end
     const projected = types.Export.union_type(owner, selected as const {types.Variant}, total, scheme)
-    if abi.export_key(projected) ~= abi.export_key(public) then invalid("inconsistent private union projection") end
+    if abi.declared_export_key(projected) ~= abi.declared_export_key(public) then
+      invalid("inconsistent private union projection")
+    end
   else invalid("private union projection has wrong owner") end
 end
 
