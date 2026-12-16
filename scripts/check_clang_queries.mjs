@@ -15,11 +15,11 @@ function dataLayout(driver, triple) {
 
 function checkResults(text) {
   process.stdout.write(text);
-  assert.match(text, /\[  PASSED  \] 13 tests\./);
+  assert.match(text, /\[  PASSED  \] 14 tests\./);
   for (const name of ['linux_c_environment', 'wasm_c_environment', 'query_lifetime',
                        'rejection_and_recovery', 'header_only_query', 'quoted_header_owner', 'foreign_type_lookup',
                        'character_identity', 'target_header_authority', 'value_names_and_promotions', 'ordered_typed_aliases',
-                       'nested_layout_closure', 'declaration_attributes']) {
+                       'nested_layout_closure', 'declaration_attributes', 'enum_carriers']) {
     assert(text.includes(`[       OK ] compiler_tests.clang_test.test_${name} `), name);
   }
 }

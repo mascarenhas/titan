@@ -60,7 +60,8 @@ local function Plan:c_extent(ty: c.CType, depth: integer): Extent?
     if not item then raise LayoutError("C array contains a traced member") end
     if count < 1 or count > self.limit // item.size then raise LayoutError("invalid fixed C array size") end
     return Extent(count * item.size, item.alignment)
-  when tag(origin, _, complete) then
+  when tag(origin, _, complete, _, carrier) then
+    if carrier then return self:c_extent(carrier:ty(), depth + 1) end
     if lua_struct(base, "TValue") then return nil end
     if not complete then raise LayoutError("incomplete C type: " .. origin.name) end
     for i = 1, #self.declarations do

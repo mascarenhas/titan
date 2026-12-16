@@ -257,6 +257,19 @@ union Builtin
   scope_token()
 end
 
+--- Compatible integer selected by destination Clang for a completed enum.
+-- This is representation evidence, not the enum's nominal identity.
+record CInteger
+  const rank: integer
+  const bits: integer
+  const signed: boolean
+end
+
+function CInteger:ty(): CType
+  if self.rank == 0 then return CType.c_bool() end
+  return CType.integer(self.rank, self.bits, self.signed)
+end
+
 union CType
   void_type()
   c_bool()
@@ -265,7 +278,7 @@ union CType
   pointer(pointee: CType)
   qualified(base: CType, is_const: boolean, is_volatile: boolean)
   array(element: CType, count: integer?)
-  tag(origin: Origin, kind: TagKind, complete: boolean, builtin: Builtin?)
+  tag(origin: Origin, kind: TagKind, complete: boolean, builtin: Builtin?, enum_carrier: CInteger?)
   typedef(origin: Origin, base: CType)
   function_type(Prototype)
   plain_char(signed: boolean)
@@ -330,6 +343,7 @@ record Declaration
   const constant_bits: string?
   const category: CValue?
   const macro: Macro?
+  const enum_owner: CType?
 end
 
 record Query
@@ -522,9 +536,11 @@ local function same_type(left: CType, other: CType, memo: Compared?): boolean
     case b when pointer(p) then return same_type(pointee, p, memo) end
   when array(element, count) then
     case b when array(e, n) then return count == n and same_type(element, e, memo) end
-  when tag(origin, kind, _, builtin) then
+  when tag(origin, kind, _, builtin, carrier) then
     case b
-    when tag(o, k, _, marker) then
+    when tag(o, k, _, marker, other_carrier) then
+      if carrier and other_carrier and (carrier.rank ~= other_carrier.rank or carrier.bits ~= other_carrier.bits or
+          carrier.signed ~= other_carrier.signed) then return false end
       return same_tag(kind, k) and same_origin(origin, o) and same_builtin(builtin, marker)
     end
   when function_type(proto) then

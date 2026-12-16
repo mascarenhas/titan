@@ -110,8 +110,9 @@ local function Keys:c_shape(ty: c.CType): string
     end
   when pointer(pointee) then return "p" .. strings.pack("<I4", self:c_id(pointee))
   when array(element, count) then return "a" .. strings.pack("<I4i8", self:c_id(element), count or -1)
-  when tag(origin, kind, _, builtin) then
+  when tag(origin, kind, _, builtin, carrier) then
     local key = "t"
+    if carrier then key = "E" .. strings.pack("<BI4B", carrier.rank, carrier.bits, carrier.signed and 1 or 0) end
     if builtin then
       case builtin when scope_storage() then key = "S" when scope_token() then key = "T" end
     end

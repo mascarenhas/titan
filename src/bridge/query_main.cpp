@@ -57,7 +57,7 @@ int query() {
         throw "partial or trailing Clang frame";
     Reader r{frame.data(), frame.data() + n};
     const char *identity = r.take(header);
-    if (std::memcmp(identity, "TCQ\3", 4)) throw "unsupported Clang frame version";
+    if (std::memcmp(identity, "TCQ\4", 4)) throw "unsupported Clang frame version";
     auto driver = r.text(), triple = r.text(), layout = r.text(), filename = r.text(), source = r.text();
     std::vector<std::string> flags(r.count());
     std::vector<const char *> args;

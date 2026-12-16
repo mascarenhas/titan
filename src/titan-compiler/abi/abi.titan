@@ -94,7 +94,8 @@ local function foreign_carrier(ty: c.CType): (Rep, boolean)
   when pointer(pointee) then
     if lua_struct(c.normalized(pointee), "Udata") then return collectable, false end
     return pointer, false
-  when tag() then
+  when tag(_, _, _, _, carrier) then
+    if carrier then return foreign_carrier(carrier:ty()) end
     if lua_struct(base, "TValue") then return boxed, true end
   when function_type() then return pointer, false
   when void_type() then raise "void is not a Titan parameter or fixed result"
@@ -111,6 +112,7 @@ local function native_option(ty: types.Type): boolean
     when c_bool() then return true
     when plain_char() then return true
     when integer() then return true
+    when tag(_, _, _, _, carrier) then return carrier ~= nil
     when floating() then return true
     end
   end

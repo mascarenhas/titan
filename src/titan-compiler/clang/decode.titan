@@ -1,4 +1,4 @@
--- Version 3 of the local service protocol. This transient format does not
+-- Version 4 of the local service protocol. This transient format does not
 -- describe provider metadata. All lengths and indexes are little-endian u32.
 local record Reader
   const data: string
@@ -124,6 +124,19 @@ local function Reader:floating(): cmodel.FloatKind
   raise Failure("ClangProtocol", "unknown C floating-point kind")
 end
 
+local function Reader:enum_carrier(): cmodel.CInteger
+  const kind = self:byte()
+  if kind == 1 then return cmodel.CInteger(0, 8, false) end
+  if kind == 10 then return cmodel.CInteger(1, 8, self:flag()) end
+  if kind == 2 then
+    const rank, bits, signed = self:byte(), self:word(), self:flag()
+    if rank >= 1 and rank <= 6 and (bits == 8 or bits == 16 or bits == 32 or bits == 64 or bits == 128) then
+      return cmodel.CInteger(rank, bits, signed)
+    end
+  end
+  raise Failure("ClangProtocol", "invalid C enum representation")
+end
+
 local function Reader:tag_type(): cmodel.CType
   const origin, tag, complete = self:origin(), self:tag(), self:flag()
   local builtin: cmodel.Builtin?
@@ -134,7 +147,9 @@ local function Reader:tag_type(): cmodel.CType
       elseif origin.name == "titan_scope_token" then builtin = cmodel.Builtin.scope_token() end
     end
   end
-  return cmodel.CType.tag(origin, tag, complete, builtin)
+  local carrier: cmodel.CInteger?
+  case tag when c_enum() then if complete then carrier = self:enum_carrier() end end
+  return cmodel.CType.tag(origin, tag, complete, builtin, carrier)
 end
 
 -- TypeTag in src/bridge/query.cpp. Nominal tags terminate recursive types.
@@ -233,7 +248,18 @@ local function Reader:answer(questions: const {cmodel.Query}): cmodel.Answer
       else raise Failure("ClangProtocol", "missing C value witness") end
     end
     if q.type_only and category then raise Failure("ClangProtocol", "expected a type, not a value") end
-    declarations[i] = cmodel.Declaration(origin, ty, layout, bits, category, macro)
+    local owner: cmodel.CType?
+    if self:flag() then
+      const enum = self:tag_type()
+      case enum
+      when tag(o, _, _, _, carrier) then
+        if not carrier or namespace_code(o.namespace) ~= 1 or not bits then
+          raise Failure("ClangProtocol", "invalid enumerator owner")
+        end
+      end
+      owner = enum
+    end
+    declarations[i] = cmodel.Declaration(origin, ty, layout, bits, category, macro, owner)
   end
   const nested = self:count()
   if nested > 65535 - #questions then raise Failure("ClangProtocol", "too many C declarations") end

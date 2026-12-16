@@ -26,6 +26,10 @@ extern int dispatch(const Node *node, Count size, _Bool update, ...)
     __attribute__((warn_unused_result));
 
 enum State { NEGATIVE = -5, POSITIVE = 9 };
+typedef enum __attribute__((packed)) Flag { CLEAR = 0, SET = 255 } Flag;
+enum High { WIDE = 0x100000000ULL };
+enum Plain { ZERO = 0, ONE = 1 };
+#define SET_ALIAS SET
 #define COMPUTED ((unsigned int)(FROM_HEADER + FROM_ENV + FROM_PACK))
 #define SCALE 1.25f
 #define BUMP(x) ((x) + 1)

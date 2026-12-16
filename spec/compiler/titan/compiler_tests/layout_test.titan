@@ -18,6 +18,20 @@ local function destination(pointer: integer): target.TargetSpec
       target.ObjectFormat.wasm(), pointer, 32, true, 3, target.Profile.validation(), facts, strings.rep("k", 32))
 end
 
+function test_c_enum_storage_follows_destination(_: test.Context)
+  const origin = c.Origin("api", "mode.h", c.Namespace.tag(), "file", "Mode")
+  const small = c.CType.tag(origin, c.TagKind.c_enum(), true, nil, c.CInteger(2,16,true))
+  const wide = c.CType.tag(origin, c.TagKind.c_enum(), true, nil, c.CInteger(5,64,true))
+  const n, alignment = abi.c_storage(small, destination(32), {})
+  test.assert(n == 2 and alignment == 2)
+  test.assert(abi.parameter(types.Type.foreign(small)):same(abi.Rep.i32()))
+  test.assert(abi.parameter(types.Type.foreign(wide)):same(abi.Rep.i64()))
+  test.assert(not small:same(wide) and not small:same(c.CType.integer(2,16,true)))
+  const value = types.Export.variable("mode", types.Type.foreign(small), false)
+  const changed = types.Requirement.variable("api", "mode", types.Type.foreign(wide), false)
+  test.assert(abi.export_key(value) ~= abi.requirement_key(changed))
+end
+
 function test_public_subobject_padding(_: test.Context)
   const hidden = types.Field("secret", types.Type.boolean(), false, 0)
   const first = types.Field("label", types.Type.string(), false, 1)

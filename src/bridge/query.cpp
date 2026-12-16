@@ -149,6 +149,12 @@ class Facts {
         origin(loc, TITAN_CLANG_TAG, name, scope);
         byte(decl->isEnum() ? 2 : decl->isUnion() ? 1 : 0);
         byte(definition != nullptr);
+        if (auto *enumeration = llvm::dyn_cast_or_null<EnumDecl>(definition)) {
+            QualType carrier = enumeration->getIntegerType().getCanonicalType();
+            auto *scalar = carrier->getAs<BuiltinType>();
+            if (!scalar || !carrier->isIntegerType()) { error = "unsupported C enum representation"; return; }
+            builtin(scalar, carrier);
+        }
     }
 
     void builtin(const BuiltinType *type, QualType q) {
@@ -378,9 +384,16 @@ class Facts {
             if (kind != Constant) byte(0);
             byte(kind);
             macroDigest(*info);
+            enumOwner(ref ? ref->getDecl() : nullptr);
             return;
         }
         error = std::string("missing macro expression: ") + question.name;
+    }
+
+    void enumOwner(const Decl *declaration) {
+        auto *enumerator = llvm::dyn_cast_or_null<EnumConstantDecl>(declaration);
+        byte(enumerator != nullptr);
+        if (enumerator) tag(llvm::cast<EnumDecl>(enumerator->getDeclContext()));
     }
 
     void declaration(const titan_clang_question &question, size_t index) {
@@ -421,6 +434,7 @@ class Facts {
                     byte(q.isConstQualified() || q->isArrayType() ? ReadOnly : Writable);
                 else byte(TypeName);
             }
+            enumOwner(decl);
             return;
         }
         error = std::string("unknown C declaration: ") + question.name;

@@ -306,6 +306,40 @@ function test_ordered_typed_aliases(_: test.Context)
   typed_alias(true)
 end
 
+local function enum_layout(browser: boolean)
+  const p = pack(browser)
+  const client = service(p)
+  defer client:close()
+  const where = query("Flag", c.Namespace.ordinary()).span
+  const facts = get(client:resolve(p.spec, environment(), {
+    c.Query.type_name("Flag", where), c.Query.value_name("SET", where),
+    c.Query.value_name("SET_ALIAS", where), c.Query.value_name("NEGATIVE", where),
+    c.Query.value_name("WIDE", where), c.Query.value_name("ZERO", where),
+  }, Cancel())).declarations
+  test.assert(facts[2].enum_owner:same(facts[1].ty) and facts[3].enum_owner:same(facts[1].ty))
+  test.assert(facts[2].constant_bits == strings.pack("<i4", 255))
+  test.assert(facts[2].ty:same(c.CType.integer(3, 32, true)))
+  test.assert(not facts[2].ty:same(facts[2].enum_owner))
+  case facts[2].enum_owner
+  when tag(_, _, _, _, carrier) then test.assert(carrier:ty():same(c.CType.integer(1, 8, false)))
+  else raise "missing packed enum" end
+  case facts[4].enum_owner
+  when tag(_, _, _, _, carrier) then test.assert(carrier:ty():same(c.CType.integer(3, 32, true)))
+  else raise "missing signed enum" end
+  case facts[5].enum_owner
+  when tag(_, _, _, _, carrier) then
+    test.assert(carrier.bits == 64 and not carrier.signed and carrier.rank == (browser and 5 or 4))
+  else raise "missing wide enum" end
+  case facts[6].enum_owner
+  when tag(_, _, _, _, carrier) then test.assert(carrier:ty():same(c.CType.integer(3, 32, false)))
+  else raise "missing unsigned enum" end
+end
+
+function test_enum_carriers(_: test.Context)
+  enum_layout(false)
+  enum_layout(true)
+end
+
 local function callback_type(browser: boolean)
   const p = pack(browser)
   const client = service(p)
