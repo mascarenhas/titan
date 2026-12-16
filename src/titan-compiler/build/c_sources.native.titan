@@ -364,24 +364,30 @@ local function Transaction:compile_c_one(files: resolver.Files, native_dir: stri
   const dep_bytes = take(files:read(pre_d, file_limit))
   const pre_bytes = take(files:read(pre_i, file_limit))
   const raw_deps = parse_depfile(dep_bytes, source_arg, exact_main)
-  const seen_dep: {string: boolean} = {[canonical] = true}
-  const deps: {DepDigest} = {DepDigest(canonical, authored_digest)}
+  const seen_spelling: {string: boolean} = {[source_arg] = true}
+  const digest_by_real: {string: string} = {[canonical] = authored_digest}
+  const deps: {DepDigest} = {DepDigest(source_arg, canonical, authored_digest)}
   for i = 1, #raw_deps do
     checkpoint(cancel)
-    case take(files:inspect(raw_deps[i]))
-    when file(dep_path) then
-      if not seen_dep[dep_path] then
-        seen_dep[dep_path] = true
-        const dep_data = take(files:read(dep_path, file_limit))
-        deps[#deps + 1] = DepDigest(dep_path, sha256.digest(dep_data))
-      end
-    else raise Stop.failed({issue(diagnostic.Stage.link(), raw_deps[i], "Depfile", "missing C dependency: " .. raw_deps[i])}) end
+    const spelling = raw_deps[i]
+    if not seen_spelling[spelling] then
+      seen_spelling[spelling] = true
+      case take(files:inspect(spelling))
+      when file(dep_path) then
+        local dep_digest = digest_by_real[dep_path] or ""
+        if #dep_digest == 0 then
+          dep_digest = sha256.digest(take(files:read(dep_path, file_limit)))
+          digest_by_real[dep_path] = dep_digest
+        end
+        deps[#deps + 1] = DepDigest(spelling, dep_path, dep_digest)
+      else raise Stop.failed({issue(diagnostic.Stage.link(), spelling, "Depfile", "missing C dependency: " .. spelling)}) end
+    end
   end
 
   -- Protect every source and preprocessed header against all staged outputs
   -- and register them for final pre-publish revalidation (hits and misses).
   for i = 1, #deps do
-    self:protect_path(deps[i].path)
+    self:protect_path(deps[i].resolved)
     self:track_c_dep(deps[i])
   end
 
@@ -390,7 +396,7 @@ local function Transaction:compile_c_one(files: resolver.Files, native_dir: stri
   local input_digest = ""
   if tool_id then
     const input_hash = sha256.Context()
-    token(input_hash, "titan.native.c.input.2")
+    token(input_hash, "titan.native.c.input.3")
     token(input_hash, pack.build_key)
     token(input_hash, tool_id)
     strings_key(input_hash, prefix)
@@ -398,7 +404,11 @@ local function Transaction:compile_c_one(files: resolver.Files, native_dir: stri
     token(input_hash, authored_digest)
     token(input_hash, sha256.digest(pre_bytes))
     count(input_hash, #deps)
-    for i = 1, #deps do token(input_hash, deps[i].path); token(input_hash, deps[i].digest) end
+    for i = 1, #deps do
+      token(input_hash, deps[i].spelling)
+      token(input_hash, deps[i].resolved)
+      token(input_hash, deps[i].digest)
+    end
     input_digest = input_hash:finish()
   end
 
@@ -414,7 +424,11 @@ local function Transaction:compile_c_one(files: resolver.Files, native_dir: stri
         case objects.check_provider(obj_check as const {backend.ObjectFile}, pack.spec,
                                     metadata.reader(), cancel, objects.ProviderPolicy.support())
         when cancelled() then raise Stop.cancelled()
-        when ok() then return CompiledC(final_obj, final_obj, expected_obj, true)
+        when ok() then
+          self:claim_existing(final_obj)
+          self:claim_existing(final_cert)
+          self:claim_existing(final_dep)
+          return CompiledC(final_obj, final_obj, expected_obj, true)
         end
       end
     end
@@ -430,13 +444,11 @@ local function Transaction:compile_c_one(files: resolver.Files, native_dir: stri
   cc_args[#cc_args + 1] = staged
   execute(host.tools.clang, cc_args, cancel)
 
-  -- Re-check source and every preprocessed header immediately as well as at publish.
+  -- Re-check source and every preprocessed header (both symlink resolution
+  -- and file bytes) immediately as well as before final publish.
   for i = 1, #deps do
     checkpoint(cancel)
-    const entry = deps[i]
-    if sha256.digest(take(files:read(entry.path, file_limit))) ~= entry.digest then
-      fail("ChangedInput", "C source input changed during build: " .. entry.path)
-    end
+    check_c_dep(files, deps[i])
   end
 
   const obj_bytes = take(files:read(staged, file_limit))

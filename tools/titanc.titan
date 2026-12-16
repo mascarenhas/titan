@@ -230,14 +230,17 @@ local function options(args: {string}): Options
     elseif strings.sub(arg, 1, 2) == "-L" then add_library_dir(config.native_links, strings.sub(arg, 3), "-L")
     elseif arg == "--ldflag" then add_ldflag(config.native_links, argument(arg))
     elseif strings.sub(arg, 1, 9) == "--ldflag=" then add_ldflag(config.native_links, strings.sub(arg, 10))
-    elseif arg == "-X" or arg == "--extra-object" then
-      add_path_input(config.extra_objects, argument(arg), arg)
+    elseif arg == "-X" or arg == "--extra-object" or strings.sub(arg, 1, 15) == "--extra-object=" or
+           strings.sub(arg, 1, 2) == "-X" then
+      local flag, first = arg, ""
+      if arg == "-X" or arg == "--extra-object" then first = argument(arg)
+      elseif strings.sub(arg, 1, 15) == "--extra-object=" then flag, first = "--extra-object", strings.sub(arg, 16)
+      else flag, first = "-X", strings.sub(arg, 3) end
+      add_path_input(config.extra_objects, first, flag)
       while i < #args and strings.sub(args[i + 1], 1, 1) ~= "-" do
         i = i + 1
-        add_path_input(config.extra_objects, args[i], arg)
+        add_path_input(config.extra_objects, args[i], flag)
       end
-    elseif strings.sub(arg, 1, 15) == "--extra-object=" then add_path_input(config.extra_objects, strings.sub(arg, 16), "--extra-object")
-    elseif strings.sub(arg, 1, 2) == "-X" then add_path_input(config.extra_objects, strings.sub(arg, 3), "-X")
     elseif arg == "--c-source" then add_path_input(config.c_sources, argument(arg), arg)
     elseif strings.sub(arg, 1, 11) == "--c-source=" then add_path_input(config.c_sources, strings.sub(arg, 12), "--c-source")
     elseif arg == "--print-c-objects" then config.print_c_objects = true

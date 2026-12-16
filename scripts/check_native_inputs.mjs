@@ -244,6 +244,13 @@ for (const [linkerName, linkerPath] of [['lld', lld], ['bfd', '/usr/bin/ld.bfd']
     'pick', '-X', 'ext/weak.o', 'ext/strong.a'], 0, linuxPack, { ...baseEnv, TITAN_LLD: linkerPath });
   assert.equal(spawnSync(join(root, `ord-ws-${linkerName}/pick`), []).status, 17, `${linkerName} weak.o strong.a`);
 }
+// Attached -X and --extra-object= forms also consume trailing non-option payloads.
+run(['-t', 'src', '-o', 'ord-attached-short', '--exe', 'ord-attached-short/pick',
+  'pick', '-Xext/strong.a', 'ext/weak.o']);
+assert.equal(spawnSync(join(root, 'ord-attached-short/pick'), []).status, 41, '-Xstrong.a weak.o');
+run(['-t', 'src', '-o', 'ord-attached-long', '--exe', 'ord-attached-long/pick',
+  'pick', '--extra-object=ext/strong.a', 'ext/weak.o']);
+assert.equal(spawnSync(join(root, 'ord-attached-long/pick'), []).status, 41, '--extra-object=strong.a weak.o');
 
 // POSIX literal backslash in --c-source path (depfile -MP exact source spelling).
 mkdirSync(join(root, 'literal\\name'), { recursive: true });
@@ -266,6 +273,24 @@ symlinkSync(join(root, 'collide'), join(root, 'collide-link'));
 const colLink = run(['-t', 'src', '-o', 'collide-link', 'pure', '-X', 'collide/pure.o'], 1);
 assert.match(colLink.stderr, /output path overlaps a protected input/);
 assert.equal(createHash('sha256').update(readFileSync(join(root, 'collide/pure.o'))).digest('hex'), protectedBefore);
+
+// B1 residual: symlinked --exe aliasing a cold or warm output object, and
+// direct --exe targeting a warm cached C object, must both be rejected.
+write('src/pure_main.titan', 'function main(_: {string}): integer return 0 end\n');
+mkdirSync(join(root, 'orig-out'), { recursive: true });
+symlinkSync(join(root, 'orig-out'), join(root, 'orig-link'));
+const coldAlias = run(['-t', 'src', '--incremental', '-o', 'orig-out', '--exe', 'orig-link/pure_main.o', 'pure_main'], 1);
+assert.match(coldAlias.stderr, /conflicting output path/);
+run(['-t', 'src', '--incremental', '-o', 'orig-out', '--exe', 'orig-out/pure-exe', 'pure_main']);
+const warmObjHash = createHash('sha256').update(readFileSync(join(root, 'orig-out/pure_main.o'))).digest('hex');
+const warmAlias = run(['-t', 'src', '--incremental', '-o', 'orig-out', '--exe', 'orig-link/pure_main.o', 'pure_main'], 1);
+assert.match(warmAlias.stderr, /conflicting output path/);
+assert.equal(createHash('sha256').update(readFileSync(join(root, 'orig-out/pure_main.o'))).digest('hex'), warmObjHash);
+const warmCObj = run(['-c', '--incremental', '-o', 'orig-out', '--c-source', 'csrc/part_a.c', '--print-c-objects']).stdout.trim();
+const warmCHash = createHash('sha256').update(readFileSync(warmCObj)).digest('hex');
+const warmCOverwrite = run(['-t', 'src', '--incremental', '-o', 'orig-out', '--c-source', 'csrc/part_a.c', '--exe', warmCObj, 'pure_main'], 1);
+assert.match(warmCOverwrite.stderr, /conflicting output path/);
+assert.equal(createHash('sha256').update(readFileSync(warmCObj)).digest('hex'), warmCHash);
 
 // B2: Corrupt .d is repaired, oversized .cert is treated as cache miss, tool
 // swap invalidates cache, and cross-file mid-build edit fails before publish.
@@ -312,6 +337,29 @@ run(['-c', '--incremental', '-o', 'out-race-warm', '--c-source', 'csrc/race_a.c'
 const warmRace = run(['-c', '--incremental', '-o', 'out-race-warm', '--c-source', 'csrc/race_a.c', '--c-source', 'csrc/race_b.c'],
   1, linuxPack, { ...baseEnv, TITAN_CLANG: raceClang });
 assert.match(warmRace.stderr, /C source input changed during build/);
+
+// B2 residual: retargeting a header symlink mid-compile (current.h -> old.h at
+// -E, swapped to new.h at -c) must fail revalidation and never publish.
+mkdirSync(join(root, 'sym-inc'), { recursive: true });
+write('sym-inc/old.h', '#define SYM_VAL 11\n');
+write('sym-inc/new.h', '#define SYM_VAL 22\n');
+symlinkSync(join(root, 'sym-inc/old.h'), join(root, 'sym-inc/current.h'));
+write('csrc/select.c', '#include "current.h"\nint select_val(void) { return SYM_VAL; }\n');
+const chooseClang = join(root, 'chooseclang');
+writeFileSync(chooseClang, [
+  '#!/bin/sh',
+  'for a in "$@"; do if [ "$a" = "-c" ]; then compiling=1; fi; done',
+  `if [ "$compiling" = "1" ]; then ln -sfn '${join(root, 'sym-inc/new.h')}' '${join(root, 'sym-inc/current.h')}'; fi`,
+  `exec '${clang}' "$@"`,
+  '',
+].join('\n'));
+chmodSync(chooseClang, 0o755);
+const symRace = run(['-c', '--incremental', '-o', 'out-sym-race', '-I', 'sym-inc', '--c-source', 'csrc/select.c'],
+  1, linuxPack, { ...baseEnv, TITAN_CLANG: chooseClang });
+assert.match(symRace.stderr, /C source input changed during build/);
+assert(!existsSync(join(root, 'out-sym-race/.native')) ||
+  execFileSync('sh', ['-c', `ls "${join(root, 'out-sym-race/.native')}" | wc -l`], { encoding: 'utf8' }).trim() === '0',
+  'failed symlink race must not publish .native objects');
 
 // Noisy stderr during -print-resource-dir probe must not deadlock.
 const noisyClang = join(root, 'noisyclang');
