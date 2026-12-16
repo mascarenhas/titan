@@ -42,6 +42,33 @@ function test_return_capacity_is_not_a_gc_root(_: test.Context)
   else raise "flexible backing lost its independent root range" end
 end
 
+local function bad_prefix(visible: const {types.Type}, want: integer): diagnostic.Result<|tir.TirModule|>
+  const span = location()
+  const entry, done, failed, abandoned = tir.Block(span), tir.Block(span), tir.Block(span), tir.Block(span)
+  const sym = counted_symbol(nil, {int}, int)
+  const home = tir.Home(int, tir.HomeKind.tail_backing(), span)
+  const op = tir.Op.direct(sym, nil, {}, nil, nil, tir.Flex(home, want))
+  const produced: {tir.Def}, params: {tir.Def} = {}, {}
+  for i = 1, #visible do
+    produced[i], params[i] = tir.Def(visible[i], nil, span), tir.Def(visible[i], nil, span)
+  end
+  const failure = result_edge(failed, {tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)})
+  entry:seal(tir.Body({}, {}, tir.Term.invoke(op, result_edge(done, produced as const {tir.Def}),
+                                            failure, tir.Edge(abandoned, {}), span)))
+  done:seal(tir.Body(params as const {tir.Def}, {}, tir.Term.unreachable()))
+  const err, trace = tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)
+  failed:seal(tir.Body({err, trace}, {}, tir.Term.propagate(err, trace)))
+  abandoned:seal(tir.Body({}, {}, tir.Term.unwind()))
+  const fn = tir.Func(sym, tir.Role.body(), nil, entry, {entry, done, failed, abandoned}, {home}, {})
+  return verifier.semantic(graph(fn, tir.Phase.semantic()), After(nil))
+end
+
+function test_direct_prefix_cannot_skip_or_invent_slots(_: test.Context)
+  rejected(bad_prefix({}, 1), "ResultDemand")
+  rejected(bad_prefix({int, int}, 0), "ResultDemand")
+  rejected(bad_prefix({string_type}, 0), "ValueType")
+end
+
 local function packed_native(bad: boolean, element: types.Type?): diagnostic.Result<|verifier.VerifiedModule|>
   const span, tail = location(), element or int
   const spec, fn = destination(), counted_symbol(tail, {value_type, int}, tail)

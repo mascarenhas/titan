@@ -284,8 +284,8 @@ record Append
   const plan: types.OpenRun
 end
 
---- A slow Lua callback may return fewer than the declaration's fixed
--- results. Only requested positions are projected into typed SSA values.
+--- Only demanded fixed results become typed SSA values. A native entry
+-- still receives its complete erased result tuple at the ABI boundary.
 function visible_results(sig: types.Signature, request: integer): integer
   if request >= 0 and request < #sig.results then return request end
   return #sig.results

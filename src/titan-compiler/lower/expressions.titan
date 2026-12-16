@@ -145,7 +145,11 @@ local function Builder:produce(plan: checker.CallPlan, span: source.Span, inheri
     const op = self:call_operation(plan, span, output)
     const results: {tir.Def} = {}
     local count = #fixed
-    case op when indirect(_, sig) then count = tir.visible_results(sig, request) end
+    case op
+    when direct(symbol, _, _, app) then
+      count = tir.visible_results(app and app.applied or symbol.declared, request)
+    when indirect(_, sig) then count = tir.visible_results(sig, request)
+    end
     for i = 1, count do results[i] = tir.Def(fixed[i], nil, span) end
     outputs = results as const {tir.Def}
     self:emit(op, outputs, span)

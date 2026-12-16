@@ -69,6 +69,31 @@ function test_input_range_and_variadic_call_share_one_normalization(_: test.Cont
   else raise "fixed variadic suffix was duplicated" end
 end
 
+function test_direct_generic_call_exposes_only_requested_results(_: test.Context)
+  const ir = compile([[function pair<|T|>(v:value):(integer,T) return 17,v end
+    function discard(v:value) pair<|string|>(v) end
+    function first(v:value):integer return pair<|string|>(v) end
+    function both(v:value):(integer,string) return pair<|string|>(v) end]])
+  for wanted = 0, 2 do
+    const entry = ir.functions[wanted + 2].entry
+    case entry:body().terminator
+    when invoke(op, normal, failure, abandon) then
+      case op
+      when direct(symbol, _, inputs, application) then
+        test.assert(symbol.name == "pair" and inputs[1] == entry:body().parameters[1])
+        test.assert(application.erased.results[2]:same(value_type) and application.applied.results[2]:same(string_type))
+        test.assert(failure ~= nil and abandon ~= nil and #normal.produced == wanted)
+        const next = normal.continuation.target
+        test.assert(#next:body().parameters == wanted and #returned(next) == wanted)
+        for i = 1, wanted do
+          test.assert(normal.produced[i].ty:same(application.applied.results[i]))
+          test.assert(returned(next)[i] == next:body().parameters[i])
+        end
+      else raise "lost generic call" end
+    else raise "discarded the producer instead of its unused results" end
+  end
+end
+
 function test_flexible_forwarding_and_discarded_result_shapes(_: test.Context)
   const ir = compile([[function many():(integer,string,...:integer) return 1,"two",3,4 end
     function fill():(integer,string,integer?) return many() end
@@ -95,8 +120,9 @@ function test_flexible_forwarding_and_discarded_result_shapes(_: test.Context)
     when flex_append(home, rest) then test.assert(home == out.inherit and rest.plan.first == 2)
     else raise "missing remainder after consuming first tail position" end
   else raise "lost forwarding producer" end
-  case next_normal(ir.functions[4].entry)
-  when direct(_, _, _, _, _, out) then test.assert(out.want == 0 and not out.inherit)
+  const discard, empty = next_normal(ir.functions[4].entry)
+  case discard
+  when direct(_, _, _, _, _, out) then test.assert(out.want == 0 and not out.inherit and #empty:body().parameters == 0)
   else raise "discarded call did not execute" end
   const caller = ir.functions[5]
   local called, published = false, false

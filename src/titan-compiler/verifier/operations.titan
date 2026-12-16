@@ -363,7 +363,7 @@ end
 local function Graph:semantic_op(op: tir.Op, outputs: const {tir.Def}, span: source.Span)
   case op
   when direct(symbol, receiver, args, application, input, output) then
-    self:call(symbol, receiver, args, outputs, span, application)
+    self:call(symbol, receiver, args, outputs, span, application, output)
     self:tails(application and application.applied or symbol.declared, input, output, span, nil)
   when alloc_variant(owner, variant, args) then self:allocate_variant(owner, variant, args, single(outputs, span), span)
   when case_part(subject, variant, part) then self:case_part(subject, variant, part, outputs, span)

@@ -225,7 +225,8 @@ local function Module:check_method(receiver: tir.Def, symbol: types.Callable, sp
 end
 
 local function Graph:call(symbol: types.Callable, receiver: tir.Def?, args: const {tir.Def},
-                          results: const {tir.Def}, span: source.Span, application: types.Application?)
+                          results: const {tir.Def}, span: source.Span, application: types.Application?,
+                          output: tir.Flex?)
   if (receiver == nil) ~= (symbol.receiver == nil) then raise problem(span, "Receiver", "wrong receiver for direct call") end
   if receiver then self.module:check_method(receiver, symbol, span) else self.module:check_callable(symbol, span) end
   local signature = symbol.declared
@@ -235,5 +236,11 @@ local function Graph:call(symbol: types.Callable, receiver: tir.Def?, args: cons
   end
   if receiver then expect(receiver, expected) end
   arguments(args, signature.inputs, span)
-  arguments(results, signature.results, span)
+  -- A visible tail can only follow the entire fixed prefix. Discarded
+  -- fixed slots remain part of the physical ABI, not the applied tuple.
+  if #results > #signature.results or (output and output.want ~= 0 and #results < #signature.results) then
+    raise problem(span, "ResultDemand", "invalid direct result prefix")
+  end
+  dense(results, span)
+  for i = 1, #results do expect(results[i], signature.results[i]) end
 end
