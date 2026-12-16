@@ -125,6 +125,14 @@ record Variant
   const constructor: Callable
 end
 
+--- An exported C entry has no Titan closure or userdata slot. Prototype
+-- names are declaration evidence, not part of C function pointer identity.
+record RawEntry
+  const module: string
+  const name: string
+  const prototype: cmodel.Prototype
+end
+
 union Export
   func(Callable)
   variable(name: string, ty: Type, is_const: boolean)
@@ -132,6 +140,7 @@ union Export
   union_type(owner: Owner, variants: const {Variant}, total: integer, scheme: Scheme?)
   interface_type(owner: Owner, fields: const {Field}, methods: const {Callable}, scheme: Scheme?)
   alias(name: string, target: Type)
+  raw(symbol: RawEntry)
 end
 
 function Export:name(): string
@@ -142,6 +151,7 @@ function Export:name(): string
   when union_type(owner) then return owner.name
   when interface_type(owner) then return owner.name
   when alias(name) then return name
+  when raw(symbol) then return symbol.name
   end
 end
 
@@ -196,6 +206,7 @@ union Requirement
   union_shape(owner: Owner, variants: const {Variant}, closed_count: integer?, scheme: Scheme?)
   interface_shape(owner: Owner, fields: const {Field}, methods: const {Callable}, scheme: Scheme?)
   alias(owner: string, name: string, target: Type)
+  raw(symbol: RawEntry)
 end
 
 union Constant
