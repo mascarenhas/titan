@@ -149,6 +149,7 @@ function Op:each_input(visit: function(Def))
   when stack_save() then
   when stack_rebase(offset) then visit(offset)
   when gc_poll() then
+  when coverage_hit() then
   when barrier(owner, input) then visit(owner); visit(input)
   end
 end

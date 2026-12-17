@@ -385,9 +385,11 @@ end
 
 function Transaction:link_reuse(product: Product, roots: const {string}, image_key: string, cacheable: boolean,
                                 cancel: diagnostic.Cancel,
-                                archive_members: (const {string})?): diagnostic.Result<|(const {string})?|>
+                                archive_members: (const {string})?,
+                                coverage_output: string?): diagnostic.Result<|(const {string})?|>
   return guarded<|(const {string})?|>(diagnostic.Stage.link(), self.root, function(): (const {string})?
     checkpoint(cancel)
+    if coverage_output then self.coverage_dir = coverage_output end
     const format = self.host.pack.spec.object_format
     const tag, target_id = link_target_id(self.root, product, roots, format)
     self.link_cert:reset(target_id, nil, false)

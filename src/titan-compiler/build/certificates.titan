@@ -43,8 +43,17 @@ local function Job:begin_link_key()
   if self.entry then
     token(hash, self.request.no_uv_bootstrap and "1" or "0")
     if self.runner_source then
-      token(hash, "titan.test.runner.source")
+      token(hash, self.synthetic_name or "titan.test.runner.source")
       token(hash, self.runner_source)
+    end
+    const cov? = self.request.coverage
+    if cov then
+      token(hash, "titan.coverage.link.1")
+      token(hash, cov.root)
+      token(hash, cov.output)
+      count(hash, #cov.formats)
+      for i = 1, #cov.formats do token(hash, format_name(cov.formats[i])) end
+      strings_key(hash, self.coverage_modules)
     end
     strings_key(hash, program_flags(pack.spec.object_format))
     case pack.spec.object_format
@@ -225,6 +234,9 @@ local function Job:recipe(item: resolver.SourceModule): Recipe
     end
   end
   layouts_key(hash, item.checked:imported_layouts())
+  if self.request.coverage then
+    token(hash, self.coverage_selected[item.checked.name] and "titan.coverage.1" or "titan.coverage.0")
+  end
   return Recipe(hash:finish(), sources as const {metadata.Input}, dependencies as const {metadata.Dependency})
 end
 
@@ -307,7 +319,7 @@ local function Job:revalidate()
     else
       const item = self.by_name[binding.name]
       self:recheck_headers(item.checked)
-      if not (self.request.test_build and binding.name == test_runner_module) then
+      if not (self.synthetic_name and binding.name == self.synthetic_name) then
         const trees = item.tree.files
         case take(sources:select(binding.name, self.cancel))
         when missing() then fail("ChangedInput", "source disappeared during build: " .. binding.name)

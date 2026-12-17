@@ -449,6 +449,22 @@ static const char *instruction(Job *j, Reader *r, unsigned op) {
         LLVMSetAlignment(LLVMBuildStore(b, item->ref, ptr->ref), align);
         return NULL;
     }
+    if (op == TLB_ATOMIC_INC || op == TLB_ATOMIC_ZERO) {
+        Value *ptr = value(j, word(r), owner);
+        REQUIRE(end(r) && ptr && ptr->type == TLB_POINTER, "invalid atomic counter pointer");
+        if (op == TLB_ATOMIC_INC) {
+            LLVMValueRef one = LLVMConstInt(j->types[TLB_I64], 1, 0);
+            LLVMValueRef rmw = LLVMBuildAtomicRMW(b, LLVMAtomicRMWBinOpAdd, ptr->ref, one,
+                                                  LLVMAtomicOrderingMonotonic, 0);
+            LLVMSetAlignment(rmw, 8);
+        } else {
+            LLVMValueRef zero = LLVMConstInt(j->types[TLB_I64], 0, 0);
+            LLVMValueRef st = LLVMBuildStore(b, zero, ptr->ref);
+            LLVMSetOrdering(st, LLVMAtomicOrderingMonotonic);
+            LLVMSetAlignment(st, 8);
+        }
+        return NULL;
+    }
     if (op == TLB_RET || op == TLB_JUMP || op == TLB_BRANCH || op == TLB_UNREACHABLE) {
         if (op == TLB_RET) {
             uint32_t id = word(r);
@@ -563,6 +579,12 @@ static const char *instruction(Job *j, Reader *r, unsigned op) {
         }
         out->type = TLB_I32;
         out->ref = LLVMBuildBitCast(b, result, j->types[TLB_I32], "");
+    } else if (op == TLB_ATOMIC_LOAD) {
+        REQUIRE(end(r) && a->type == TLB_POINTER, "invalid atomic counter load");
+        out->ref = LLVMBuildLoad2(b, j->types[TLB_I64], a->ref, "");
+        LLVMSetOrdering(out->ref, LLVMAtomicOrderingMonotonic);
+        LLVMSetAlignment(out->ref, 8);
+        out->type = TLB_I64;
     } else if (op == TLB_LOAD) {
         unsigned type = byte(r), align = word(r);
         REQUIRE(end(r) && scalar(type) && a->type == TLB_POINTER && alignment(align), "invalid load");
@@ -667,7 +689,22 @@ static const char *command(Job *j, Reader *r, unsigned op) {
         return NULL;
 #endif
     }
-    REQUIRE(op >= TLB_FUNCTION && op <= TLB_F32_NEG, "unknown LLVM opcode");
+    REQUIRE(op >= TLB_FUNCTION && op <= TLB_ATOMIC_ZERO, "unknown LLVM opcode");
+    if (op == TLB_COUNTERS) {
+        Value *out = destination(j, word(r));
+        uint32_t count = word(r);
+        REQUIRE(out && end(r) && count && count <= (TITAN_LLVM_LIMIT - j->globals_size) / 8,
+                "invalid coverage counter table");
+        j->globals_size += count * 8;
+        LLVMTypeRef array = LLVMArrayType2(j->types[TLB_I64], count);
+        out->ref = LLVMAddGlobal(j->module, array, ".titan.cov");
+        LLVMSetLinkage(out->ref, LLVMInternalLinkage);
+        LLVMSetInitializer(out->ref, LLVMConstNull(array));
+        LLVMSetAlignment(out->ref, 8);
+        out->type = TLB_POINTER;
+        out->extent = 8;
+        return NULL;
+    }
     if (op == TLB_CELL) {
         Value *out = destination(j, word(r));
         REQUIRE(out && end(r) && j->globals_size <= TITAN_LLVM_LIMIT - 8, "invalid binding cell");

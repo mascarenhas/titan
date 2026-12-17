@@ -392,6 +392,9 @@ local function Flow:operation(inst: tir.Inst): integer
   when for_init(index, limit, step) then return self:for_init(index, limit, step, inst.outputs, inst.span)
   when for_step(index, limit, step, count) then return self:for_step(index, limit, step, count, inst.outputs)
   when gc_poll() then return image:helper(abi.Helper.gc_poll(), {self.state})
+  when coverage_hit(site) then
+    image:atomic_inc(image:element(image.coverage_counters, site - 1))
+    return 0
   when allocate_c(payload, count, storage) then
     return self:allocate_c(payload, count, storage, inst.outputs[1].ty, inst.span)
   when c_bytes(input, count, test) then return self:c_bytes(input, count, test, inst.span)

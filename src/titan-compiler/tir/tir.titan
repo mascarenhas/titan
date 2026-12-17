@@ -19,6 +19,11 @@ record MethodSite
   const span: source.Span
 end
 
+record CoverageSite
+  const file: source.SourceFile
+  const line: integer
+end
+
 record TirModule
   const name: string
   const target: target.TargetSpec
@@ -37,6 +42,8 @@ record TirModule
   const method_sites: const {MethodSite}
   -- Public members of module-local nominals, never binary exports.
   const local_surface: const {types.Export}
+  const coverage_enabled: boolean
+  const coverage: const {CoverageSite}
 end
 
 function TirModule.new(name: string, target: target.TargetSpec, phase: Phase, declared: types.InterfaceSnapshot,
@@ -45,12 +52,14 @@ function TirModule.new(name: string, target: target.TargetSpec, phase: Phase, de
                        imported_layouts: const {types.Layout}, local_layouts: const {types.Layout},
                        c_declarations: (const {cmodel.Declaration})?, source_shapes: (const {types.Export})?,
                        witnesses: (const {types.Witness})?, method_sites: (const {MethodSite})?,
-                       local_surface: (const {types.Export})?): TirModule
+                       local_surface: (const {types.Export})?, coverage_enabled: boolean?,
+                       coverage: (const {CoverageSite})?): TirModule
   return { name = name, target = target, phase = phase, declared = declared, requirements = requirements,
            functions = functions, environment = environment, adapters = adapters, local_entries = local_entries,
            imported_layouts = imported_layouts, local_layouts = local_layouts, c_declarations = c_declarations or {},
            source_shapes = source_shapes or {}, witnesses = witnesses or {}, method_sites = method_sites or {},
-           local_surface = local_surface or {} }
+           local_surface = local_surface or {}, coverage_enabled = coverage_enabled == true,
+           coverage = coverage or {} }
 end
 
 record CInit
@@ -450,5 +459,6 @@ union Op
   stack_save()
   stack_rebase(offset: Def)
   gc_poll()
+  coverage_hit(site: integer)
   barrier(owner: Def, input: Def, kind: Barrier)
 end

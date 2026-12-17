@@ -101,6 +101,7 @@ end
 local function Builder:while_loop(condition: checker.Expression, body: checker.Block, span: source.Span)
   const loop = self:open_loop()
   const rec = self:cycle(self.current, {}, span)
+  self:mark_line(condition.span)
   if not literal(condition, true) then
     const flag = self:expression(condition)
     const start = self:block(body.span, Incoming.path(self.current))
@@ -138,6 +139,7 @@ local function Builder:repeat_loop(body: checker.Block, condition: checker.Expre
   const rec = self:cycle(self.current, {}, span)
   self:statements(body, true)
   if not self.current.exit then
+    self:mark_line(condition.span)
     if literal(condition, true) then
       self:release(loop.mark, span)
       loop.exits[#loop.exits + 1] = self.current

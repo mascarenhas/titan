@@ -87,6 +87,7 @@ local record Image
   const raw_bindings: {string: Binding}
   const raw_imports: {Binding}
   const foreign_entries: {string: Function}
+  coverage_counters: integer
   pool_slot: integer
   current: integer
   active: Function?
@@ -110,7 +111,7 @@ local function Image.new(name: string, spec: targets.TargetSpec): Image
            adjustments = {}, relays = {}, lambdas = {}, inline_origin = 0,
            current = 0, active_location = 0,
            c_declarations = {}, c_extents = {}, options = {}, raw_bindings = {}, raw_imports = {}, foreign_entries = {},
-           adopters = {}, scope_identity = 0,
+           coverage_counters = 0, adopters = {}, scope_identity = 0,
            owned_start = 0, owned_types = {}, owned_order = {},
            public_entries = {}, raw_cells = {}, accesses = {}, access_functions = {},
            functions = 0, blocks = 0, values = 0, nodes = 0, commands = 0, length = 0, null = 0 }
@@ -273,6 +274,26 @@ end
 
 local function Image:store(address: integer, value: integer, align: integer)
   self:command(20, strings.pack("<I4I4I4", address, value, align))
+end
+
+local function Image:counters(n: integer): integer
+  const result = self:new_value()
+  self:command(76, strings.pack("<I4I4", result, n))
+  return result
+end
+
+local function Image:atomic_inc(address: integer)
+  self:command(77, strings.pack("<I4", address))
+end
+
+local function Image:atomic_load(address: integer): integer
+  const result = self:new_value()
+  self:command(78, strings.pack("<I4I4", result, address))
+  return result
+end
+
+local function Image:atomic_zero(address: integer)
+  self:command(79, strings.pack("<I4", address))
 end
 
 local function Image:element(array: integer, index: integer): integer

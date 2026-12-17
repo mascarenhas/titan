@@ -365,6 +365,7 @@ local function raw_instruction(inst: tir.Inst)
   when address() then return
   when load() then return
   when store() then return
+  when coverage_hit() then return
   when constant(item) then case item when nil_value() then return end
   when convert(input, plan) then
     case plan when foreign() then if input.ty:same(nil_type) then return end end

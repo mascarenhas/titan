@@ -270,6 +270,16 @@ local function Module:collect()
     end
   end
   self:check_witnesses()
+  dense(ir.coverage, nil)
+  if not ir.coverage_enabled and #ir.coverage > 0 then
+    raise problem(nil, "CoverageSite", "coverage sites require coverage instrumentation")
+  end
+  for i = 1, #ir.coverage do
+    const site = ir.coverage[i]
+    if site.line < 1 or #site.file.canonical_path == 0 then
+      raise problem(nil, "CoverageSite", "invalid coverage site location")
+    end
+  end
   for i = 1, #ir.declared.exports do
     case ir.declared.exports[i]
     when func(symbol) then self:exported(symbol)

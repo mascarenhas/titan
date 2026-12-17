@@ -11,6 +11,9 @@ local record Unit
   const checked: checker.CheckedModule
   const literals: {Literal}
   const helpers: {tir.Func}
+  const coverage_enabled: boolean
+  const coverage_sites: {tir.CoverageSite}
+  const coverage_index: {string: integer}
 end
 
 local function Unit:forward(adapter: cmodel.Adapter): cmodel.Adapter

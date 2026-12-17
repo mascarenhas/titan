@@ -227,6 +227,7 @@ local function output_rep(op: tir.Op, span: source.Span): abi.Rep?
   when add_wrap() then
   when sub_wrap() then
   when less_signed() then return condition
+  when coverage_hit() then
   when convert(_, plan) then
     case plan
     when identity() then
@@ -827,6 +828,7 @@ local function Graph:operation(op: tir.Op): tir.Op
   when alloc_array(ty, count) then return tir.Op.alloc_array(self:erase(ty), count)
   when array_get(owner, key) then return tir.Op.array_get(self.defs[owner], self.defs[key])
   when gc_poll() then return op
+  when coverage_hit() then return op
   when instantiate(input, app) then
     const adjusted = types.erase_signature(app.applied, self.scheme, self.member_scheme)
     if app.erased:same(adjusted) then
@@ -2433,7 +2435,7 @@ local function planned(ir: tir.TirModule, functions: const {tir.Func}): tir.TirM
   return tir.TirModule(ir.name, ir.target, tir.Phase.physical(), view, ir.requirements, functions,
                        ir.environment, ir.adapters, ir.local_entries, imported as const {types.Layout},
                        private as const {types.Layout}, ir.c_declarations, ir.source_shapes, ir.witnesses,
-                       ir.method_sites, ir.local_surface)
+                       ir.method_sites, ir.local_surface, ir.coverage_enabled, ir.coverage)
 end
 
 function lower(ir: tir.TirModule, cancel: diagnostic.Cancel): diagnostic.Result<|verifier.VerifiedModule|>

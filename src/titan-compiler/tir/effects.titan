@@ -213,6 +213,7 @@ function effects(op: Op): abi.Effects
   when stack_save() then return read
   when stack_rebase() then return read
   when gc_poll() then return poll:effects()
+  when coverage_hit() then return write
   when barrier() then return write
   end
 end

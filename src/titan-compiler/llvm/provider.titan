@@ -299,6 +299,81 @@ local function Image:initialize(init: Function, resolver: Function, view: intege
   self:ret(published)
 end
 
+local function Image:emit_coverage_reader(prefix: string, sites: const {tir.CoverageSite})
+  const n = #sites
+  local files_table, fids_table, lines_table, file_count = 0, 0, 0, 0
+  if n > 0 then
+    const files: {string} = {}
+    const file_ids: {string: integer} = {}
+    const fids: {integer} = {}
+    const lines: {integer} = {}
+    for i = 1, n do
+      const site = sites[i]
+      const key = site.file.canonical_path
+      local fid? = file_ids[key]
+      if not fid then
+        fid = #files + 1
+        files[fid] = key
+        file_ids[key] = fid
+      end
+      fids[i] = self:int(fid)
+      lines[i] = self:int(site.line)
+    end
+    const file_ptrs: {integer} = {}
+    for i = 1, #files do file_ptrs[i] = self:c_string(files[i]) end
+    file_count = #files
+    files_table = self:array(file_ptrs as const {integer}, prefix .. "cov_files")
+    fids_table = self:array(fids as const {integer}, prefix .. "cov_fids")
+    lines_table = self:array(lines as const {integer}, prefix .. "cov_lines")
+  end
+  const fn = self:declare(prefix .. "coverage_read", public, i32, {ptr}, uwtable)
+  self:start(fn)
+  const state = self:parameter(fn, 0)
+  if n == 0 then
+    self:external("lua_createtable", void, {ptr, i32, i32}, {state, self:int(0), self:int(0)})
+    self:ret(self:int(1))
+    return
+  end
+  const counters = self.coverage_counters
+  const do_reset, do_read = self:block(fn), self:block(fn)
+  const want_reset = self:external("lua_toboolean", i32, {ptr, i32}, {state, self:int(1)})
+  self:branch(self:binary(ne, want_reset, self:int(0)), do_reset, do_read)
+  self:position(do_reset)
+  self:each_index(fn, self:integer(n), function(idx: integer)
+    self:atomic_zero(self:index(counters, idx, 8))
+  end)
+  self:ret(self:int(0))
+  self:position(do_read)
+  self:external("luaL_checkstack", void, {ptr, i32, ptr}, {state, self:int(8), self:c_string("coverage snapshot")})
+  self:external("lua_createtable", void, {ptr, i32, i32}, {state, self:int(0), self:int(4)})
+  self:external("lua_createtable", void, {ptr, i32, i32}, {state, self:int(file_count), self:int(0)})
+  self:each_index(fn, self:integer(file_count), function(idx: integer)
+    const fp = self:load(self:index(files_table, idx, self.pointer_bytes), ptr, self.pointer_bytes)
+    self:external("lua_pushstring", ptr, {ptr, ptr}, {state, fp})
+    self:external("lua_rawseti", void, {ptr, i32, i64}, {state, self:int(-2), self:binary(add, idx, self:integer(1))})
+  end)
+  self:external("lua_setfield", void, {ptr, i32, ptr}, {state, self:int(-2), self:c_string("files")})
+  self:external("lua_createtable", void, {ptr, i32, i32}, {state, self:int(n), self:int(0)})
+  self:external("lua_createtable", void, {ptr, i32, i32}, {state, self:int(n), self:int(0)})
+  self:external("lua_createtable", void, {ptr, i32, i32}, {state, self:int(n), self:int(0)})
+  self:each_index(fn, self:integer(n), function(idx: integer)
+    const one_based = self:binary(add, idx, self:integer(1))
+    const fid = self:cast(sext, self:load(self:index(fids_table, idx, 4), i32, 4), i64)
+    const line = self:cast(sext, self:load(self:index(lines_table, idx, 4), i32, 4), i64)
+    const count = self:atomic_load(self:index(counters, idx, 8))
+    self:external("lua_pushinteger", void, {ptr, i64}, {state, fid})
+    self:external("lua_rawseti", void, {ptr, i32, i64}, {state, self:int(-4), one_based})
+    self:external("lua_pushinteger", void, {ptr, i64}, {state, line})
+    self:external("lua_rawseti", void, {ptr, i32, i64}, {state, self:int(-3), one_based})
+    self:external("lua_pushinteger", void, {ptr, i64}, {state, count})
+    self:external("lua_rawseti", void, {ptr, i32, i64}, {state, self:int(-2), one_based})
+  end)
+  self:external("lua_setfield", void, {ptr, i32, ptr}, {state, self:int(-4), self:c_string("counts")})
+  self:external("lua_setfield", void, {ptr, i32, ptr}, {state, self:int(-3), self:c_string("lines")})
+  self:external("lua_setfield", void, {ptr, i32, ptr}, {state, self:int(-2), self:c_string("file_ids")})
+  self:ret(self:int(1))
+end
+
 local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagnostic.Cancel): boolean
   const stem = mangle(ir.name)
   const prefix = stem .. "_"
@@ -311,6 +386,7 @@ local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagn
   self.c_declarations = ir.c_declarations
   const physical = self:declare(prefix .. "source_owner", public, ptr, {}, hidden_symbol)
   self.scope_identity = self:address(physical)
+  if ir.coverage_enabled and #ir.coverage > 0 then self.coverage_counters = self:counters(#ir.coverage) end
   self:public_reverse(ir.adapters)
   for i = 1, #ir.functions do
     if cancel:cancelled() then return false end
@@ -469,6 +545,7 @@ local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagn
   self:initialize(init, resolver, view, closures as const {Entry}, imports, payload, plans, required, pool, slots,
                   traced as const {Entry}, raw_traced as const {RawTrace}, unions, union_imports,
                   vfs_linked, process_linked)
+  if ir.coverage_enabled then self:emit_coverage_reader(prefix, ir.coverage) end
   self:accessors(prefix, envelope, symbols)
   symbols[#symbols + 1] = Symbol(runtime.name, self:address(runtime))
   symbols[#symbols + 1] = Symbol(init.name, self:address(init))

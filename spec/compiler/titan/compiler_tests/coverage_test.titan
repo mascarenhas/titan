@@ -1,0 +1,450 @@
+-- Dual-host unit tests for M6 Native Source Coverage:
+-- TIR executable-line attribution (coverage_attribution_spec.lua),
+-- verifier CoverageSite invariants, selection/glob/.coverage/ path routing
+-- (coverage_backend_spec.lua), and pure-Titan gcov/LCOV/Cobertura/HTML
+-- report formatters with escaping edge cases (coverage_runtime_spec.lua).
+local strings = import "string"
+local test = import "test"
+local backend = import "titan-compiler.backend"
+local build = import "titan-compiler.build"
+local checker = import "titan-compiler.checker"
+local diagnostic = import "titan-compiler.diagnostic"
+local lower = import "titan-compiler.lower"
+local parser = import "titan-compiler.parser"
+local physical = import "titan-compiler.physical"
+local resolver = import "titan-compiler.resolver"
+local source = import "titan-compiler.source"
+local syntax = import "titan-compiler.syntax"
+local target = import "titan-compiler.target"
+local tir = import "titan-compiler.tir"
+local types = import "titan-compiler.types"
+local verifier = import "titan-compiler.verifier"
+
+local record Never end
+function Never:cancelled(): boolean return false end
+
+local function linux_spec(): target.TargetSpec
+  const runtime = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf",
+      {target.Scalar("int", 32, 4, 3, true), target.Scalar("lua_Integer", 64, 8, 5, true),
+       target.Scalar("lua_Number", 64, 8, 0, true), target.Scalar("unsigned char", 8, 1, 1, false)},
+      {target.RecordLayout("UValue", 16, 8, {}), target.RecordLayout("TValue", 16, 8, {})})
+  return target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), runtime, strings.rep("c", 32))
+end
+
+local function browser_spec(): target.TargetSpec
+  const runtime = target.RuntimeLayout("5.5.1", "wasi", "", "c", "exnref", "static", {}, {})
+  return target.TargetSpec(target.SourceLabel.browser(), "wasm32-unknown-wasip1", "generic", {"+bulk-memory"},
+      "e-p:32:32", target.ObjectFormat.wasm(), 32, 32, true, 3, target.Profile.validation(), runtime, strings.rep("w", 32))
+end
+
+local function format_issues(label: string, issues: const {diagnostic.Issue}): string
+  local msg = label .. " failed:"
+  for i = 1, #issues do
+    case issues[i].reason
+    when located(d) then msg = msg .. " " .. d:format()
+    when external(p, l, m) then msg = msg .. " " .. (p or "") .. "[" .. l .. "]:" .. m
+    end
+  end
+  return msg
+end
+
+local function expect_ok<|T|>(result: diagnostic.Result<|T|>, label: string): T
+  case result
+  when ok(value) then return value
+  when failed(issues) then
+    const msg = format_issues(label, issues)
+    test.assert(false, msg)
+    raise msg
+  when cancelled() then
+    test.assert(false, label .. " cancelled")
+    raise label
+  end
+end
+
+local function lower_module(name: string, files: const {{string}}, measure: boolean): tir.TirModule
+  const spec = linux_spec()
+  const parsed: {syntax.FileSyntax} = {}
+  for i = 1, #files do
+    const sf = source.SourceFile(files[i][1], files[i][1], files[i][2], 0)
+    const tree?, problem? = parser.parse(sf)
+    if not tree or problem then
+      const msg = problem and ("parse " .. files[i][1] .. ": " .. problem:format()) or ("parse failed: " .. files[i][1])
+      test.assert(false, msg)
+      raise msg
+    end
+    parsed[i] = tree
+  end
+  const mod_tree = expect_ok(checker.assemble(name, parsed as const {syntax.FileSyntax}), "assemble " .. name)
+  const chk = expect_ok(checker.check(mod_tree, {}, spec, nil, Never()), "check " .. name)
+  const checked? = chk.checked
+  if not checked or #chk.issues > 0 then
+    const msg = format_issues("check " .. name, chk.issues)
+    test.assert(false, msg)
+    raise msg
+  end
+  const sem = expect_ok(lower.build(checked, Never(), nil, nil, measure), "lower " .. name)
+  const verified = expect_ok(physical.lower(sem, Never()), "physical " .. name)
+  return verified.ir
+end
+
+local function site_lines(ir: tir.TirModule, filename: string): {integer: boolean}
+  const set: {integer: boolean} = {}
+  for i = 1, #ir.coverage do
+    const site = ir.coverage[i]
+    if site.file.canonical_path == filename then set[site.line] = true end
+  end
+  return set
+end
+
+local function count_hits(ir: tir.TirModule): integer
+  local total = 0
+  for i = 1, #ir.functions do
+    const blocks = ir.functions[i].blocks
+    for j = 1, #blocks do
+      const insts = blocks[j]:body().instructions
+      for k = 1, #insts do
+        case insts[k].op
+        when coverage_hit() then total = total + 1
+        end
+      end
+    end
+  end
+  return total
+end
+
+function test_tir_attribution_ordinary_uncalled_lambdas_constructors_foreign_and_recovery(_: test.Context)
+  const main_src = [[local initial = 11
+function choose(flag: boolean): integer
+  local text = "one" .. "two" .. "three"
+  if flag then
+    return initial + #text
+  end
+  return 30
+end
+function uncalled(): integer
+  return 99
+end
+function make(): function(): integer
+  return function(): integer
+    return 17
+  end
+end
+do
+  initial = 12
+end
+]]
+  const plain = lower_module("cov_attr", {{"cov_attr.titan", main_src}}, false)
+  test.assert(not plain.coverage_enabled)
+  test.assert(#plain.coverage == 0)
+  test.assert(count_hits(plain) == 0)
+
+  const measured = lower_module("cov_attr", {{"cov_attr.titan", main_src}}, true)
+  test.assert(measured.coverage_enabled)
+  test.assert(count_hits(measured) > 0)
+  const lines = site_lines(measured, "cov_attr.titan")
+  const expected: const {integer} = {1, 3, 4, 5, 7, 10, 13, 14, 18}
+  for i = 1, #expected do test.assert(lines[expected[i]] == true, "main missing line " .. expected[i]) end
+  -- Function headers and bare do-block wrapper are never executable lines.
+  test.assert(lines[2] == nil, "main line 2")
+  test.assert(lines[9] == nil, "main line 9")
+  test.assert(lines[12] == nil, "main line 12")
+  test.assert(lines[17] == nil, "main line 17")
+
+  -- Nested lambdas inside constant dead arms stay in the denominator.
+  const dead_src = [[function never()
+  if false then
+    local first = function(): integer return 17 end
+  end
+  while false do
+    local second = function(): function(): integer
+      return function(): integer return 23 end
+    end
+  end
+end
+]]
+  const dead = lower_module("dead_lam", {{"dead_lam.titan", dead_src}}, true)
+  const dead_lines = site_lines(dead, "dead_lam.titan")
+  test.assert(dead_lines[3] == true)
+  test.assert(dead_lines[6] == true)
+  test.assert(dead_lines[7] == true)
+  test.assert(dead_lines[1] == nil)
+
+  -- Synthesized record constructors are excluded; custom Custom.new body is kept.
+  const ctor_src = [[record Shape
+  x: integer
+end
+record Custom
+  x: integer
+end
+function Custom.new(x: integer): Custom
+  return { x = x }
+end
+function shape(): Shape
+  return Shape(4)
+end
+]]
+  const ctor = lower_module("ctor_attr", {{"ctor_attr.titan", ctor_src}}, true)
+  const ctor_lines = site_lines(ctor, "ctor_attr.titan")
+  test.assert(ctor_lines[1] == nil, "synth record ctor line 1")
+  test.assert(ctor_lines[4] == nil, "custom record decl line 4")
+  test.assert(ctor_lines[7] == nil, "custom new header line 7")
+  test.assert(ctor_lines[8] == true, "custom new body line 8")
+  test.assert(ctor_lines[11] == true, "shape call line 11")
+
+  -- Foreign elseif and until decisions anchor independently; repeat keyword excluded.
+  const foreign_src = [[foreign function decisions(input: int): int
+  if input == 1 then
+    return 10
+  elseif input == 2 then
+    return 20
+  end
+  repeat
+    input = input - 1
+  until input == 0
+  return input
+end
+]]
+  const fmod = lower_module("f_attr", {{"f_attr.titan", foreign_src}}, true)
+  const flines = site_lines(fmod, "f_attr.titan")
+  const fexp: const {integer} = {2, 3, 4, 5, 8, 9, 10}
+  for i = 1, #fexp do test.assert(flines[fexp[i]] == true) end
+  test.assert(flines[1] == nil)
+  test.assert(flines[7] == nil)
+
+  -- Catch and defer user bodies kept; catch keyword and function header excluded.
+  const rec_src = [[local count = 0
+local function update()
+  count = count + 1
+end
+function exercise(fail: boolean): integer
+  defer update()
+  if fail then raise "failed" end
+  return 1
+catch
+  return 2
+end
+]]
+  const rmod = lower_module("rec_attr", {{"rec_attr.titan", rec_src}}, true)
+  const rlines = site_lines(rmod, "rec_attr.titan")
+  const rexp: const {integer} = {1, 3, 6, 7, 8, 10}
+  for i = 1, #rexp do test.assert(rlines[rexp[i]] == true) end
+  test.assert(rlines[5] == nil)
+  test.assert(rlines[9] == nil)
+
+  -- Folder module contributors retain independent filenames and uncalled bodies.
+  const fold = lower_module("folder", {
+    {"folder/folder.titan", "function left(): integer\n  return 3\nend\n"},
+    {"folder/extra.titan", "function right(): integer\n  return 7\nend\n"},
+  }, true)
+  const fl = site_lines(fold, "folder/folder.titan")
+  const fr = site_lines(fold, "folder/extra.titan")
+  test.assert(fl[2] == true and fl[1] == nil)
+  test.assert(fr[2] == true and fr[1] == nil)
+end
+
+function test_verifier_rejects_invalid_coverage_sites(_: test.Context)
+  const base = lower_module("cov_ver", {{"cov_ver.titan", "function f(): integer\n  return 1\nend\n"}}, true)
+  -- Non-empty coverage list when coverage_enabled is false must fail verification.
+  const bad_disabled = tir.TirModule(base.name, base.target, base.phase, base.declared, base.requirements,
+      base.functions, base.environment, base.adapters, base.local_entries, base.imported_layouts,
+      base.local_layouts, base.c_declarations, base.source_shapes, base.witnesses, base.method_sites,
+      base.local_surface, false, base.coverage)
+  case verifier.physical(bad_disabled, Never())
+  when failed(issues) then
+    local found = false
+    for i = 1, #issues do
+      case issues[i].reason when external(_, label) then if label == "CoverageSite" then found = true end end
+    end
+    test.assert(found)
+  else test.assert(false, "expected verifier rejection for coverage sites without coverage_enabled") end
+
+  -- Out-of-range coverage_hit site must fail verification.
+  const empty_sites = tir.TirModule(base.name, base.target, base.phase, base.declared, base.requirements,
+      base.functions, base.environment, base.adapters, base.local_entries, base.imported_layouts,
+      base.local_layouts, base.c_declarations, base.source_shapes, base.witnesses, base.method_sites,
+      base.local_surface, true, {})
+  case verifier.physical(empty_sites, Never())
+  when failed(issues) then
+    local found = false
+    for i = 1, #issues do
+      case issues[i].reason
+      when located(d) then if d.label == "CoverageSite" then found = true end
+      when external(_, label) then if label == "CoverageSite" then found = true end
+      end
+    end
+    test.assert(found)
+  else test.assert(false, "expected verifier rejection for out-of-range coverage_hit") end
+end
+
+function test_coverage_selection_globs_and_object_stems(_: test.Context)
+  test.assert(build.validate_coverage_glob("myapp.*") == nil)
+  test.assert(build.validate_coverage_glob("other.?") == nil)
+  test.assert(build.validate_coverage_glob("a-b.c_d") == nil)
+  const bad1? = build.validate_coverage_glob("app.[x]")
+  test.assert(bad1 ~= nil and strings.find(bad1, "use logical module names with * and ?") ~= nil)
+  const bad2? = build.validate_coverage_glob("")
+  test.assert(bad2 ~= nil and strings.find(bad2, "use logical module names with * and ?") ~= nil)
+
+  test.assert(build.parse_coverage_format("html") ~= nil)
+  test.assert(build.parse_coverage_format("lcov") ~= nil)
+  test.assert(build.parse_coverage_format("cobertura") ~= nil)
+  test.assert(build.parse_coverage_format("bogus") == nil)
+
+  -- Automatic selection excludes test modules (even mixed with production funcs), installed source, and synthetics.
+  const auto_cfg = build.CoverageConfig({}, "/repo", "/repo/.coverage/report", {})
+  test.assert(build.coverage_selected(auto_cfg, "app", false, false, false))
+  test.assert(build.coverage_selected(auto_cfg, "helper", false, false, false))
+  test.assert(not build.coverage_selected(auto_cfg, "tests", false, true, false))
+  test.assert(not build.coverage_selected(auto_cfg, "sdk_mod", true, false, false))
+  test.assert(not build.coverage_selected(auto_cfg, "titan.test.runner", false, false, true))
+
+  -- Explicit globs union whole names over source modules, include explicit installed source, still exclude tests.
+  const glob_cfg = build.CoverageConfig({"myapp.*", "other.?"}, "/repo", "/repo/.coverage/report", {})
+  test.assert(build.coverage_selected(glob_cfg, "myapp.one", false, false, false))
+  test.assert(build.coverage_selected(glob_cfg, "myapp.deep.two", true, false, false))
+  test.assert(build.coverage_selected(glob_cfg, "other.x", false, false, false))
+  test.assert(not build.coverage_selected(glob_cfg, "other.xy", false, false, false))
+  test.assert(not build.coverage_selected(glob_cfg, "prefix.myapp.one", false, false, false))
+  test.assert(not build.coverage_selected(glob_cfg, "myapp.tests", false, true, false))
+
+  -- Adjacent .coverage/ object stems preserve logical names and parent dirs.
+  test.assert(build.coverage_object_stem("calc") == ".coverage/calc")
+  test.assert(build.coverage_object_stem("one/leaf") == "one/.coverage/leaf")
+  test.assert(build.coverage_object_stem("calc/calc") == "calc/.coverage/calc")
+end
+
+function test_pure_titan_report_formatters_and_escaping(_: test.Context)
+  const root = "/work/repo"
+  const tricky = "/work/repo/quoted\"\\source\t<1>&2.titan"
+  const files: const {build.CoverageFile} = {
+    build.CoverageFile(tricky, {build.CoverageLine(2, 7), build.CoverageLine(5, 0)}),
+  }
+  const sources: {string: string} = {
+    [tricky] = "-- header\nreturn a < b and c > d\n-- mid\n-- pad\nreturn 0\n",
+  }
+  const covered, total, summary = build.coverage_summary(files)
+  test.assert(covered == 1 and total == 2)
+  test.assert(summary == "Titan executable lines: 1/2 (50.0%)")
+
+  const gcov = build.format_coverage_gcov(files, sources)
+  test.assert(strings.find(gcov, "        -:    0:Source:" .. tricky .. "\n") ~= nil)
+  test.assert(strings.find(gcov, "        7:    2:return a < b and c > d\n") ~= nil)
+  test.assert(strings.find(gcov, "    #####:    5:return 0\n") ~= nil)
+  test.assert(strings.find(gcov, "        -:    1:-- header\n") ~= nil)
+
+  const lcov = build.format_coverage_lcov(files, root)
+  test.assert(lcov == "TN:\nSF:quoted\"\\source\t<1>&2.titan\nDA:2,7\nDA:5,0\nLF:2\nLH:1\nend_of_record\n")
+  test.assert(strings.find(lcov, "\nFN") == nil)
+  test.assert(strings.find(lcov, "\nBR") == nil)
+  test.assert(strings.find(lcov, ",None") == nil)
+
+  const xml = build.format_coverage_cobertura(files, root)
+  test.assert(strings.find(xml, "lines-covered=\"1\" lines-valid=\"2\"") ~= nil)
+  test.assert(strings.find(xml, "filename=\"quoted&quot;\\source\t&lt;1&gt;&amp;2.titan\"") ~= nil)
+  test.assert(strings.find(xml, "<line number=\"2\" hits=\"7\"/>") ~= nil)
+  test.assert(strings.find(xml, "<line number=\"5\" hits=\"0\"/>") ~= nil)
+
+  const html = build.format_coverage_html(files, sources, root)
+  test.assert(strings.find(html, "<title>Titan executable-line coverage</title>") ~= nil)
+  test.assert(strings.find(html, "<p>1 of 2 executable lines covered (50.0%).</p>") ~= nil)
+  test.assert(strings.find(html, "Executable lines") ~= nil)
+  test.assert(strings.find(html, "return a &lt; b and c &gt; d") ~= nil)
+  test.assert(strings.find(html, "class=\"listOfFunctions\"") == nil)
+  test.assert(strings.find(html, ">Branches<") == nil)
+end
+
+local record DummyStage end
+function DummyStage:protect(_: string): diagnostic.Result<|boolean|> return diagnostic.Result.ok(true) end
+function DummyStage:object(_: types.InterfaceSnapshot, files: backend.ObjectSet, _: backend.ObjectSet?, _: boolean): diagnostic.Result<|string|>
+  return diagnostic.Result.ok(files.primary.name)
+end
+function DummyStage:launcher(file: backend.ObjectFile): diagnostic.Result<|string|> return diagnostic.Result.ok(file.name) end
+function DummyStage:compile_c(_: const {string}, _: checker.ForeignConfig?, _: boolean, _: boolean, _: diagnostic.Cancel): diagnostic.Result<|const {build.CompiledC}|>
+  return diagnostic.Result.ok({})
+end
+function DummyStage:link_reuse(_: build.Product, _: const {string}, _: string, _: boolean, _: diagnostic.Cancel,
+                               _: (const {string})?, _: string?): diagnostic.Result<|(const {string})?|>
+  return diagnostic.Result.ok(nil)
+end
+function DummyStage:link(_: build.Product, _: const {string}, _: const {string}, _: diagnostic.Cancel,
+                         _: string?, _: const {types.LinkInput}, _: (const {backend.ObjectFile})?,
+                         _: (const {build.LinkArg})?, _: boolean?, _: (const {string})?,
+                         _: string?): diagnostic.Result<|const {string}|>
+  return diagnostic.Result.ok({})
+end
+function DummyStage:publish(_: diagnostic.Cancel): diagnostic.Result<|const {string}|> return diagnostic.Result.ok({}) end
+function DummyStage:close() end
+
+local record DummyTools end
+function DummyTools:lock(_: string, _: build.Product, _: diagnostic.Cancel): diagnostic.Result<|build.Stage|>
+  return diagnostic.Result.ok(DummyStage())
+end
+function DummyTools:close() end
+
+local record DummyBackend
+  emits: integer
+end
+function DummyBackend:emit(module: verifier.VerifiedModule, _: diagnostic.Cancel): diagnostic.Result<|backend.ObjectSet|>
+  self.emits = self.emits + 1
+  return diagnostic.Result.ok(backend.ObjectSet(backend.ObjectFile(module.ir.name .. ".o", "obj"), {}, nil))
+end
+function DummyBackend:launcher(_: string, _: const {backend.Module}, _: diagnostic.Cancel, _: string?,
+                               _: boolean?, _: (const {string})?): diagnostic.Result<|backend.ObjectFile|>
+  return diagnostic.Result.ok(backend.ObjectFile("launcher.o", "l"))
+end
+function DummyBackend:close() end
+
+function test_build_preflight_rejects_library_empty_selection_and_browser_coverage(_: test.Context)
+  const spec = linux_spec()
+  const pack = target.TargetPack(spec, "", "", {}, {}, {}, {}, {}, {}, strings.rep("k", 32))
+  const store = {
+    ["src/calc.titan"] = "function twice(n: integer): integer\n  return n * 2\nend\n",
+    ["src/checks.titan"] = "local calc = import \"calc\"\nlocal function test_private()\n  local _ = calc.twice(2)\nend\n",
+  }
+  const files = resolver.memory(store)
+  const be = DummyBackend(0)
+  const services = build.Services(pack, be, DummyTools())
+
+  -- Library build with --coverage rejected before emitting any object.
+  const lib_cov = build.CoverageConfig({}, "/repo", "/repo/out/.coverage/report", {})
+  const lib_req = build.Request({"calc"}, "out", build.Product.infer(false), false, false, nil, nil,
+                                false, nil, 1, false, nil, nil, false, lib_cov)
+  case build.run(files, {"src"}, {}, nil, services, lib_req, Never(), nil)
+  when failed(issues) then
+    test.assert(#issues > 0)
+    case issues[1].reason
+    when external(_, label, msg) then
+      test.assert(label == "InvalidProduct")
+      test.assert(strings.find(msg, "--coverage requires a test or standalone executable") ~= nil)
+    else test.assert(false, "expected external InvalidProduct diagnostic") end
+  else test.assert(false, "expected library coverage refusal") end
+  test.assert(be.emits == 0)
+
+  -- Empty selection rejected before emitting any object.
+  const empty_cov = build.CoverageConfig({"missing.*"}, "/repo", "/repo/out/.coverage/report", {})
+  const empty_req = build.Request({"checks"}, "out", build.Product.objects(false), false, false, nil, nil,
+                                  false, nil, 1, false, nil, nil, false, empty_cov)
+  case build.run(files, {"src"}, {}, nil, services, empty_req, Never(), nil)
+  when failed(issues) then
+    case issues[1].reason
+    when external(_, label, msg) then
+      test.assert(label == "CoverageSelection")
+      test.assert(strings.find(msg, "coverage selection is empty") ~= nil)
+    else test.assert(false, "expected CoverageSelection diagnostic") end
+  else test.assert(false, "expected empty selection refusal") end
+  test.assert(be.emits == 0)
+
+  -- Browser target rejected immediately before resolution.
+  const wasm_pack = target.TargetPack(browser_spec(), "", "", {}, {}, {}, {}, {}, {}, strings.rep("w", 32))
+  const wasm_services = build.Services(wasm_pack, be, DummyTools())
+  case build.run(files, {"src"}, {}, nil, wasm_services, empty_req, Never(), nil)
+  when failed(issues) then
+    case issues[1].reason
+    when external(_, label, msg) then
+      test.assert(label == "CoverageTarget")
+      test.assert(strings.find(msg, "--coverage is not supported for --target browser") ~= nil)
+    else test.assert(false, "expected CoverageTarget diagnostic") end
+  else test.assert(false, "expected browser coverage refusal") end
+  test.assert(be.emits == 0)
+end

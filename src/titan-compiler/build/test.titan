@@ -67,11 +67,12 @@ local function discover_tests(graph: resolver.Graph): const {TestCase}
   return cases as const {TestCase}
 end
 
-local function render_test_runner(cases: const {TestCase}): string
+local function render_test_runner(cases: const {TestCase}, coverage: CoverageConfig?): string
   const aliases: {string: string}, owner_order: {string} = {}, {}
   const out = strings.writer()
   defer out:close()
   out:write("local test = import \"titan.test\"\n")
+  if coverage then emit_coverage_reporter_source(out, coverage) end
   for i = 1, #cases do
     const owner = cases[i].owner
     const parsed, _ = syntax.normalize_import(owner)
@@ -116,7 +117,13 @@ local function render_test_runner(cases: const {TestCase}): string
   for i = 1, batches do
     out:write("  register_test_batch_" .. i .. "(cases)\n")
   end
-  out:write("  return test.run(args, cases)\n")
+  if coverage then
+    out:write("  const status = test.run(args, cases)\n")
+    out:write("  if status ~= 0 then return status end\n")
+    out:write("  return _cov_report()\n")
+  else
+    out:write("  return test.run(args, cases)\n")
+  end
   out:write("end\n")
   return out:drain()
 end

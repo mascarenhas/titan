@@ -71,6 +71,9 @@ for (const [label, pack] of [['linux', linux], ['browser', browser]]) {
         ['--print-c-objects'], ['-j', '2', '-j/--jobs'],
         ['--check-provider'], ['--provider-root', 'src'], ['--planned-member', 'app.o'],
         ['--provider-support', 'app.tps'], ['--support-only'], ['--print-root'],
+        ['--coverage'], ['--coverage-module', 'x', '--coverage'],
+        ['--coverage-format', 'lcov', '--coverage'], ['--coverage-root', '.', '--coverage'],
+        ['--coverage-output', 'cov', '--coverage'],
       ]) {
         const result = run(pack, 1, ['report', flag, ...(param ? [param] : [])]);
         assert.equal(result.stdout, '');
@@ -78,7 +81,8 @@ for (const [label, pack] of [['linux', linux], ['browser', browser]]) {
       }
       for (const args of [
         ['--cflag=-O2'], ['--c-parts', '2'],
-        ['--pretty-print'], ['--no-line-directives'], ['--print-ast'], ['--coverage'], ['--coverage-module', 'x'],
+        ['--pretty-print'], ['--no-line-directives'], ['--print-ast'],
+        ['--coverage-backend', 'gcov'], ['--coverage-gcov', 'gcov'], ['--coverage-gcovr', 'gcovr'],
       ]) {
         const result = run(pack, 1, ['report', ...args]);
         assert.equal(result.stdout, '');

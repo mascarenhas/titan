@@ -290,6 +290,11 @@ local function Graph:operation(op: tir.Op, outputs: const {tir.Def}, span: sourc
     if remaining then operand(integer_type, physical_phase, remaining) end
     self:controls(index, limit, step, remaining ~= nil, true, outputs, span)
   when gc_poll() then no_result(outputs, span)
+  when coverage_hit(site) then
+    no_result(outputs, span)
+    if not self.module.ir.coverage_enabled or site < 1 or site > #self.module.ir.coverage then
+      raise problem(span, "CoverageSite", "invalid coverage site index")
+    end
   when less_signed(left, right) then
     self:integer_operands(left, right)
     const output = single(outputs, span)

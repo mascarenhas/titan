@@ -163,6 +163,7 @@ local record Transaction
   const link_cert: LinkCertState
   const parts: {string: const {string}}
   const providers: {types.InterfaceSnapshot}
+  coverage_dir: string?
   published: boolean
   closed: boolean
 end
@@ -245,7 +246,7 @@ function Host:lock(output: string, product: Product, cancel: diagnostic.Cancel):
     for i = 1, #domains do target_marker(domains[i], self.pack.spec.source_label, i == 1) end
     checkpoint(cancel)
     const tx = Transaction(self, root, cancel, release, lock_ids, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
-                           LinkCertState(nil, nil, false), {}, {}, false, false)
+                           LinkCertState(nil, nil, false), {}, {}, nil, false, false)
     committed = true
     return tx
   end)
@@ -455,6 +456,7 @@ function Transaction:publish(cancel: diagnostic.Cancel): diagnostic.Result<|cons
     else
       checkpoint(cancel)
     end
+    if self.coverage_dir then directory(self.coverage_dir) end
     self.published = true
     return self.outputs as const {string}
   end)

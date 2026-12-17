@@ -229,6 +229,7 @@ local function Printer:operation(op: Op): string
   when stack_save() then return "stack.save"
   when stack_rebase() then return "stack.rebase"
   when gc_poll() then return "gc.poll"
+  when coverage_hit(site) then return "coverage.hit " .. site
   when barrier(_, _, kind) then
     case kind
     when backward() then return "barrier.back"

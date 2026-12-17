@@ -65,6 +65,7 @@ record Request
   const c_sources: (const {string})?
   const no_uv_bootstrap: boolean
   const progress: Progress?
+  const coverage: CoverageConfig?
 end
 
 function Request.new(roots: const {string}, output: string, product: Product, incremental: boolean,
@@ -72,14 +73,15 @@ function Request.new(roots: const {string}, output: string, product: Product, in
                      omit_source_records: boolean?, native_links: (const {LinkArg})?,
                      jobs: integer?, test_build: boolean?, extra_objects: (const {string})?,
                      c_sources: (const {string})?, no_uv_bootstrap: boolean?,
-                     progress: Progress?): Request
+                     progress: Progress?, coverage: CoverageConfig?): Request
   local concurrency = 1
   if jobs ~= nil then concurrency = jobs end
   return {roots = roots, output = output, product = product, incremental = incremental,
           source_adjacent = source_adjacent == true, exports = exports, support = support,
           omit_source_records = omit_source_records == true, native_links = native_links,
           jobs = concurrency, test_build = test_build == true, extra_objects = extra_objects,
-          c_sources = c_sources, no_uv_bootstrap = no_uv_bootstrap == true, progress = progress}
+          c_sources = c_sources, no_uv_bootstrap = no_uv_bootstrap == true,
+          progress = progress, coverage = coverage}
 end
 
 record Services
@@ -101,14 +103,15 @@ interface Stage
                      omit_records: boolean, cancel: diagnostic.Cancel,
                      progress: Progress?): diagnostic.Result<|const {CompiledC}|>
   function link_reuse(product: Product, roots: const {string}, image_key: string, cacheable: boolean,
-                      cancel: diagnostic.Cancel, archive_members: (const {string})?): diagnostic.Result<|(const {string})?|>
+                      cancel: diagnostic.Cancel, archive_members: (const {string})?,
+                      coverage_output: string?): diagnostic.Result<|(const {string})?|>
   function link(product: Product, roots: const {string}, inputs: const {string}, cancel: diagnostic.Cancel,
                 image_key: string?, exported: const {types.LinkInput},
                 support: (const {backend.ObjectFile})?,
                 native_links: (const {LinkArg})?,
                 test_image: boolean?,
                 providers: (const {string})?,
-                progress: Progress?): diagnostic.Result<|const {string}|>
+                progress: Progress?, coverage_output: string?): diagnostic.Result<|const {string}|>
   function publish(cancel: diagnostic.Cancel): diagnostic.Result<|const {string}|>
   function close()
 end
@@ -170,6 +173,10 @@ local record Job
   const inputs: {string}
   const link_key: sha256.Context
   const runner_source: string?
+  const synthetic_name: string?
+  const coverage_target: string?
+  const coverage_selected: {string: boolean}
+  const coverage_modules: const {string}
   synthetic_item: resolver.SourceModule?
   entry: string?
   exported: types.LinkGroup?
@@ -224,7 +231,8 @@ local function Job:compile(item: resolver.SourceModule, recipe: Recipe?, cancel:
     take(metadata.check_c_inputs(environment.headers, checked.c_declarations, checked.target, self.reader, cancel))
   end
   if progress then progress:module_phase(name, "lowering", nil) end
-  const ir = take(lower.build(item.checked, cancel, self.obligations:for_module(item.checked.name), self.exported))
+  const measure = self.coverage_selected[item.checked.name] == true
+  const ir = take(lower.build(item.checked, cancel, self.obligations:for_module(item.checked.name), self.exported, measure))
   const verified = take(physical.lower(ir, cancel))
   if progress then progress:module_phase(name, "compiling", nil) end
   const emitted = take(self.services.emitter:emit(verified, cancel))
@@ -280,10 +288,11 @@ end
 local function Job:commit_object(entry: Built)
   if entry.synthetic then
     if entry.stripped then
-      const file = backend.ObjectFile("titan_test_runner.o", entry.stripped.primary.bytes)
+      const base = mangle(entry.item.checked.name)
+      const file = backend.ObjectFile(base .. ".o", entry.stripped.primary.bytes)
       self.inputs[#self.inputs + 1] = take<|string|>(self.stage:launcher(file))
       for i = 1, #entry.stripped.companions do
-        const companion = backend.ObjectFile("titan_test_runner.part" .. i .. ".o", entry.stripped.companions[i].bytes)
+        const companion = backend.ObjectFile(base .. ".part" .. i .. ".o", entry.stripped.companions[i].bytes)
         self.inputs[#self.inputs + 1] = take<|string|>(self.stage:launcher(companion))
       end
     end
@@ -320,10 +329,10 @@ local function Job:build_objects()
       if self.obligations:check_only(item.unit.name) then
         self.rechecked[#self.rechecked + 1] = item.unit.name
       else
-        if self.request.test_build and item.checked.name == test_runner_module then
+        if self.synthetic_name and item.checked.name == self.synthetic_name then
           self.synthetic_item = item
         else
-          const filename = item.unit.output_stem .. ".o"
+          const filename = object_filename(item, self.request.coverage ~= nil)
           local files: backend.ObjectSet?, recipe: Recipe?
           if not self.request.omit_source_records then
             recipe = self:recipe(item)
@@ -350,11 +359,11 @@ local function Job:build_objects()
     const item = self.graph.ordered[i]
     if self.obligations:check_only(item.unit.name) then
       self.rechecked[#self.rechecked + 1] = item.unit.name
-    elseif self.request.test_build and item.checked.name == test_runner_module then
+    elseif self.synthetic_name and item.checked.name == self.synthetic_name then
       self.synthetic_item = item
     else
       total = total + 1
-      const filename = item.unit.output_stem .. ".o"
+      const filename = object_filename(item, self.request.coverage ~= nil)
       local files: backend.ObjectSet?, recipe: Recipe?
       if not self.request.omit_source_records then
         recipe = self:recipe(item)
@@ -485,7 +494,9 @@ local function Job:finish(): Report
       end
       link_name = link_basename(out_name)
     end
-    reused_outputs = take(self.stage:link_reuse(product, self.roots, image_key, cacheable, self.cancel, archive_members))
+    const cov_out? = self.request.coverage and self.request.coverage.output
+    reused_outputs = take(self.stage:link_reuse(product, self.roots, image_key, cacheable, self.cancel,
+                                                archive_members, cov_out))
     if reused_outputs then
       if progress and #link_name > 0 then progress:link_up_to_date(link_name) end
     else
@@ -507,14 +518,15 @@ local function Job:finish(): Report
       if self.entry then
         const modules = self.modules as const {backend.Module}
         case self.services.pack.spec.object_format when wasm() then key = image_key end
+        const cov_mods? = self.request.coverage and self.coverage_modules
         const launcher = take(self.services.emitter:launcher(self.entry, modules, self.cancel, key,
-                                                             self.request.no_uv_bootstrap))
+                                                             self.request.no_uv_bootstrap, cov_mods))
         checkpoint(self.cancel)
         self.inputs[#self.inputs + 1] = take<|string|>(self.stage:launcher(launcher))
       end
       take(self.stage:link(product, self.roots, self.inputs as const {string}, self.cancel, key,
                            exported, support and support.members, self.request.native_links,
-                           self.request.test_build, provider_archives, progress))
+                           self.request.test_build, provider_archives, progress, cov_out))
       link_ok = true
       if progress and #link_name > 0 then progress:link_done(link_name) end
     end
@@ -564,6 +576,27 @@ function run(files: resolver.Files, source_roots: const {string}, binary_roots: 
   if #roots == 0 and not standalone_c then fail("MissingRoots", "at least one module name is required") end
   if request.output == "" then fail("OutputDirectory", "output directory cannot be empty") end
   if request.jobs < 1 then fail("InvalidJobs", "--jobs and TITAN_JOBS require a positive integer") end
+  const cov_cfg? = request.coverage
+  if cov_cfg then
+    case services.pack.spec.object_format
+    when wasm() then fail("CoverageTarget", "--coverage is not supported for --target browser") end
+    for i = 1, #cov_cfg.modules do
+      const bad? = validate_coverage_glob(cov_cfg.modules[i])
+      if bad then fail("CoverageGlob", bad) end
+    end
+    for i = 1, #roots do
+      if roots[i] == coverage_runner_module then
+        fail("ReservedCoverageModule", "logical module '" .. coverage_runner_module .. "' is reserved by --coverage")
+      end
+    end
+    if request.exports or request.support then
+      fail("InvalidProduct", "--coverage requires a test or standalone executable; use -c for coverage objects")
+    end
+    case request.product
+    when library() then
+      fail("InvalidProduct", "--coverage requires a test or standalone executable; use -c for coverage objects")
+    end
+  end
   if request.test_build then
     for i = 1, #roots do
       if roots[i] == test_runner_module then
@@ -622,30 +655,68 @@ function run(files: resolver.Files, source_roots: const {string}, binary_roots: 
                                       effective, observer))
   const problems = graph:diagnostics()
   if #problems > 0 then return diagnostic.Result.failed(problems) end
+  local is_objects = false
+  case request.product when objects() then is_objects = true end
+  local cov_selected: {string: boolean} = {}
+  local cov_modules: const {string} = {}
+  local coverage_target: string?
+  if cov_cfg then
+    for i = 1, #graph.bindings do
+      if graph.bindings[i].name == coverage_runner_module then
+        fail("ReservedCoverageModule", "logical module '" .. coverage_runner_module .. "' is reserved by --coverage")
+      end
+    end
+    if not request.test_build and not is_objects then
+      const ordered_by_name: {string: resolver.SourceModule} = {}
+      for i = 1, #graph.ordered do ordered_by_name[graph.ordered[i].checked.name] = graph.ordered[i] end
+      for i = 1, #roots do
+        const name = roots[i]
+        const found? = ordered_by_name[name]
+        if found and has_main(found.checked:declared_interface()) then
+          if coverage_target then fail("MultipleMain", "more than one requested module declares main") end
+          coverage_target = name
+        end
+      end
+      if not coverage_target then
+        fail("InvalidProduct", "--coverage requires a test or standalone executable; use -c for coverage objects")
+      end
+    end
+    cov_selected, cov_modules = select_coverage(graph, cov_cfg, nil)
+  end
   local runner_source: string?
+  local synthetic_name: string?
   if request.test_build then
     for i = 1, #graph.bindings do
       if graph.bindings[i].name == test_runner_module then
         fail("ReservedTestModule", "logical module '" .. test_runner_module .. "' is reserved by --test")
       end
     end
-    local link_tests = true
-    case request.product when objects() then link_tests = false end
-    if link_tests then
-      const rendered = render_test_runner(discover_tests(graph))
+    if not is_objects then
+      const rendered = render_test_runner(discover_tests(graph), cov_cfg)
       runner_source = rendered
+      synthetic_name = test_runner_module
       const synthetic_file = source.SourceFile("<test-runner>", "<test-runner>", rendered, 0)
       graph = take(graph:extend_synthetic(files, test_runner_module, synthetic_file, queries, cancel, providers))
       const runner_problems = graph:diagnostics()
       if #runner_problems > 0 then return diagnostic.Result.failed(runner_problems) end
     end
+  elseif cov_cfg and coverage_target and not is_objects then
+    const rendered = render_standalone_coverage_runner(coverage_target, cov_cfg)
+    runner_source = rendered
+    synthetic_name = coverage_runner_module
+    const synthetic_file = source.SourceFile("<coverage-runner>", "<coverage-runner>", rendered, 0)
+    graph = take(graph:extend_synthetic(files, coverage_runner_module, synthetic_file, queries, cancel, providers))
+    const runner_problems = graph:diagnostics()
+    if #runner_problems > 0 then return diagnostic.Result.failed(runner_problems) end
   end
   const job: Job = {
     request = request, services = services, cancel = cancel, files = files, source_roots = source_roots, queries = queries,
     options = effective, stage = stage, reader = reader, obligations = nil, rechecked = {},
     graph = graph, roots = roots, by_name = {}, providers = {}, projections = {}, modules = {}, compiled = {},
-    reused = {}, inputs = {}, link_key = sha256.Context(), runner_source = runner_source, synthetic_item = nil,
-    entry = nil, link = true,
+    reused = {}, inputs = {}, link_key = sha256.Context(), runner_source = runner_source,
+    synthetic_name = synthetic_name, coverage_target = coverage_target,
+    coverage_selected = cov_selected, coverage_modules = cov_modules,
+    synthetic_item = nil, entry = nil, link = true,
   }
   return diagnostic.Result.ok(job:finish())
 catch

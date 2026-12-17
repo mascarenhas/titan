@@ -82,6 +82,10 @@ enum titan_llvm_op {
     TLB_SDIV, TLB_UDIV, TLB_SREM, TLB_UREM, /* signed/unsigned C integer operands */
     TLB_SHL, TLB_ASHR, TLB_LSHR, /* equal-width C operands, valid count required */
     TLB_PTRTOINT, /* pointer, i32 or i64 */
-    TLB_F32_ADD, TLB_F32_SUB, TLB_F32_MUL, TLB_F32_DIV, TLB_F32_NEG /* raw i32 bit carriers */
+    TLB_F32_ADD, TLB_F32_SUB, TLB_F32_MUL, TLB_F32_DIV, TLB_F32_NEG, /* raw i32 bit carriers */
+    TLB_COUNTERS,    /* value, u32 count: internal zero-initialized mutable [count x i64] */
+    TLB_ATOMIC_INC,  /* pointer: monotonic atomicrmw add i64 1 */
+    TLB_ATOMIC_LOAD, /* output, pointer: monotonic atomic load i64 */
+    TLB_ATOMIC_ZERO  /* pointer: monotonic atomic store i64 0 */
 };
 #endif

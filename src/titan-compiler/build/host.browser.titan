@@ -53,7 +53,8 @@ local function write_link_cert(_: string, _: string, _: string, _: {LinkOutput},
 local function Transaction:guard_link_cert(_: string, _: boolean) end
 
 function Transaction:link_reuse(_: Product, _: const {string}, _: string, _: boolean,
-                                _: diagnostic.Cancel, _: (const {string})?): diagnostic.Result<|(const {string})?|>
+                                _: diagnostic.Cancel, _: (const {string})?,
+                                _: string?): diagnostic.Result<|(const {string})?|>
   self.link_cert:reset(nil, nil, false)
   return diagnostic.Result.ok(nil)
 end

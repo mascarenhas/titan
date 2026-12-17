@@ -126,9 +126,10 @@ function Transaction:link(product: Product, roots: const {string}, inputs: const
                           native_links: (const {LinkArg})?,
                           test_image: boolean?,
                           providers: (const {string})?,
-                          progress: Progress?): diagnostic.Result<|const {string}|>
+                          progress: Progress?, coverage_output: string?): diagnostic.Result<|const {string}|>
   return guarded<|const {string}|>(diagnostic.Stage.link(), self.root, function(): const {string}
     checkpoint(cancel)
+    if coverage_output then self.coverage_dir = coverage_output end
     const start = #self.pending + 1
     const files = self:inputs(inputs, support)
     const extra = native_links or {}

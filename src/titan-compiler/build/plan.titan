@@ -92,7 +92,8 @@ local function Job:product(): Product
     const entry? = self.entry
     if not entry then return Product.library() end
     local owner = entry
-    if self.request.test_build then owner = self.roots[1] end
+    if self.request.test_build then owner = self.roots[1]
+    elseif self.coverage_target then owner = self.coverage_target end
     const unit = self.by_name[owner].unit
     const rel = slash(owner)
     const folder = unit.output_stem ~= rel
@@ -141,7 +142,7 @@ local function Job:plan()
     end
     if paths[stem] then fail("OutputCollision", "modules '" .. paths[stem] .. "' and '" .. name .. "' have the same output") end
     paths[stem], self.by_name[name] = name, item
-    if not (self.request.test_build and name == test_runner_module) then
+    if not (self.synthetic_name and name == self.synthetic_name) then
       for j = 1, #item.tree.files do take(self.stage:protect(item.tree.files[j].file.canonical_path)) end
       for j = 1, #item.checked.observations do
         const resolved? = item.checked.observations[j].resolved
@@ -152,8 +153,8 @@ local function Job:plan()
   case self.request.product
   when objects() then
   else
-    if self.request.test_build then
-      self.entry = test_runner_module
+    if self.synthetic_name then
+      self.entry = self.synthetic_name
     else
       for i = 1, #self.roots do
         const name = self.roots[i]
@@ -220,10 +221,10 @@ local function Job:plan()
   end
   const library = not self.entry and not static_link(self.request.product)
   local obligation_roots = self.roots
-  if self.request.test_build and self.entry then
+  if self.synthetic_name and self.entry then
     const expanded: {string} = {}
     for i = 1, #self.roots do expanded[i] = self.roots[i] end
-    expanded[#expanded + 1] = test_runner_module
+    expanded[#expanded + 1] = self.synthetic_name
     obligation_roots = expanded as const {string}
   end
   self.obligations = take<|resolver.Obligations|>(self.graph:obligations(obligation_roots, library, self.cancel))
@@ -275,6 +276,7 @@ local function Job:plan()
       const key = mangle(binding.name)
       claim_symbol("luaopen_" .. key, binding.name)
       for j = 1, #linked_suffixes do claim_symbol(key .. linked_suffixes[j], binding.name) end
+      if self.request.coverage then claim_symbol(key .. "_coverage_read", binding.name) end
     end
   end
   self:begin_link_key()
@@ -321,9 +323,14 @@ local function Job:plan()
       raw_join(out_root, ".titan-links"),
       raw_join(out_root, ".native"),
       raw_join(out_root, ".titan"),
+      raw_join(out_root, ".coverage"),
     }
+    const cov_cfg? = self.request.coverage
     for r = 1, #reserved do
       const dest = reserved[r]
+      if cov_cfg and paths_overlap(dest, canonical_output(cov_cfg.output)) then
+        fail("OutputCollision", output_kind .. " overlaps coverage output: " .. dest)
+      end
       const dest_parent = raw_parent(dest)
       if paths_overlap(dest, raw_join(dest_parent, ".titan-build.lock")) or
          paths_overlap(dest, raw_join(dest_parent, ".titan-target")) then
@@ -336,8 +343,9 @@ local function Job:plan()
       end
       for i = 1, #self.graph.ordered do
         const item = self.graph.ordered[i]
-        if not (self.request.test_build and item.checked.name == test_runner_module) then
-          if paths_overlap(dest, canonical_output(raw_join(self.request.output, item.unit.output_stem .. ".o"))) then
+        if not (self.synthetic_name and item.checked.name == self.synthetic_name) then
+          const obj_path = canonical_output(raw_join(self.request.output, object_filename(item, cov_cfg ~= nil)))
+          if paths_overlap(dest, obj_path) then
             fail("OutputCollision", output_kind .. " overlaps an object: " .. dest)
           end
           for j = 1, #item.tree.files do

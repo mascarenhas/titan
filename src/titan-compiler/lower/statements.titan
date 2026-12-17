@@ -148,6 +148,11 @@ local function Builder:statement(stmt: checker.Statement)
   case stmt.kind
   when bind(bindings, expressions) then
     if #expressions == 0 then
+      local has_init = false
+      for i = 1, #bindings do
+        if bindings[i].ty:accepts_nil() then has_init = true; break end
+      end
+      if has_init then self:mark_line(span) end
       for i = 1, #bindings do
         const binding = bindings[i]
         if binding.ty:accepts_nil() then
@@ -159,27 +164,30 @@ local function Builder:statement(stmt: checker.Statement)
         else self:declare(binding, nil) end
       end
     else
+      self:mark_line(span)
       const values = self:values(expressions, #bindings, bindings)
       for i = 1, #bindings do self:declare(bindings[i], values[i]) end
     end
   when assign(plans, expressions) then
+    self:mark_line(span)
     const places: {Place} = {}
     for i = 1, #plans do places[i] = self:place(plans[i], span) end
     const values = self:values(expressions, #plans)
     for i = 1, #places do self:write(places[i], values[i], span) end
-  when branch(condition, yes, no) then self:branch(condition, yes, no, span)
-  when case_of(subject, arms, otherwise, exhaustive) then self:select_variant(subject, arms, otherwise, exhaustive, span)
+  when branch(condition, yes, no) then self:mark_line(condition.span); self:branch(condition, yes, no, span)
+  when case_of(subject, arms, otherwise, exhaustive) then self:mark_line(subject.span); self:select_variant(subject, arms, otherwise, exhaustive, span)
   when while_loop(condition, body) then self:while_loop(condition, body, span)
   when repeat_loop(body, condition) then self:repeat_loop(body, condition, span)
-  when numeric_for(index, first, last, step, body, mode) then self:numeric_for(index, first, last, step, body, mode, span)
-  when iterate(plan, body) then self:iterate(plan, body, span)
-  when break_loop() then self:break_loop(span)
+  when numeric_for(index, first, last, step, body, mode) then self:mark_line(span); self:numeric_for(index, first, last, step, body, mode, span)
+  when iterate(plan, body) then self:mark_line(span); self:iterate(plan, body, span)
+  when break_loop() then self:mark_line(span); self:break_loop(span)
   when scope(body) then self:statements(body)
-  when publish(place, body) then self:publish(place, body, span)
-  when adopt(token, body, handler, otherwise, captures) then self:adopt(token, body, handler, otherwise, captures, span)
-  when evaluate(expr) then self:expression(expr)
-  when return_values(expressions) then self:return_list(expressions, span)
+  when publish(place, body) then self:mark_line(span); self:publish(place, body, span)
+  when adopt(token, body, handler, otherwise, captures) then self:mark_line(token.span); self:adopt(token, body, handler, otherwise, captures, span)
+  when evaluate(expr) then self:mark_line(span); self:expression(expr)
+  when return_values(expressions) then self:mark_line(span); self:return_list(expressions, span)
   when raise_error(payload, trace) then
+    self:mark_line(span)
     if payload then
       const input = self:expression(payload)
       local mode = tir.TraceMode.capture()
