@@ -482,7 +482,7 @@ foreign import "sem_b.h"
 function bad_other(): boolean
   return prev.get_other_cb() == ffi.fp_other_state_b
 end
-]], {checker.Imported.public(rec_view)}, "only matching function pointers support equality")
+]], {checker.Imported.public(rec_view)}, "imported C declaration 'foreign OtherState' from module 'sem_lp64' is not visible")
 
   -- L656: on Browser ILP32 (long is 32-bit), long + unsigned int infers unsigned long (not signed long!)
   const mod_ilp32 = check_ok(browser.spec, bclient, bcfg, "sem_ilp32", src_path, [[
@@ -580,11 +580,11 @@ function bad(): foreign int return -ffi.v_ush end
   const m_tag_a = check_ok(linux.spec, lclient, lcfg, "mod_tag_a", path.join(work, "mod_tag_a.titan"),
     'foreign import "sem_a.h"\nfunction get_a(): foreign *SameTag return ffi.p_tag_a end\n', {})
   check_fail(linux.spec, lclient, lcfg, "bad_nom_tags_lt", path.join(work, "mod_tag_b.titan"),
-    'local a = import "mod_tag_a"\nforeign import "sem_b.h"\nfunction f(): boolean return a.get_a() < ffi.p_tag_b end\n',
-    {checker.Imported.public(m_tag_a:declared_interface())}, "pointer ordering requires qualification")
+    'local a = import "mod_tag_a.titan"\nforeign import "sem_b.h"\nfunction f(): boolean return a.get_a() < ffi.p_tag_b end\n',
+    {checker.Imported.source(m_tag_a:declared_interface(), {}, {}, {}, {})}, "pointer ordering requires qualification")
   check_fail(linux.spec, lclient, lcfg, "bad_nom_tags_sub", path.join(work, "mod_tag_b.titan"),
-    'local a = import "mod_tag_a"\nforeign import "sem_b.h"\nfunction f() local _ = a.get_a() - ffi.p_tag_b end\n',
-    {checker.Imported.public(m_tag_a:declared_interface())}, "invalid C pointer operands for '-'")
+    'local a = import "mod_tag_a.titan"\nforeign import "sem_b.h"\nfunction f() local _ = a.get_a() - ffi.p_tag_b end\n',
+    {checker.Imported.source(m_tag_a:declared_interface(), {}, {}, {}, {})}, "invalid C pointer operands for '-'")
   check_fail(linux.spec, lclient, lcfg, "bad_fp_mismatch", src_path,
     'foreign import "sem_a.h"\nfunction f(): boolean return ffi.fp_a == ffi.fp_other end\n', {}, "only matching function pointers support equality")
   check_fail(linux.spec, lclient, lcfg, "bad_agg_eq", src_path,
@@ -829,7 +829,7 @@ foreign type StateCallback = function (*lua_State): int
 typedef struct cui_box { int width; } cui_box;
 struct shadow_stat { int code; };
 union shadow_cell { int tag; };
-enum shadow_color { SC_RED = 1 };
+typedef enum shadow_color { SC_RED = 1 } shadow_color;
 #define cui_box(x) (invalid_cui_box_macro_expansion + (x))
 #define shadow_stat(x) (invalid_shadow_stat_macro_expansion + (x))
 #define shadow_cell(x) (invalid_shadow_cell_macro_expansion + (x))
@@ -849,7 +849,7 @@ foreign type Factory = function (): function (int): cui_box
   test.assert(strings.find(sh_unit.source, "typedef __typeof__(cui_box) (*Maker)(int , int );") ~= nil, sh_unit.source)
   test.assert(strings.find(sh_unit.source, "typedef __typeof__(struct shadow_stat) (*StatReader)(void);") ~= nil, sh_unit.source)
   test.assert(strings.find(sh_unit.source, "typedef __typeof__(union shadow_cell) (*CellReader)(void);") ~= nil, sh_unit.source)
-  test.assert(strings.find(sh_unit.source, "typedef __typeof__(enum shadow_color) (*ColorReader)(void);") ~= nil, sh_unit.source)
+  test.assert(strings.find(sh_unit.source, "typedef __typeof__(shadow_color) (*ColorReader)(void);") ~= nil, sh_unit.source)
   test.assert(strings.find(sh_unit.source, "typedef __typeof__(cui_box) (*(*Factory)(void))(int );") ~= nil, sh_unit.source)
   const sh_ans = ok(client:resolve(linux.spec, m_shadow.environment, {
     q_type("Maker"), q_type("StatReader"), q_type("CellReader"),

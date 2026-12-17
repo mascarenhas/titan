@@ -1045,7 +1045,7 @@ end
   reject_c('foreign import "rel.h"\nrecord Box n: integer end\nfunction f(b: Box): foreign *void return b end\n', "expected foreign *void but found c.Box")
   reject_c('foreign import "rel.h"\nrecord Box n: integer end\nfunction f(b: Box): foreign *int return b as foreign *int end\n', "cannot cast 'c.Box' to 'foreign *int'")
   reject_c('foreign import "rel.h"\nrecord Box n: integer end\nfunction f(b: Box?): foreign *void return b as foreign *void end\n', "cannot cast 'c.Box?' to 'foreign *void'")
-  reject_c('foreign import "rel.h"\nfunction f(p: foreign const *int): foreign *int return p end\n', "expected foreign *int but found foreign const *int")
+  reject_c('foreign import "rel.h"\nfunction f(p: foreign const *int): foreign *int return p end\n', "unsafe C conversion from 'foreign const *int' to 'foreign *int' would discard const in return")
   reject_c('foreign import "rel.h"\nfunction f(cb: foreign cb_t): foreign *int return cb end\n', "expected foreign *int but found foreign cb_t")
   reject_c('foreign import "rel.h"\nfunction f(p: foreign *int): foreign cb_t return p end\n', "expected foreign cb_t but found foreign *int")
   -- L2605 (option of non-TValue C aggregate) kept pending #2302 Batch C1 Option-of-non-TValue fix.
