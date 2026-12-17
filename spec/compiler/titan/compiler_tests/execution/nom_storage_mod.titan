@@ -132,8 +132,11 @@ function NativeIntArray:get(i: integer): integer
 end
 function measured_array(len: integer): (NativeIntArray, integer, integer)
   ffi.ns_probe_begin(L)
+  local active = true
+  defer do if active then const _ = ffi.ns_probe_end(L) end end
   const array = NativeIntArray.make(len)
   const count = ffi.ns_probe_end(L) as integer
+  active = false
   return array, count, ffi.ns_probe_size() as integer
 end
 

@@ -116,7 +116,7 @@ function test_nominal_storage_layout_uv_order_fused_arrays_embedded_c_and_fams(_
     for _, item in ipairs({{-1, "count cannot be negative"}, {math.maxinteger, "size overflow"}}) do
       local ok2, msg2 = pcall(m.fam_rejected, item[1])
       assert(not ok2 and tostring(msg2):find(item[2], 1, true), tostring(msg2))
-      assert(tostring(msg2):find("nom_storage_mod.titan:%d+:", 1), tostring(msg2))
+      assert(tostring(msg2):find("nom_storage_mod.titan:263:", 1, true), tostring(msg2))
       assert(m.fam_effects == 1)
     end
     local ok3, msg3 = pcall(m.fam_cumulative)

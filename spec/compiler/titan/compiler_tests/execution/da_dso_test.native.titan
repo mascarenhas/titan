@@ -1,99 +1,14 @@
 local fs = import "fs"
-local os = import "os"
 local path = import "path"
+local exec = import "compiler_tests.execution.native_exec_support"
 local proc = import "compiler_tests.process_support"
 local strings = import "string"
 local test = import "test"
 
-local function is_windows(): boolean
-  return path.separator == "\\"
-end
-
-local function shared_suffix(): string
-  if is_windows() then return ".dll" end
-  return ".so"
-end
-
-local function titanc_bin(): string
-  const explicit? = os.getenv("TITAN_EXEC_TITANC")
-  if explicit and #explicit > 0 then return explicit end
-  return "titanc"
-end
-
-local function trim_nl(s: string): string
-  local n = #s
-  while n > 0 do
-    const b = strings.byte(s, n)
-    if b == 10 or b == 13 then n = n - 1 else break end
-  end
-  return strings.sub(s, 1, n)
-end
-
-local function file_exists(p: string): boolean
-  const _ = fs.stat(p)
-  return true
-catch
-  return false
-end
-
-local function lua_bin(): string
-  const explicit? = os.getenv("TITAN_EXEC_LUA")
-  if explicit and #explicit > 0 then return explicit end
-  const probe = proc.spawn_capture(titanc_bin(), {"--print-root"}, nil, nil)
-  if probe.code == 0 and probe.signal_number == 0 then
-    const root = trim_nl(probe.stdout)
-    if #root > 0 then
-      const candidate = path.join(root, "bin", is_windows() and "lua.exe" or "lua")
-      if file_exists(candidate) then return candidate end
-    end
-  end
-  return is_windows() and "lua.exe" or "lua"
-end
-
-local function run_lua_with_modules(mod_dir: string, script: string): proc.RunResult
-  const suffix = shared_suffix()
-  const base_cpath = os.getenv("LUA_CPATH_5_5") or os.getenv("LUA_CPATH") or ""
-  const probe = proc.spawn_capture(titanc_bin(), {"--print-root"}, nil, nil)
-  local sdk_cpath = ""
-  local sdk_titan = ""
-  if probe.code == 0 and probe.signal_number == 0 then
-    const root = trim_nl(probe.stdout)
-    if #root > 0 then
-      sdk_cpath = path.join(root, "lib", "lua", "5.5", "?" .. suffix)
-      sdk_titan = path.join(root, "lib", "titan", "0.7")
-    end
-  end
-  local cpath = path.join(mod_dir, "?" .. suffix)
-  if #sdk_cpath > 0 then cpath = cpath .. ";" .. sdk_cpath end
-  if #base_cpath > 0 then cpath = cpath .. ";" .. base_cpath end
-  cpath = cpath .. ";;"
-  local tpath = mod_dir
-  const extra_path = os.getenv("TITAN_PATH_0_7") or ""
-  if #extra_path > 0 then tpath = tpath .. ";" .. extra_path end
-  if #sdk_titan > 0 then tpath = tpath .. ";" .. sdk_titan end
-  const env: {string: string} = {
-    ["LUA_CPATH_5_5"] = cpath,
-    ["TITAN_PATH_0_7"] = tpath,
-    ["PATH"] = os.getenv("PATH") or "",
-    ["HOME"] = os.getenv("HOME") or "",
-  }
-  return proc.spawn_capture(lua_bin(), {"-e", "require('titan')\n" .. script}, env, nil)
-end
-
-local function compile_dso(src_dir: string, out_dir: string, name: string, include_dir: string?): proc.RunResult
-  const args: {string} = {"-t", src_dir, "-o", out_dir}
-  if include_dir then
-    args[#args + 1] = "-I"
-    args[#args + 1] = include_dir
-  end
-  args[#args + 1] = name
-  return proc.spawn_capture(titanc_bin(), args, nil, nil)
-end
-
 function test_definite_assignment_dso_const_member_and_closed_union_compatibility(_: test.Context)
   const root = proc.temp_dir()
   defer proc.remove_tree(root)
-  const suffix = shared_suffix()
+  const suffix = exec.shared_suffix()
 
   -- L569: preserves C aggregate has_const_member across compiled shared provider interfaces
   do
@@ -105,14 +20,14 @@ function test_definite_assignment_dso_const_member_and_closed_union_compatibilit
       "typedef struct da_inline_const_so { const int n; } da_inline_const_so;\n")
     fs.write_file(path.join(s, "da_const_prov.titan"),
       "foreign import \"da_const.h\"\nrecord Holder\n  const item: foreign da_inline_const_so\nend\n")
-    const b1 = compile_dso(s, o, "da_const_prov", s)
+    const b1 = exec.compile_dso(s, o, "da_const_prov", s)
     test.assert(b1.code == 0 and b1.signal_number == 0, "compile da_const_prov failed: " .. b1.stdout .. b1.stderr)
     -- Remove producer .titan source so consumer must resolve against compiled shared provider.
     fs.unlink(path.join(s, "da_const_prov.titan"))
     fs.write_file(path.join(s, "da_const_cons.titan"),
       "foreign import \"da_const.h\"\nlocal p = import \"da_const_prov\"\n" ..
       "function bad(holder: p.Holder)\n  local x: foreign da_inline_const_so\n  const _ = holder.item.n\nend\n")
-    const b2 = proc.spawn_capture(titanc_bin(), {"-t", s, "-I", s, "-o", o, "--binary-root", o, "da_const_cons"}, nil, nil)
+    const b2 = proc.spawn_capture(exec.titanc_bin(), {"-t", s, "-I", s, "-o", o, "--binary-root", o, "da_const_cons"}, nil, nil)
     const msg = b2.stdout .. b2.stderr
     test.assert(b2.code ~= 0, "expected uninitialized const-member C aggregate to fail across compiled provider")
     test.assert(strings.find(msg, "local variable 'x' of non-assignable C aggregate type", 1, true) ~= nil,
@@ -133,31 +48,31 @@ function test_definite_assignment_dso_const_member_and_closed_union_compatibilit
     fs.write_file(path.join(sp, p_name .. ".titan"), prov1)
     const replaced, _ = strings.gsub(cons, "PROV_NAME", function (_: string): string return p_name end)
     fs.write_file(path.join(sc, c_name .. ".titan"), replaced)
-    const bp = compile_dso(sp, o, p_name, nil)
+    const bp = exec.compile_dso(sp, o, p_name, nil)
     test.assert(bp.code == 0 and bp.signal_number == 0, tag .. " prov1 failed: " .. bp.stdout .. bp.stderr)
-    const bc = proc.spawn_capture(titanc_bin(), {"-t", sc, "-o", o, "--binary-root", o, c_name}, nil, nil)
+    const bc = proc.spawn_capture(exec.titanc_bin(), {"-t", sc, "-o", o, "--binary-root", o, c_name}, nil, nil)
     test.assert(bc.code == 0 and bc.signal_number == 0, tag .. " cons failed: " .. bc.stdout .. bc.stderr)
     const cons_so = path.join(o, c_name .. suffix)
     const cons_before = fs.read_file(cons_so)
 
-    const r1 = run_lua_with_modules(o, "local consumer = require('" .. c_name .. "')\n" .. ok_lua)
+    const r1 = exec.run_lua_with_dir(o, "local consumer = require('" .. c_name .. "')\n" .. ok_lua)
     test.assert(r1.code == 0 and r1.signal_number == 0, tag .. " initial run failed: " .. r1.stdout .. r1.stderr)
 
     -- Replace provider DSO alone; consumer binary must stay byte-identical.
     fs.write_file(path.join(sp, p_name .. ".titan"), prov2)
-    const bp2 = compile_dso(sp, o, p_name, nil)
+    const bp2 = exec.compile_dso(sp, o, p_name, nil)
     test.assert(bp2.code == 0 and bp2.signal_number == 0, tag .. " prov2 failed: " .. bp2.stdout .. bp2.stderr)
     test.assert(fs.read_file(cons_so) == cons_before, tag .. " consumer binary changed")
 
     if expect_reject then
-      const r2 = run_lua_with_modules(o,
+      const r2 = exec.run_lua_with_dir(o,
         "local ok, err = pcall(require, '" .. c_name .. "')\n" ..
         "assert(not ok, 'expected incompatibility error')\n" ..
         "assert(tostring(err):find('incompatible', 1, true), tostring(err))\n" ..
         "assert(tostring(err):find('Choice', 1, true), tostring(err))\n")
       test.assert(r2.code == 0 and r2.signal_number == 0, tag .. " reject check failed: " .. r2.stdout .. r2.stderr)
     else
-      const r2 = run_lua_with_modules(o, "local consumer = require('" .. c_name .. "')\n" .. (post_lua or ""))
+      const r2 = exec.run_lua_with_dir(o, "local consumer = require('" .. c_name .. "')\n" .. (post_lua or ""))
       test.assert(r2.code == 0 and r2.signal_number == 0, tag .. " accept check failed: " .. r2.stdout .. r2.stderr)
     end
   end

@@ -13,7 +13,7 @@ function test_stack_relocation_and_capacity_paths(_: test.Context)
     local m = require("]] .. MOD .. [[")
     collectgarbage("incremental", 1, 1, 1)
     -- stack_relocation@90 & @103
-    for _ = 1, 50 do
+    for _ = 1, 100 do
       collectgarbage("step", 1000)
       assert(m.w("a") == 301)
       assert(m.r("a") == 301)

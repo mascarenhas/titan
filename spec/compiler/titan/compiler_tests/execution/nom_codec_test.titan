@@ -2,13 +2,14 @@ foreign import "stdint.h"
 foreign import "nom_codec_ffi.h"
 local gc = import "gc"
 local protobuf = import "protobuf"
+local strings = import "string"
 local test = import "test"
 local m = import "compiler_tests.execution.nom_codec_mod"
 
 local const MOD = "compiler_tests.execution.nom_codec_mod."
 
 function test_nominal_codec_roundtrip_wide_union_strings_and_fast_arrays(_: test.Context)
-  -- L11: Point, Shape, Chain, Dynamic, UsesListed publish generated codecs and roundtrip cleanly;
+  -- L11: Point, Shape, Chain, Dynamic, Listed, UsesListed publish generated codecs and roundtrip cleanly;
   -- Hooked has custom hooks so no generated codec.
   const pt = m.Point(7, 2.5, true, "hi")
   test.assert(protobuf.find_generated_codec(pt) ~= nil, "Point must publish a generated codec")
@@ -30,6 +31,14 @@ function test_nominal_codec_roundtrip_wide_union_strings_and_fast_arrays(_: test
   const ch2_next = ch2.next as m.Chain
   test.assert(ch2_next.name == "b" and ch2_next.next == nil)
 
+  const dyn_int = m.Dynamic(123)
+  test.assert(protobuf.find_generated_codec(dyn_int) ~= nil, "Dynamic must publish a generated codec")
+  const dyn_int2 = protobuf.deserialize_nominal(protobuf.serialize(dyn_int), MOD .. "Dynamic", false) as m.Dynamic
+  test.assert((dyn_int2.item as integer) == 123)
+  const dyn_pt = m.Dynamic(pt)
+  const dyn_pt2 = protobuf.deserialize_nominal(protobuf.serialize(dyn_pt), MOD .. "Dynamic", false) as m.Dynamic
+  test.assert((dyn_pt2.item as m.Point).x == 7)
+
   const ul = m.UsesListed(m.Listed({10, 20, 30}))
   test.assert(protobuf.find_generated_codec(ul) ~= nil, "UsesListed must publish a generated codec")
   const ul2 = protobuf.deserialize_nominal(protobuf.serialize(ul), MOD .. "UsesListed", false) as m.UsesListed
@@ -38,22 +47,27 @@ function test_nominal_codec_roundtrip_wide_union_strings_and_fast_arrays(_: test
   const hk = m.Hooked(5)
   test.assert(protobuf.find_generated_codec(hk) == nil, "Hooked must not publish a generated codec")
 
-  -- L111 & L136: recursive record and union groups
+  -- L111 & L136: mutually recursive eligible/ineligible record and union groups
+  const lf = m.Leaf("leaf-node", nil)
+  const tr_inelig = m.Tree(lf, {"t1"}, {["k"] = 1})
+  test.assert(protobuf.find_generated_codec(lf) ~= nil, "Leaf must publish a generated codec")
+  test.assert(protobuf.find_generated_codec(tr_inelig) == nil, "Tree with map field must not publish a generated codec")
+  const lf2 = protobuf.deserialize_nominal(protobuf.serialize(lf), MOD .. "Leaf", false) as m.Leaf
+  test.assert(lf2.label == "leaf-node" and lf2.owner == nil)
+
   const pl = m.PlainRec(m.PlainRec(nil, "tail"), "head")
   test.assert(protobuf.find_generated_codec(pl) ~= nil)
   const pl2 = protobuf.deserialize_nominal(protobuf.serialize(pl), MOD .. "PlainRec", false) as m.PlainRec
   test.assert(pl2.label == "head")
 
-  const ex: m.Expr = m.Expr.group(m.Expr.literal(m.Literal(42)))
-  test.assert(protobuf.find_generated_codec(ex) ~= nil)
+  const lit_inelig = m.Literal(nil, "lit-text", nil)
+  const ex: m.Expr = m.Expr.list({m.Expr.list({})})
+  test.assert(protobuf.find_generated_codec(ex) ~= nil, "Expr must publish a generated codec")
+  test.assert(protobuf.find_generated_codec(lit_inelig) == nil, "Literal with callback field must not publish a generated codec")
   const ex2 = protobuf.deserialize_nominal(protobuf.serialize(ex), MOD .. "Expr", true) as m.Expr
   case ex2
-  when group(inner) then
-    case inner as m.Expr
-    when literal(lit) then test.assert(lit.value == 42)
-    else raise "expected literal"
-    end
-  else raise "expected group"
+  when list(items) then test.assert(#items == 1)
+  else raise "expected list"
   end
 
   -- L182: 65-variant wide union publishes a generated codec and roundtrips variant 65
@@ -65,21 +79,33 @@ function test_nominal_codec_roundtrip_wide_union_strings_and_fast_arrays(_: test
   else raise "expected v65"
   end
 
-  -- L198: decoded strings under GC pressure
-  const tr = m.TextRec("required-text", "optional-text")
-  const wire_tr = protobuf.serialize(tr)
-  const tc: m.TextChoice = m.TextChoice.text("union-text")
-  const wire_tc = protobuf.serialize(tc)
-  for _ = 1, 20 do
+  -- L198: decoded fresh non-interned long strings survive full GC before reading (records, unions, and Dynamic values)
+  for i = 1, 20 do
+    const req_s = strings.rep("req-" .. i .. "-long-payload-", 10)
+    const opt_s = strings.rep("opt-" .. i .. "-long-payload-", 10)
+    const uni_s = strings.rep("uni-" .. i .. "-long-payload-", 10)
+    const dyn_s = strings.rep("dyn-" .. i .. "-long-payload-", 10)
+    const wire_tr = protobuf.serialize(m.TextRec(req_s, opt_s))
+    const wire_tc = protobuf.serialize(m.TextChoice.text(uni_s))
+    const wire_dy = protobuf.serialize(m.Dynamic(dyn_s))
+    gc.collect()
     const tr2 = protobuf.deserialize_nominal(wire_tr, MOD .. "TextRec", false) as m.TextRec
-    test.assert(tr2.required == "required-text" and tr2.optional == "optional-text")
     const tc2 = protobuf.deserialize_nominal(wire_tc, MOD .. "TextChoice", true) as m.TextChoice
+    const dy2 = protobuf.deserialize_nominal(wire_dy, MOD .. "Dynamic", false) as m.Dynamic
+    -- Force full collection and heap churn BEFORE reading decoded string fields.
+    const _ = strings.rep("churn-" .. i .. "-", 32)
+    gc.collect()
+    gc.collect()
+    test.assert(tr2.required == req_s and tr2.optional == opt_s)
     case tc2
-    when text(s) then test.assert(s == "union-text")
+    when text(s) then test.assert(s == uni_s)
     else raise "expected text"
     end
+    test.assert((dy2.item as string) == dyn_s)
   end
-  gc.collect()
+
+  -- L225: real runtime transfer.h TITAN_CODEC_HANDOFF_TYPE & TitanCodecHandoffEntry contract
+  test.assert(m.verify_handoff_runtime_contract() == 100)
 
   -- L243: fast paths for scalar arrays, owned primitive arrays, and fixed primitive C arrays
   const fb = m.make_fast_batch()
@@ -90,9 +116,10 @@ function test_nominal_codec_roundtrip_wide_union_strings_and_fast_arrays(_: test
   test.assert(#fb2.raw == 3 and (fb2.raw[1] as integer) == -20 and (fb2.raw[2] as integer) == 30)
   test.assert((fb2.fixed[0] as integer) == 1 and (fb2.fixed[3] as integer) == 4)
 
-  -- L274: opaque owned *int has no generated codec and stays usable
+  -- L274: opaque owned *int has no generated codec and stays usable (borrow foreign *int before indexing)
   const op = m.OnlyOpaque(m.touch_opaque())
   test.assert(protobuf.find_generated_codec(op) == nil, "OnlyOpaque must not publish a generated codec")
-  op.p[0] = 77
-  test.assert((op.p[0] as integer) == 77)
+  const ptr: foreign *int = op.p
+  ptr[0] = 77
+  test.assert((ptr[0] as integer) == 77)
 end

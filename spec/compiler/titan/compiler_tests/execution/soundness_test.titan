@@ -1,8 +1,10 @@
 local lua = import "lua"
 local test = import "test"
 local _m = import "compiler_tests.execution.soundness_mod"
+local _fresh = import "compiler_tests.execution.soundness_fresh_mod"
 
 local const MOD = "compiler_tests.execution.soundness_mod"
+local const FRESH = "compiler_tests.execution.soundness_fresh_mod"
 
 local function run_lua(body: string)
   const chunk = lua.load([[
@@ -17,6 +19,44 @@ end
 
 function test_soundness_truthiness_strict_vs_dynamic_and_boundary_kinds(_: test.Context)
   run_lua([[
+    -- L25: logical truthiness without weakening strict boolean sinks
+    local samples = table.pack(nil, false, true, "", "present", 0, 2.5, {}, function() end)
+    for i = 1, samples.n do
+      local a = samples[i]
+      assert(m.t_direct(a) == not not a)
+      assert(m.t_negate(a) == not a)
+      local right, left = m.t_boolean_default(a)
+      assert(right == (a or false) and left == (false or a))
+      for j = 1, samples.n do
+        local b = samples[j]
+        local conj, disj = m.t_contextual(a, b)
+        assert(conj == not not (a and b))
+        assert(disj == not not (a or b))
+        assert(m.t_conjoin(a, b) == conj and m.t_disjoin(a, b) == disj)
+        local cv, cl, dv, dl = m.t_effects(a, b)
+        assert(cv == conj and cl == (a and 12 or 1))
+        assert(dv == disj and dl == (a and 1 or 12))
+        for k = 1, samples.n do
+          assert(m.t_nested(a, b, samples[k]) == not not ((a and b) or not samples[k]))
+        end
+      end
+      for _, f in ipairs({m.t_strict_local, m.t_strict_argument, m.t_strict_return}) do
+        local ok, result = pcall(f, a)
+        assert(ok == (type(a) == "boolean"))
+        if ok then assert(result == a) end
+      end
+    end
+    local tv, fv, tlog = m.t_static_effects()
+    assert(tv and fv and tlog == 334)
+    local oa, ob, oc = m.t_options(false, ""); assert(oa and not ob and oc)
+    oa, ob, oc = m.t_options(nil, nil); assert(oa and not ob and not oc)
+    oa, ob, oc = m.t_options(true, "present"); assert(not oa and ob and oc)
+    oa, ob, oc = m.t_generic_options(); assert(oa and not ob and oc)
+    local disj_v, conj_v = m.t_preserve_values(false, "present")
+    assert(disj_v == "present" and conj_v == nil)
+    disj_v, conj_v = m.t_preserve_values("first", "second")
+    assert(disj_v == "first" and conj_v == "second")
+
     -- L152: strict Titan observations vs dynamic coercion
     fails(m.implicit_integer, 2.0)
     assert(m.written_integer(2.0) == 2 and m.is_integer(2.0))
@@ -128,8 +168,16 @@ function test_soundness_methods_views_c_scalars_owned_tvalue_and_floats(_: test.
       assert(not m.bool_opt_is_nil(v) and not m.nil_is_bool_opt(v) and m.bool_opt_is_present(v) and m.nil_is_not_bool_opt(v))
     end
 
-    -- L903, L944, L1001, L1532: C scalar & Option dynamic parity
+    -- L903, L944, L1532: C scalar & Option dynamic parity + fresh scalar Lua entry
     assert(m.read_i8_array_literal() == 1 and m.read_i8_map_literal() == 1)
+    assert(m.option_as_int(nil) == nil and m.option_as_int(3.0) == 3)
+    local sbox = m.new_small_opt_box()
+    sbox.number = 4.0; sbox.optional = nil
+    local sbn, sbo = m.read_small_opt_box(sbox)
+    assert(sbn == 4 and sbo == nil)
+    local fresh_entry = require("]] .. FRESH .. [[").get_entry()
+    assert(fresh_entry(2) == 0 and fresh_entry(2.0) == 0)
+    fails(fresh_entry, 128)
     assert(m.i8_is(2) and m.i8_is(2.0) and not m.i8_is(2.5) and m.i8_as(2.0) == 2)
     fails(m.i8_as, 2.5)
     assert(m.f32_is(2) and m.f32_is(2.5) and not m.f32_is("float") and m.f32_as(2) == 2.0)
@@ -186,8 +234,10 @@ function test_soundness_methods_views_c_scalars_owned_tvalue_and_floats(_: test.
     assert(m.checked_i8_call(127) == before + 1)
     assert(m.write_owned_i8(7) == 7); fails(m.write_owned_i8, 128); assert(m.write_owned_i8(7) == 7)
 
-    -- L1772: C float narrowing
+    -- L1772: C float narrowing and float-to-integer conversion
     assert(not m.double_is_float()); fails(m.double_as_float)
+    assert(m.double_as_i8(3.75) == 3 and m.double_as_i8(-128.75) == -128)
+    fails(m.double_as_i8, 128.0); fails(m.double_as_i8, math.huge)
     assert(not m.infinity_is_float()); fails(m.infinity_as_float)
     assert(not m.nan_is_float()); fails(m.nan_as_float)
     assert(m.double_infinity() == math.huge and m.float_infinity() == math.huge)

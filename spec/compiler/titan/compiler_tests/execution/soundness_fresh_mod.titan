@@ -1,0 +1,11 @@
+foreign import "soundness_ffi.h"
+
+-- L1532: fresh module context whose first Lua entry takes a C scalar temporary.
+local function first_entry(input: foreign ts_i8): integer
+  const _ = input
+  return 0
+end
+
+function get_entry(): value
+  return first_entry
+end

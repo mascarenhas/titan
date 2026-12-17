@@ -66,6 +66,7 @@ static lua_Integer ns_half_limit(void) {
 
 /* Portable uservalue inspection without depending on Lua debug library. */
 static int ns_get_uv(lua_State *L, const TValue *obj, int idx, TValue *out) {
+  if (!lua_checkstack(L, 2)) luaL_error(L, "ns_get_uv stack overflow");
   int top = lua_gettop(L);
   lua_pushtvalue(L, *obj);
   int t = lua_getiuservalue(L, -1, idx);

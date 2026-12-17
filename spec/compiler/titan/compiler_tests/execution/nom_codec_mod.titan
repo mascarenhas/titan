@@ -1,3 +1,4 @@
+foreign import "titan/ffi.h"
 foreign import "nom_codec_ffi.h"
 
 -- L11: public hook-free nominals vs ineligible nominals
@@ -40,7 +41,7 @@ function Hooked.from_transfer_payload(payload: string): Hooked
   return Hooked(#payload)
 end
 
--- L111 & L136: recursive record and union groups
+-- L111 & L136: mutually recursive eligible/ineligible record and union groups
 record Leaf
   label: string
   owner: Tree?
@@ -58,12 +59,14 @@ record PlainRec
 end
 
 union Expr
-  group(Expr?)
-  literal(Literal)
+  lit(Literal)
+  list({Expr})
 end
 
 record Literal
-  value: integer
+  parent: Expr?
+  text: string
+  callback: (function (): ())?
 end
 
 -- L182: wide 65-variant union
@@ -83,7 +86,7 @@ union WideUnion
   v61(integer); v62(integer); v63(integer); v64(integer); v65(integer)
 end
 
--- L198: decoded strings in records and unions
+-- L198: decoded strings in records, unions, and dynamic values
 record TextRec
   required: string
   optional: string?
@@ -92,6 +95,30 @@ end
 union TextChoice
   text(string)
   empty()
+end
+
+-- L225: real runtime transfer.h TITAN_CODEC_HANDOFF_TYPE & TitanCodecHandoffEntry pin
+local function handoff_ok(a: value, b: value, c: value, d: value): value
+  return (a as integer) + (b as integer) + (c as integer) + (d as integer)
+end
+
+local function handoff_wrong(a: value, b: value, c: value): value
+  return (a as integer) + (b as integer) + (c as integer)
+end
+
+function verify_handoff_runtime_contract(): integer
+  const good: foreign TValue = handoff_ok
+  const bad: foreign TValue = handoff_wrong
+  if (ffi.nc_handoff_valid(L, good) as integer) == 0 then return -1 end
+  if (ffi.nc_handoff_valid(L, bad) as integer) ~= 0 then return -2 end
+  const va: foreign TValue = 10
+  const vb: foreign TValue = 20
+  const vc: foreign TValue = 30
+  const vd: foreign TValue = 40
+  local out: foreign TValue = nil
+  if (ffi.nc_handoff_invoke(L, good, va, vb, vc, vd, out) as integer) == 0 then return -3 end
+  const res: value = out
+  return res as integer
 end
 
 -- L243: fast paths for scalar arrays, owned primitive arrays, and fixed primitive C arrays

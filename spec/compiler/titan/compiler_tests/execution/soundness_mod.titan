@@ -1,6 +1,63 @@
 foreign import "titan/ffi.h"
 foreign import "soundness_ffi.h"
 
+-- === L25: logical truthiness without weakening strict boolean sinks ===
+local truth_log: integer = 0
+local function observe_truth(mark: integer, v: value): value
+  truth_log = truth_log * 10 + mark
+  return v
+end
+local function static_truth_val(): string
+  truth_log = truth_log * 10 + 3
+  return ""
+end
+local function static_false_val(): nil
+  truth_log = truth_log * 10 + 4
+  return nil
+end
+function t_negate(a: value): boolean return not a end
+function t_direct(a: value): boolean if a then return true else return false end end
+function t_conjoin(a: value, b: value): boolean if a and b then return true else return false end end
+function t_disjoin(a: value, b: value): boolean if a or b then return true else return false end end
+function t_contextual(a: value, b: value): (boolean, boolean)
+  const result: boolean = a and b
+  return result, a or b
+end
+function t_nested(a: value, b: value, c: value): boolean return (a and b) or not c end
+function t_boolean_default(a: value): (value, value)
+  const right = a or false
+  const left = false or a
+  return right, left
+end
+function t_preserve_values(a: value, b: value): (value, value)
+  const disjunction = a or b
+  const conjunction = a and b
+  return disjunction, conjunction
+end
+function t_effects(a: value, b: value): (boolean, integer, boolean, integer)
+  truth_log = 0
+  const conjunction: boolean = observe_truth(1, a) and observe_truth(2, b)
+  const first = truth_log
+  truth_log = 0
+  const disjunction: boolean = observe_truth(1, a) or observe_truth(2, b)
+  return conjunction, first, disjunction, truth_log
+end
+function t_static_effects(): (boolean, boolean, integer)
+  truth_log = 0
+  const truth: boolean = static_truth_val() and static_truth_val()
+  const falsity = not static_false_val()
+  return truth, falsity, truth_log
+end
+function t_options(a: boolean?, b: string?): (boolean, boolean, boolean) return not a, a and b, a or b end
+local function t_opt_gen<|T|>(a: T?): boolean return not a end
+function t_generic_options(): (boolean, boolean, boolean)
+  return t_opt_gen<|string|>(nil), t_opt_gen<|string|>(""), t_opt_gen<|boolean|>(false)
+end
+local function t_take_bool(a: boolean): boolean return a end
+function t_strict_local(a: value): boolean const r: boolean = a return r end
+function t_strict_argument(a: value): boolean return t_take_bool(a) end
+function t_strict_return(a: value): boolean return a end
+
 -- === L152: separates strict Titan observations from dynamic coercion ===
 number_var: integer = 0
 truth_var: boolean = false
@@ -348,7 +405,27 @@ function write_owned_i8(v: integer): integer
   return owned_i8s[0] as integer
 end
 
--- === L1772: C float narrowing ===
+-- === L944: representative C numeric + Option record field sink ===
+local record SmallOptBox
+  -- titan-lint: allow(prefer-const-local-field)
+  number: foreign ts_i8
+  -- titan-lint: allow(prefer-const-local-field)
+  optional: integer?
+end
+function new_small_opt_box(): value
+  return SmallOptBox(1 as foreign ts_i8, 1)
+end
+function read_small_opt_box(v: value): (integer, integer?)
+  const box = v as SmallOptBox
+  return box.number as integer, box.optional
+end
+function option_as_int(v: value): integer? return v as integer? end
+
+-- === L1772: C float narrowing and float-to-integer conversion ===
+function double_as_i8(v: float): integer
+  const src = v as foreign ts_double
+  return (src as foreign ts_i8) as integer
+end
 function double_is_float(): boolean return ffi.ts_double_max() is foreign ts_float end
 function double_as_float(): float return (ffi.ts_double_max() as foreign ts_float) as float end
 function infinity_is_float(): boolean return ffi.ts_double_inf() is foreign ts_float end

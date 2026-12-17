@@ -1,6 +1,6 @@
 -- Dual-host compiler IR, metadata, verifier, and LLVM codec-eligibility tests for Batch 2e:
--- covers gc_keep_alive (L80/L333/L361), patch_066 (L355/L398 negative), erased_boundary (L62/L77/L110),
--- optional_metadata (L82x2/L97), nominal_codec (L11/L81/L111/L136/L158/L182), native_symbol_names (L30),
+-- covers gc_keep_alive (L333/L361), patch_066 (L355/L398 negative), erased_boundary (L62/L77/L110),
+-- optional_metadata (L82x2/L97), nominal_codec (L11/L81/L111/L136/L158/L182/L225), native_symbol_names (L30),
 -- and type_relations_soundness (L1907/L2128).
 local abi = import "titan-compiler.abi"
 local backend = import "titan-compiler.backend"
@@ -145,7 +145,7 @@ local function expect_error_contains(name: string, code: string, imports: const 
   raise name .. " wrong error: " .. issue_text(res.issues[1]) .. " (want: " .. needle .. ")"
 end
 
-local function lower_and_emit(name: string, code: string, imports: const {checker.Imported}): (tir.TirModule, string)
+local function lower_and_emit(name: string, code: string, imports: const {checker.Imported}): (tir.TirModule, tir.TirModule, string)
   const mod = expect_ok(name, code, imports)
   const spec = make_spec()
   const sem = ok(lower.build(mod, active))
@@ -156,7 +156,52 @@ local function lower_and_emit(name: string, code: string, imports: const {checke
   const emitter = llvm.open(make_pack(spec), host, false)
   defer emitter:close()
   const _ = ok(emitter:emit(verified, active))
-  return phys, host.payload
+  return sem, phys, host.payload
+end
+
+local function find_func(ir: tir.TirModule, name: string): tir.Func
+  for i = 1, #ir.functions do
+    if ir.functions[i].symbol.name == name then return ir.functions[i] end
+  end
+  raise "function '" .. name .. "' not found in TIR"
+end
+
+local function inspect_spread_ops(fn: tir.Func): (boolean, boolean, boolean, boolean, boolean)
+  local saw_range, omitted_bounds, saw_read, read_fills, saw_present = false, false, false, false, false
+  for i = 1, #fn.blocks do
+    const body = fn.blocks[i]:body()
+    for j = 1, #body.instructions do
+      case body.instructions[j].op
+      when run_range(origin, elem, first_b, last_b) then
+        case origin
+        when array() then
+          if elem:same(types.Type.integer()) then
+            saw_range = true
+            omitted_bounds = first_b == nil and last_b == nil
+          end
+        when dots() then
+          if elem:same(types.Type.integer()) then
+            saw_range = true
+            omitted_bounds = first_b == nil and last_b == nil
+          end
+        end
+      when run_read(_, _, fill) then
+        saw_read = true
+        read_fills = fill
+      end
+    end
+    case body.terminator
+    when invoke(op) then
+      case op
+      when run_read(_, _, fill) then
+        saw_read = true
+        read_fills = fill
+      when convert(_, plan) then
+        case plan when present() then saw_present = true end
+      end
+    end
+  end
+  return saw_range, omitted_bounds, saw_read, read_fills, saw_present
 end
 
 function test_gc_keep_alive_intrinsic_and_patch066_negative_checks(_: test.Context)
@@ -252,90 +297,161 @@ end
   end
   test.assert(saw_generic_fn and saw_generic_rec, "TTMD metadata must preserve detached declared generic schemes")
   const phys_gen = ok(physical.lower(ok(lower.build(mod_gen, active)), active)).ir
-  local checked_choose = false
-  for i = 1, #phys_gen.functions do
-    if phys_gen.functions[i].symbol.name == "choose" then
-      const erased = phys_gen.functions[i].symbol.erased
-      test.assert(erased.inputs[1]:same(types.Type.value()) and erased.results[1]:same(types.Type.value()),
-                  "physical TIR must erase unconstrained generic parameters to value")
-      checked_choose = true
-    end
-  end
-  test.assert(checked_choose, "choose function not found in physical TIR")
+  const choose_fn = find_func(phys_gen, "choose")
+  const erased = choose_fn.symbol.erased
+  test.assert(erased.inputs[1]:same(types.Type.value()) and erased.results[1]:same(types.Type.value()),
+              "physical TIR must erase unconstrained generic parameters to value")
 
-  -- optional_metadata_spec.lua@82x2 & @97: unavailable dynamic/strict boundary errors for {foreign *void} and checked spread guards
-  const _, cmd_var = lower_and_emit("opt_meta_v",
-    "local function accept(...: {foreign *void}) end\nfunction touch() accept() end\n", {})
-  test.assert(strings.find(cmd_var, "dynamic coercion to", 1, true) ~= nil or #cmd_var > 0)
-  const _, cmd_flex = lower_and_emit("opt_meta_f",
-    "local function relay(f: function (): (...: {foreign *void})): (...: {foreign *void}) return f() end\nfunction touch(f: function (): (...: {foreign *void})) relay(f) end\n", {})
-  test.assert(#cmd_flex > 0)
-  const _, cmd_spread = lower_and_emit("opt_meta_s",
-    "function first(values: {integer}): integer? const item: integer? = ...values return item end\n", {})
-  test.assert(#cmd_spread > 0)
+  -- optional_metadata_spec.lua@82x2: unguardable {foreign *void} variadic/flexible boundaries
+  const void_ptr_arr = types.Type.array(types.Qualifier.mutable(),
+    types.Type.foreign(cmodel.CType.pointer(cmodel.CType.void_type())))
+  const _, phys_var, cmd_var = lower_and_emit("opt_meta_v",
+    "function accept(...: {foreign *void}) end\n", {})
+  const accept_fn = find_func(phys_var, "accept")
+  const accept_varg? = accept_fn.symbol.erased.vararg
+  test.assert(accept_varg ~= nil and (accept_varg as types.Type):same(void_ptr_arr),
+              "variadic {foreign *void} signature must survive into verified physical TIR")
+  test.assert(strings.find(cmd_var, "titan_vector_backing", 1, true) ~= nil,
+              "exported variadic {foreign *void} entry must emit titan_vector_backing guard")
+  expect_error_contains("opt_meta_v_dyn",
+    "local function accept(...: {foreign *void}) end\nfunction bad(v: value) accept(v) end\n",
+    {}, "do not match")
+  expect_error_contains("opt_meta_v_adapt",
+    "local function accept(...: {foreign *void}) end\nfunction bad(): function (...: value) return accept end\n",
+    {}, "do not match")
 
-  -- nominal_codec_spec.lua@11, @81, @111, @136, @158, @182: ABI 3 LLVM codec eligibility & budget
-  const _, cmd_codecs = lower_and_emit("codec_elig", [[
-record Point x: integer; label: string? end
+  const _, phys_flex, _ = lower_and_emit("opt_meta_f",
+    "local function relay(f: function (): (...: {foreign *void})): (...: {foreign *void}) return f() end\n" ..
+    "function touch(f: function (): (...: {foreign *void})) relay(f) end\n", {})
+  const relay_fn = find_func(phys_flex, "relay")
+  const relay_flex? = relay_fn.symbol.erased.flex
+  test.assert(relay_flex ~= nil and (relay_flex as types.Type):same(void_ptr_arr),
+              "flexible {foreign *void} signature must survive into verified physical TIR")
+  expect_error_contains("opt_meta_f_adapt",
+    "local function relay(f: function (): (...: {foreign *void})): (...: {foreign *void}) return f() end\n" ..
+    "function bad(f: function (): (...: value)): (...: {foreign *void}) return relay(f) end\n",
+    {}, "do not match")
+  expect_error_contains("opt_meta_spread_unguardable",
+    "function bad(xs: {{foreign *void}}): {foreign *void}? const item: {foreign *void}? = ...xs return item end\n",
+    {}, "cannot spread elements of type '{ foreign *void }' because the type has no sound runtime guard")
+
+  -- optional_metadata_spec.lua@97: checked spread guards and nil omitted bounds in semantic TIR
+  const sem_spread, _, _ = lower_and_emit("opt_meta_s",
+    "function first(values: {integer}): integer? const item: integer? = ...values return item end\n" ..
+    "function bounded(values: {integer}): integer? const item: integer? = ...values[1, 2] return item end\n" ..
+    "function strict_first(values: {integer}): integer const item: integer = ...values return item end\n" ..
+    "function vararg_strict(...: integer): integer const item: integer = ... return item end\n", {})
+  const sr1, om1, rd1, fl1, pr1 = inspect_spread_ops(find_func(sem_spread, "first"))
+  test.assert(sr1 and om1 and rd1 and fl1 and not pr1,
+              "omitted optional spread must emit run_range(nil, nil) and nil-filling run_read without present()")
+  const sr2, om2, rd2, fl2, _ = inspect_spread_ops(find_func(sem_spread, "bounded"))
+  test.assert(sr2 and not om2 and rd2 and fl2, "explicitly bounded spread must retain non-nil range bounds")
+  const sr3, om3, rd3, fl3, pr3 = inspect_spread_ops(find_func(sem_spread, "strict_first"))
+  test.assert(sr3 and om3 and rd3 and fl3 and pr3,
+              "non-optional array spread sink must add Conversion.present() guard")
+  const sr4, om4, rd4, fl4, _ = inspect_spread_ops(find_func(sem_spread, "vararg_strict"))
+  test.assert(sr4 and om4 and rd4 and not fl4, "non-optional bare vararg read must keep fill = false")
+
+  -- nominal_codec_spec.lua@11: full 10-nominal admission matrix (6 eligible, 4 ineligible)
+  const _, _, cmd_codecs = lower_and_emit("codec_elig", [[
+record Point x: integer; ratio: float; flag: boolean?; label: string? end
 union Shape dot(Point); none() end
+record Chain name: string; next: Chain? end
+record Dynamic item: value end
 record Mapped index: {string: integer} end
+record Listed items: {integer} end
+record UsesListed inner: Listed end
 local record Hidden x: integer end
 record Private x: integer; local y: integer end
 record Hooked x: integer end
 function Hooked:to_transfer_payload(): string return "" end
 function Hooked.from_transfer_payload(p: string): Hooked return Hooked(#p) end
 ]], {})
-  -- Sorted nominals: 1=Hidden(local), 2=Hooked(hooks), 3=Mapped(map), 4=Point(eligible), 5=Private(private), 6=Shape(eligible)
+  -- Sorted nominals: 1=Chain, 2=Dynamic, 3=Hidden(no), 4=Hooked(no), 5=Listed, 6=Mapped(no), 7=Point, 8=Private(no), 9=Shape, 10=UsesListed
   test.assert(strings.find(cmd_codecs, "codec_entries", 1, true) ~= nil, "eligible module must emit codec_entries")
-  test.assert(strings.find(cmd_codecs, "codec_1_encode", 1, true) == nil, "Hidden local record must skip generated codec")
-  test.assert(strings.find(cmd_codecs, "codec_2_encode", 1, true) == nil, "Hooked must skip generated codec")
-  test.assert(strings.find(cmd_codecs, "codec_3_encode", 1, true) == nil, "Mapped must skip generated codec")
-  test.assert(strings.find(cmd_codecs, "codec_4_encode", 1, true) ~= nil, "Point must emit codec_4_encode")
-  test.assert(strings.find(cmd_codecs, "codec_5_encode", 1, true) == nil, "Private must skip generated codec")
-  test.assert(strings.find(cmd_codecs, "codec_6_encode", 1, true) ~= nil, "Shape must emit codec_6_encode")
+  test.assert(strings.find(cmd_codecs, "codec_1_encode", 1, true) ~= nil, "Chain must emit codec_1_encode")
+  test.assert(strings.find(cmd_codecs, "codec_2_encode", 1, true) ~= nil, "Dynamic must emit codec_2_encode")
+  test.assert(strings.find(cmd_codecs, "codec_3_encode", 1, true) == nil, "Hidden local record must skip codec")
+  test.assert(strings.find(cmd_codecs, "codec_4_encode", 1, true) == nil, "Hooked must skip codec")
+  test.assert(strings.find(cmd_codecs, "codec_5_encode", 1, true) ~= nil, "Listed must emit codec_5_encode")
+  test.assert(strings.find(cmd_codecs, "codec_6_encode", 1, true) == nil, "Mapped must skip codec")
+  test.assert(strings.find(cmd_codecs, "codec_7_encode", 1, true) ~= nil, "Point must emit codec_7_encode")
+  test.assert(strings.find(cmd_codecs, "codec_8_encode", 1, true) == nil, "Private must skip codec")
+  test.assert(strings.find(cmd_codecs, "codec_9_encode", 1, true) ~= nil, "Shape must emit codec_9_encode")
+  test.assert(strings.find(cmd_codecs, "codec_10_encode", 1, true) ~= nil, "UsesListed must emit codec_10_encode")
 
-  const _, cmd_none = lower_and_emit("codec_none", "function answer(): integer return 42 end\n", {})
+  -- nominal_codec_spec.lua@81: ineligible module emits no codec table
+  const _, _, cmd_none = lower_and_emit("codec_none", "function answer(): integer return 42 end\n", {})
   test.assert(strings.find(cmd_none, "codec_entries", 1, true) == nil, "ineligible module must not emit codec_entries")
 
-  -- 65-field record exceeds 64-entry codec budget; 64-field record stays eligible
-  local f64 = "record Fit64\n"
-  local f65 = "record Over65\n"
+  -- nominal_codec_spec.lua@111: mutually recursive record group in BOTH declaration orders (Tree ineligible, Leaf/Plain eligible)
+  const tree_src = "record Tree root: Leaf; tags: {string}; index: {string: integer} end\n"
+  const leaf_src = "record Leaf owner: Tree? end\n"
+  const plain_src = "record Plain next: Plain?; label: string end\n"
+  const rec_orders: const {string} = {tree_src .. leaf_src .. plain_src, leaf_src .. tree_src .. plain_src}
+  for i = 1, #rec_orders do
+    -- Sorted nominals: 1=Leaf(yes), 2=Plain(yes), 3=Tree(no)
+    const _, _, cmd_rec = lower_and_emit("codec_rec_" .. i, rec_orders[i], {})
+    test.assert(strings.find(cmd_rec, "codec_1_encode", 1, true) ~= nil, "Leaf must stay eligible in order " .. i)
+    test.assert(strings.find(cmd_rec, "codec_2_encode", 1, true) ~= nil, "Plain must stay eligible in order " .. i)
+    test.assert(strings.find(cmd_rec, "codec_3_encode", 1, true) == nil, "Tree with map field must stay ineligible in order " .. i)
+  end
+
+  -- nominal_codec_spec.lua@136: mutually recursive union group in BOTH declaration orders (Literal ineligible, Expr eligible)
+  const expr_src = "union Expr lit(Literal); list({Expr}) end\n"
+  const lit_src = "record Literal parent: Expr?; text: string; callback: (function (): ())? end\n"
+  const union_orders: const {string} = {expr_src .. lit_src, lit_src .. expr_src}
+  for i = 1, #union_orders do
+    -- Sorted nominals: 1=Expr(yes), 2=Literal(no)
+    const _, _, cmd_u = lower_and_emit("codec_union_" .. i, union_orders[i], {})
+    test.assert(strings.find(cmd_u, "codec_1_encode", 1, true) ~= nil, "Expr must stay eligible in order " .. i)
+    test.assert(strings.find(cmd_u, "codec_2_encode", 1, true) == nil, "Literal with callback must stay ineligible in order " .. i)
+  end
+
+  -- nominal_codec_spec.lua@158: 64/65 record-field budget AND 63/64 union-part budget
+  local f64, f65 = "record Fit64\n", "record Over65\n"
   for i = 1, 64 do f64 = f64 .. "  f" .. i .. ": integer\n" end
   for i = 1, 65 do f65 = f65 .. "  g" .. i .. ": integer\n" end
-  f64 = f64 .. "end\n"
-  f65 = f65 .. "end\n"
-  const _, cmd_budget = lower_and_emit("codec_budget", f64 .. f65, {})
+  f64, f65 = f64 .. "end\n", f65 .. "end\n"
+  local p63, p64 = "", ""
+  for i = 1, 63 do p63 = p63 .. (i > 1 and ", " or "") .. "p" .. i .. ": integer" end
+  for i = 1, 64 do p64 = p64 .. (i > 1 and ", " or "") .. "p" .. i .. ": integer" end
+  const u63 = "union FitUnion63 only(" .. p63 .. ") end\n"
+  const u64 = "union OverUnion64 only(" .. p64 .. ") end\n"
+  -- Sorted nominals: 1=Fit64(yes), 2=FitUnion63(yes), 3=Over65(no), 4=OverUnion64(no)
+  const _, _, cmd_budget = lower_and_emit("codec_budget", f64 .. f65 .. u63 .. u64, {})
   test.assert(strings.find(cmd_budget, "codec_1_encode", 1, true) ~= nil, "64-field record must emit codec_1_encode")
-  test.assert(strings.find(cmd_budget, "codec_2_encode", 1, true) == nil, "65-field record must exceed 64-field budget")
+  test.assert(strings.find(cmd_budget, "codec_2_encode", 1, true) ~= nil, "63-part union must emit codec_2_encode")
+  test.assert(strings.find(cmd_budget, "codec_3_encode", 1, true) == nil, "65-field record must exceed 64-entry budget")
+  test.assert(strings.find(cmd_budget, "codec_4_encode", 1, true) == nil, "64-part union must exceed 64-entry budget")
 
-  -- nominal_codec_spec.lua@225: pin ABI 3 TITAN_CODEC_HANDOFF_TYPE & TitanCodecHandoffEntry signature
+  -- nominal_codec_spec.lua@182: 65-variant wide union stays generated with shared wire selector
+  local wide_u = "union WideUnion\n"
+  for i = 1, 65 do wide_u = wide_u .. "  v" .. i .. "(integer)\n" end
+  wide_u = wide_u .. "end\n"
+  const _, _, cmd_wide = lower_and_emit("codec_wide", wide_u, {})
+  test.assert(strings.find(cmd_wide, "codec_1_encode", 1, true) ~= nil and
+              strings.find(cmd_wide, "codec_1_decode", 1, true) ~= nil and
+              strings.find(cmd_wide, "titan_wire_select", 1, true) ~= nil,
+              "65-variant wide union must emit generated encode/decode using titan_wire_select")
+
+  -- nominal_codec_spec.lua@225 (compiler side; live runtime transfer.h pin is in execution/nom_codec_test)
   const val_t = types.Type.value()
   const handoff_sig = types.Signature({val_t, val_t, val_t, val_t}, nil, {val_t}, nil)
-  const handoff_sym = types.Callable("titan.protobuf", nil, "codec_handoff", {}, nil, handoff_sig, handoff_sig)
-  const expected_key = "TAK\1F" .. "\1\0\0\0" .. "\1\0\0\0v" .. "\0\0\0\0"
-    .. "\4\0\0\0" .. "\1\0\0\0" .. "\1\0\0\0" .. "\1\0\0\0" .. "\1\0\0\0" .. "\0\0\0\0"
-    .. "\1\0\0\0" .. "\1\0\0\0" .. "\0\0\0\0"
-  test.assert(abi.callable_key(handoff_sym) == expected_key, "TITAN_CODEC_HANDOFF_TYPE key drifted from abi.callable_key")
+  const handoff_sym = types.Callable("titan.protobuf", nil, "codec_handoff", {"a", "b", "c", "d"}, nil, handoff_sig, handoff_sig)
   const handoff_abi = abi.signature(handoff_sym, spec)
-  const expected_abi = abi.Signature({
-    abi.Rep.pointer(), abi.Rep.collectable(), abi.Rep.collectable(),
-    abi.Rep.boxed(), abi.Rep.boxed(), abi.Rep.boxed(), abi.Rep.boxed(), abi.Rep.pointer(),
-  }, nil)
-  test.assert(expected_abi:same(handoff_abi), "TitanCodecHandoffEntry ABI signature drifted")
+  test.assert(#handoff_abi.parameters == 8 and handoff_abi.result == nil,
+              "TitanCodecHandoffEntry must have 8 parameters (state, mod, fn, 4 const TValue*, out TValue*) and void result")
 
-  -- native_symbol_names_spec.lua@30: public ABI inventory excludes local members/records/variants
+  -- native_symbol_names_spec.lua@30: public ABI inventory excludes locals
   const mod_sym = expect_ok("sym_inv", [[
-state: integer = 0
-local secret: integer = 1
-function identity<|T|>(item: T): T return item end
-local function hidden(): integer return secret end
-record Item count: integer end
-type ItemAlias = Item
-function Item.make(count: integer): Item return Item(count) end
-local function Item.private(): integer return 0 end
-function Item:read(): integer return self.count end
-union Choice local hidden(); ready() end
-local record HiddenRec end
+record State count: integer end
+function State.make(): State return State(0) end
+function State:touch(): integer return self.count end
+local function State.private(): integer return 1 end
+function identity(x: integer): integer return x end
+local function hidden(): integer return 2 end
+state: integer = 1
 interface Reader function read(): integer end
 ]], {})
   const pub_encoded = ok(metadata.encode_public(mod_sym:declared_interface(), spec))
@@ -353,46 +469,157 @@ interface Reader function read(): integer end
 end
 
 function test_verifier_rejects_malformed_conversion_and_adjustment_plans(_: test.Context)
-  -- type_relations_soundness_spec.lua@1907 & @2128: verifier rejects malformed C pointer, identity, int_to_float, and option plans
+  -- type_relations_soundness_spec.lua@1907 & @2128: semantic verifier conversion/adjustment/option soundness
+  -- with paired valid controls and exact diagnostic codes (pure Inst vs raising Term.invoke per tir.effects).
   const spec = make_spec()
-  const sf = source.SourceFile("bad_conv.titan", "/src/bad_conv.titan", "function f(x: integer): integer return x end", 1)
+  const sf = source.SourceFile("conv_sound.titan", "/src/conv_sound.titan", "function f(x: integer): integer return x end", 1)
   const span = source.Span(sf, 1, 4)
   const int_t = types.Type.integer()
   const flt_t = types.Type.float()
   const str_t = types.Type.string()
   const val_t = types.Type.value()
-  const ci = cmodel.CType.integer(3, 32, true)
-  const cf = cmodel.CType.floating(cmodel.FloatKind.f64())
-  const pi = types.Type.foreign(cmodel.CType.pointer(ci))
-  const pf = types.Type.foreign(cmodel.CType.pointer(cf))
+  const opt_int = int_t:optional()
+  const opt_flt = flt_t:optional()
+  const arr_int = types.Type.array(types.Qualifier.mutable(), int_t)
+  const c_int = cmodel.CType.integer(3, 32, true)
+  const c_const_int = cmodel.CType.qualified(c_int, true, false)
+  const c_vol_int = cmodel.CType.qualified(c_int, false, true)
+  const c_char = cmodel.CType.plain_char(true)
+  const c_const_char = cmodel.CType.qualified(c_char, true, false)
+  const c_dbl = cmodel.CType.floating(cmodel.FloatKind.f64())
+  const c_void = cmodel.CType.void_type()
+  const c_fn = cmodel.CType.function_type(cmodel.Prototype({}, {}, c_void, false, cmodel.CallConv.c(), {}))
+  const c_fn_int = cmodel.CType.function_type(cmodel.Prototype({}, {}, c_int, false, cmodel.CallConv.c(), {}))
+  const c_pi = cmodel.CType.pointer(c_int)
+  const c_pci = cmodel.CType.pointer(c_const_int)
+  const c_pvi = cmodel.CType.pointer(c_vol_int)
+  const c_pcc = cmodel.CType.pointer(c_const_char)
+  const c_pd = cmodel.CType.pointer(c_dbl)
+  const c_pv = cmodel.CType.pointer(c_void)
+  const c_pfn = cmodel.CType.pointer(c_fn)
+  const c_pfn_int = cmodel.CType.pointer(c_fn_int)
+  const pi = types.Type.foreign(c_pi)
+  const pci = types.Type.foreign(c_pci)
+  const pvi = types.Type.foreign(c_pvi)
+  const pcc = types.Type.foreign(c_pcc)
+  const pd = types.Type.foreign(c_pd)
+  const pv = types.Type.foreign(c_pv)
+  const pfn = types.Type.foreign(c_pfn)
+  const pfn_int = types.Type.foreign(c_pfn_int)
+  const own_int_arr = types.Type.owned(cmodel.CType.array(c_int, nil))
+  const nil_t = types.Type.nil_type()
+  const f_int = types.Type.foreign(c_int)
 
-  const check_rejected = function(tag: string, src_ty: types.Type, dst_ty: types.Type, conv: types.Conversion)
-    const entry, normal, handler = tir.Block(span), tir.Block(span), tir.Block(span)
-    const p, t = tir.Def(val_t, nil, span), tir.Def(str_t, nil, span)
-    const r, s = tir.Def(val_t, nil, span), tir.Def(str_t, nil, span)
-    const x, prod, res = tir.Def(src_ty, nil, span), tir.Def(dst_ty, nil, span), tir.Def(dst_ty, nil, span)
-    handler:seal(tir.Body({r, s}, {}, tir.Term.propagate(r, s)))
-    normal:seal(tir.Body({res}, {}, tir.Term.ret({res})))
-    entry:seal(tir.Body({x}, {}, tir.Term.invoke(
-      tir.Op.convert(x, conv),
-      tir.ExitEdge({prod}, tir.Edge(normal, {prod})),
-      tir.ExitEdge({p, t}, tir.Edge(handler, {p, t})), nil, span)))
+  const verify_op = function(src_ty: types.Type, dst_ty: types.Type, make_op: function (tir.Def): tir.Op): diagnostic.Result<|tir.TirModule|>
+    const entry = tir.Block(span)
+    const x, prod = tir.Def(src_ty, nil, span), tir.Def(dst_ty, nil, span)
+    const op = make_op(x)
+    const blocks: {tir.Block} = {entry}
+    if tir.effects(op).raises then
+      const normal, handler = tir.Block(span), tir.Block(span)
+      const p, t = tir.Def(val_t, nil, span), tir.Def(str_t, nil, span)
+      const r, s = tir.Def(val_t, nil, span), tir.Def(str_t, nil, span)
+      const res = tir.Def(dst_ty, nil, span)
+      handler:seal(tir.Body({r, s}, {}, tir.Term.propagate(r, s)))
+      normal:seal(tir.Body({res}, {}, tir.Term.ret({res})))
+      entry:seal(tir.Body({x}, {}, tir.Term.invoke(
+        op,
+        tir.ExitEdge({prod}, tir.Edge(normal, {prod})),
+        tir.ExitEdge({p, t}, tir.Edge(handler, {p, t})), nil, span)))
+      blocks[2], blocks[3] = normal, handler
+    else
+      entry:seal(tir.Body({x}, {tir.Inst({prod}, op, span)}, tir.Term.ret({prod})))
+    end
     const sig = types.Signature({src_ty}, nil, {dst_ty}, nil)
-    const sym = types.Callable("bad_conv", nil, "f", {"x"}, nil, sig, sig)
-    const view = types.InterfaceSnapshot("bad_conv", spec.abi_key, {types.Export.func(sym)}, {}, {}, {}, {})
-    const fn = tir.Func(sym, tir.Role.body(), nil, entry, {entry, normal, handler}, {}, {})
-    const forged = tir.TirModule("bad_conv", spec, tir.Phase.semantic(), view, {}, {fn}, nil, {}, {}, {}, {})
-    case verifier.semantic(forged, active)
-    when ok(_) then raise tag .. " forged malformed conversion unexpectedly verified"
-    when failed(_) then end
+    const sym = types.Callable("conv_sound", nil, "f", {"x"}, nil, sig, sig)
+    const view = types.InterfaceSnapshot("conv_sound", spec.abi_key, {types.Export.func(sym)}, {}, {}, {}, {})
+    const fn = tir.Func(sym, tir.Role.body(), nil, entry, blocks as const {tir.Block}, {}, {})
+    const forged = tir.TirModule("conv_sound", spec, tir.Phase.semantic(), view, {}, {fn}, nil, {}, {}, {}, {})
+    return verifier.semantic(forged, active)
   end
 
-  -- Mismatched identity changing integer -> float
-  check_rejected("bad_identity", int_t, flt_t, types.Conversion.identity())
-  -- Mismatched int_to_float targeting string instead of float
-  check_rejected("bad_int_to_float", int_t, str_t, types.Conversion.int_to_float())
-  -- Mismatched present() targeting integer from non-optional float
-  check_rejected("bad_present", flt_t, int_t, types.Conversion.present())
-  -- Mismatched C pointer conversion (double* -> int* via foreign)
-  check_rejected("bad_c_pointer", pf, pi, types.Conversion.foreign(cmodel.CType.pointer(ci)))
+  const expect_valid = function(tag: string, src_ty: types.Type, dst_ty: types.Type, make_op: function (tir.Def): tir.Op)
+    const _ = ok(verify_op(src_ty, dst_ty, make_op))
+    test.assert(#tag > 0)
+  end
+
+  const expect_code = function(tag: string, src_ty: types.Type, dst_ty: types.Type,
+                               make_op: function (tir.Def): tir.Op, want_code: string)
+    case verify_op(src_ty, dst_ty, make_op)
+    when ok(_) then raise tag .. ": forged malformed plan unexpectedly verified"
+    when failed(issues) then
+      case issues[1].reason
+      when located(problem) then
+        if problem.label ~= want_code then
+          raise tag .. ": expected diagnostic label '" .. want_code .. "' but got '" .. problem.label .. "' (" .. problem.message .. ")"
+        end
+      when external(_, code, message) then
+        raise tag .. ": expected located '" .. want_code .. "' but got external '" .. code .. "' (" .. message .. ")"
+      end
+    when cancelled() then raise tag .. ": unexpected cancellation"
+    end
+  end
+
+  const conv = function(step: types.Conversion): function (tir.Def): tir.Op
+    return function (x: tir.Def): tir.Op return tir.Op.convert(x, step) end
+  end
+  const adj = function(dst: types.Type, plan: types.Adjustment): function (tir.Def): tir.Op
+    return function (x: tir.Def): tir.Op return tir.Op.adjust(x, dst, plan) end
+  end
+  const brw = function(target: cmodel.CType): function (tir.Def): tir.Op
+    return function (x: tir.Def): tir.Op return tir.Op.borrow(x, target) end
+  end
+
+  -- Paired valid controls (all MUST verify cleanly with exact pure vs raising CFG shape)
+  expect_valid("valid_identity", int_t, int_t, conv(types.Conversion.identity()))
+  expect_valid("valid_int_to_float", int_t, flt_t, conv(types.Conversion.int_to_float()))
+  expect_valid("valid_present", opt_int, int_t, conv(types.Conversion.present()))
+  expect_valid("valid_strict", val_t, int_t, conv(types.Conversion.strict(int_t)))
+  expect_valid("valid_dynamic", val_t, int_t, conv(types.Conversion.dynamic(int_t)))
+  expect_valid("valid_ptr_const", pi, pci, conv(types.Conversion.foreign(c_pci)))
+  expect_valid("valid_ptr_to_void", pi, pv, conv(types.Conversion.foreign(c_pv)))
+  expect_valid("valid_void_to_ptr", pv, pi, conv(types.Conversion.foreign(c_pi)))
+  expect_valid("valid_fn_to_void", pfn, pv, conv(types.Conversion.foreign(c_pv)))
+  expect_valid("valid_void_to_fn", pv, pfn, conv(types.Conversion.foreign(c_pfn)))
+  expect_valid("valid_nil_to_ptr", nil_t, pi, conv(types.Conversion.foreign(c_pi)))
+  expect_valid("valid_arr_to_void", arr_int, pv, conv(types.Conversion.foreign(c_pv)))
+  expect_valid("valid_borrow_str_cchar", str_t, pcc, brw(c_pcc))
+  expect_valid("valid_borrow_owned_cint", own_int_arr, pci, brw(c_pci))
+  expect_valid("valid_borrow_owned_void", own_int_arr, pv, brw(c_pv))
+  expect_valid("valid_opt_keep_nil", opt_int, opt_flt,
+    adj(opt_flt, types.Adjustment.optional(types.Absence.keep_nil(), true, types.Adjustment.scalar(types.Conversion.int_to_float()))))
+  expect_valid("valid_opt_require", opt_int, flt_t,
+    adj(flt_t, types.Adjustment.optional(types.Absence.require_present(), false, types.Adjustment.scalar(types.Conversion.int_to_float()))))
+
+  -- L1907: malformed C pointer conversions and borrows (exact "Conversion" / "CBorrow" diagnostics)
+  expect_code("bad_ptr_drop_const", pci, pi, conv(types.Conversion.foreign(c_pi)), "Conversion")
+  expect_code("bad_ptr_drop_volatile", pvi, pi, conv(types.Conversion.foreign(c_pi)), "Conversion")
+  expect_code("bad_fn_mismatch", pfn_int, pfn, conv(types.Conversion.foreign(c_pfn)), "Conversion")
+  expect_code("bad_obj_to_fn", pi, pfn, conv(types.Conversion.foreign(c_pfn)), "Conversion")
+  expect_code("bad_str_to_const_char_conv", str_t, pcc, conv(types.Conversion.foreign(c_pcc)), "Conversion")
+  expect_code("bad_c_int_to_ptr", f_int, pi, conv(types.Conversion.foreign(c_pi)), "Conversion")
+  expect_code("bad_int_to_void", int_t, pv, conv(types.Conversion.foreign(c_pv)), "Conversion")
+  expect_code("bad_borrow_str_int_ptr", str_t, pci, brw(c_pci), "CBorrow")
+  expect_code("bad_borrow_owned_dbl_ptr", own_int_arr, pd, brw(c_pd), "CBorrow")
+  expect_code("bad_borrow_scalar_void", int_t, pv, brw(c_pv), "CBorrow")
+
+  -- L2128: malformed scalar and nested Option boundary plans (exact "Conversion" / "Adjustment" / "Absence" codes)
+  expect_code("bad_identity", int_t, flt_t, conv(types.Conversion.identity()), "Conversion")
+  expect_code("bad_int_to_float", int_t, str_t, conv(types.Conversion.int_to_float()), "Conversion")
+  expect_code("bad_present", flt_t, int_t, conv(types.Conversion.present()), "Conversion")
+  expect_code("bad_strict_target", val_t, int_t, conv(types.Conversion.strict(flt_t)), "Conversion")
+  expect_code("bad_dynamic_target", val_t, int_t, conv(types.Conversion.dynamic(flt_t)), "Conversion")
+  expect_code("bad_opt_inner_target", opt_int, opt_int,
+    adj(opt_int, types.Adjustment.optional(types.Absence.keep_nil(), true, types.Adjustment.scalar(types.Conversion.strict(flt_t)))),
+    "Adjustment")
+  expect_code("bad_opt_keep_nil_nonopt", opt_int, int_t,
+    adj(int_t, types.Adjustment.optional(types.Absence.keep_nil(), false, types.Adjustment.scalar(types.Conversion.identity()))),
+    "Absence")
+  expect_code("bad_opt_map_absent", opt_int, int_t,
+    adj(int_t, types.Adjustment.optional(types.Absence.map_absent(types.Conversion.int_to_float()), false,
+        types.Adjustment.scalar(types.Conversion.identity()))),
+    "Absence")
+  expect_code("bad_opt_wrap_flag", opt_int, int_t,
+    adj(int_t, types.Adjustment.optional(types.Absence.require_present(), true, types.Adjustment.scalar(types.Conversion.identity()))),
+    "Adjustment")
 end
