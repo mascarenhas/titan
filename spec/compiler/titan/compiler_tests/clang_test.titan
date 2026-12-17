@@ -333,6 +333,12 @@ local function alias_fields(browser: boolean)
   const _, immutable = c.normalized(date.ty)
   test.assert(immutable and date.alias.origin.name == "mtime" and #date.alias.digest == 32)
   test.assert(not layout:lookup("ignored_alias") and not layout:lookup("gone_alias"))
+  test.assert(layout:blocked_field("mtime") == nil and layout:blocked_field("gone_alias") == nil)
+  const ignored? = layout:blocked_field("ignored_alias")
+  test.assert(ignored ~= nil and ignored.expansion == "stamp.missing")
+  case ignored.kind
+  when missing_segment(seg) then test.assert(seg == "missing")
+  else raise "expected missing_segment for ignored_alias" end
   const outer = query("Outer", c.Namespace.tag())
   const array = get(client:resolve(p.spec, environment(), {outer}, Cancel())).declarations[1].layout:lookup("my_const_arr")
   case array.ty

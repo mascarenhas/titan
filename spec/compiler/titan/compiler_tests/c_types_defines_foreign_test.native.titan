@@ -28,6 +28,7 @@ local clang = import "titan-compiler.clang"
 local c = import "titan-compiler.cmodel"
 local diagnostic = import "titan-compiler.diagnostic"
 local metadata = import "titan-compiler.metadata"
+local types = import "titan-compiler.types"
 local parser = import "titan-compiler.parser"
 local sha256 = import "titan-compiler.sha256"
 local source = import "titan-compiler.source"
@@ -888,6 +889,164 @@ function ok_use(): integer return ffi.AGG_PLAIN.kind as integer + prov.kind() en
     when cancelled() then raise "unexpected cancellation"
     end
   end
+
+  -- Item 49 #1 (c_ffi_spec L896/L924 & foreigncache_spec L329): blocked C field macros suppress
+  -- physical fallback via CRecordLayout.blocked while preserving identity/undef/function-like fields.
+  const blk_src = strings.writer()
+  defer blk_src:close()
+  blk_src:write([[
+typedef struct ffi_projection_inner { int leaf; } ffi_projection_inner;
+typedef struct ffi_projection_left { ffi_projection_inner nested; double projected; } ffi_projection_left;
+typedef struct ffi_projection_bad { int projected; } ffi_projection_bad;
+typedef struct ffi_nonagg_bad { int nested; } ffi_nonagg_bad;
+typedef struct ffi_nested_miss { struct { int wrong; } nested; } ffi_nested_miss;
+typedef struct ffi_unsupported_record {
+  int blocked;
+  int empty;
+  int alias_other;
+  int ptr_arrow;
+  int removed;
+  int function_like;
+  int self_id;
+  union { int prom_blk; };
+  int bomb_blk;
+} ffi_unsupported_record;
+static ffi_unsupported_record ffi_unsupported_value = { 1, 2, 3, 4, 5, 6, 7, { 8 }, 9 };
+static ffi_projection_bad ffi_projection_bad_value = { 17 };
+#define projected nested.leaf
+#define val_42 42
+#define blocked val_42
+#define empty
+#define alias_other removed
+#define ptr_arrow a->b
+#define removed missing.member
+#undef removed
+#define function_like(v) v
+#define self_id self_id
+#define prom_blk (1 + 2)
+]])
+  blk_src:write("#define BLK_E0\n")
+  for k = 1, 20 do blk_src:write("#define BLK_E" .. k .. " BLK_E" .. (k - 1) .. " BLK_E" .. (k - 1) .. "\n") end
+  blk_src:write("#define bomb_blk BLK_E20 77\n")
+  fs.write_file(path.join(work, "item49_blocked.h"), blk_src:drain())
+  const blk_env = header_env(work, "item49_blk", "item49_blocked.h")
+  const blk_ans = ok(client:resolve(p.spec, blk_env, {
+    q_type("ffi_projection_left"), q_type("ffi_projection_bad"),
+    q_type("ffi_nonagg_bad"), q_type("ffi_nested_miss"), q_type("ffi_unsupported_record"),
+  }, running)).declarations
+  const left_lay? = blk_ans[1].layout
+  const bad_lay? = blk_ans[2].layout
+  const nonagg_lay? = blk_ans[3].layout
+  const nmiss_lay? = blk_ans[4].layout
+  const unsup_lay? = blk_ans[5].layout
+  test.assert(left_lay ~= nil and bad_lay ~= nil and nonagg_lay ~= nil and nmiss_lay ~= nil and unsup_lay ~= nil)
+  test.assert(left_lay:lookup("projected") ~= nil and left_lay:blocked_field("projected") == nil)
+  -- L924: ffi_projection_bad.projected blocked with missing_segment("nested", ffi_projection_bad)
+  test.assert(bad_lay:lookup("projected") == nil)
+  const b_proj? = bad_lay:blocked_field("projected")
+  test.assert(b_proj ~= nil and b_proj.expansion == "nested.leaf")
+  case b_proj.kind
+  when missing_segment(seg, owner) then
+    test.assert(seg == "nested" and types.Type.foreign(owner):display() == "foreign ffi_projection_bad")
+  else raise "expected missing_segment on ffi_projection_bad.projected" end
+  -- non_aggregate("leaf", int)
+  test.assert(nonagg_lay:lookup("projected") == nil)
+  const b_nonagg? = nonagg_lay:blocked_field("projected")
+  test.assert(b_nonagg ~= nil and b_nonagg.expansion == "nested.leaf")
+  case b_nonagg.kind
+  when non_aggregate(seg, owner) then
+    test.assert(seg == "leaf" and types.Type.foreign(owner):display() == "foreign int")
+  else raise "expected non_aggregate on ffi_nonagg_bad.projected" end
+  -- nested missing_segment("leaf", <anon>)
+  const b_nmiss? = nmiss_lay:blocked_field("projected")
+  test.assert(b_nmiss ~= nil and b_nmiss.expansion == "nested.leaf")
+  case b_nmiss.kind
+  when missing_segment(seg) then test.assert(seg == "leaf")
+  else raise "expected missing_segment on ffi_nested_miss.projected" end
+  -- L896 & foreigncache L329: unsupported macros block physical fallback; undef/fn-like/identity stay visible!
+  const expect_unsup: const {const {string}} = {
+    {"blocked", "42"},
+    {"empty", ""},
+    {"alias_other", "removed"},
+    {"ptr_arrow", "a->b"},
+    {"prom_blk", "(1 + 2)"},
+    {"bomb_blk", "<macro expansion failed>"},
+  }
+  for i = 1, #expect_unsup do
+    const fname, fexp = expect_unsup[i][1], expect_unsup[i][2]
+    test.assert(unsup_lay:lookup(fname) == nil, "blocked physical field must return nil: " .. fname)
+    const blk? = unsup_lay:blocked_field(fname)
+    test.assert(blk ~= nil and blk.expansion == fexp,
+      "blocked " .. fname .. " expected '" .. fexp .. "', got '" .. (blk and blk.expansion or "<nil>") .. "'")
+    case blk.kind when unsupported() then else raise "expected unsupported for " .. fname end
+  end
+  test.assert(unsup_lay:lookup("removed") ~= nil and unsup_lay:blocked_field("removed") == nil)
+  test.assert(unsup_lay:lookup("function_like") ~= nil and unsup_lay:blocked_field("function_like") == nil)
+  test.assert(unsup_lay:lookup("self_id") ~= nil and unsup_lay:blocked_field("self_id") == nil)
+  -- Checker rejects physical fallback on blocked fields while accepting undef/fn-like/identity fields!
+  const blk_cfg = checker.ForeignConfig({work}, {}, p.spec.abi_key)
+  const _ = check_ok(p.spec, client, blk_cfg, "blk_ok", path.join(work, "blk_ok.titan"), [[
+foreign import "item49_blocked.h"
+function ok_fields(): integer
+  return (ffi.ffi_unsupported_value.removed as integer)
+    + (ffi.ffi_unsupported_value.function_like as integer)
+    + (ffi.ffi_unsupported_value.self_id as integer)
+end
+]], {})
+  const blk_bad_uses: const {string} = {
+    "ffi.ffi_unsupported_value.blocked",
+    "ffi.ffi_unsupported_value.empty",
+    "ffi.ffi_unsupported_value.prom_blk",
+    "ffi.ffi_projection_bad_value.projected",
+  }
+  for i = 1, #blk_bad_uses do
+    const t = parse_mod("blk_bad_" .. i, path.join(work, "blk_bad_" .. i .. ".titan"),
+      'foreign import "item49_blocked.h"\nfunction bad(): integer return ' .. blk_bad_uses[i] .. ' as integer end\n')
+    const r = ok(checker.check(t, {}, p.spec, client, running, blk_cfg))
+    test.assert(r.checked == nil and #r.issues > 0, "checker must reject blocked field: " .. blk_bad_uses[i])
+  end
+
+  -- Item 49 #2 (c_ffi_spec L1007): CRT call-with-args and address-of/indexed-call macros stay excluded,
+  -- while 0-arg accessors (ffi_crt_base, errno), math builtins (NAN/INFINITY), and explicit casts stay accepted!
+  fs.write_file(path.join(work, "item49_crt.h"), [[
+#include <errno.h>
+#include <math.h>
+typedef struct ffi_crt_stream { int marker; } ffi_crt_stream;
+static ffi_crt_stream ffi_crt_streams[3] = { { 0 }, { 17 }, { 29 } };
+static ffi_crt_stream *ffi_crt_iob_func(unsigned index) { return &ffi_crt_streams[index]; }
+static ffi_crt_stream *ffi_crt_iob(void) { return ffi_crt_streams; }
+static int crt_scalar = 9;
+#define ffi_crt_stdout (ffi_crt_iob_func(1))
+#define ffi_crt_stderr (ffi_crt_iob_func(2))
+#define ffi_crt_indexed (&ffi_crt_iob()[1])
+#define ffi_crt_deref_arg (*ffi_crt_iob_func(1))
+#define ffi_crt_subscript (ffi_crt_iob()[1])
+#define ffi_crt_base (ffi_crt_iob())
+#define ffi_crt_cast_ptr ((int *)&crt_scalar)
+]])
+  const crt_env = header_env(work, "item49_crt", "item49_crt.h")
+  const crt_ok = ok(client:resolve(p.spec, crt_env, {
+    q_val("ffi_crt_iob_func"), q_val("ffi_crt_iob"), q_val("ffi_crt_base"),
+    q_val("errno"), q_val("NAN"), q_val("INFINITY"), q_val("ffi_crt_cast_ptr"),
+  }, running)).declarations
+  test.assert(#crt_ok == 7)
+  const crt_rej: const {string} = {
+    "ffi_crt_stdout", "ffi_crt_stderr", "ffi_crt_indexed", "ffi_crt_deref_arg", "ffi_crt_subscript",
+  }
+  for i = 1, #crt_rej do
+    resolve_fail(client, p, crt_env, {q_val(crt_rej[i])},
+      "member '" .. crt_rej[i] .. "' not found inside module 'ffi'")
+  end
+  const _ = check_ok(p.spec, client, blk_cfg, "crt_ok", path.join(work, "crt_ok.titan"), [[
+foreign import "item49_crt.h"
+function read_streams(): integer
+  local e: integer = ffi.errno as integer
+  local p: foreign *int = ffi.ffi_crt_cast_ptr
+  return (ffi.ffi_crt_iob_func(1).marker as integer)
+    + (ffi.ffi_crt_iob_func(2).marker as integer)
+    + (ffi.ffi_crt_base[0].marker as integer) + e + (p[0] as integer)
+end
+]], {})
 end
 
 -- 3. spec/foreigntypes_spec.lua (per-header origins, canonical spellings, qualifiers, _Complex double

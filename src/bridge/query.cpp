@@ -16,6 +16,7 @@
 #include <llvm/Support/Endian.h>
 #include <llvm/Support/Path.h>
 #include <llvm/Support/SHA256.h>
+#include <deque>
 
 using namespace clang;
 using namespace titan_bridge;
@@ -102,12 +103,28 @@ class Facts {
     llvm::DenseSet<const RecordDecl *> emitted, queued;
     std::vector<const RecordDecl *> pending;
     struct Dotted {
+        const IdentifierInfo *id;
         llvm::StringRef name;
         SourceLocation loc;
         std::array<uint8_t, 32> digest;
         llvm::SmallVector<const IdentifierInfo *, 4> fields;
     };
-    llvm::DenseMap<const IdentifierInfo *, llvm::SmallVector<Dotted, 1>> byFirst;
+    enum BlockedKind : uint8_t {
+        BlockedUnsupported = 0,
+        BlockedMissingSegment = 1,
+        BlockedNonAggregate = 2,
+        BlockedIncompleteOwner = 3,
+    };
+    struct Blocked {
+        llvm::StringRef name;
+        std::string expansion;
+        BlockedKind kind;
+        llvm::StringRef segment;
+        QualType owner;
+    };
+    std::deque<Dotted> dottedMacros;
+    llvm::DenseMap<const IdentifierInfo *, llvm::SmallVector<const Dotted *, 1>> byFirst;
+    llvm::DenseMap<const IdentifierInfo *, const Dotted *> dottedByName;
     llvm::DenseMap<const IdentifierInfo *, const TypedefNameDecl *> queryProbes;
     bool indexed = false;
     bool probesIndexed = false;
@@ -138,6 +155,100 @@ class Facts {
 
     static constexpr unsigned kMaxFieldExpandDepth = 32;
     static constexpr unsigned kMaxFieldExpandSteps = 256;
+    static constexpr unsigned kMaxBlockedTokens = 96;
+    static constexpr unsigned kMaxBlockedTextBytes = 256;
+
+    static bool isWordToken(const Token &tok) {
+        return tok.isAnyIdentifier() || tok.is(tok::numeric_constant);
+    }
+
+    static bool expandAnyMacroTokens(Preprocessor &pp, const MacroInfo *info,
+                                     llvm::SmallVectorImpl<Token> &out,
+                                     llvm::SmallPtrSetImpl<const IdentifierInfo *> &active,
+                                     unsigned depth, unsigned &steps, bool inheritSpace) {
+        if (depth > kMaxFieldExpandDepth) return false;
+        bool first = true;
+        for (const Token &tok : info->tokens()) {
+            if (++steps > kMaxFieldExpandSteps) return false;
+            bool leadSpace = first ? (inheritSpace || tok.hasLeadingSpace()) : tok.hasLeadingSpace();
+            first = false;
+            if (tok.is(tok::identifier)) {
+                const auto *id = tok.getIdentifierInfo();
+                if (auto *sub = id ? pp.getMacroInfo(id) : nullptr;
+                    sub && !sub->isFunctionLike() && !active.contains(id)) {
+                    active.insert(id);
+                    bool ok = expandAnyMacroTokens(pp, sub, out, active, depth + 1, steps, leadSpace);
+                    active.erase(id);
+                    if (!ok) return false;
+                    continue;
+                }
+            }
+            if (out.size() >= kMaxBlockedTokens) return false;
+            Token copy = tok;
+            if (leadSpace) copy.setFlag(Token::LeadingSpace);
+            out.push_back(copy);
+        }
+        return true;
+    }
+
+    bool expandMacroText(const IdentifierInfo *id, const MacroInfo *info,
+                         std::string &outText, bool &isIdentity) const {
+        auto &pp = ci.getPreprocessor();
+        llvm::SmallVector<Token, 8> expanded;
+        llvm::SmallPtrSet<const IdentifierInfo *, 8> active;
+        active.insert(id);
+        unsigned steps = 0;
+        isIdentity = false;
+        if (!expandAnyMacroTokens(pp, info, expanded, active, 0, steps, false)) {
+            outText = "<macro expansion failed>";
+            return true;
+        }
+        if (expanded.size() == 1 && expanded[0].is(tok::identifier) &&
+            expanded[0].getIdentifierInfo() == id) {
+            isIdentity = true;
+            return false;
+        }
+        outText.clear();
+        for (size_t i = 0; i < expanded.size(); ++i) {
+            std::string spelling = pp.getSpelling(expanded[i]);
+            if (i > 0 && (expanded[i].hasLeadingSpace() ||
+                          (isWordToken(expanded[i - 1]) && isWordToken(expanded[i])))) {
+                outText.push_back(' ');
+            }
+            if (outText.size() + spelling.size() > kMaxBlockedTextBytes) {
+                outText = "<macro expansion failed>";
+                return true;
+            }
+            outText.append(spelling);
+        }
+        return true;
+    }
+
+    Blocked diagnoseDotted(QualType rootTy, const Dotted &macro) const {
+        std::string expansion;
+        for (size_t i = 0; i < macro.fields.size(); ++i) {
+            if (i > 0) expansion.push_back('.');
+            expansion.append(macro.fields[i]->getName());
+        }
+        QualType owner = rootTy.getUnqualifiedType();
+        for (const IdentifierInfo *seg : macro.fields) {
+            auto *rec = owner->getAsRecordDecl();
+            if (!rec) return {macro.name, std::move(expansion), BlockedNonAggregate, seg->getName(), owner};
+            auto *def = rec->getDefinition();
+            if (!def) return {macro.name, std::move(expansion), BlockedIncompleteOwner, seg->getName(), owner};
+            auto lookup = def->lookup(seg);
+            if (!lookup.isSingleResult())
+                return {macro.name, std::move(expansion), BlockedMissingSegment, seg->getName(), owner};
+            auto *decl = lookup.front();
+            FieldDecl *field = nullptr;
+            if (auto *ind = llvm::dyn_cast<IndirectFieldDecl>(decl)) field = ind->getAnonField();
+            else field = llvm::dyn_cast<FieldDecl>(decl);
+            if (!field)
+                return {macro.name, std::move(expansion), BlockedMissingSegment, seg->getName(), owner};
+            owner = field->getType().getUnqualifiedType();
+        }
+        return {macro.name, std::move(expansion), BlockedUnsupported, {}, {}};
+    }
 
     static bool expandFieldTokens(Preprocessor &pp, const MacroInfo *info,
                                   llvm::SmallVectorImpl<Token> &out,
@@ -210,8 +321,11 @@ class Facts {
             }
             if (i == expanded.size()) {
                 auto digest = computeMacroDigest(expanded);
-                byFirst[fields.front()].push_back({entry.first->getName(), info->getDefinitionLoc(),
-                                                   digest, std::move(fields)});
+                dottedMacros.push_back({entry.first, entry.first->getName(), info->getDefinitionLoc(),
+                                        digest, std::move(fields)});
+                const Dotted *stored = &dottedMacros.back();
+                byFirst[stored->fields.front()].push_back(stored);
+                dottedByName[entry.first] = stored;
             }
         }
     }
@@ -485,23 +599,51 @@ class Facts {
         if (!indexed) fieldMacros();
         uint32_t count = 0;
         std::vector<Projection> aliases;
+        std::vector<Blocked> blocked;
+        llvm::DenseSet<const IdentifierInfo *> resolvedAliases;
+        llvm::DenseSet<const IdentifierInfo *> blockedSeen;
+        llvm::SmallVector<const IdentifierInfo *, 16> physicalIds;
         for (auto *d : record->decls()) {
             auto *field = llvm::dyn_cast<FieldDecl>(d);
             if ((!field || field->isAnonymousStructOrUnion()) && !llvm::isa<IndirectFieldDecl>(d)) continue;
             if (++count > 65535) { error = "too many C record fields"; return; }
             auto *id = llvm::cast<NamedDecl>(d)->getIdentifier();
             if (!id) continue;
+            physicalIds.push_back(id);
             auto found = byFirst.find(id);
             if (found == byFirst.end()) continue;
-            for (const auto &candidate : found->second) {
-                Projection projection{&candidate, {}};
+            for (const Dotted *candidate : found->second) {
+                Projection projection{candidate, {}};
                 if (resolve(record, projection)) {
                     if (++count > 65535) { error = "too many C record fields"; return; }
+                    resolvedAliases.insert(candidate->id);
                     aliases.push_back(std::move(projection));
+                } else {
+                    if (!error.empty()) return;
+                    if (blockedSeen.insert(candidate->id).second)
+                        blocked.push_back(diagnoseDotted(q, *candidate));
                 }
-                if (!error.empty()) return;
             }
         }
+        auto &pp = ci.getPreprocessor();
+        for (const IdentifierInfo *id : physicalIds) {
+            if (resolvedAliases.contains(id) || blockedSeen.contains(id)) continue;
+            auto *info = pp.getMacroInfo(id);
+            if (!info || info->isFunctionLike()) continue;
+            if (auto it = dottedByName.find(id); it != dottedByName.end()) {
+                blockedSeen.insert(id);
+                blocked.push_back(diagnoseDotted(q, *it->second));
+            } else {
+                std::string text;
+                bool isIdentity = false;
+                expandMacroText(id, info, text, isIdentity);
+                if (!isIdentity) {
+                    blockedSeen.insert(id);
+                    blocked.push_back({id->getName(), std::move(text), BlockedUnsupported, {}, {}});
+                }
+            }
+        }
+        if (blocked.size() > 65535) { error = "too many blocked C record fields"; return; }
         number(count);
         auto emit = [&](FieldDecl *field, llvm::ArrayRef<NamedDecl *> path, const Dotted *alias) {
             if (path.size() > 48) { error = "promoted C field path is too deep"; return; }
@@ -565,6 +707,18 @@ class Facts {
         for (const auto &alias : aliases) {
             emit(llvm::cast<FieldDecl>(alias.path.back()), alias.path, alias.macro);
             if (!error.empty()) return;
+        }
+        llvm::sort(blocked, [](const Blocked &a, const Blocked &b) { return a.name < b.name; });
+        number(blocked.size());
+        for (const auto &item : blocked) {
+            text(item.name);
+            text(item.expansion);
+            byte(static_cast<uint8_t>(item.kind));
+            if (item.kind != BlockedUnsupported) {
+                text(item.segment);
+                type(item.owner);
+                if (!error.empty()) return;
+            }
         }
     }
 
@@ -782,6 +936,25 @@ class Facts {
         return false;
     }
 
+    static bool isUnsupportedCallOrAddressMacro(const Expr *expr) {
+        expr = expr->IgnoreParens();
+        if (auto *u = llvm::dyn_cast<UnaryOperator>(expr)) {
+            if (u->getOpcode() == UO_AddrOf) return true;
+            if (u->getOpcode() == UO_Deref) {
+                const Expr *sub = u->getSubExpr()->IgnoreParens();
+                if (auto *call = llvm::dyn_cast<CallExpr>(sub))
+                    return call->getNumArgs() > 0 && call->getBuiltinCallee() == 0;
+                return false;
+            }
+        }
+        if (auto *call = llvm::dyn_cast<CallExpr>(expr))
+            return call->getNumArgs() > 0 && call->getBuiltinCallee() == 0;
+        if (auto *sub = llvm::dyn_cast<ArraySubscriptExpr>(expr)) {
+            if (llvm::isa<CallExpr>(sub->getBase()->IgnoreParenImpCasts())) return true;
+        }
+        return false;
+    }
+
     void macro(const titan_clang_question &question, size_t index) {
         auto *info = ci.getPreprocessor().getMacroInfo(&ctx.Idents.get(question.name));
         if (!info || info->isFunctionLike()) {
@@ -817,7 +990,7 @@ class Facts {
                 enumOwner(nullptr);
                 return;
             }
-            if (isTemporaryCompoundMember(value)) {
+            if (isTemporaryCompoundMember(value) || isUnsupportedCallOrAddressMacro(value)) {
                 error = std::string("member '") + question.name + "' not found inside module 'ffi'";
                 return;
             }

@@ -39,7 +39,7 @@ assert.match(lock, /^[0-9a-f]{64}$/);
 assert.equal(hash(original), lock);
 assert.equal(tool(true, 'verify', bundle, manifest, lock), lock);
 const audited = verifySeed(bundle, manifest, lock);
-assert.deepEqual(audited.protocols, ['TPK1', 'TCQ5', 'TLE2', 'TLK2']);
+assert.deepEqual(audited.protocols, ['TPK1', 'TCQ6', 'TLE2', 'TLK2']);
 for (const row of audited.files) {
   const data = readFileSync(join(bundle, row.name));
   assert.equal(row.bytes, data.length);
@@ -105,7 +105,7 @@ if (process.platform !== 'win32') {
   await refuse(/not an ordinary asset/);
   rmSync(extra);
 }
-for (const mutate of [m => {m.abi = 2;}, m => {m.protocols[1] = 'TCQ4';},
+for (const mutate of [m => {m.abi = 2;}, m => {m.protocols[1] = 'TCQ5';},
   m => {m.files.reverse();}, m => {m.files[0].name = '../compiler.mjs';}]) {
   const altered = JSON.parse(original);
   mutate(altered);

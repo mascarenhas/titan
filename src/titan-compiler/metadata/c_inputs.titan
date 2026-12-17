@@ -228,6 +228,35 @@ local function Evidence:layout(layout: cmodel.CRecordLayout, ty: cmodel.CType)
       invalid("invalid C flexible array field")
     end
   end
+  if #layout.blocked > 65535 then invalid("invalid C record layout extent") end
+  const alias_names: {string: boolean} = {}
+  for i = physical + 1, #layout.fields do alias_names[layout.fields[i].name] = true end
+  for i = 1, #layout.blocked do
+    const item = layout.blocked[i]
+    self:step()
+    self:text(item.name)
+    self:text(item.expansion)
+    if #item.name == 0 then invalid("missing blocked C field name") end
+    if i > 1 and not byte_less(layout.blocked[i - 1].name, item.name) then
+      invalid("unordered blocked C fields")
+    end
+    if alias_names[item.name] then invalid("blocked C field collides with alias") end
+    case item.kind
+    when unsupported() then
+    when missing_segment(segment, owner) then
+      self:text(segment)
+      if #segment == 0 then invalid("missing blocked C field segment") end
+      self:visit(owner, 1)
+    when non_aggregate(segment, owner) then
+      self:text(segment)
+      if #segment == 0 then invalid("missing blocked C field segment") end
+      self:visit(owner, 1)
+    when incomplete_owner(segment, owner) then
+      self:text(segment)
+      if #segment == 0 then invalid("missing blocked C field segment") end
+      self:visit(owner, 1)
+    end
+  end
 end
 
 local function Evidence:declaration(decl: cmodel.Declaration)

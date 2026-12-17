@@ -225,7 +225,7 @@ async function pack(output, seed, lock, distfiles, prefix, mirror, rehearsal) {
     JSON.stringify({proof, source, manifest: lock, rows}, null, 2) + '\n');
 }
 
-// The rehearsal uses the same fresh C bases, owner-bound TPS, TCQ5/TLE2,
+// The rehearsal uses the same fresh C bases, owner-bound TPS, TCQ6/TLE2,
 // compiler transports, provider checks, pack sealing and actual install hooks.
 // Two identically named adjacent headers exercise physical VFS roots. Its
 // executable is only a client, never an installed substitute for titanc.

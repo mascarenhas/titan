@@ -379,10 +379,29 @@ function CField.new(name: string, ty: CType, bit_offset: integer, bit_width: int
           is_flexible = is_flexible, path = path or {}, alias = alias}
 end
 
+union BlockedFieldKind
+  unsupported()
+  missing_segment(segment: string, owner: CType)
+  non_aggregate(segment: string, owner: CType)
+  incomplete_owner(segment: string, owner: CType)
+end
+
+record BlockedField
+  const name: string
+  const expansion: string
+  const kind: BlockedFieldKind
+end
+
 record CRecordLayout
   const size: integer
   const alignment: integer
   const fields: const {CField}
+  const blocked: const {BlockedField}
+end
+
+function CRecordLayout.new(size: integer, alignment: integer, fields: const {CField},
+                           blocked: (const {BlockedField})?): CRecordLayout
+  return {size = size, alignment = alignment, fields = fields, blocked = blocked or {}}
 end
 
 --- The physical prefix excludes appended dotted preprocessor projections.
@@ -392,8 +411,18 @@ function CRecordLayout:physical_count(): integer
   return count
 end
 
---- The preprocessor-visible alias wins over a same-spelling physical member.
+--- Return the active object-like macro blocking a field name, if any.
+function CRecordLayout:blocked_field(name: string): BlockedField?
+  for i = 1, #self.blocked do
+    if self.blocked[i].name == name then return self.blocked[i] end
+  end
+  return nil
+end
+
+--- The preprocessor-visible alias wins over a same-spelling physical member,
+-- while a blocked active object-like macro suppresses physical fallback.
 function CRecordLayout:lookup(name: string): CField?
+  if self:blocked_field(name) then return nil end
   for i = #self.fields, 1, -1 do
     if self.fields[i].name == name then return self.fields[i] end
   end

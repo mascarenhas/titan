@@ -619,7 +619,7 @@ lua scripts/seed_manifest.lua verify "$bundle" "$manifest" "$expected_sha256"
 The Lua script uses LuaFileSystem for directory entries and streams the
 file contents through a Lua SHA-256 implementation. It neither runs a
 compiler nor parses a manifest as source. Its canonical JSON fixes the
-compiler version, ABI 3 and protocol identities `TPK1`, `TCQ5`, `TLE2`,
+compiler version, ABI 3 and protocol identities `TPK1`, `TCQ6`, `TLE2`,
 and `TLK2`. Each file contributes its slash-separated relative name, byte
 count and lowercase SHA-256, sorted by name bytes. The inventory includes
 every companion and requires nonempty `compiler.mjs`, `compiler.wasm` and

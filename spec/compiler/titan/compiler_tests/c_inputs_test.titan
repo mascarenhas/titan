@@ -177,3 +177,45 @@ function test_inherited_headers_restore_the_ordered_translation_unit(_: test.Con
   when failed() then
   else raise "C evidence escaped the shared allowance" end
 end
+
+function test_blocked_field_evidence_validation(_: test.Context)
+  const int = c.CType.integer(3, 32, true)
+  const owner = origin("Blocked", c.Namespace.tag())
+  const owner_ty = c.CType.tag(owner, c.TagKind.c_struct(), true)
+  const incomp = c.CType.tag(origin("Fwd", c.Namespace.tag()), c.TagKind.c_struct(), false)
+  const f1 = field("a_blk", 0, {})
+  const f2 = field("b_miss", 32, {})
+  const f3 = field("c_nonagg", 64, {})
+  const f4 = field("d_incomp", 96, {})
+  const make_decl = function(blocked: const {c.BlockedField}): c.Declaration
+    return c.Declaration(owner, owner_ty, c.CRecordLayout(16, 4, {f1, f2, f3, f4}, blocked), nil)
+  end
+  const b1 = c.BlockedField("a_blk", "42", c.BlockedFieldKind.unsupported())
+  const b2 = c.BlockedField("b_miss", "nested.leaf", c.BlockedFieldKind.missing_segment("nested", owner_ty))
+  const b3 = c.BlockedField("c_nonagg", "n.leaf", c.BlockedFieldKind.non_aggregate("leaf", int))
+  const b4 = c.BlockedField("d_incomp", "p.leaf", c.BlockedFieldKind.incomplete_owner("leaf", incomp))
+  const ok_decl = make_decl({b1, b2, b3, b4})
+  checked({}, {ok_decl})
+  test.assert(ok_decl.layout:lookup("a_blk") == nil and ok_decl.layout:blocked_field("a_blk") == b1)
+  test.assert(ok_decl.layout:lookup("b_miss") == nil and ok_decl.layout:blocked_field("b_miss") == b2)
+  test.assert(ok_decl.layout:lookup("c_nonagg") == nil and ok_decl.layout:blocked_field("c_nonagg") == b3)
+  test.assert(ok_decl.layout:lookup("d_incomp") == nil and ok_decl.layout:blocked_field("d_incomp") == b4)
+  checked({}, {make_decl({c.BlockedField("", "42", c.BlockedFieldKind.unsupported())})}, "missing blocked C field name")
+  checked({}, {make_decl({b2, b1})}, "unordered blocked C fields")
+  checked({}, {make_decl({b1, b1})}, "unordered blocked C fields")
+  checked({}, {make_decl({c.BlockedField("b_miss", "x.y", c.BlockedFieldKind.missing_segment("", owner_ty))})},
+    "missing blocked C field segment")
+  checked({}, {make_decl({c.BlockedField("c_nonagg", "x.y",
+    c.BlockedFieldKind.non_aggregate("y", c.CType.integer(99, 32, true)))})}, "invalid C integer evidence")
+  -- Blocked name colliding with a valid dotted alias must be rejected.
+  const stamp = origin("Stamp", c.Namespace.tag())
+  const node = c.CType.tag(stamp, c.TagKind.c_struct(), true)
+  const nested = c.Declaration(stamp, node, c.CRecordLayout(4, 4, {field("sec", 0, {})}), nil)
+  const container = c.CField("stamp", node, 0, nil, 4, false)
+  const macro = c.Macro(origin("mtime", c.Namespace.macro()), strings.rep("m", 32))
+  const route: const {c.FieldStep} = {c.FieldStep(0, "stamp", 0, false), c.FieldStep(0, "sec", 0, false)}
+  const alias_field = c.CField("mtime", int, 0, nil, 4, false, route, macro)
+  const collide = c.Declaration(owner, owner_ty,
+    c.CRecordLayout(4, 4, {container, alias_field}, {c.BlockedField("mtime", "42", c.BlockedFieldKind.unsupported())}), nil)
+  checked({}, {collide, nested}, "collides with alias")
+end

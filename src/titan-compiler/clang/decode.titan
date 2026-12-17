@@ -177,6 +177,20 @@ local function Reader:ctype(depth: integer): cmodel.CType
   raise Failure("ClangProtocol", "unknown C type tag")
 end
 
+local function Reader:blocked_kind(): cmodel.BlockedFieldKind
+  const kind_tag = self:byte()
+  if kind_tag == 0 then return cmodel.BlockedFieldKind.unsupported() end
+  if kind_tag >= 1 and kind_tag <= 3 then
+    const segment = self:text()
+    if segment == "" then raise Failure("ClangProtocol", "invalid blocked C field segment") end
+    const owner = self:ctype(0)
+    if kind_tag == 1 then return cmodel.BlockedFieldKind.missing_segment(segment, owner) end
+    if kind_tag == 2 then return cmodel.BlockedFieldKind.non_aggregate(segment, owner) end
+    return cmodel.BlockedFieldKind.incomplete_owner(segment, owner)
+  end
+  raise Failure("ClangProtocol", "unknown blocked C field kind")
+end
+
 local function Reader:layout(): cmodel.CRecordLayout?
   if not self:flag() then return nil end
   const size, alignment = self:wide(), self:word()
@@ -214,7 +228,20 @@ local function Reader:layout(): cmodel.CRecordLayout?
     end
     fields[i] = cmodel.CField(name, ty, offset, width, align, flexible, steps as const {cmodel.FieldStep}, projected)
   end
-  return cmodel.CRecordLayout(size, alignment, fields as const {cmodel.CField})
+  const alias_names: {string: boolean} = {}
+  for i = #fields, 1, -1 do
+    if not fields[i].alias then break end
+    alias_names[fields[i].name] = true
+  end
+  const blocked: {cmodel.BlockedField} = {}
+  for i = 1, self:count() do
+    const name, expansion = self:text(), self:text()
+    if name == "" or alias_names[name] or (i > 1 and not (blocked[i - 1].name < name)) then
+      raise Failure("ClangProtocol", "invalid blocked C field")
+    end
+    blocked[i] = cmodel.BlockedField(name, expansion, self:blocked_kind())
+  end
+  return cmodel.CRecordLayout(size, alignment, fields as const {cmodel.CField}, blocked as const {cmodel.BlockedField})
 end
 
 local function Reader:category(): cmodel.CValue?
