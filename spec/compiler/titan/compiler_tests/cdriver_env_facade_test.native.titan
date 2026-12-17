@@ -492,6 +492,59 @@ end
   run_cpath("i_beats_cpath", {"-I", cp_expl}, {["CPATH"] = cp_ext}, 55)
   run_cpath("cpath_beats_cinc", {}, {["CPATH"] = cp_ext, ["C_INCLUDE_PATH"] = cp_cinc}, 42)
 
+  -- B1 physical symlink/.. traversal & lexical decoy refusal:
+  -- sym_link -> phys_real/sub; phys_real/include/phys.h = 41 vs lexical decoy include/phys.h = 19,
+  -- and lexical-only decoy include/absent.h = 35 MUST be refused on all 4 forms (CPATH/C_INCLUDE_PATH x abs/rel)!
+  const phys_sub = path.join(work, "phys_real", "sub")
+  const phys_inc = path.join(work, "phys_real", "include")
+  const lex_decoy = path.join(work, "include")
+  proc.mkdir_p(phys_sub)
+  proc.mkdir_p(phys_inc)
+  proc.mkdir_p(lex_decoy)
+  fs.write_file(path.join(phys_inc, "phys.h"), "#define PHYS_VAL 41\n")
+  fs.write_file(path.join(lex_decoy, "phys.h"), "#define PHYS_VAL 19\n")
+  fs.write_file(path.join(lex_decoy, "absent.h"), "#define ABSENT_VAL 35\n")
+  const sym_link = path.join(work, "sym_link")
+  const ln_p = proc.spawn_capture("/usr/bin/ln", {"-s", phys_sub, sym_link}, proc.clean_env({}), work)
+  test.assert(ln_p.code == 0, ln_p.stderr)
+  fs.write_file(path.join(cp_src, "phys_app.titan"), [[
+foreign import "phys.h"
+function main(_: {string}): integer
+  return ffi.PHYS_VAL as integer
+end
+]])
+  fs.write_file(path.join(cp_src, "absent_app.titan"), [[
+foreign import "absent.h"
+function main(_: {string}): integer
+  return ffi.ABSENT_VAL as integer
+end
+]])
+  const raw_abs_sym = sym_link .. "/../include"
+  const raw_rel_sym = "sym_link/../include"
+  const sym_cases: const {const {string}} = {
+    {"cpath_abs_sym", "CPATH", raw_abs_sym},
+    {"cpath_rel_sym", "CPATH", raw_rel_sym},
+    {"cinc_abs_sym", "C_INCLUDE_PATH", raw_abs_sym},
+    {"cinc_rel_sym", "C_INCLUDE_PATH", raw_rel_sym},
+  }
+  for i = 1, #sym_cases do
+    const tag = sym_cases[i][1]
+    const env_k = sym_cases[i][2]
+    const env_v = sym_cases[i][3]
+    const out_ok = path.join(work, "out_" .. tag)
+    const exe_ok = path.join(out_ok, "phys_app")
+    const b_ok = proc.spawn_capture(titanc, {"-q", "-t", cp_src, "-o", out_ok, "--exe", exe_ok, "phys_app"},
+      abi3_compile_env(sdk, {[env_k] = env_v}), work)
+    test.assert(b_ok.code == 0, "physical symlink " .. tag .. " build failed:\n" .. b_ok.stderr)
+    const x_ok = proc.spawn_capture(exe_ok, {}, proc.clean_env({}), work)
+    test.assert(x_ok.code == 41, "physical symlink " .. tag .. " expected 41 (not lexical decoy 19), got " .. x_ok.code)
+    const out_miss = path.join(work, "out_miss_" .. tag)
+    const b_miss = proc.spawn_capture(titanc, {"-q", "-t", cp_src, "-o", out_miss, "--exe",
+      path.join(out_miss, "absent_app"), "absent_app"}, abi3_compile_env(sdk, {[env_k] = env_v}), work)
+    test.assert(b_miss.code ~= 0 and strings.find(b_miss.stderr, "absent.h") ~= nil,
+      "missing physical header " .. tag .. " must reject (not read lexical decoy 35), got code=" .. b_miss.code .. "\n" .. b_miss.stderr)
+  end
+
   const wasi? = os.getenv("WASI_SDK_PATH")
   if wasi and #wasi > 0 then
     const b_out = path.join(work, "out_browser_iso")

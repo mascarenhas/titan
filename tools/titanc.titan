@@ -469,15 +469,24 @@ local function logical_roots(out: strings.StringWriter, role: string, roots: con
   end
 end
 
+-- Keep raw absolute search spelling (preserving symlink/.. traversal) so Clang
+-- follows physical directories instead of lexically collapsing parent hops.
+local function raw_absolute(cwd: string, entry: string): string
+  if #entry == 0 then return cwd end
+  if path.is_absolute(entry) then return entry end
+  const sep = path.separator
+  const last = strings.sub(cwd, #cwd, #cwd)
+  if last == sep or last == "/" then return cwd .. entry end
+  return cwd .. sep .. entry
+end
+
 local function append_env_include_paths(roots: {string}, seen: {string: boolean}, name: string)
   const raw? = variable(name)
   if not raw then return end
   const sep = path.separator == "\\" and ";" or ":"
   const cwd = os.cwd()
   for entry in strings.split(raw, sep) do
-    const dir = #entry == 0 and path.normalize(cwd)
-      or path.is_absolute(entry) and path.normalize(entry)
-      or path.normalize(path.join(cwd, entry))
+    const dir = raw_absolute(cwd, entry)
     if not seen[dir] then
       seen[dir] = true
       roots[#roots + 1] = dir

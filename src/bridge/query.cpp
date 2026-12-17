@@ -3,6 +3,7 @@
 #include <clang/AST/Decl.h>
 #include <clang/AST/Expr.h>
 #include <clang/AST/RecordLayout.h>
+#include <clang/AST/TypeLoc.h>
 #include <clang/Basic/FileManager.h>
 #include <clang/Basic/SourceManager.h>
 #include <clang/Frontend/CompilerInstance.h>
@@ -102,8 +103,8 @@ class Facts {
     std::vector<const RecordDecl *> pending;
     struct Dotted {
         llvm::StringRef name;
-        const MacroInfo *info;
-        llvm::SmallVector<Token, 8> expanded;
+        SourceLocation loc;
+        std::array<uint8_t, 32> digest;
         llvm::SmallVector<const IdentifierInfo *, 4> fields;
     };
     llvm::DenseMap<const IdentifierInfo *, llvm::SmallVector<Dotted, 1>> byFirst;
@@ -132,46 +133,70 @@ class Facts {
         }
         auto *id = &ctx.Idents.get("__titan_query_" + std::to_string(index));
         if (auto it = queryProbes.find(id); it != queryProbes.end()) return it->second;
-        for (auto *d : ctx.getTranslationUnitDecl()->lookup(id)) {
-            if (auto *td = llvm::dyn_cast<TypedefNameDecl>(d)) return td;
-        }
         return nullptr;
     }
 
+    static constexpr unsigned kMaxFieldExpandDepth = 32;
+    static constexpr unsigned kMaxFieldExpandSteps = 256;
+
     static bool expandFieldTokens(Preprocessor &pp, const MacroInfo *info,
                                   llvm::SmallVectorImpl<Token> &out,
-                                  llvm::SmallPtrSetImpl<const IdentifierInfo *> &active) {
+                                  llvm::SmallPtrSetImpl<const IdentifierInfo *> &active,
+                                  unsigned depth, unsigned &steps) {
+        if (depth > kMaxFieldExpandDepth) return false;
         for (const Token &tok : info->tokens()) {
-            if (out.size() > 95) return false;
+            if (++steps > kMaxFieldExpandSteps) return false;
             if (tok.is(tok::identifier)) {
                 const auto *id = tok.getIdentifierInfo();
                 if (auto *sub = id ? pp.getMacroInfo(id) : nullptr;
                     sub && !sub->isFunctionLike() && !active.contains(id)) {
                     active.insert(id);
-                    bool ok = expandFieldTokens(pp, sub, out, active);
+                    bool ok = expandFieldTokens(pp, sub, out, active, depth + 1, steps);
                     active.erase(id);
                     if (!ok) return false;
                     continue;
                 }
+                if (out.size() >= 95) return false;
+                out.push_back(tok);
+            } else if (tok.is(tok::period)) {
+                if (out.size() >= 95) return false;
+                out.push_back(tok);
+            } else {
+                return false;
             }
-            out.push_back(tok);
         }
         return true;
     }
 
+    std::array<uint8_t, 32> computeMacroDigest(llvm::ArrayRef<Token> tokens) const {
+        llvm::SHA256 hash;
+        auto &pp = ci.getPreprocessor();
+        for (const Token &token : tokens) {
+            auto spelling = pp.getSpelling(token);
+            char header[8];
+            llvm::support::endian::write32le(header, token.getKind());
+            llvm::support::endian::write32le(header + 4, spelling.size());
+            hash.update(llvm::StringRef(header, sizeof(header)));
+            hash.update(spelling);
+        }
+        return hash.final();
+    }
+
     // Macros are looked up at the end of this ordered TU, expanding transitive
-    // object-like macro chains with C99 cycle protection. No expression or
-    // guessed field text enters the layout: require IDENT(.IDENT)+ tokens.
+    // object-like macro chains under strict depth/step/token bounds with C99
+    // cycle protection. Require pure IDENT(.IDENT)+ tokens; store only the
+    // precomputed digest and field chain so layout projections stay zero-copy.
     void fieldMacros() {
         indexed = true;
         auto &pp = ci.getPreprocessor();
         for (const auto &entry : pp.macros(false)) {
             auto *info = pp.getMacroInfo(entry.first);
-            if (!info || info->isFunctionLike() || info->tokens().empty()) continue;
+            if (!info || info->isFunctionLike() || info->tokens().empty() || info->tokens().size() > 95) continue;
             llvm::SmallVector<Token, 8> expanded;
             llvm::SmallPtrSet<const IdentifierInfo *, 8> active;
             active.insert(entry.first);
-            if (!expandFieldTokens(pp, info, expanded, active)) continue;
+            unsigned steps = 0;
+            if (!expandFieldTokens(pp, info, expanded, active, 0, steps)) continue;
             if (expanded.size() < 3 || expanded.size() > 95 || expanded.size() % 2 == 0) continue;
             llvm::SmallVector<const IdentifierInfo *, 4> fields;
             size_t i = 0;
@@ -183,18 +208,21 @@ class Facts {
                     fields.push_back(expanded[i].getIdentifierInfo());
                 }
             }
-            if (i == expanded.size())
-                byFirst[fields.front()].push_back({entry.first->getName(), info, std::move(expanded), std::move(fields)});
+            if (i == expanded.size()) {
+                auto digest = computeMacroDigest(expanded);
+                byFirst[fields.front()].push_back({entry.first->getName(), info->getDefinitionLoc(),
+                                                   digest, std::move(fields)});
+            }
         }
     }
 
     struct Projection {
-        Dotted macro;
+        const Dotted *macro;
         llvm::SmallVector<NamedDecl *, 4> path;
     };
 
     bool resolve(RecordDecl *root, Projection &projection) {
-        for (const IdentifierInfo *id : projection.macro.fields) {
+        for (const IdentifierInfo *id : projection.macro->fields) {
             if (!root) return false;
             auto lookup = root->lookup(id);
             if (!lookup.isSingleResult()) return false;
@@ -238,26 +266,39 @@ class Facts {
                 llvm::StringRef scope = "file") {
         auto &sm = ctx.getSourceManager();
         auto loc = sm.getExpansionLoc(location);
-        llvm::SmallString<128> path(sm.getFilename(loc));
-        llvm::sys::path::remove_dots(path, true);
+        llvm::SmallString<128> rawPath(sm.getFilename(loc));
+        const bool special = sm.isWrittenInMainFile(loc) || sm.isWrittenInBuiltinFile(loc) ||
+                             sm.isWrittenInCommandLineFile(loc);
+        if (!rawPath.empty() && !llvm::sys::path::is_absolute(rawPath) && !special)
+            sm.getFileManager().makeAbsolutePath(rawPath);
         llvm::StringRef relative;
+        llvm::SmallString<128> relStorage;
         size_t root = 0;
-        for (size_t i = 0; i < roots.size(); ++i) {
-            if (below(path, roots[i], relative)) { root = i + 1; break; }
-        }
-        if (!root && !path.empty() && !llvm::sys::path::is_absolute(path) &&
-            !sm.isWrittenInMainFile(loc) && !sm.isWrittenInBuiltinFile(loc) && !sm.isWrittenInCommandLineFile(loc)) {
-            sm.getFileManager().makeAbsolutePath(path);
-            llvm::sys::path::remove_dots(path, true);
-            for (size_t i = 0; i < roots.size(); ++i) {
-                if (below(path, roots[i], relative)) { root = i + 1; break; }
+        // Prefer exact raw root match first so a physical symlink/../dir root
+        // is never misattributed to a distinct lexical root after dot-folding.
+        for (size_t i = 0; i < request.batch->root_count; ++i) {
+            if (below(rawPath, request.batch->roots[i], relative)) {
+                relStorage = relative;
+                llvm::sys::path::remove_dots(relStorage, true);
+                if (relStorage == ".." || relStorage.starts_with("../") || relStorage.starts_with("..\\"))
+                    continue;
+                root = i + 1;
+                relative = relStorage;
+                break;
             }
         }
         if (!root) {
-            if (sm.isWrittenInMainFile(loc)) relative = request.filename;
-            else if (sm.isWrittenInBuiltinFile(loc)) relative = "<built-in>";
-            else if (sm.isWrittenInCommandLineFile(loc)) relative = "<command-line>";
-            else error = "unmapped C declaration origin: " + path.str().str();
+            llvm::SmallString<128> normPath = rawPath;
+            llvm::sys::path::remove_dots(normPath, true);
+            for (size_t i = 0; i < roots.size(); ++i) {
+                if (below(normPath, roots[i], relative)) { root = i + 1; break; }
+            }
+            if (!root) {
+                if (sm.isWrittenInMainFile(loc)) relative = request.filename;
+                else if (sm.isWrittenInBuiltinFile(loc)) relative = "<built-in>";
+                else if (sm.isWrittenInCommandLineFile(loc)) relative = "<command-line>";
+                else error = "unmapped C declaration origin: " + normPath.str().str();
+            }
         }
         number(root);
         text(llvm::sys::path::convert_to_slash(relative));
@@ -442,7 +483,7 @@ class Facts {
             auto found = byFirst.find(id);
             if (found == byFirst.end()) continue;
             for (const auto &candidate : found->second) {
-                Projection projection{candidate, {}};
+                Projection projection{&candidate, {}};
                 if (resolve(record, projection)) {
                     if (++count > 65535) { error = "too many C record fields"; return; }
                     aliases.push_back(std::move(projection));
@@ -498,8 +539,8 @@ class Facts {
             }
             byte(alias != nullptr);
             if (alias) {
-                origin(alias->info->getDefinitionLoc(), TITAN_CLANG_MACRO, alias->name);
-                macroDigest(alias->expanded);
+                origin(alias->loc, TITAN_CLANG_MACRO, alias->name);
+                append(reinterpret_cast<const char *>(alias->digest.data()), alias->digest.size());
             }
         };
         for (auto *d : record->decls()) {
@@ -509,9 +550,9 @@ class Facts {
                 emit(field, {}, nullptr);
             if (!error.empty()) return;
         }
-        llvm::sort(aliases, [](const Projection &a, const Projection &b) { return a.macro.name < b.macro.name; });
+        llvm::sort(aliases, [](const Projection &a, const Projection &b) { return a.macro->name < b.macro->name; });
         for (const auto &alias : aliases) {
-            emit(llvm::cast<FieldDecl>(alias.path.back()), alias.path, &alias.macro);
+            emit(llvm::cast<FieldDecl>(alias.path.back()), alias.path, alias.macro);
             if (!error.empty()) return;
         }
     }
@@ -525,17 +566,7 @@ class Facts {
     }
 
     void macroDigest(llvm::ArrayRef<Token> tokens) {
-        llvm::SHA256 hash;
-        auto &pp = ci.getPreprocessor();
-        for (const Token &token : tokens) {
-            auto spelling = pp.getSpelling(token);
-            char header[8];
-            llvm::support::endian::write32le(header, token.getKind());
-            llvm::support::endian::write32le(header + 4, spelling.size());
-            hash.update(llvm::StringRef(header, sizeof(header)));
-            hash.update(spelling);
-        }
-        auto bytes = hash.final();
+        auto bytes = computeMacroDigest(tokens);
         append(reinterpret_cast<const char *>(bytes.data()), bytes.size());
     }
 
@@ -600,6 +631,35 @@ class Facts {
         return {};
     }
 
+    static bool constantSizeTypeLoc(TypeLoc tl, unsigned depth = 0) {
+        if (depth > 64 || tl.isNull()) return false;
+        while (true) {
+            if (auto p = tl.getAs<ParenTypeLoc>()) { tl = p.getInnerLoc(); continue; }
+            if (auto q = tl.getAs<QualifiedTypeLoc>()) { tl = q.getUnqualifiedLoc(); continue; }
+            if (auto a = tl.getAs<AttributedTypeLoc>()) { tl = a.getModifiedLoc(); continue; }
+            break;
+        }
+        if (auto arr = tl.getAs<ArrayTypeLoc>()) {
+            const Expr *sz = arr.getSizeExpr();
+            if (!sz) return false;
+            if (auto *ce = llvm::dyn_cast<ConstantExpr>(sz)) sz = ce->getSubExpr();
+            if (!llvm::isa<IntegerLiteral>(sz)) return false;
+            return constantSizeTypeLoc(arr.getElementLoc(), depth + 1);
+        }
+        if (auto ptr = tl.getAs<PointerTypeLoc>())
+            return constantSizeTypeLoc(ptr.getPointeeLoc(), depth + 1);
+        if (auto fn = tl.getAs<FunctionProtoTypeLoc>()) {
+            if (!constantSizeTypeLoc(fn.getReturnLoc(), depth + 1)) return false;
+            for (const auto *param : fn.getParams()) {
+                if (param && param->getTypeSourceInfo() &&
+                    !constantSizeTypeLoc(param->getTypeSourceInfo()->getTypeLoc(), depth + 1))
+                    return false;
+            }
+            return true;
+        }
+        return true;
+    }
+
     std::string aggregateTypeRejection(QualType q) {
         if (q->isArrayType()) return "array compound literal";
         if (!q->isRecordType()) return "scalar compound literal";
@@ -639,18 +699,17 @@ class Facts {
             }
             return compoundInitRejection(die->getInit(), depth + 1);
         }
-        if (auto *nested = llvm::dyn_cast<CompoundLiteralExpr>(expr)) {
-            auto r = aggregateTypeRejection(nested->getType());
-            if (!r.empty()) return r;
+        if (auto *nested = llvm::dyn_cast<CompoundLiteralExpr>(expr))
             return compoundInitRejection(nested->getInitializer(), depth + 1);
-        }
         if (auto *cast = llvm::dyn_cast<ExplicitCastExpr>(expr)) {
             if (!cast->getType()->isArithmeticType()) return "casts to a non-arithmetic type";
             return compoundInitRejection(cast->getSubExpr(), depth + 1);
         }
         if (auto *u = llvm::dyn_cast<UnaryExprOrTypeTraitExpr>(expr)) {
+            if (u->getKind() != UETT_SizeOf) return "has an unsupported initializer";
             if (!u->isArgumentType()) return "takes the size of an expression";
-            if (u->getArgumentType()->isVariablyModifiedType())
+            if (u->getArgumentType()->isVariablyModifiedType() ||
+                !constantSizeTypeLoc(u->getArgumentTypeInfo()->getTypeLoc()))
                 return "takes the size of a type whose size is not constant";
             return {};
         }

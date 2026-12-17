@@ -694,6 +694,23 @@ struct Holder { struct Leaf nested; struct Leaf other; };
   test.assert(p1.alias ~= nil and p2.alias ~= nil and p1.alias.digest ~= p2.alias.digest,
     "expanded field-macro digest must change when transitive alias changes")
 
+  -- B3 bounded expandFieldTokens stress: 40-hop alias chain (>32 depth cap) and 20-level exponential
+  -- empty-macro bomb (>256 step cap) finish cleanly without crashing/hanging while valid alias works!
+  const stress = strings.writer()
+  defer stress:close()
+  stress:write("struct Leaf { int leaf; };\nstruct Holder { struct Leaf nested; };\n")
+  stress:write("#define ok_alias nested\n#define ok_proj ok_alias.leaf\n")
+  for k = 0, 39 do stress:write("#define CH_" .. k .. " CH_" .. (k + 1) .. "\n") end
+  stress:write("#define CH_40 nested.leaf\n")
+  stress:write("#define EMP_0\n")
+  for k = 1, 20 do stress:write("#define EMP_" .. k .. " EMP_" .. (k - 1) .. " EMP_" .. (k - 1) .. "\n") end
+  stress:write("#define EMP_BOMB EMP_20 nested.leaf\n")
+  fs.write_file(path.join(work, "trans_stress.h"), stress:drain())
+  const st_lay? = ok(client:resolve(p.spec, header_env(work, "tfs", "trans_stress.h"), {q_tag("Holder")}, running)).declarations[1].layout
+  test.assert(st_lay ~= nil and st_lay:lookup("ok_proj") ~= nil)
+  test.assert(st_lay:lookup("CH_0") == nil, "depth-40 chain must be conservatively excluded")
+  test.assert(st_lay:lookup("EMP_BOMB") == nil, "exponential empty-macro bomb must be conservatively excluded")
+
   -- Item 45 #5 (ffi_macro_aggregate_spec / cdefines L836,L870 / foreigntypes L1003,L1032):
   -- Full spec/fixtures/ffi_065/macro_aggregates.h published + rejected compound-literal matrix!
   const agg_hdr = path.join(os.cwd(), "spec", "fixtures", "ffi_065", "macro_aggregates.h")
@@ -775,6 +792,101 @@ end
   }
   for i = 1, #rej_agg do
     resolve_fail(client, p, agg_env, {q_val(rej_agg[i][1])}, rej_agg[i][2])
+  end
+
+  -- B2 (cdefines_spec.lua L870): full initializer verdict matrix against header's enumerators & typedefs,
+  -- including valid nested scalar compound literals ((Pair){ (int){1}, 2 }), non-literal sizeof extents
+  -- (sizeof(char[FIRST]), sizeof(int[1+2]), sizeof(int[sizeof(int)])), reads an object, and source-order priority!
+  fs.write_file(path.join(work, "l870_init.h"), [[
+typedef struct l870_pair { int a; int b; } l870_pair;
+typedef unsigned char l870_byte;
+typedef char *l870_ptr;
+enum { FIRST = 1 };
+extern int SECOND;
+extern int l870_fn(void);
+#define OK_ENUMS ((l870_pair){ FIRST, -FIRST })
+#define OK_DESIG ((l870_pair){ .a = FIRST, .b = 1 })
+#define OK_CASTS ((l870_pair){ (l870_byte)1, (unsigned long)FIRST })
+#define OK_SIZEOF ((l870_pair){ (int)sizeof(l870_pair), (int)sizeof(l870_byte[4]) })
+#define OK_LITERALS ((l870_pair){ (int)1.5e3f, 'a' + L'b' + 0x10 + (int).5 })
+#define OK_NESTED_SCALAR ((l870_pair){ (int){1}, (l870_byte){2} })
+#define BAD_IDENT ((l870_pair){ SECOND, 0 })
+#define BAD_TYPEDEF_PTR_CAST ((l870_pair){ (int)((l870_ptr)0 != 0), 0 })
+#define BAD_CHAR_PTR_CAST ((l870_pair){ (int)((char *)0 != 0), 0 })
+#define BAD_DEREF ((l870_pair){ *(l870_byte *)0, 0 })
+#define BAD_MEMBER_NESTED ((l870_pair){ ((l870_pair){ 1, 2 }).a, 0 })
+#define BAD_NESTED_CALL ((l870_pair){ (int){ l870_fn() }, 0 })
+#define BAD_NESTED_ADDR ((l870_pair){ (int){ (&SECOND != 0) }, 0 })
+#define BAD_SIZEOF_ENUM ((l870_pair){ (int)sizeof(char[FIRST]), 0 })
+#define BAD_SIZEOF_EXPR_BOUND ((l870_pair){ (int)sizeof(int[1 + 2]), 0 })
+#define BAD_SIZEOF_NESTED_BOUND ((l870_pair){ (int)sizeof(int[sizeof(int)]), 0 })
+#define BAD_FIRST_ORDER ((l870_pair){ (&SECOND != 0), l870_fn() })
+]])
+  const l870_env = header_env(work, "l870_mod", "l870_init.h")
+  const ok_l870: const {string} = {"OK_ENUMS", "OK_DESIG", "OK_CASTS", "OK_SIZEOF", "OK_LITERALS", "OK_NESTED_SCALAR"}
+  const ok_l870_qs: {c.Query} = {}
+  for i = 1, #ok_l870 do ok_l870_qs[i] = q_val(ok_l870[i]) end
+  const ok_l870_ans = ok(client:resolve(p.spec, l870_env, ok_l870_qs as const {c.Query}, running)).declarations
+  for i = 1, #ok_l870_ans do
+    const cat? = ok_l870_ans[i].category
+    test.assert(cat ~= nil)
+    case cat when rvalue() then else raise ok_l870[i] .. " must be Category::RValue" end
+  end
+  const bad_l870: const {const {string}} = {
+    {"BAD_IDENT", "C macro 'BAD_IDENT' is a compound literal that Titan does not import: names 'SECOND', which is not a C enumerator"},
+    {"BAD_TYPEDEF_PTR_CAST", "C macro 'BAD_TYPEDEF_PTR_CAST' is a compound literal that Titan does not import: casts to a non-arithmetic type"},
+    {"BAD_CHAR_PTR_CAST", "C macro 'BAD_CHAR_PTR_CAST' is a compound literal that Titan does not import: casts to a non-arithmetic type"},
+    {"BAD_DEREF", "C macro 'BAD_DEREF' is a compound literal that Titan does not import: reads an object"},
+    {"BAD_MEMBER_NESTED", "C macro 'BAD_MEMBER_NESTED' is a compound literal that Titan does not import: reads an object"},
+    {"BAD_NESTED_CALL", "C macro 'BAD_NESTED_CALL' is a compound literal that Titan does not import: calls a function"},
+    {"BAD_NESTED_ADDR", "C macro 'BAD_NESTED_ADDR' is a compound literal that Titan does not import: takes an address"},
+    {"BAD_SIZEOF_ENUM", "C macro 'BAD_SIZEOF_ENUM' is a compound literal that Titan does not import: takes the size of a type whose size is not constant"},
+    {"BAD_SIZEOF_EXPR_BOUND", "C macro 'BAD_SIZEOF_EXPR_BOUND' is a compound literal that Titan does not import: takes the size of a type whose size is not constant"},
+    {"BAD_SIZEOF_NESTED_BOUND", "C macro 'BAD_SIZEOF_NESTED_BOUND' is a compound literal that Titan does not import: takes the size of a type whose size is not constant"},
+    {"BAD_FIRST_ORDER", "C macro 'BAD_FIRST_ORDER' is a compound literal that Titan does not import: takes an address"},
+  }
+  for i = 1, #bad_l870 do
+    resolve_fail(client, p, l870_env, {q_val(bad_l870[i][1])}, bad_l870[i][2])
+  end
+
+  -- B2 (foreigntypes_spec.lua L1032): source-import consumer after SourceRecord header restoration
+  -- inherits macro_aggregates.h, accepts published AGG_PLAIN, and rejects AGG_CALL / AGG_STRING by exact reason!
+  const agg_prov = check_ok(p.spec, client, agg_cfg, "agg_prov", path.join(work, "agg_prov.titan"),
+    'foreign import "' .. agg_hdr .. '"\nfunction kind(): integer return ffi.AGG_PLAIN.kind as integer end\n', {})
+  const ap_v = agg_prov:declared_interface()
+  const ap_pt = ok(metadata.encode_public(ap_v, p.spec))
+  const ap_pub = ok(metadata.read_public(ap_pt, ap_v.name, p.spec, metadata.reader(), running))
+  const ap_dig = sha256.digest(ap_pt)
+  const ap_obj = sha256.digest("agg-prov-obj")
+  const ap_env? = agg_prov.environment
+  test.assert(ap_env ~= nil)
+  const ap_rec = metadata.SourceRecord(ap_v.name, strings.rep("G", 32), {}, {}, {}, {}, {},
+                                       metadata.test_functions(ap_pub), nil, ap_env.headers)
+  const ap_bytes = ok(metadata.encode_source(ap_rec, p.spec, ap_dig, ap_obj, ap_pub))
+  const ap_restored = ok(metadata.read_source(ap_bytes, ap_v.name, p.spec, ap_dig, ap_obj,
+                                              metadata.reader(), running, ap_pub))
+  const ap_hdrs? = ap_restored.inherited_headers
+  test.assert(ap_hdrs ~= nil and #ap_hdrs == 1)
+  const agg_imported: const {checker.Imported} = {checker.Imported.source(ap_pub, {}, ap_hdrs, {}, {})}
+  const _ = check_ok(p.spec, client, agg_cfg, "agg_cons_ok", path.join(work, "agg_cons_ok.titan"), [[
+local prov = import "agg_prov.titan"
+function ok_use(): integer return ffi.AGG_PLAIN.kind as integer + prov.kind() end
+]], agg_imported)
+  const src_rejs: const {const {string}} = {
+    {"AGG_CALL", "C macro 'AGG_CALL' is a compound literal that Titan does not import: calls a function"},
+    {"AGG_STRING", "C macro 'AGG_STRING' is a compound literal that Titan does not import: contains a string"},
+  }
+  for i = 1, #src_rejs do
+    const ct = parse_mod("agg_cons_bad_" .. i, path.join(work, "agg_cons_bad_" .. i .. ".titan"),
+      'local prov = import "agg_prov.titan"\nfunction bad() local _ = ffi.' .. src_rejs[i][1] .. ' end\n')
+    case checker.check(ct, agg_imported, p.spec, client, running, agg_cfg)
+    when ok(res) then
+      test.assert(res.checked == nil and #res.issues > 0, "expected source-import rejection for " .. src_rejs[i][1])
+      test.assert(strings.find(issue_msg(res.issues[1]), src_rejs[i][2]) ~= nil, issue_msg(res.issues[1]))
+    when failed(issues) then
+      test.assert(strings.find(issue_msg(issues[1]), src_rejs[i][2]) ~= nil, issue_msg(issues[1]))
+    when cancelled() then raise "unexpected cancellation"
+    end
   end
 end
 
