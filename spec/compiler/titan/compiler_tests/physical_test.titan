@@ -847,10 +847,7 @@ end
   local inner_cleanup_block: tir.Block?
   for i = 1, #orig.regions do
     const r = orig.regions[i]
-    if r.cleanup then
-      if not inner_cleanup_block then inner_cleanup_block = r.cleanup
-      else inner_cleanup_block = r.cleanup end
-    end
+    if r.cleanup then inner_cleanup_block = r.cleanup end
   end
   for i = 1, #orig.blocks do
     const code = orig.blocks[i]:body().instructions

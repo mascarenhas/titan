@@ -934,6 +934,9 @@ static ffi_projection_bad ffi_projection_bad_value = { 17 };
   blk_src:write("#define bomb_blk BLK_E20 77\n")
   fs.write_file(path.join(work, "item49_blocked.h"), blk_src:drain())
   const blk_env = header_env(work, "item49_blk", "item49_blocked.h")
+  const prev_collate = os.setlocale(nil, "collate")
+  defer do const _ = os.setlocale(prev_collate, "collate") end
+  const _ = os.setlocale("en_US.UTF-8", "collate")
   const blk_ans = ok(client:resolve(p.spec, blk_env, {
     q_type("ffi_projection_left"), q_type("ffi_projection_bad"),
     q_type("ffi_nonagg_bad"), q_type("ffi_nested_miss"), q_type("ffi_unsupported_record"),
