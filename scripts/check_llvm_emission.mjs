@@ -73,7 +73,7 @@ const word = n => { const b = Buffer.alloc(4); b.writeUInt32LE(n); return b; };
 const field = b => Buffer.concat([word(b.length), b]);
 const cmd = (bin, args) => execFileSync(bin, args, { stdio: 'inherit' });
 const exports = ['titan_browser_trace_identity', 'titan_browser_initialize', 'titan_browser_entry',
-  'titan_browser_close', '__stack_pointer', '__stack_low', '__stack_high', 'malloc', 'free'];
+  'titan_browser_close', '__stack_pointer', '__stack_low', '__stack_high', 'titan_browser_export_malloc', 'titan_browser_export_free'];
 
 function producer(kind) {
   const browser = kind === 'browser';

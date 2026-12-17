@@ -23,7 +23,7 @@ const probe = llvmWorker ? undefined : buildLayoutProbe(join(root, 'probe'));
 const maxBuffer = (256 << 20) + 4;
 const wasi = reactorToolchain(process.env.TITAN_S0_PREFIX, process.env.WASI_SDK_PATH);
 const exports = ['titan_browser_trace_identity', 'titan_browser_initialize', 'titan_browser_entry',
-  'titan_browser_close', '__stack_pointer', '__stack_low', '__stack_high', 'malloc', 'free'];
+  'titan_browser_close', '__stack_pointer', '__stack_low', '__stack_high', 'titan_browser_export_malloc', 'titan_browser_export_free'];
 const checks = resolve('spec/compiler/titan/compiler_tests/checker_ffi');
 const cases = [
   ['ffi_fixture', resolve('spec/backend'), '', readFileSync('spec/backend/foreign_fixture.titan')],
