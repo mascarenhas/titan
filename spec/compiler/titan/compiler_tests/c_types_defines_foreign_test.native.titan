@@ -13,7 +13,7 @@
 --     aliases & self-ref, unknown leaf rejection, full boundary/base/suffix
 --     integer macros, compound/logical exprs, outer-cast-on-cast-path)
 --   - spec/foreigntypes_spec.lua (cast-macro rejections, per-header origins,
---     canonical spellings, qualifiers, __int128 rejection, structural callback
+--     canonical spellings, qualifiers, _Complex double rejection, structural callback
 --     equality, prototype array view, compatible vs conflicting redeclarations,
 --     ordered tag completion & prototype-local Shadow definition, restored
 --     SourceRecord enumerator import, packed 200->uint8 enum_owner/carrier,
@@ -579,7 +579,7 @@ struct Top { struct Mid mid; };
   resolve_fail(client, p, env, {q_val("UNKNOWN_LEAF")}, "undeclared identifier 'nonexistent_c_ident'")
 end
 
--- 3. spec/foreigntypes_spec.lua (per-header origins, canonical spellings, qualifiers, __int128
+-- 3. spec/foreigntypes_spec.lua (per-header origins, canonical spellings, qualifiers, _Complex double
 --    rejection, structural callback equality, prototype array view, compatible vs conflicting
 --    redeclarations, ordered tag completion & prototype-local Shadow definition, restored
 --    SourceRecord enumerator import, packed 200->uint8 enum_owner/carrier, and state-scope builtins).

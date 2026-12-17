@@ -213,7 +213,7 @@ function test_tpk_target_profile_validation_and_scalars(_: test.Context)
   check_scalars(linux)
   check_scalars(browser)
 
-  -- L509: synthetic target with unsigned plain char (like AArch64 Linux) & 96-bit/128-bit long double
+  -- L509: synthetic target with unsigned plain char (like AArch64 Linux)
   const u_scalars: {target.Scalar} = {}
   for i = 1, #linux.spec.runtime_layout.scalars do
     const s = linux.spec.runtime_layout.scalars[i]
@@ -226,7 +226,18 @@ function test_tpk_target_profile_validation_and_scalars(_: test.Context)
     u_scalars as const {target.Scalar}, linux.spec.runtime_layout.records)
   const uch? = rl_uchar:scalar("char")
   test.assert(uch ~= nil and uch.bits == 8 and uch.signed == false)
-  test.assert(not c.CType.plain_char(false):same(c.CType.plain_char(true)))
+  const u_target = target.TargetSpec(linux.spec.source_label, linux.spec.triple, linux.spec.cpu,
+    linux.spec.features, linux.spec.data_layout, linux.spec.object_format,
+    linux.spec.pointer_bits, linux.spec.long_bits, linux.spec.little_endian,
+    linux.spec.abi_revision, linux.spec.profile, rl_uchar, linux.spec.abi_key)
+  const cfg = checker.ForeignConfig({}, {}, linux.spec.abi_key)
+  const client = clang.open(linux, make_tools(sdk, false))
+  defer client:close()
+  const text = "function char_id(x: foreign char) local r = x end"
+  const um = check_ok(u_target, client, cfg, "uch", "uch.titan", text, {})
+  const sm = check_ok(linux.spec, client, cfg, "sch", "sch.titan", text, {})
+  test.assert(find_inferred_c(um, "char_id"):same(c.CType.plain_char(false)))
+  test.assert(find_inferred_c(sm, "char_id"):same(c.CType.plain_char(true)))
 
   -- Load raw Linux target.tpk bytes to test forged keys, trailing bytes, bad magic, and tampered facts/settings
   const ldir = path.join(sdk, "lib", "titan", "0.7")
