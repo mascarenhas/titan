@@ -570,17 +570,45 @@ function tail_case(u: TailChoice): integer
   when blob(data) then out = ffi.memcmp(data, data, 0) as integer
   end
   return out
+end
+function inline_embedded(h: Holder, mut: function(): integer): integer
+  return (function(p: foreign const *InlineBox, n: integer): integer
+    ffi.inspect_box(p)
+    return n
+  end)(h.box, mut())
+end
+function inline_void(h: Holder, mut: function(): integer): integer
+  return (function(p: foreign *void, n: integer): integer
+    return (ffi.memcmp(p, p, 0) as integer) + n
+  end)(h as foreign *void, mut())
+end
+function inline_tail(h: TailHolder, mut: function(): integer): integer
+  return (function(p: foreign const *char, n: integer): integer
+    return (ffi.memcmp(p, p, 0) as integer) + n
+  end)(h.data, mut())
+end
+function inline_defer(h: Holder, mut: function(): integer): integer
+  return (function(p: foreign const *InlineBox, n: integer): integer
+    defer do ffi.inspect_box(p) end
+    return n
+  end)(h.box, mut())
 end]]).ordered[1])
   local fn: tir.Func?, emb_fn: tir.Func?, void_fn: tir.Func?, tail_fn: tir.Func?, case_fn: tir.Func?
+  local inl_emb: tir.Func?, inl_void: tir.Func?, inl_tail: tir.Func?, inl_defer: tir.Func?
   for i = 1, #ir.functions do
     const f = ir.functions[i]
     if f.symbol.name == "bytes" then fn = f
     elseif f.symbol.name == "embedded_const" then emb_fn = f
     elseif f.symbol.name == "void_cast_arg" then void_fn = f
     elseif f.symbol.name == "tail_arg" then tail_fn = f
-    elseif f.symbol.name == "tail_case" then case_fn = f end
+    elseif f.symbol.name == "tail_case" then case_fn = f
+    elseif f.symbol.name == "inline_embedded" then inl_emb = f
+    elseif f.symbol.name == "inline_void" then inl_void = f
+    elseif f.symbol.name == "inline_tail" then inl_tail = f
+    elseif f.symbol.name == "inline_defer" then inl_defer = f end
   end
   test.assert(fn ~= nil and emb_fn ~= nil and void_fn ~= nil and tail_fn ~= nil and case_fn ~= nil)
+  test.assert(inl_emb ~= nil and inl_void ~= nil and inl_tail ~= nil and inl_defer ~= nil)
   const entry = fn.entry:body()
   const op, block = forward(fn, "take_bytes")
   const _, after = invoked(block)
@@ -661,6 +689,31 @@ end]]).ordered[1])
     end
   end
   test.assert(case_anchor ~= nil and case_cleared, "union trailing C array case arm must anchor and release subject")
+  -- Item 55: immediate-invocation borrowed arguments keep their owner rooted in a frame-owned root_slot
+  -- across argument evaluation, body, and defer, and release it before exiting the inline frame.
+  const check_inline_anchor = function(target_fn: tir.Func, label: string)
+    const owner = target_fn.entry:body().parameters[1]
+    local anchor: tir.Home?, cleared = nil, false
+    for i = 1, #target_fn.blocks do
+      const body = target_fn.blocks[i]:body()
+      const code = body.instructions
+      for j = 1, #code do
+        case code[j].op
+        when store(slot, value) then
+          if value == owner and body.inline_frame ~= nil then
+            case slot.kind when root_slot() then anchor = slot end
+          end
+        when root_clear(slot) then
+          if slot == anchor and body.inline_frame ~= nil then cleared = true end
+        end
+      end
+    end
+    test.assert(anchor ~= nil and cleared, label .. " must anchor and release borrowed owner inside inline frame")
+  end
+  check_inline_anchor(inl_emb, "inline_embedded")
+  check_inline_anchor(inl_void, "inline_void")
+  check_inline_anchor(inl_tail, "inline_tail")
+  check_inline_anchor(inl_defer, "inline_defer")
 end
 
 function test_automatic_and_counted_storage(_: test.Context)

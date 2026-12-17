@@ -61,6 +61,19 @@ local function Builder:inline_call(closure: checker.Closure, args: const {tir.De
   self.vararg, self.flex = sig.vararg, frame.output and frame.output.home
   self.current = self:block(closure.span, Incoming.path(parent))
   parent.exit = tir.Term.jump(tir.Edge(self.current.block, {}))
+  if self.borrows then
+    local retained: {tir.Def: boolean}?
+    for i = 1, #args do
+      const owner? = self.borrows[args[i]]
+      if owner and abi.traced(owner.ty) and (not retained or not retained[owner]) then
+        if not retained then retained = {} end
+        retained[owner] = true
+        const slot = self:home(owner.ty, tir.HomeKind.root_slot(), span)
+        self:store(slot, owner, span)
+        self.anchors = Anchor(slot, self.anchors)
+      end
+    end
+  end
   const pending: {checker.Block} = {}
   const crosses = self:storage_in(closure.body, pending)
   while #pending > 0 do
