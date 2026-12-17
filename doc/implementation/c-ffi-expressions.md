@@ -763,10 +763,11 @@ extent.
 
 For a complete `struct T` whose final field is a flexible array member
 `E field[]`, `c_pseudo_member` gives `.new` a one-count arity and makes
-`.new_array` unavailable. A literal nonnegative count at an inferred or by-value
-direct local selects `automatic_fam`; an explicit owner, explicit `foreign *T`,
-dynamic count, or non-local expression selects one owner (with a borrowed
-pointer for the raw-pointer sink).
+`.new_array` unavailable. A nonnegative constant count (an integer literal,
+possibly parenthesized, or a proven C integer constant) at an inferred or
+by-value direct local selects `automatic_fam`; an explicit owner, explicit
+`foreign *T`, dynamic count, or non-local expression selects one owner (with a
+borrowed pointer for the raw-pointer sink).
 
 The target C compiler remains the layout authority. Both paths use the exact
 extent
@@ -778,7 +779,7 @@ max(sizeof(T), offsetof(T, field) + count * sizeof(E))
 and zero all of it. Before recording `CStorage.automatic_fam(count)`,
 `State:flexible_extent` (`checker/c_memory.titan`) proves
 `count <= (((size_t)-1 - offsetof(T, field)) / sizeof(E))` from the field's
-layout offset and the configured target's `size_t` traits, so the literal
+layout offset and the configured target's `size_t` traits, so the constant
 bounds provenance and the generated backing extent agree without host layout
 guesses. The automatic form is a union of an unsigned-byte member of the
 complete constant extent, declared first, and a `T` for alignment. The owned form evaluates
@@ -791,13 +792,14 @@ padding is never mistaken for an element count.
 whose object is an `owned *T`, or a local binding recorded in
 `State.flexible_counts` when it was declared from an `automatic_fam`
 allocation. Direct `owner.field[i]` and `automatic.field[i]` are 0-based and
-index with `IndexBounds.flexible(field, count)`, where `count` is the literal
+index with `IndexBounds.flexible(field, count)`, where `count` is the constant
 for an automatic object and absent for an owner, whose stored count bounds the
-access. `#automatic.field` folds to the literal count and `#owner.field` is a
-`length` of the owner. Any other path to the field (a copy of the local, a raw
-`T *`, a C variable, a call result) has no provenance, and indexing it reports
-`UnknownCLength`. Titan does not model a collection of variably extended `T`
-objects.
+access. `#automatic.field` folds to the constant count and `#owner.field` is a
+`length` of the owner. The flexible member of a const automatic local is const
+inline storage, like its fixed members. Any other path to the field (a copy of
+the local, a raw `T *`, a C variable, a call result) has no provenance, and
+indexing it reports `UnknownCLength`. Titan does not model a collection of
+variably extended `T` objects.
 
 ### Copies to owners
 

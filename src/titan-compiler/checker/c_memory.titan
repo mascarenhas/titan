@@ -118,7 +118,7 @@ local function State:borrow(input: Expression, target: types.Type, explicit: boo
     if not readonly then
       case cmodel.normalized(storage)
       when array(_, count) then
-        if count then self:check_c_storage(input, input.span, " in " .. context) end
+        if count ~= nil or self:flexible(input) ~= nil then self:check_c_storage(input, input.span, " in " .. context) end
       end
     end
   when owned() then
@@ -290,13 +290,8 @@ end
 local function literal_count(expr: syntax.Expr): integer?
   case expr.kind
   when literal(item) then case item when integer(n) then if n >= 0 then return n end end
+  when group(inner) then return literal_count(inner)
   end
-  return nil
-end
-
-local function literal_extent(expr: syntax.Expr): integer?
-  const n? = literal_count(expr)
-  if n and n > 0 then return n end
   return nil
 end
 
@@ -327,13 +322,20 @@ local function State:flexible_extent(payload: cmodel.CType, layout: cmodel.CReco
   return true
 end
 
--- A positive integer literal or proven C integer constant fixes an automatic
--- extent at compile time.
-local function constant_extent(written: syntax.Expr, count: Expression?): integer?
-  const extent? = literal_extent(written)
-  if extent or not count then return extent end
+-- A nonnegative integer literal or proven C integer constant fixes a count
+-- at compile time.
+local function constant_count(written: syntax.Expr, count: Expression?): integer?
+  const n? = literal_count(written)
+  if n or not count then return n end
   const proof? = c_proof(count)
-  if proof and not proof.negative and proof.bits > 0 then return proof.bits end
+  if proof and not proof.negative and proof.bits >= 0 then return proof.bits end
+  return nil
+end
+
+-- A positive constant count fixes an automatic array extent.
+local function constant_extent(written: syntax.Expr, count: Expression?): integer?
+  const n? = constant_count(written, count)
+  if n and n > 0 then return n end
   return nil
 end
 
@@ -486,9 +488,9 @@ local function Frame:allocate_c(span: source.Span, annotation: syntax.TypeSyntax
     if not flex then
       return self.state:automatic(types.Type.foreign(payload), payload, nil, types.CStorage.automatic_object(), span)
     end
-    -- A literal count fixes the flexible member's extent; any other count
+    -- A constant count fixes the flexible member's extent; any other count
     -- allocates an owner that stores it.
-    const n? = literal_count(args[1])
+    const n? = constant_count(args[1], count)
     if n and layout then
       if not self.state:flexible_extent(payload, layout, n, span) then return nil end
       return self.state:automatic(types.Type.foreign(payload), payload, count, types.CStorage.automatic_fam(n), span)

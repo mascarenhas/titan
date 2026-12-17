@@ -109,7 +109,10 @@ local function State:c_address(expr: Expression, target: cmodel.CType, context: 
       when c_index(receiver, _, element, bounds) then
         if not (target_const or explicit) then return nil end
         if not target_const then
-          case bounds when fixed() then self:check_c_storage(receiver, expr.span, context and " in " .. context or "") end
+          case bounds
+          when fixed() then self:check_c_storage(receiver, expr.span, context and " in " .. context or "")
+          when flexible() then self:check_c_storage(receiver, expr.span, context and " in " .. context or "")
+          end
         end
         declared = element
       when c_value(decl) then

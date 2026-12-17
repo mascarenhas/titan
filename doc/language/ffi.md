@@ -383,7 +383,7 @@ For a complete C struct `T` ending in a flexible array member `E items[]`, alloc
 
 ```text
 -- Given: struct Packet { int kind; int items[]; };
-local stack_pkt = foreign Packet.new(8)                 -- literal automatic extent
+local stack_pkt = foreign Packet.new(8)                 -- constant automatic extent
 local heap_pkt: owned *Packet = foreign Packet.new(n)   -- dynamic GC-owned extent
 local len = #heap_pkt.items                             -- n (bounds-checked)
 ```

@@ -127,7 +127,12 @@ local function State:check_c_storage(expr: Expression, at: source.Span, address:
     when c_index(base, _, element, bounds) then
       const _, immutable = cmodel.normalized(element)
       if immutable then self:problem(at, "ConstCElement", "cannot assign to a const C element")
-      else case bounds when fixed() then self:check_c_storage(base, at, address) end end
+      else
+        case bounds
+        when fixed() then self:check_c_storage(base, at, address)
+        when flexible() then self:check_c_storage(base, at, address)
+        end
+      end
       return
     when c_value(declaration) then
       case declaration.category
