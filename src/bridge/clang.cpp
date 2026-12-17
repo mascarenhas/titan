@@ -28,6 +28,12 @@
 
 using namespace clang;
 
+struct IncompleteError {
+    SourceLocation location;
+    std::string diagnostic;
+    bool is_record = false;
+};
+
 struct titan_clang_storage {
     llvm::BumpPtrAllocator arena;
     llvm::StringSaver strings{arena};
@@ -35,8 +41,9 @@ struct titan_clang_storage {
     std::string error;
     llvm::DenseSet<unsigned> duplicate_parameters;
     std::string duplicate_diagnostic;
-    std::vector<std::pair<SourceLocation, std::string>> incomplete_errors;
-    std::string incomplete_diagnostic;
+    std::vector<IncompleteError> incomplete_errors;
+    std::string first_non_duplicate_error;
+    bool has_hard_error = false;
     bool recovered_prototypes = false;
 
     template<class T> T *array(size_t count) {
@@ -50,16 +57,23 @@ struct titan_clang_storage {
 namespace {
 class Diagnostics final : public DiagnosticConsumer {
     titan_clang_storage &storage;
+    bool allow_recovery;
 public:
-    explicit Diagnostics(titan_clang_storage &storage) : storage(storage) {}
+    Diagnostics(titan_clang_storage &storage, bool allow_recovery)
+        : storage(storage), allow_recovery(allow_recovery) {}
 
     void HandleDiagnostic(DiagnosticsEngine::Level level, const Diagnostic &info) override {
         DiagnosticConsumer::HandleDiagnostic(level, info);
-        if (level < DiagnosticsEngine::Error || !storage.error.empty()) return;
-        const bool duplicate = info.getID() == diag::err_param_redefinition;
-        const bool incomplete = info.getID() == diag::err_typecheck_decl_incomplete_type;
-        if (duplicate) storage.duplicate_parameters.insert(info.getLocation().getRawEncoding());
-        if (!incomplete && (duplicate ? !storage.duplicate_diagnostic.empty() : !storage.error.empty())) return;
+        if (level < DiagnosticsEngine::Error) return;
+        const bool duplicate = allow_recovery && info.getID() == diag::err_param_redefinition;
+        const bool incomplete = allow_recovery && info.getID() == diag::err_typecheck_decl_incomplete_type;
+        if (!allow_recovery) {
+            if (!storage.error.empty()) return;
+        } else {
+            if (duplicate) storage.duplicate_parameters.insert(info.getLocation().getRawEncoding());
+            if (duplicate && !storage.duplicate_diagnostic.empty()) return;
+            if (!duplicate && !incomplete && storage.has_hard_error) return;
+        }
         std::string formatted;
         if (info.hasSourceManager()) {
             auto loc = info.getSourceManager().getPresumedLoc(info.getLocation());
@@ -71,13 +85,25 @@ public:
         llvm::SmallString<128> message;
         info.FormatDiagnostic(message);
         formatted.append(message.data(), message.size());
-        if (incomplete) {
-            if (storage.incomplete_diagnostic.empty()) storage.incomplete_diagnostic = formatted;
-            storage.incomplete_errors.emplace_back(info.getLocation(), std::move(formatted));
-        } else if (duplicate) {
-            storage.duplicate_diagnostic = std::move(formatted);
-        } else {
+        if (!allow_recovery) {
             storage.error = std::move(formatted);
+            return;
+        }
+        if (duplicate) {
+            storage.duplicate_diagnostic = std::move(formatted);
+            return;
+        }
+        if (storage.first_non_duplicate_error.empty()) storage.first_non_duplicate_error = formatted;
+        if (incomplete) {
+            bool is_record = false;
+            if (info.getNumArgs() > 0 && info.getArgKind(0) == DiagnosticsEngine::ak_qualtype) {
+                QualType qt = QualType::getFromOpaquePtr(reinterpret_cast<void *>(info.getRawArg(0)));
+                is_record = !qt.isNull() && qt->isRecordType();
+            }
+            storage.incomplete_errors.push_back({info.getLocation(), std::move(formatted), is_record});
+        } else {
+            storage.has_hard_error = true;
+            if (storage.error.empty()) storage.error = storage.first_non_duplicate_error;
         }
     }
 };
@@ -474,12 +500,12 @@ public:
                 }
                 const auto *body = probeFn ? llvm::dyn_cast_or_null<CompoundStmt>(probeFn->getBody()) : nullptr;
                 if (!body) {
-                    storage.error = std::move(storage.incomplete_diagnostic);
+                    storage.error = std::move(storage.first_non_duplicate_error);
                     return;
                 }
                 const auto &sm = ctx.getSourceManager();
-                for (const auto &[loc, message] : storage.incomplete_errors) {
-                    SourceLocation expLoc = sm.getExpansionLoc(loc);
+                for (const auto &inc : storage.incomplete_errors) {
+                    SourceLocation expLoc = sm.getExpansionLoc(inc.location);
                     size_t matched = 0;
                     if (expLoc.isValid()) {
                         for (const Stmt *stmt : body->body()) {
@@ -502,10 +528,17 @@ public:
                         }
                     }
                     if (matched == 0) {
-                        storage.error = message;
+                        storage.error = std::move(storage.first_non_duplicate_error);
                         return;
                     }
-                    storage.queries.incomplete_probes.emplace(matched, message);
+                    auto &entry = storage.queries.incomplete_probes[matched];
+                    if (entry.count == 0) {
+                        entry.diagnostic = inc.diagnostic;
+                        entry.is_record = inc.is_record;
+                    } else {
+                        entry.is_record = false;
+                    }
+                    entry.count += 1;
                 }
             }
             storage.recovered_prototypes = true;
@@ -653,14 +686,15 @@ bool run(const titan_clang_request &request, titan_clang_result &out) {
                                   "-x", "c", "-std=c99", "-target", request.triple};
     for (size_t i = 0; i < request.arg_count; i++) args.emplace_back(request.args[i]);
     args.emplace_back(request.filename);
-    Diagnostics diagnostics(*out.storage);
+    const bool allow_recovery = request.batch && !request.type_count && !request.adapter_count;
+    Diagnostics diagnostics(*out.storage, allow_recovery);
     tooling::ToolInvocation invocation(std::move(args), std::make_unique<Action>(request, out), files.get());
     invocation.setDiagnosticConsumer(&diagnostics);
     const bool ok = invocation.run();
     auto &storage = *out.storage;
     if (!storage.recovered_prototypes && storage.error.empty()) {
-        if (!storage.duplicate_diagnostic.empty()) storage.error = std::move(storage.duplicate_diagnostic);
-        else if (!storage.incomplete_diagnostic.empty()) storage.error = std::move(storage.incomplete_diagnostic);
+        if (!storage.first_non_duplicate_error.empty()) storage.error = std::move(storage.first_non_duplicate_error);
+        else if (!storage.duplicate_diagnostic.empty()) storage.error = std::move(storage.duplicate_diagnostic);
     }
     return (ok || storage.recovered_prototypes) && out.data_layout && storage.error.empty();
 }

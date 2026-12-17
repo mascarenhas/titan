@@ -98,7 +98,8 @@ class Facts {
     CompilerInstance &ci;
     ASTContext &ctx;
     const titan_clang_request &request;
-    const std::unordered_map<size_t, std::string> &incompleteProbes;
+    const std::unordered_map<size_t, titan_bridge::IncompleteProbe> &incompleteProbes;
+    const std::unordered_map<size_t, bool> &probeCompoundLiterals;
     std::string &data;
     std::string &error;
     std::vector<llvm::SmallString<128>> roots;
@@ -958,48 +959,6 @@ class Facts {
         }
     }
 
-    bool isIncompleteCompoundLiteral(const IdentifierInfo *id, const MacroInfo *info) const {
-        auto &pp = ci.getPreprocessor();
-        llvm::SmallVector<Token, 16> expanded;
-        llvm::SmallPtrSet<const IdentifierInfo *, 8> active;
-        active.insert(id);
-        unsigned steps = 0;
-        llvm::ArrayRef<Token> toks = expandAnyMacroTokens(pp, info, expanded, active, 0, steps, false)
-            ? llvm::ArrayRef<Token>(expanded) : info->tokens();
-        size_t lo = 0, hi = toks.size();
-        auto matchingClose = [&](size_t openIdx, tok::TokenKind openKind, tok::TokenKind closeKind) -> size_t {
-            unsigned depth = 0;
-            for (size_t i = openIdx; i < hi; ++i) {
-                if (toks[i].is(openKind)) ++depth;
-                else if (toks[i].is(closeKind)) {
-                    if (--depth == 0) return i;
-                }
-            }
-            return hi;
-        };
-        while (lo + 1 < hi && toks[lo].is(tok::l_paren) &&
-               matchingClose(lo, tok::l_paren, tok::r_paren) == hi - 1) {
-            ++lo;
-            --hi;
-        }
-        if (lo >= hi) return false;
-        if (toks[lo].is(tok::identifier) && lo + 1 < hi && toks[lo + 1].is(tok::l_paren)) {
-            const auto *fnId = toks[lo].getIdentifierInfo();
-            if (auto *sub = fnId ? pp.getMacroInfo(fnId) : nullptr; sub && sub->isFunctionLike()) ++lo;
-        }
-        if (lo >= hi || !toks[lo].is(tok::l_paren)) return false;
-        size_t rparen = matchingClose(lo, tok::l_paren, tok::r_paren);
-        if (rparen <= lo + 1 || rparen + 1 >= hi) return false;
-        bool hasNonVoidTypeToken = false;
-        for (size_t i = lo + 1; i < rparen; ++i) {
-            if (toks[i].isOneOf(tok::l_brace, tok::semi)) return false;
-            if (!toks[i].isOneOf(tok::kw_void, tok::kw_const, tok::kw_volatile, tok::kw_restrict, tok::kw__Atomic))
-                hasNonVoidTypeToken = true;
-        }
-        if (!hasNonVoidTypeToken) return false;
-        if (!toks[rparen + 1].is(tok::l_brace)) return false;
-        return matchingClose(rparen + 1, tok::l_brace, tok::r_brace) == hi - 1;
-    }
 
     static bool isUnsupportedCallOrAddressMacro(const Expr *expr) {
         expr = expr->IgnoreParens();
@@ -1030,11 +989,13 @@ class Facts {
         if (auto inc = incompleteProbes.find(index); inc != incompleteProbes.end()) {
             auto *alias = findQueryProbe(index);
             const bool probeHasExpr = alias && llvm::isa<TypeOfExprType>(alias->getUnderlyingType().getTypePtr());
-            if (!probeHasExpr && isIncompleteCompoundLiteral(id, info)) {
+            auto clIt = probeCompoundLiterals.find(index);
+            const bool isCompound = clIt != probeCompoundLiterals.end() && clIt->second;
+            if (!probeHasExpr && inc->second.count == 1 && inc->second.is_record && isCompound) {
                 error = std::string("C macro '") + question.name +
                         "' is a compound literal that Titan does not import: incomplete type";
             } else {
-                error = inc->second;
+                error = inc->second.diagnostic;
             }
             return;
         }
@@ -1153,10 +1114,12 @@ class Facts {
 
 public:
     Facts(CompilerInstance &ci, const titan_clang_request &request,
-          const std::unordered_map<size_t, std::string> &incompleteProbes,
+          const std::unordered_map<size_t, titan_bridge::IncompleteProbe> &incompleteProbes,
+          const std::unordered_map<size_t, bool> &probeCompoundLiterals,
           std::string &data, std::string &error)
         : ci(ci), ctx(ci.getASTContext()), request(request),
-          incompleteProbes(incompleteProbes), data(data), error(error) {
+          incompleteProbes(incompleteProbes), probeCompoundLiterals(probeCompoundLiterals),
+          data(data), error(error) {
         roots.reserve(request.batch->root_count);
         for (size_t i = 0; i < request.batch->root_count; ++i) {
             roots.emplace_back(request.batch->roots[i]);
@@ -1212,11 +1175,116 @@ llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> QueryState::watch(
     return llvm::makeIntrusiveRefCnt<Search>(std::move(base), *this, request);
 }
 
+namespace {
+bool isExpandedCompoundLiteral(llvm::ArrayRef<tok::TokenKind> toks) {
+    size_t lo = 0, hi = toks.size();
+    auto matchingClose = [&](size_t openIdx, tok::TokenKind openKind, tok::TokenKind closeKind) -> size_t {
+        unsigned depth = 0;
+        for (size_t i = openIdx; i < hi; ++i) {
+            if (toks[i] == openKind) ++depth;
+            else if (toks[i] == closeKind) {
+                if (--depth == 0) return i;
+            }
+        }
+        return hi;
+    };
+    while (lo + 1 < hi && toks[lo] == tok::l_paren &&
+           matchingClose(lo, tok::l_paren, tok::r_paren) == hi - 1) {
+        ++lo;
+        --hi;
+    }
+    if (lo >= hi || toks[lo] != tok::l_paren) return false;
+    size_t rparen = matchingClose(lo, tok::l_paren, tok::r_paren);
+    if (rparen <= lo + 1 || rparen + 1 >= hi) return false;
+    for (size_t i = lo + 1; i < rparen; ++i) {
+        if (toks[i] == tok::l_brace || toks[i] == tok::semi) return false;
+    }
+    if (toks[rparen + 1] != tok::l_brace) return false;
+    if (matchingClose(rparen + 1, tok::l_brace, tok::r_brace) != hi - 1) return false;
+    for (size_t i = rparen + 1; i + 1 < hi; ++i) {
+        if (toks[i] == tok::l_paren && toks[i + 1] == tok::l_brace) return false;
+    }
+    return true;
+}
+} // namespace
+
 void QueryState::enter(CompilerInstance &ci) {
-    ci.getPreprocessor().addPPCallbacks(std::make_unique<Includes>(ci.getSourceManager(), *this));
+    auto &pp = ci.getPreprocessor();
+    auto &sm = ci.getSourceManager();
+    pp.addPPCallbacks(std::make_unique<Includes>(sm, *this));
+    enum class State { Outside, SawProbeName, InBody, SawTypedef, SawTypeof, InExpr, AfterExpr };
+    struct ProbeWatcher {
+        const SourceManager &sm;
+        std::unordered_map<size_t, bool> &results;
+        State state = State::Outside;
+        unsigned parenDepth = 0;
+        std::vector<tok::TokenKind> kinds;
+        bool overflowed = false;
+        ProbeWatcher(const SourceManager &sm, std::unordered_map<size_t, bool> &results)
+            : sm(sm), results(results) {}
+
+        void operator()(const Token &tok) {
+            if (tok.isAnnotation()) return;
+            const bool mainFile = sm.isWrittenInMainFile(sm.getExpansionLoc(tok.getLocation()));
+            switch (state) {
+            case State::Outside:
+                if (mainFile && tok.is(tok::identifier) && tok.getIdentifierInfo() &&
+                    tok.getIdentifierInfo()->isStr("__titan_query_probe")) {
+                    state = State::SawProbeName;
+                }
+                break;
+            case State::SawProbeName:
+                if (mainFile && tok.is(tok::l_brace)) state = State::InBody;
+                else if (mainFile && tok.is(tok::semi)) state = State::Outside;
+                break;
+            case State::InBody:
+                if (mainFile && tok.is(tok::r_brace)) state = State::Outside;
+                else if (mainFile && tok.is(tok::kw_typedef)) state = State::SawTypedef;
+                break;
+            case State::SawTypedef:
+                if (mainFile && (tok.is(tok::kw_typeof) || tok.is(tok::kw_typeof_unqual)))
+                    state = State::SawTypeof;
+                else state = State::InBody;
+                break;
+            case State::SawTypeof:
+                if (mainFile && tok.is(tok::l_paren)) {
+                    state = State::InExpr;
+                    parenDepth = 1;
+                    kinds.clear();
+                    overflowed = false;
+                } else {
+                    state = State::InBody;
+                }
+                break;
+            case State::InExpr:
+                if (tok.is(tok::l_paren)) ++parenDepth;
+                else if (tok.is(tok::r_paren) && --parenDepth == 0) {
+                    state = State::AfterExpr;
+                    break;
+                }
+                if (!overflowed) {
+                    if (kinds.size() < 65536) kinds.push_back(tok.getKind());
+                    else overflowed = true;
+                }
+                break;
+            case State::AfterExpr:
+                if (mainFile && tok.is(tok::identifier) && tok.getIdentifierInfo()) {
+                    llvm::StringRef name = tok.getIdentifierInfo()->getName();
+                    size_t idx = 0;
+                    if (name.consume_front("__titan_query_") && !name.getAsInteger(10, idx) && idx > 0) {
+                        results[idx] = !overflowed && isExpandedCompoundLiteral(kinds);
+                    }
+                }
+                kinds.clear();
+                state = State::InBody;
+                break;
+            }
+        }
+    };
+    pp.setTokenWatcher(ProbeWatcher(sm, probe_compound_literals));
 }
 
 bool QueryState::answer(CompilerInstance &ci, const titan_clang_request &request,
                         titan_clang_result &out, std::string &error) {
-    return Facts(ci, request, incomplete_probes, bytes, error).encode(observations, out);
+    return Facts(ci, request, incomplete_probes, probe_compound_literals, bytes, error).encode(observations, out);
 }

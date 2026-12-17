@@ -813,17 +813,30 @@ end
 struct inc_s;
 union inc_u;
 typedef struct inc_s inc_td;
+typedef void inc_void_td;
 int inc_dup_proto(int a, int a);
 #define INC_LITERAL(type) (type)
+#define INC_MAKE(T, x) ((T){ x })
+#define INC_WRAP(X) X
+#define INC_ASVOID(X) (void)
 #define INC_MY_VOID void
 #define INC_UNION ((union inc_u){ 0 })
 #define INC_TYPEDEF ((inc_td){ 0 })
 #define INC_ALIAS INC_TYPEDEF
 #define INC_HELPER INC_LITERAL(struct inc_s){ 0 }
+#define INC_BY_MAKE INC_MAKE(struct inc_s, 1)
+#define INC_BY_WRAP INC_WRAP(((struct inc_s){ 1 }))
+#define INC_MANY ((inc_td){ 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63 })
 #define INC_VOID_CL ((void){ 0 })
+#define INC_VOID_TD ((inc_void_td){ 0 })
+#define INC_VOID_FN INC_ASVOID(int){ 0 }
+#define INC_VOID_TYPEOF ((__typeof__(void)){ 0 })
 #define INC_VOID_MACRO ((INC_MY_VOID){ 0 })
 #define INC_GNU_STMT ({ struct inc_s v; v; })
+#define INC_NESTED_GNU ((struct inc_s){ ({ struct inc_s broken; broken; }) })
 #define INC_MEMBER ((struct inc_s){ 0 }).x
+#define INC_COND (1 ? ((inc_td){ 1 }) : ((inc_td){ 2 }))
+#define INC_DEREF *(&(inc_td){ 1 })
 ]])
   const inc_env = header_env(work, "item60_inc", "item60_incomplete.h")
   const inc_pos: const {const {string}} = {
@@ -831,11 +844,17 @@ int inc_dup_proto(int a, int a);
     {"INC_TYPEDEF", "C macro 'INC_TYPEDEF' is a compound literal that Titan does not import: incomplete type"},
     {"INC_ALIAS", "C macro 'INC_ALIAS' is a compound literal that Titan does not import: incomplete type"},
     {"INC_HELPER", "C macro 'INC_HELPER' is a compound literal that Titan does not import: incomplete type"},
+    {"INC_BY_MAKE", "C macro 'INC_BY_MAKE' is a compound literal that Titan does not import: incomplete type"},
+    {"INC_BY_WRAP", "C macro 'INC_BY_WRAP' is a compound literal that Titan does not import: incomplete type"},
+    {"INC_MANY", "C macro 'INC_MANY' is a compound literal that Titan does not import: incomplete type"},
   }
   for i = 1, #inc_pos do
     resolve_fail(client, p, inc_env, {q_val(inc_pos[i][1])}, inc_pos[i][2])
   end
-  const inc_neg: const {string} = {"INC_VOID_CL", "INC_VOID_MACRO", "INC_GNU_STMT", "INC_MEMBER"}
+  const inc_neg: const {string} = {
+    "INC_VOID_CL", "INC_VOID_TD", "INC_VOID_FN", "INC_VOID_TYPEOF",
+    "INC_VOID_MACRO", "INC_GNU_STMT", "INC_NESTED_GNU", "INC_MEMBER", "INC_COND", "INC_DEREF",
+  }
   for i = 1, #inc_neg do
     case client:resolve(p.spec, inc_env, {q_val(inc_neg[i])}, running)
     when ok(_) then raise "expected failure for " .. inc_neg[i]
@@ -847,9 +866,10 @@ int inc_dup_proto(int a, int a);
         inc_neg[i] .. " falsely classified as compound literal: " .. msg)
     end
   end
+  -- B2: preserve chronological first hard error when recovery is not legal.
   fs.write_file(path.join(work, "item60_broken_hdr.h"), [[
 struct inc_s;
-static void bad_fn(void) { struct inc_s broken_header_var; }
+static void bad_fn(void) { struct inc_s broken_header_var; int after = missing_ident; }
 #define INC_IN_BROKEN ((struct inc_s){ 0 })
 ]])
   const broken_env = header_env(work, "item60_broken", "item60_broken_hdr.h")
@@ -859,6 +879,7 @@ static void bad_fn(void) { struct inc_s broken_header_var; }
   when failed(issues) then
     const broken_msg = issue_msg(issues[1])
     test.assert(strings.find(broken_msg, "variable has incomplete type") ~= nil, "broken header got: " .. broken_msg)
+    test.assert(strings.find(broken_msg, "missing_ident") == nil, "broken header masked first error: " .. broken_msg)
     test.assert(strings.find(broken_msg, "compound literal that Titan does not import") == nil,
       "broken header falsely classified as compound literal: " .. broken_msg)
   end
