@@ -342,6 +342,133 @@ const cases = [
       }
     },
   ],
+  [
+    'cli.playground_c2.test_workspace_isolation_fatal_reactor_reboot_and_pack_framing',
+    async () => {
+      // Compile two tiny real relocatable Wasm objects returning 37 and 58.
+      const cc = join(wasiSdk, 'bin', 'clang');
+      const isoDir = join(workRoot, 'iso');
+      mkdirSync(isoDir, { recursive: true });
+      const mkObj = (name, val) => {
+        const src = join(isoDir, `${name}.c`);
+        const obj = join(isoDir, `${name}.o`);
+        writeFileSync(src, `int constant(void) { return ${val}; }\n`);
+        execFileSync(cc, ['--target=wasm32-wasip1', '-O2', '-c', src, '-o', obj], { stdio: 'inherit' });
+        return readFileSync(obj);
+      };
+      const obj37 = mkObj('c37', 37);
+      const obj58 = mkObj('c58', 58);
+      const mod = new WebAssembly.Module(builtWorkerBytes);
+      const ldArgs = (inp = '/sdk/main.o', out = '/out/app.wasm') => [
+        'wasm-ld', '--no-entry', '--export=constant', inp, '-o', out,
+      ];
+      const runLinked = (w, opts = {}) => {
+        const bytes = w.link({ args: ldArgs(), ...opts });
+        return new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports.constant();
+      };
+
+      // B1: Persistent read-only mount isolation across all 8 collision/cleanup scenarios.
+      const b1Cases = [
+        ['temp overlaps mount via ..', (w) => runLinked(w, { files: { '/work/../sdk/main.o': obj58 } })],
+        ['temp overlaps mount on error', (w) => runLinked(w, { files: { '/sdk/main.o': obj58 }, args: ldArgs('/work/missing.o') })],
+        ['outputPath overlaps mount', (w) => runLinked(w, { files: { '/work/main.o': obj58 }, args: ldArgs('/work/main.o', '/sdk/main.o'), outputPath: '/sdk/main.o' })],
+        ['ld -o overlaps mount', (w) => runLinked(w, { files: { '/work/main.o': obj58 }, args: ldArgs('/work/main.o', '/sdk/main.o') })],
+        ['staging exception discards partial files', (w) => runLinked(w, { files: { '/work/main.o': obj58, '/work/main.o/x': obj37 }, args: ldArgs('/work/main.o') })],
+        ['alternate untracked -o discarded', (w) => runLinked(w, { args: ldArgs('/sdk/main.o', '/out/untracked.wasm') })],
+        ['temp input collides with outputPath', (w) => runLinked(w, { files: { '/out/app.wasm': obj58 }, args: ldArgs('/sdk/main.o', '/out/elsewhere.wasm') })],
+      ];
+      for (const [label, op] of b1Cases) {
+        const w = await openLlvmWorker({ module: mod });
+        try {
+          w.mountFiles({ '/sdk/main.o': obj37 });
+          assert.equal(runLinked(w), 37, `baseline ${label}`);
+          assert.throws(() => op(w), /./, `expected rejection for ${label}`);
+          assert.equal(runLinked(w), 37, `reused mounted sdk after ${label}`);
+          if (label === 'staging exception discards partial files') {
+            assert.throws(() => runLinked(w, { args: ldArgs('/work/main.o') }), /cannot open|no such file/i);
+          }
+          if (label === 'alternate untracked -o discarded') {
+            assert.throws(() => runLinked(w, { args: ldArgs('/out/untracked.wasm') }), /cannot open|no such file/i);
+          }
+        } finally {
+          w.dispose();
+        }
+      }
+      // Ephemeral workspace directories (`/work/sub`) are also discarded on return.
+      {
+        const w = await openLlvmWorker({ module: mod });
+        try {
+          w.mountFiles({ '/sdk/main.o': obj37 });
+          assert.equal(runLinked(w, { files: { '/work/sub/other.o': obj58 }, args: ldArgs('/work/sub/other.o') }), 58);
+          assert.equal(runLinked(w, { files: { '/work/sub': obj37 }, args: ldArgs('/work/sub') }), 37);
+          assert.equal(runLinked(w), 37);
+        } finally {
+          w.dispose();
+        }
+      }
+
+      // B2: Ordinary non-fatal link rc errors keep the fast warm reactor; proc_exit
+      // on non-relocatable 8-byte Wasm reboots cleanly once and preserves mounted SDK!
+      const origInstance = WebAssembly.Instance;
+      let instCount = 0;
+      WebAssembly.Instance = new Proxy(origInstance, {
+        construct(target, argList) {
+          instCount++;
+          return Reflect.construct(target, argList);
+        },
+      });
+      try {
+        const w = await openLlvmWorker({ module: mod });
+        try {
+          w.mountFiles({ '/sdk/main.o': obj37 });
+          const runConst = () => {
+            const linked = w.link({ args: ldArgs('/sdk/main.o') });
+            return new origInstance(new WebAssembly.Module(linked)).exports.constant();
+          };
+          assert.equal(runConst(), 37);
+          assert.equal(instCount, 1);
+
+          // Ordinary non-fatal errors do NOT re-instantiate the reactor.
+          for (const opts of [
+            { args: ldArgs('/not-there.o') },
+            { files: { '/work/test.o': new Uint8Array([1, 2, 3]) }, args: ldArgs('/work/test.o') },
+            { args: [...ldArgs('/sdk/main.o'), '-o', '/bad/name'] },
+            { args: [...ldArgs('/sdk/main.o'), '--bad-option'] },
+          ]) {
+            assert.throws(() => w.link(opts), /./);
+            assert.equal(runConst(), 37);
+            assert.equal(instCount, 1, 'ordinary link error should reuse warm reactor');
+          }
+
+          // Fatal proc_exit (8-byte empty non-relocatable Wasm) abandons & reboots once!
+          assert.throws(
+            () => w.link({ files: { '/work/test.o': new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]) }, args: ldArgs('/work/test.o') }),
+            /exited unexpectedly/i,
+          );
+          assert.equal(instCount, 2, 'fatal proc_exit must reboot reactor cleanly');
+          assert.equal(runConst(), 37, 'mounted SDK must remain usable after reactor reboot');
+          assert.equal(runConst(), 37);
+          assert.equal(instCount, 2);
+        } finally {
+          w.dispose();
+        }
+      } finally {
+        WebAssembly.Instance = origInstance;
+      }
+
+      // B3: parseBrowserTargetPack rejects truncated settings, unknown profile, and trailing bytes.
+      const packBytes = readFileSync(join(pw, 'target.tpk'));
+      assert.equal(parseBrowserTargetPack(packBytes).profile, 'validation');
+      const factsEnd = 72 + packBytes.readUInt32LE(68);
+      assert.throws(() => parseBrowserTargetPack(packBytes.subarray(0, factsEnd + 4)), /settings framing/i);
+      assert.throws(() => parseBrowserTargetPack(Buffer.concat([packBytes, Buffer.from([0])])), /settings framing/i);
+      const badProf = Buffer.from(packBytes);
+      const profLen = badProf.readUInt32LE(factsEnd + 4);
+      assert.equal(profLen, 'validation'.length);
+      badProf.write('bad-format', factsEnd + 8, 'ascii');
+      assert.throws(() => parseBrowserTargetPack(badProf), /unknown target pack profile/i);
+    },
+  ],
 ];
 
 try {

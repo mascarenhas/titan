@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 
 const MAX_GZIP_BYTES = 25 * 1024 * 1024;
+const MAX_RAW_BYTES = 128 * 1024 * 1024;
 const REQUIRED_EXPORTS = [
   'memory',
   '_initialize',
@@ -207,6 +208,9 @@ export async function buildPlaygroundLlvmWorker(opts) {
     execFileSync(cxx, linkArgs, { stdio: 'inherit' });
 
     const wasmBytes = readFileSync(opts.out);
+    if (wasmBytes.length > MAX_RAW_BYTES) {
+      throw new Error(`raw worker ${wasmBytes.length} exceeds 128 MiB decoded cap`);
+    }
     const audit = await auditWorker(wasmBytes, mapFile);
     const sha256 = createHash('sha256').update(wasmBytes).digest('hex');
 
@@ -214,8 +218,8 @@ export async function buildPlaygroundLlvmWorker(opts) {
     if (opts.gzip) {
       mkdirSync(dirname(opts.gzip), { recursive: true });
       const gz = gzipSync(wasmBytes, { level: 9 });
-      if (gz.length > MAX_GZIP_BYTES) {
-        throw new Error(`compressed worker ${gz.length} exceeds 25 MiB static-host cap`);
+      if (gz.length >= MAX_GZIP_BYTES) {
+        throw new Error(`compressed worker ${gz.length} must stay strictly under 25 MiB static-host cap`);
       }
       writeFileSync(opts.gzip, gz);
       gzipBytes = gz.length;

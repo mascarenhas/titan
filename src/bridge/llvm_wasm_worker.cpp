@@ -1,8 +1,9 @@
 /* Offline WebAssembly reactor worker for the Titan 0.7 browser playground.
  *
  * Reuses src/bridge/llvm.c and src/bridge/llvm_replay.c compiled with
- * -DTITAN_LLVM_WASM_ONLY (WebAssembly backend only, zero Clang, zero textual
- * LLVM IR parser) alongside lld::wasm::link inside one WASI preview1 reactor.
+ * -DTITAN_LLVM_WASM_ONLY (WebAssembly backend only, zero Clang frontend, zero
+ * exposed textual LLVM IR parser entry) alongside lld::wasm::link inside one
+ * WASI preview1 reactor.
  */
 #include "llvm.h"
 #include "lld/Common/Driver.h"
@@ -68,17 +69,13 @@ int titan_wasm_link(int argc, const char *const *argv) {
         args.push_back(argv[i]);
     }
     std::string out_buf;
-    std::string err_buf;
     llvm::raw_string_ostream out_stream(out_buf);
-    llvm::raw_string_ostream err_stream(err_buf);
     const lld::DriverDef drivers[] = {{lld::Wasm, &lld::wasm::link}};
-    const lld::Result result = lld::lldMain(args, out_stream, err_stream, drivers);
+    const lld::Result result = lld::lldMain(args, out_stream, llvm::errs(), drivers);
     out_stream.flush();
-    err_stream.flush();
+    llvm::errs().flush();
     g_link_can_run_again = result.canRunAgain ? 1 : 0;
-    if (!err_buf.empty()) {
-        g_link_error = std::move(err_buf);
-    } else if (!out_buf.empty() && result.retCode != 0) {
+    if (!out_buf.empty() && result.retCode != 0) {
         g_link_error = std::move(out_buf);
     }
     if (!result.canRunAgain && result.retCode == 0) {
