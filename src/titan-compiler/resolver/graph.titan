@@ -104,7 +104,7 @@ local record Job
   const ordered: {SourceModule}
   const bindings: {Binding}
   const plan: {string: Planned}
-  const previous: {string: types.InterfaceSnapshot}
+  const previous: {string: {types.InterfaceSnapshot}}
   const modules: {analysis.Module}
   const other_issues: {diagnostic.Issue}
   const catalog: Catalog
@@ -228,10 +228,15 @@ local function Job:check(frame: Frame, tree: syntax.ModuleSyntax): checker.Check
     case attempted when failed(issues) then return checker.Check(nil, issues, {}) end
   end
   const result = take(attempted, self.cancel)
-  const prior? = self.previous[tree.name]
-  if prior and result.checked and not same_projection(prior, result.checked:declared_interface()) then
-    const message = "source module '" .. tree.name .. "' does not match a compiled interface already used in this compilation"
-    return checker.Check(nil, {issue(nil, "InconsistentSelection", message)}, {})
+  const priors? = self.previous[tree.name]
+  if priors and result.checked then
+    const declared = result.checked:declared_interface()
+    for i = 1, #priors do
+      if not same_projection(priors[i], declared) then
+        const message = "source module '" .. tree.name .. "' does not match a compiled interface already used in this compilation"
+        return checker.Check(nil, {issue(nil, "InconsistentSelection", message)}, {})
+      end
+    end
   end
   return result
 end
@@ -304,13 +309,16 @@ function resolve(files: Files, roots: const {string}, destination: target.Target
                  providers: Providers?, options: Options?, observer: Observer?): diagnostic.Result<|Graph|>
   checkpoint(cancel)
   const policy = options or Options(nil, nil, false)
-  const catalog = Catalog(roots, destination, request.overlays, {}, Captured({}, {}, {}), policy)
+  const catalog = Catalog(roots, destination, request.overlays, {}, Captured({}, {}, {}), policy, {})
   const inputs = take(sources(Recording(files, catalog.files), roots, destination.source_label, request.overlays,
                               policy.installed_source), cancel)
   const current = job(inputs, catalog, cancel, queries, nil, nil, observer)
   if providers then current:plan_imports(request.roots, providers) end
   for i = 1, #request.roots do current:visit(request.roots[i]) end
-  if providers then providers:validate(current.bindings, cancel) end
+  if providers then
+    providers:validate(current.bindings, cancel)
+    providers:capture_siblings(current.bindings, catalog.siblings, cancel)
+  end
   checkpoint(cancel)
   return diagnostic.Result.ok({ ordered = current.ordered as const {SourceModule}, bindings = current.bindings as const {Binding},
       modules = current.modules as const {analysis.Module}, other_issues = current.other_issues as const {diagnostic.Issue},
@@ -336,7 +344,9 @@ function Graph:extend_synthetic(files: Files, name: string, file: source.SourceF
   for k, v in iteration.pairs(base.files.bytes) do captured.bytes[k] = v end
   const owners: {string: string} = {}
   for k, v in iteration.pairs(base.owners) do owners[k] = v end
-  const catalog = Catalog(base.roots, base.target, base.overlays, owners, captured, base.options)
+  const siblings: {string: Provider} = {}
+  for k, v in iteration.pairs(base.siblings) do siblings[k] = v end
+  const catalog = Catalog(base.roots, base.target, base.overlays, owners, captured, base.options, siblings)
   const inputs = take(sources(Recording(files, catalog.files), base.roots, base.target.source_label,
                               base.overlays, base.options.installed_source), cancel)
   const current = job(inputs, catalog, cancel, queries, nil, name)
@@ -362,7 +372,10 @@ function Graph:extend_synthetic(files: Files, name: string, file: source.SourceF
   current.plan[name] = Planned.frame(Frame(name, Input.source(unit, tree), edges, {}, {}, 1))
   if providers then current:plan_edges(edges, providers) end
   current:visit(name)
-  if providers then providers:validate(current.bindings, cancel) end
+  if providers then
+    providers:validate(current.bindings, cancel)
+    providers:capture_siblings(current.bindings, catalog.siblings, cancel)
+  end
   checkpoint(cancel)
   return diagnostic.Result.ok({ ordered = current.ordered as const {SourceModule},
       bindings = current.bindings as const {Binding}, modules = current.modules as const {analysis.Module},

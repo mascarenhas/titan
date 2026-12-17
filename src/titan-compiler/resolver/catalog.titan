@@ -68,6 +68,7 @@ local record Catalog
   const owners: {string: string}
   const files: Captured
   const options: Options
+  const siblings: {string: Provider}
 end
 
 local record Probe
@@ -148,6 +149,11 @@ local function Graph:seed(current: Job, owner: string, edits: const {analysis.Ov
     end
     if not changed[module.name] then current.selected[module.name] = State.checked(module) end
   end
+  for name, provider in iteration.pairs(self.catalog.siblings) do
+    if not current.selected[name] and not changed[name] then
+      current.selected[name] = State.compiled(provider)
+    end
+  end
 end
 
 local function Catalog:revision(base: analysis.Analysis, filename: string): source.SourceFile?
@@ -188,7 +194,7 @@ function Graph:complete(request: analysis.CompletionRequest, cancel: diagnostic.
   end
   const probe = Probe(owner, prepared.hole, previous, nil)
   -- Never modify the snapshot during a speculative request.
-  const ephemeral = Catalog(base.roots, base.target, edits, {}, base.files, base.options)
+  const ephemeral = Catalog(base.roots, base.target, edits, {}, base.files, base.options, base.siblings)
   const current = job(inputs, ephemeral, cancel, nil, probe)
   self:seed(current, owner, request.overlays)
   current:visit(owner)

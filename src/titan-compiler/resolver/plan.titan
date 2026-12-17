@@ -66,6 +66,13 @@ local record Demand
   source_required: boolean
 end
 
+local function record_previous(previous: {string: {types.InterfaceSnapshot}}, name: string,
+                               view: types.InterfaceSnapshot)
+  local list? = previous[name]
+  if not list then list = {}; previous[name] = list end
+  (list as {types.InterfaceSnapshot})[#(list as {types.InterfaceSnapshot}) + 1] = view
+end
+
 local function Job:plan_demands(initial: const {Demand}, explicit: {string: boolean}, providers: Providers)
   if providers.destination.abi_key ~= self.target.abi_key or providers.destination.triple ~= self.target.triple then
     raise Stop.failed({issue(nil, "ProviderTarget", "provider search and source destination disagree")})
@@ -78,6 +85,10 @@ local function Job:plan_demands(initial: const {Demand}, explicit: {string: bool
     if self.selected[name] then return end
     const prior? = demands[name]
     if prior then
+      if origin and (not prior.origin or prior.origin.canonical_path ~= origin.canonical_path) then
+        const carried? = providers:claim(name, origin.relative_path, origin.canonical_path, origin.shared, self.cancel)
+        if carried then record_previous(self.previous, name, carried.view) end
+      end
       if required and not prior.source_required then
         prior.source_required = true
         const old? = self.plan[name]
@@ -86,7 +97,7 @@ local function Job:plan_demands(initial: const {Demand}, explicit: {string: bool
           when frame(frame) then
             case frame.input
             when compiled(provider) then
-              self.previous[name] = provider.view
+              record_previous(self.previous, name, provider.view)
               queue[#queue + 1] = prior
             end
           end

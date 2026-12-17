@@ -140,12 +140,25 @@ local function Providers:find(name: string, cancel: diagnostic.Cancel): Provider
   end
 end
 
+local function mangle_name(name: string): string
+  return (strings.gsub(name, "[.-]", function(_: string): string return "_" end))
+end
+
 -- A dormant archive sibling does not demand its dependencies, but its
 -- physical definition still conflicts with an independently selected owner.
 -- Rebuild the set from final reachable bindings, never speculative probes.
 local function Providers:validate(bindings: {Binding}, cancel: diagnostic.Cancel)
   const selected: {string: Binding}, carried: {string: string}, seen: {string: boolean} = {}, {}, {}
-  for i = 1, #bindings do selected[bindings[i].name] = bindings[i] end
+  const mangled: {string: string} = {}
+  for i = 1, #bindings do
+    const name = bindings[i].name
+    selected[name] = bindings[i]
+    const key = mangle_name(name)
+    if mangled[key] and mangled[key] ~= name then
+      raise Stop.failed({issue(nil, "SymbolCollision", "modules '" .. mangled[key] .. "' and '" .. name .. "' have the same native symbol")})
+    end
+    mangled[key] = name
+  end
   for i = 1, #bindings do
     const provider? = bindings[i].provider
     if provider and not provider.shared and not seen[provider.canonical_path] then
@@ -159,7 +172,41 @@ local function Providers:validate(bindings: {Binding}, cancel: diagnostic.Cancel
         if prior and prior ~= file or binding and (not binding.provider or binding.provider.canonical_path ~= file) then
           raise Stop.failed({issue(file, "DuplicateOwner", "archive contains independently selected module '" .. name .. "'")})
         end
-        carried[name] = file
+        const key = mangle_name(name)
+        if mangled[key] and mangled[key] ~= name then
+          raise Stop.failed({issue(file, "SymbolCollision", "modules '" .. mangled[key] .. "' and '" .. name .. "' have the same native symbol")})
+        end
+        carried[name], mangled[key] = file, name
+      end
+    end
+  end
+end
+
+-- Capture unimported siblings from finalized selected static archives for
+-- closed-world completion without disk I/O or creating ordinary bindings.
+local function Providers:capture_siblings(bindings: {Binding}, dest: {string: Provider}, cancel: diagnostic.Cancel)
+  const selected: {string: boolean}, seen: {string: boolean} = {}, {}
+  for i = 1, #bindings do selected[bindings[i].name] = true end
+  for i = 1, #bindings do
+    const provider? = bindings[i].provider
+    if provider and not provider.shared and not seen[provider.canonical_path] then
+      const file = provider.canonical_path
+      seen[file] = true
+      const image? = self.images[file]
+      if image then
+        const names = image.index.names
+        for j = 1, #names do
+          checkpoint(cancel)
+          const name = names[j]
+          if not selected[name] and not dest[name] then
+            const sibling? = self:claim(name, provider.relative_path, file, false, cancel)
+            if sibling then dest[name] = sibling end
+          catch
+            if error is Stop then
+              case error as Stop when cancelled() then raise end
+            else raise end
+          end
+        end
       end
     end
   end
