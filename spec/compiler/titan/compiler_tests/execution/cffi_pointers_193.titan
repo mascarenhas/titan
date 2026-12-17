@@ -1,0 +1,7 @@
+-- S0 c_ffi_pointer_conversions_spec.lua@193: unsafe C object-pointer conversion code generation preserves the nested callback-pointer unsafe fallback
+foreign import "cffi_pointers_4.h"
+
+function nested_callback_pointer(): integer
+    return ffi.ffi_accept_const_pointer(
+        ffi.ffi_get_mutable_pointer()) as integer
+end

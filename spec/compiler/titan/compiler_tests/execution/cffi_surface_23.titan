@@ -1,0 +1,16 @@
+-- S0 c_ffi_surface_types_spec.lua@23: surface C99 type code generation allocates and accesses primitive owned arrays directly
+function exercise(): integer
+    const ints: owned int[] = foreign int.new_array(2)
+    ints[0] = 37
+    ints[1] = 5
+    const chars: owned char[] = foreign char.new_array(3)
+    const floats: owned float[] =
+        foreign float.new_array(1)
+    return ints[0] as integer + ints[1] as integer
+        + #chars + #floats
+end
+
+function layout(): integer
+    return foreign bool.sizeof + foreign signed char.alignof
+        + foreign unsigned long.sizeof + foreign long double.alignof
+end

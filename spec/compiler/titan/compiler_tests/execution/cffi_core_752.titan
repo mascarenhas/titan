@@ -1,0 +1,13 @@
+-- S0 c_ffi_spec.lua@752: C FFI code generation indexes C arrays, C pointers, and counted owned C arrays with 0-based indices
+foreign import "cffi_core_15.h"
+
+function sum(): integer
+    local owner = foreign ffi_int.new_array(3)
+    ffi.ffi_values[2] = 12
+    owner[1] = 5
+    return (ffi.ffi_values[2] as integer)
+        + (ffi.ffi_ptr[3] as integer)
+        + (owner[1] as integer)
+        + #ffi.ffi_values
+        + #owner
+end

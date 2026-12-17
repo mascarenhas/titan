@@ -160,10 +160,17 @@ local function Frame:c_argument(arg: syntax.Expr, ty: cmodel.CType, context: str
 end
 
 -- Preserve pre-promotion type evidence. Clang performs default promotions
--- for the destination, never the compiler host.
+-- for the destination, never the compiler host. An array argument still
+-- decays to a pointer to its first element (C11 6.3.2.1).
+local function decayed(storage: cmodel.CType): cmodel.CType
+  case cmodel.normalized(storage) when array(item) then return cmodel.CType.pointer(item) end
+  return storage
+end
+
 local function State:variadic_type(ty: types.Type, span: source.Span): cmodel.CType?
   case ty
-  when foreign(raw) then return raw
+  when foreign(raw) then return decayed(raw)
+  when owned(storage) then return decayed(storage)
   when integer() then return self:c_builtin("lua_Integer", span)
   when string() then
     const char? = self:c_builtin("char", span)

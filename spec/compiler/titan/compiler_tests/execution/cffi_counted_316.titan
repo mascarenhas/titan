@@ -1,0 +1,10 @@
+-- S0 c_ffi_counted_strings_spec.lua@316: counted C pointer-to-string code generation converts counted strings to bytes in direct C variadic arguments
+foreign import "stdio.h"
+function prefixes(): string
+    const pointer: foreign const *char = "abcdef"
+    const missing: foreign *char = nil
+    local output = foreign char.new_array(16)
+    ffi.snprintf(output, 16, "%s|%s|",
+        pointer as string(3), missing as string(0))
+    return (output as foreign *char) as string
+end

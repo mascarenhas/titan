@@ -1,0 +1,20 @@
+-- S0 c_ffi_stack_objects_spec.lua@715: automatic C object code generation builds a nested process-options, stdio-array, and tagged address shape
+foreign import "cffi_stack_4.h"
+
+function shape(): integer
+    local options = foreign ffi_process_options.new()
+    local stdio =
+        foreign ffi_stdio_container.new_array(3)
+    local address = foreign ffi_address.new()
+
+    options.stdio = stdio
+    options.stdio_count = #stdio
+    stdio[0].data.stream =
+        ffi.ffi_pipe_pointer as foreign *ffi_stream
+    address.flags = 0
+    return options.stdio_count as integer
+        + address.flags as integer
+        + ffi.ffi_stream_matches_pipe(
+            stdio, ffi.ffi_pipe_pointer
+          ) as integer
+end

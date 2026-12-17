@@ -1,0 +1,11 @@
+-- S0 c_ffi_spec.lua@1667: C FFI code generation calls static header functions and C function pointer values
+foreign import "cffi_core_38.h"
+
+function sum(): integer
+    const cb: foreign ffi_callback = ffi.ffi_add1
+    const chosen = ffi.ffi_choose()
+    return (ffi.ffi_add1(1) as integer)
+        + (cb(4) as integer)
+        + (ffi.ffi_apply(ffi.ffi_add1, 5) as integer)
+        + (chosen(6) as integer)
+end

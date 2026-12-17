@@ -1,0 +1,65 @@
+-- S0 c_ffi_allocation_constructors_spec.lua@415: constructor-selected C allocation code generation keeps loop-scoped borrowed pointer slots live for deferred release after a caught error before decode
+foreign import "stdlib.h"
+foreign type RawSlot = *void
+
+local foreign function acquire_slot(slot: *(*void), tag: int): int
+    local raw = ffi.malloc(foreign int.sizeof as size_t)
+    if raw == nil then return 0 end
+    local payload = raw as *int
+    payload[0] = tag
+    slot[0] = raw
+    return 1
+end
+
+local foreign function decode_slot(slot: *(*void)): int
+    local raw = slot[0]
+    slot[0] = nil
+    if raw == nil then return -1 end
+    local payload = raw as *int
+    local tag = payload[0]
+    ffi.free(raw)
+    return tag
+end
+
+local foreign function release_slot(slot: *(*void)): int
+    local raw = slot[0]
+    slot[0] = nil
+    if raw == nil then return 0 end
+    local payload = raw as *int
+    local tag = payload[0]
+    ffi.free(raw)
+    return tag
+end
+
+local function fail_before_decode()
+    raise "expected before decode"
+end
+
+function exercise(): integer
+    local released = 0
+    local decoded = 0
+    local caught = 0
+    for attempt = 1, 2 do
+        const slot: foreign *RawSlot = foreign RawSlot.new_array(1)
+        defer do
+            released = released + (release_slot(slot) as integer)
+        end
+        if slot[0] ~= nil then
+            raise "loop pointer slot was not zero-initialized"
+        end
+        if acquire_slot(slot, (attempt * 10 + 7) as foreign int) == 0 then
+            raise "could not allocate slot payload"
+        end
+        if attempt == 1 then
+            fail_before_decode()
+        end
+        decoded = decoded + (decode_slot(slot) as integer)
+    catch
+        if error ~= "expected before decode" then
+            -- titan-lint: allow(catch-reraise-resets-trace): the 0.6 case re-raises the caught value
+            raise error
+        end
+        caught = caught + 1
+    end
+    return caught * 10000 + released * 100 + decoded
+end

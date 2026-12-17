@@ -1,0 +1,10 @@
+-- S0 c_ffi_owned_types_spec.lua@1039: source-written owned C type code generation scopes C-bearing callable tags to their defining module
+foreign import "cffi_owned_16.h"
+local a = import "compiler_tests.execution.cffi_owned_1039_owned_tag_a"
+local type Owner = owned *ffi_same
+
+function call_wrong(): integer
+    const raw: value = a.expose()
+    const read: function (Owner): integer = raw
+    return read(foreign ffi_same.new())
+end

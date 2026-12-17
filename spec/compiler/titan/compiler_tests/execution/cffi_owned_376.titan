@@ -1,0 +1,24 @@
+-- S0 c_ffi_owned_types_spec.lua@376: source-written owned C type code generation roots temporary counted character owners while strings allocate #stress
+foreign import "titan/ffi.h"
+foreign import "lua.h"
+
+local function temporary(size: integer): string
+    return foreign char.new_array(size) as string
+end
+
+function stress(generational: boolean): integer
+    if generational then
+        ffi.lua_gc(L, ffi.LUA_GCGEN, 0, 0)
+    else
+        ffi.lua_gc(L, ffi.LUA_GCINC, 0, 0, 0)
+    end
+    local total = 0
+    local i = 1
+    while i <= 400 do
+        const bytes = temporary(i % 33)
+        total = total + #bytes
+        ffi.lua_gc(L, ffi.LUA_GCCOLLECT)
+        i = i + 1
+    end
+    return total
+end

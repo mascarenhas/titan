@@ -1,0 +1,16 @@
+-- S0 c_ffi_spec.lua@1523: C FFI code generation anchors GC TValue out-parameters before later calls can collect
+foreign import "cffi_core_34.h"
+
+function survives_gc_check_after_write(): integer
+    local raw: foreign TValue = nil
+    ffi.ffi_reset_outparam_finalized()
+    ffi.ffi_write_gc_value(L, raw)
+    ffi.ffi_collect(L)
+    if (ffi.ffi_was_outparam_finalized() as integer) ~= 0 then
+        return -1
+    end
+    if (ffi.ffi_is_userdata(raw) as integer) == 0 then
+        return -2
+    end
+    return 1
+end

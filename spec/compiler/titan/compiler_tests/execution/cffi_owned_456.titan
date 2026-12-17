@@ -1,0 +1,38 @@
+-- S0 c_ffi_owned_types_spec.lua@456: source-written owned C type code generation casts a record identity to void pointer once and keeps it rooted #stress
+foreign import "cffi_owned_7.h"
+foreign import "lua.h"
+
+local record Owner
+    local const marker: integer
+end
+local type Alias = Owner
+local made = 0
+
+local function make_owner(): Alias
+    made = made + 1
+    return Owner(57)
+end
+
+local function collect_and_reuse(): integer
+    ffi.lua_gc(L, ffi.LUA_GCCOLLECT)
+    local i = 1
+    while i <= 128 do
+        local _ = Owner(0 - i)
+        i = i + 1
+    end
+    ffi.lua_gc(L, ffi.LUA_GCCOLLECT)
+    return 11
+end
+
+function exercise(): integer
+    made = 0
+    const result = ffi.ffi_remember_record(
+        make_owner() as foreign ffi_void_pointer,
+        collect_and_reuse())
+    const raw: value =
+        ffi.ffi_saved_record_udata()
+    const restored: Owner = raw
+    return result as integer
+        + restored.marker
+        + made * 100
+end

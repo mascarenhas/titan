@@ -1,0 +1,14 @@
+-- S0 c_ffi_spec.lua@1604: C FFI code generation passes owned C arrays and Titan strings to C vararg functions
+foreign import "cffi_core_36.h"
+
+function formatted_len(s: string): integer
+    return ffi.ffi_vararg_string_length(0, s)
+end
+
+function formatted_owned_len(): integer
+    local msg = foreign ffi_char.new_array(3)
+    msg[0] = 79 as foreign ffi_char
+    msg[1] = 75 as foreign ffi_char
+    msg[2] = 0 as foreign ffi_char
+    return ffi.ffi_vararg_string_length(0, msg)
+end

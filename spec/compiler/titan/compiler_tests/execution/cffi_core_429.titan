@@ -1,0 +1,5 @@
+-- S0 c_ffi_spec.lua@429: C FFI code generation retains an enum typedef through a later tag-name macro
+foreign import "cffi_core_8.h"
+function run(): integer
+    return ffi.ffi_typedef_context_get() as integer
+end

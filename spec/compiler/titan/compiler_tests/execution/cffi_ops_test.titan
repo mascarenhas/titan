@@ -1,0 +1,117 @@
+-- Execution cases migrated from spec/coder/c_ffi_operators_spec.lua.
+local lua = import "lua"
+local test = import "test"
+local _ops_154 = import "compiler_tests.execution.cffi_ops_154"
+local _ops_188 = import "compiler_tests.execution.cffi_ops_188"
+local _ops_221 = import "compiler_tests.execution.cffi_ops_221"
+local _ops_252 = import "compiler_tests.execution.cffi_ops_252"
+local _ops_278 = import "compiler_tests.execution.cffi_ops_278"
+local _ops_370 = import "compiler_tests.execution.cffi_ops_370"
+
+local function run(script: string)
+  const chunk = lua.load(script, "=cffi_ops_test", nil)
+  chunk()
+end
+
+-- S0 c_ffi_operators_spec.lua@154: C FFI operator code generation increments C int and size_t fields and C array elements with literals
+function test_increments_c_int_and_size_t_fields_and_c_array_elements_with_literals(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_ops_154"
+local ok, err = pcall(function()
+local fills, length, element = test.increment()
+assert(fills == 8)
+assert(length == 10)
+assert(element == 12)
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_operators_spec.lua@188: C FFI operator code generation executes classified integer and floating literals with C semantics
+function test_executes_classified_integer_and_floating_literals_with_c_semantics(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_ops_188"
+local ok, err = pcall(function()
+assert(test.unsigned_minus_one(0) > 0)
+assert(test.unsigned_minus_one(1) == 0)
+assert(test.literal_shift(3) == 8)
+assert(test.floating_integer(1.25) == 2.5)
+assert(test.floating_fraction(1.25) == 0.625)
+assert(not test.comparison(0))
+assert(test.nonliteral(0, -1) == -1)
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_operators_spec.lua@221: C FFI operator code generation emits foreign-body magnitudes and contextual literals without Lua rounding
+function test_emits_foreign_body_magnitudes_and_contextual_literals_without_lua(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_ops_221"
+local ok, err = pcall(function()
+local large, hexadecimal, contextual = test.run()
+assert(large == 3000000007)
+assert(hexadecimal == 1)
+assert(contextual == 3)
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_operators_spec.lua@252: C FFI operator code generation emits lexer floating values without overflow warnings
+function test_emits_lexer_floating_values_without_overflow_warnings(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_ops_252"
+local ok, err = pcall(function()
+assert(test.operator_infinity(0.0) == math.huge)
+assert(test.foreign_value() == math.huge)
+assert(test.finite_value() == -0.5)
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_operators_spec.lua@278: C FFI operator code generation covers C arithmetic, bitwise, comparison, and pointer lowering once
+function test_covers_c_arithmetic_bitwise_comparison_and_pointer_lowering_once(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_ops_278"
+local ok, err = pcall(function()
+assert(test.arithmetic() == -6)
+assert(math.type(test.bitwise()) == "integer")
+assert(test.comparisons())
+assert(test.evaluation_order() == 312)
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_operators_spec.lua@370: C FFI operator code generation executes raw C arithmetic, comparison, and pointer semantics #stress
+function test_executes_raw_c_arithmetic_comparison_and_pointer_semantics(_: test.Context)
+  run([[
+local ffi_operators = require "compiler_tests.execution.cffi_ops_370"
+local ok, err = pcall(function()
+assert(ffi_operators.trunc_division() == -2)
+assert(ffi_operators.unary_minus() == -3)
+assert(ffi_operators.unary_complement() == 0xfffffff0)
+assert(ffi_operators.signed_remainder() == -1)
+assert(ffi_operators.unsigned_wrap())
+assert(ffi_operators.mixed_small(5) == 260)
+assert(ffi_operators.exceeds_uint(0x100000000))
+assert(not ffi_operators.exceeds_uint(7))
+assert(ffi_operators.floating_half() == 0.5)
+assert(ffi_operators.bitwise() == 0xaf)
+assert(ffi_operators.xor_value() == 0x5a)
+assert(ffi_operators.shifted() == 8)
+assert(ffi_operators.shifted_right() == 0x78)
+assert(ffi_operators.not_equal())
+assert(ffi_operators.array_value() == 33)
+assert(ffi_operators.pointer_difference() == 4)
+assert(ffi_operators.pointer_nil())
+assert(ffi_operators.unrelated_pointer_equality())
+assert(ffi_operators.function_pointer_equality())
+assert(ffi_operators.evaluation_order() == 312)
+assert(ffi_operators.effectful_nil_equality() == 1)
+end)
+assert(ok, err)
+]])
+end

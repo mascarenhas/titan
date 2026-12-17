@@ -1,0 +1,20 @@
+-- S0 c_ffi_operators_spec.lua@188: C FFI operator code generation executes classified integer and floating literals with C semantics
+function unsigned_minus_one(number: foreign unsigned int): integer
+    return number + -1
+end
+function literal_shift(number: foreign int): integer
+    return 1 << number
+end
+function floating_integer(number: foreign float): float
+    return number * 2
+end
+function floating_fraction(number: foreign float): float
+    return number * 0.5
+end
+function comparison(number: foreign unsigned int): boolean
+    return number < -1
+end
+function nonliteral(number: foreign unsigned int,
+                    delta: integer): integer
+    return number + delta
+end

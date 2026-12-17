@@ -1,0 +1,102 @@
+-- S0 c_ffi_operators_spec.lua@370: C FFI operator code generation executes raw C arithmetic, comparison, and pointer semantics #stress
+foreign import "cffi_ops_3.h"
+
+local nil_effects: integer = 0
+
+local function effectful_nil(): nil
+    nil_effects = nil_effects + 1
+    return nil
+end
+
+function trunc_division(): integer
+    return (ffi.ffi_neg_seven() / ffi.ffi_three()) as integer
+end
+
+function unary_minus(): integer
+    return (-ffi.ffi_three()) as integer
+end
+
+function unary_complement(): integer
+    return (~ffi.ffi_bits_low()) as integer
+end
+
+function signed_remainder(): integer
+    return (ffi.ffi_neg_seven() % ffi.ffi_three()) as integer
+end
+
+function unsigned_wrap(): boolean
+    return ffi.ffi_uint_max() + ffi.ffi_uint_one()
+        == ffi.ffi_uint_zero()
+end
+
+function mixed_small(offset: integer): integer
+    return (ffi.ffi_uchar_max() + offset) as integer
+end
+
+function exceeds_uint(length: integer): boolean
+    return length > ffi.FFI_UINT_MAX
+end
+
+function floating_half(): float
+    return (ffi.ffi_float_one() / 2.0) as float
+end
+
+function bitwise(): integer
+    return ((ffi.ffi_bits_a() & ffi.ffi_bits_b())
+        | ffi.ffi_bits_low()) as integer
+end
+
+function xor_value(): integer
+    return (ffi.ffi_bits_a() ~ ffi.ffi_bits_b()) as integer
+end
+
+function shifted(): integer
+    return (ffi.ffi_uchar_one()
+        << ffi.ffi_ulong_three()) as integer
+end
+
+function shifted_right(): integer
+    return (ffi.ffi_bits_a()
+        >> ffi.ffi_uchar_one()) as integer
+end
+
+function not_equal(): boolean
+    return ffi.ffi_uint_max() ~= ffi.ffi_uint_zero()
+end
+
+function array_value(): integer
+    return ffi.ffi_read_int(ffi.ffi_values + 2) as integer
+end
+
+function pointer_difference(): integer
+    return ffi.ffi_end() - ffi.ffi_begin()
+end
+
+function pointer_nil(): boolean
+    return ffi.ffi_null() == nil
+end
+
+function unrelated_pointer_equality(): boolean
+    return ffi.ffi_as_item() == ffi.ffi_as_other()
+end
+
+function function_pointer_equality(): boolean
+    return ffi.ffi_callback_a() == ffi.ffi_callback_b()
+end
+
+function evaluation_order(): integer
+    ffi.ffi_reset_log()
+    const sum = ffi.ffi_left() + ffi.ffi_right()
+    return (sum as integer) * 100
+        + (ffi.ffi_get_log() as integer)
+end
+
+function effectful_nil_equality(): integer
+    nil_effects = 0
+    const equal =
+        ffi.ffi_begin() == effectful_nil()
+    if equal then
+        return -1
+    end
+    return nil_effects
+end

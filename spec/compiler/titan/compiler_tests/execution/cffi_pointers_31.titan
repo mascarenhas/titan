@@ -1,0 +1,13 @@
+-- S0 c_ffi_pointer_conversions_spec.lua@31: unsafe C object-pointer conversion code generation emits one target cast and composes local aggregate address-taking
+foreign import "cffi_pointers_1.h"
+
+local function reinterpret(
+    pointer: foreign *ffi_source
+): foreign *ffi_target
+    return pointer
+end
+
+function local_address(): integer
+    local object: foreign ffi_source = ffi.ffi_make_source()
+    return ffi.ffi_read_target(object) as integer
+end

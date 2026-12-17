@@ -1,0 +1,40 @@
+-- S0 c_ffi_spec.lua@1744: C FFI code generation rebases the Lua stack after direct and pointer foreign calls
+foreign import "cffi_core_39.h"
+
+direct_init: integer = 0
+pointer_init: integer = 0
+
+function direct_void(): nil
+    ffi.ffi_direct_void()
+    return nil
+end
+
+function direct_scalar(): integer
+    return ffi.ffi_direct_scalar() as integer
+end
+
+function pointer_void(): nil
+    ffi.ffi_void_pointer()
+    return nil
+end
+
+function pointer_scalar(): integer
+    return ffi.ffi_scalar_pointer() as integer
+end
+
+function direct_anchor(): value
+    local item: foreign TValue = nil
+    ffi.ffi_touch_value(item)
+    return item
+end
+
+function pointer_anchor(): value
+    local item: foreign TValue = nil
+    ffi.ffi_value_pointer(item)
+    return item
+end
+
+do
+    direct_init = ffi.ffi_direct_scalar() as integer
+    pointer_init = ffi.ffi_scalar_pointer() as integer
+end

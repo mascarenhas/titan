@@ -1,0 +1,175 @@
+-- S0 c_ffi_spec.lua@777: C FFI code generation prepares mixed C lvalues before RHS and stores them left to right
+foreign import "cffi_core_16.h"
+
+seen: integer = 0
+local owner_array = foreign ffi_int.new_array(2)
+local nested_owner = foreign ffi_owner.new()
+
+local function static_index(): integer
+    seen = seen * 10 + 1
+    return 0
+end
+
+local function point(good: boolean): foreign *ffi_point
+    seen = seen * 10 + 2
+    if good then return ffi.ffi_point_ptr end
+    return ffi.ffi_null_point
+end
+
+local function owned_index(): integer
+    seen = seen * 10 + 3
+    return 0
+end
+
+local function owned_bad_index(): integer
+    seen = seen * 10 + 3
+    return 2
+end
+
+local function rhs1(v: integer): integer
+    seen = seen * 10 + 4
+    return v
+end
+
+local function rhs2(v: integer): integer
+    seen = seen * 10 + 5
+    return v
+end
+
+local function rhs3(v: integer): integer
+    seen = seen * 10 + 6
+    return v
+end
+
+local function intermediate_null_base(): foreign *ffi_link
+    seen = seen * 10 + 1
+    return ffi.ffi_null_link_ptr
+end
+
+local function intermediate_rhs(): integer
+    seen = seen * 10 + 2
+    return 808
+end
+
+local function swap_nested_owner(f: value): integer
+    nested_owner = foreign ffi_owner.new()
+    nested_owner.inner.x = 900
+    nested_owner.values[0] = 901
+    const result: integer = f()
+    return result
+end
+
+function run_single_c(): integer
+    seen = 0
+    point(true).x = rhs1(808)
+    return seen
+end
+
+function fail_intermediate_null(): nil
+    seen = 0
+    intermediate_null_base().next.x = intermediate_rhs()
+    return nil
+end
+
+function run_by_value_outer(): integer
+    ffi.ffi_reset_by_value_trace()
+    ffi.ffi_make_outer().ptr_field.x = ffi.ffi_outer_rhs()
+    return ffi.ffi_by_value_trace as integer
+end
+
+function run_by_value_pointer_array(): integer
+    ffi.ffi_reset_by_value_trace()
+    ffi.ffi_make_pointer_array().items[
+        ffi.ffi_pointer_array_index()
+    ].x = ffi.ffi_pointer_array_rhs()
+    return ffi.ffi_by_value_trace as integer
+end
+
+function run_mixed(): integer
+    seen = 0
+    ffi.ffi_values[static_index()], point(true).x,
+        owner_array[owned_index()] =
+        rhs1(101), rhs2(202), rhs3(303)
+    return seen
+end
+
+function fail_mixed(): nil
+    seen = 0
+    ffi.ffi_values[static_index()], point(false).x,
+        owner_array[owned_index()] =
+        rhs1(404), rhs2(505), rhs3(606)
+    return nil
+end
+
+function fail_final_bounds(): nil
+    seen = 0
+    ffi.ffi_values[static_index()], point(true).x,
+        owner_array[owned_bad_index()] =
+        rhs1(414), rhs2(515), rhs3(616)
+    return nil
+end
+
+function static_value(): integer
+    return ffi.ffi_values[0] as integer
+end
+
+function point_value(): integer
+    return ffi.ffi_point_ptr.x as integer
+end
+
+function owned_value(): integer
+    return owner_array[0] as integer
+end
+
+function observed(): integer
+    return seen
+end
+
+function reset_nested_owner(): nil
+    nested_owner = foreign ffi_owner.new()
+    nested_owner.inner.x = 30
+    nested_owner.values[0] = 40
+    return nil
+end
+
+function nested_owner_value(): value
+    return nested_owner
+end
+
+function assign_nested(f: value): nil
+    ffi.ffi_values[1], nested_owner.inner.x =
+        111, swap_nested_owner(f)
+    return nil
+end
+
+function assign_nested_array(f: value): nil
+    ffi.ffi_values[1], nested_owner.values[0] =
+        112, swap_nested_owner(f)
+    return nil
+end
+
+function nested_static_value(): integer
+    return ffi.ffi_values[1] as integer
+end
+
+function current_nested_value(): integer
+    return nested_owner.inner.x as integer
+end
+
+function current_nested_array_value(): integer
+    return nested_owner.values[0] as integer
+end
+
+function read_nested_owner(item: value): integer
+    local owner: owned *ffi_owner =
+        foreign ffi_owner.new()
+    owner = item
+    return owner.inner.x as integer
+end
+
+function read_nested_array(item: value): integer
+    local owner: owned *ffi_owner =
+        foreign ffi_owner.new()
+    owner = item
+    return owner.values[0] as integer
+end

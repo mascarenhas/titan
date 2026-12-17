@@ -1,0 +1,6 @@
+-- S0 c_ffi_spec.lua@1920: C FFI code generation raises on NULL C function pointer calls
+foreign import "cffi_core_42.h"
+
+function bad(): integer
+    return ffi.ffi_null_cb(1) as integer
+end

@@ -1,0 +1,43 @@
+-- S0 c_ffi_tag_names_spec.lua@131: named C tag code generation renders DNS-shaped tags and callback types from a minimal header
+foreign import "cffi_tags_4.h"
+
+-- titan-lint: allow(header-dependent-public-c-export): the 0.6 case exports the header type
+foreign function dns_callback(
+    request: *ffi_dns_request,
+    status: ffi_int,
+    result: *ffi_addrinfo): void
+end
+
+-- titan-lint: allow(header-dependent-public-c-export): the 0.6 case exports the header type
+foreign function connect_callback(
+    request: *ffi_connect_request,
+    status: ffi_int): void
+end
+
+local function dns_shape(
+    loop: foreign *ffi_loop,
+    dns: foreign *ffi_dns_request,
+    connect: foreign *ffi_connect_request,
+    tcp: foreign *ffi_tcp,
+    node: foreign const *ffi_char):
+    (foreign ffi_int, foreign ffi_int)
+    local service =
+        foreign ffi_char.new_array(6)
+    local hints = foreign ffi_addrinfo.new()
+    local address = foreign ffi_sockaddr.new()
+    local storage = foreign ffi_sockaddr_storage.new()
+    hints.family = ffi.FFI_AF_UNSPEC
+    hints.socket_type = ffi.FFI_SOCK_STREAM
+    hints.protocol = ffi.FFI_IPPROTO_TCP
+    hints.flags = ffi.FFI_AI_NUMERICSERV
+    if ffi.FFI_AF_INET == ffi.FFI_AF_INET6 then
+        address.family = 0
+    end
+    const dns_status = ffi.ffi_getaddrinfo(
+        loop, dns, dns_callback, node, service, hints)
+    const generic =
+        storage as foreign const *ffi_sockaddr
+    const connect_status = ffi.ffi_tcp_connect(
+        connect, tcp, generic, connect_callback)
+    return dns_status, connect_status
+end

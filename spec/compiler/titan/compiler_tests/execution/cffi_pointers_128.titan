@@ -1,0 +1,24 @@
+-- S0 c_ffi_pointer_conversions_spec.lua@128: unsafe C object-pointer conversion code generation emits one cast for explicit and typed-vararg conversions
+foreign import "cffi_pointers_3.h"
+
+local function reinterpret(
+    pointer: foreign *ffi_source
+): foreign *ffi_target
+    return pointer as foreign *ffi_target
+end
+
+function explicit(): integer
+    local object: foreign ffi_source =
+        ffi.ffi_make_source(53)
+    const pointer: foreign *ffi_source = object
+    return ffi.ffi_read_target(
+        reinterpret(pointer)) as integer
+end
+
+function vararg(): integer
+    local object: foreign ffi_source =
+        ffi.ffi_make_source(59)
+    const pointer: foreign *ffi_source = object
+    return ffi.ffi_read_vararg(
+        1, pointer as foreign *ffi_target) as integer
+end

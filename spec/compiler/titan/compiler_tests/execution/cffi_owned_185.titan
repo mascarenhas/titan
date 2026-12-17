@@ -1,0 +1,34 @@
+-- S0 c_ffi_owned_types_spec.lua@185: source-written owned C type code generation implements optional owner truthiness in boolean expressions
+foreign import "cffi_owned_3.h"
+
+local type Item = owned *ffi_item
+local type Items = owned ffi_item[]
+
+function exercise(): integer
+    const absent_item: Item? = nil
+    const present_item: Item? = foreign ffi_item.new()
+    const absent_items: Items? = nil
+    const present_items: Items? =
+        foreign ffi_item.new_array(2)
+    local result = 0
+
+    if not absent_item then result = result + 1 end
+    if not present_item then result = result + 100 end
+    if not absent_items then result = result + 2 end
+    if not present_items then result = result + 100 end
+
+    if true and present_item then
+        result = result + 4
+    end
+    if true and absent_item then
+        result = result + 100
+    end
+    if false or present_items then
+        result = result + 8
+    end
+    if false or absent_items then
+        result = result + 100
+    end
+
+    return result
+end

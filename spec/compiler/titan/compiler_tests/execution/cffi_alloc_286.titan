@@ -1,0 +1,72 @@
+-- S0 c_ffi_allocation_constructors_spec.lua@286: constructor-selected C allocation code generation preserves borrowed automatic array pointers across caught-error reassignments and C out-parameters
+foreign import "cffi_alloc_5.h"
+
+local function fail()
+    raise "expected"
+end
+
+function reassigned(): integer
+    local cursor: foreign *ffi_pair =
+        foreign ffi_pair.new_array(2)
+    const other: foreign *ffi_pair =
+        foreign ffi_pair.new_array(1)
+    cursor[0].left = 11
+    cursor[1].left = 17
+    other[0].left = 29
+    do
+        cursor = cursor + 1
+    catch
+    end
+    cursor[0].right = 23
+    do
+        fail()
+    catch
+    end
+    const stepped = (cursor[0].left as integer) * 100
+        + (cursor[0].right as integer)
+    do
+        cursor = other
+    catch
+    end
+    cursor[0].right = 31
+    do
+        fail()
+    catch
+    end
+    return stepped * 10000
+        + (cursor[0].left as integer) * 100
+        + (cursor[0].right as integer)
+end
+
+function out_param(): integer
+    local cursor: foreign *ffi_pair =
+        foreign ffi_pair.new_array(2)
+    const other: foreign *ffi_pair =
+        foreign ffi_pair.new_array(1)
+    cursor[0].left = 37
+    cursor[1].left = 41
+    other[0].left = 43
+    do
+        ffi.ffi_advance_pair(cursor, 1)
+    catch
+    end
+    cursor[0].right = 47
+    do
+        fail()
+    catch
+    end
+    const stepped = (cursor[0].left as integer) * 100
+        + (cursor[0].right as integer)
+    do
+        ffi.ffi_repoint_pair(cursor, other)
+    catch
+    end
+    cursor[0].right = 53
+    do
+        fail()
+    catch
+    end
+    return stepped * 10000
+        + (cursor[0].left as integer) * 100
+        + (cursor[0].right as integer)
+end

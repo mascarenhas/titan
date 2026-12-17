@@ -1,0 +1,6 @@
+-- S0 c_ffi_spec.lua@1937: C FFI code generation raises on NULL C pointer field access and indexing
+foreign import "cffi_core_44.h"
+
+function bad_index(): integer
+    return ffi.ffi_null_int[0] as integer
+end

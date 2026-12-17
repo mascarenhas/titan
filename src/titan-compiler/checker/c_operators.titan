@@ -404,19 +404,22 @@ local function Frame:c_binary(span: source.Span, left: syntax.Expr, op: syntax.B
   if self.state:bit_field_operand(a, token) or self.state:bit_field_operand(b, token) then return nil end
   local l?, r? = self.state:operand_type(a), self.state:operand_type(b)
   local x, y = a.ty, b.ty
-  -- An ordinary Titan numeral beside a C number is written C.
+  -- An ordinary Titan numeral beside a C number is written C: it takes its own
+  -- C type first, and the usual conversions then apply with C semantics.
   if literal_operator(op) then
     if l and arithmetic_kind(operand_kind(l, x)) and not as_foreign(y) then
       const ty?, literal = self:literal_operand(right)
       if literal then
         if not ty then return nil end
-        r, y = ty, types.Type.foreign(ty)
+        b = as_c(b, ty)
+        r, y = ty, b.ty
       end
     elseif r and arithmetic_kind(operand_kind(r, y)) and not as_foreign(x) then
       const ty?, literal = self:literal_operand(left)
       if literal then
         if not ty then return nil end
-        l, x = ty, types.Type.foreign(ty)
+        a = as_c(a, ty)
+        l, x = ty, a.ty
       end
     end
   end

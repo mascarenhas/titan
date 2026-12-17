@@ -1,0 +1,7 @@
+-- S0 c_ffi_spec.lua@510: C FFI code generation passes host-supported standard stream expressions to fwrite
+foreign import "stdio.h"
+
+function write_empty(): boolean
+    return ffi.fwrite("", 1, 0, ffi.stdout) == 0
+        and ffi.fwrite("", 1, 0, ffi.stderr) == 0
+end

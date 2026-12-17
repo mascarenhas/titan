@@ -1,0 +1,9 @@
+-- S0 c_ffi_spec.lua@1585: C FFI code generation preserves typedef spelling for owned anonymous C structs
+foreign import "cffi_core_35.h"
+
+function sum(): integer
+    local p = foreign ffi_point.new()
+    p.x = 17
+    p.y = 25
+    return (p.x as integer) + (p.y as integer)
+end

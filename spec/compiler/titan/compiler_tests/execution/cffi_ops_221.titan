@@ -1,0 +1,21 @@
+-- S0 c_ffi_operators_spec.lua@221: C FFI operator code generation emits foreign-body magnitudes and contextual literals without Lua rounding
+local foreign function large(input: int): long long
+    local sum = input + 3000000000
+    return sum as long long
+end
+local foreign function hexadecimal(): int
+    local maximum = 0xFFFFFFFFFFFFFFFF
+    if maximum > 0 then return 1 end
+    return 0
+end
+local foreign function contextual(): unsigned long long
+    local sum: unsigned long long =
+        0 as unsigned long long
+    for count: unsigned long long = 0, 2, 1 do
+        sum = sum + count
+    end
+    return sum
+end
+function run(): (integer, integer, integer)
+    return large(7), hexadecimal(), contextual()
+end

@@ -1,0 +1,14 @@
+-- S0 c_ffi_counted_strings_spec.lua@294: counted C pointer-to-string code generation performs the counted copy when used directly as a C argument or initializer
+foreign import "string.h"
+local empty = (nil as foreign *char) as string(0)
+function prefix_length(): integer
+    const pointer: foreign const *char = "abcdef"
+    return ffi.strlen(pointer as string(3))
+end
+function empty_length(): integer
+    const pointer: foreign const *char = nil
+    return ffi.strlen(pointer as string(0))
+end
+function module_empty(): string
+    return empty
+end

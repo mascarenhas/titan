@@ -1,0 +1,27 @@
+-- S0 c_ffi_pointer_conversions_spec.lua@356: unsafe C object-pointer conversion code generation emits representative nominal-prefix casts for direct C calls
+foreign import "cffi_pointers_6.h"
+
+local function handle(
+    tcp: foreign *ffi_tcp
+): foreign *ffi_handle
+    return tcp
+end
+
+local function stream(
+    pipe: foreign *ffi_pipe
+): foreign *ffi_stream
+    return pipe
+end
+
+local function request(
+    fs: foreign *ffi_fs
+): foreign *ffi_request
+    return fs
+end
+
+local function direct(): integer
+    local tcp = foreign ffi_tcp.new()
+    local fs = foreign ffi_fs.new()
+    ffi.ffi_close(tcp, nil)
+    return ffi.ffi_cancel(fs) as integer
+end

@@ -1,0 +1,7 @@
+-- S0 c_ffi_spec.lua@528: C FFI code generation executes declared UCRT-style stream accessors directly
+foreign import "cffi_core_11.h"
+
+function read_streams(): integer
+    return ffi.ffi_crt_iob_func(1).marker
+        + ffi.ffi_crt_iob_func(2).marker
+end

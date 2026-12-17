@@ -1,0 +1,14 @@
+-- S0 c_ffi_spec.lua@1128: C FFI code generation reads C struct fields and fields through C pointers and owned objects
+foreign import "cffi_core_18.h"
+
+function sum(): integer
+    return (ffi.ffi_origin.x as integer)
+        + (ffi.ffi_origin_ptr.y as integer)
+end
+
+function zero(): integer
+    local p = foreign ffi_point.new()
+    p.x = 19
+    p.y = 23
+    return (p.x as integer) + (p.y as integer)
+end

@@ -1,0 +1,145 @@
+-- S0 c_ffi_stack_objects_spec.lua@280: automatic C object code generation commits aggregate representations across longjmp boundaries
+foreign import "cffi_stack_2.h"
+
+local function cleanup()
+end
+
+function direct_writes(): integer
+    local point = foreign ffi_point.new()
+    local values = foreign ffi_int.new_array(3)
+    do
+        point.x = 5
+        values[0] = 7
+        raise "direct"
+    catch
+        return point.x as integer
+            + values[0] as integer
+    end
+end
+
+function foreign_writes(): integer
+    local point = foreign ffi_point.new()
+    local values = foreign ffi_int.new_array(3)
+    do
+        ffi.ffi_fill_point(point)
+        ffi.ffi_fill_values(values)
+        raise "foreign"
+    catch
+        return point.x as integer
+            + point.y as integer
+            + values[0] as integer
+            + values[1] as integer
+            + values[2] as integer
+    end
+end
+
+function unsafe_foreign_write(): integer
+    local point = foreign ffi_point.new()
+    do
+        ffi.ffi_fill_other_point(point)
+        raise "unsafe-foreign"
+    catch
+        return point.x as integer
+            + point.y as integer
+    end
+end
+
+function variadic_foreign_writes(): integer
+    local direct = foreign ffi_point.new()
+    local indirect = foreign ffi_point.new()
+    do
+        ffi.ffi_variadic_fill(
+            3, direct as foreign *ffi_point)
+        const fill = ffi.ffi_get_variadic_fill()
+        fill(4, indirect as foreign *ffi_point)
+        raise "variadic-foreign"
+    catch
+        return direct.x as integer
+            + direct.y as integer
+            + indirect.x as integer
+            + indirect.y as integer
+    end
+end
+
+function nested_unsafe_foreign_write(): integer
+    local point = foreign ffi_point.new()
+    do
+        ffi.ffi_fill_other_point(
+            point as foreign *ffi_point)
+        raise "nested-unsafe-foreign"
+    catch
+        return point.x as integer
+            + point.y as integer
+    end
+end
+
+function nested(): integer
+    local point = foreign ffi_point.new()
+    do
+        do
+            point.x = 11
+            raise "inner"
+        catch
+            point.y = 13
+            raise "outer"
+        end
+    catch
+        return point.x as integer
+            + point.y as integer
+    end
+end
+
+function catch_finally(): integer
+    local point = foreign ffi_point.new()
+    do
+        defer point.y =
+            (point.x as integer + 19) as foreign ffi_int
+        do
+            raise "body"
+        catch
+            point.x = 17
+            raise "catch"
+        end
+    catch
+        return point.y as integer
+    end
+end
+
+function loop_edges(): integer
+    local values = foreign ffi_int.new_array(3)
+    local i: integer = 0
+    while i < 3 do
+        -- titan-lint: allow(extra-do-block-around-try): the 0.6 case narrows the protected region on purpose
+        do
+            values[i] = i + 1
+            raise "next"
+        catch
+            i = i + 1
+        end
+    end
+    return values[0] as integer
+        + values[1] as integer
+        + values[2] as integer
+end
+
+function defer_tail(): integer
+    defer cleanup()
+    local point = foreign ffi_point.new()
+    do
+        point.x = 61
+        raise "defer-tail"
+    catch
+        return point.x as integer
+    end
+end
+
+function alias_untracked(): integer
+    local aliased = foreign ffi_point.new()
+    const pointer: foreign *ffi_point = aliased
+    do
+        ffi.ffi_fill_point(pointer)
+        raise "unsafe-alias"
+    catch
+        return aliased.x as integer
+    end
+end

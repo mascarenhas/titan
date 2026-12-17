@@ -143,7 +143,7 @@ Direct calls to imported C functions use **strict C arity**: missing or surplus 
 
 When a nonvariadic C prototype provides a complete list of unique parameter names, Titan also supports named-call syntax using the exact C parameter names (omitted parameters pass `nil`, which succeeds for pointers and fails for required scalars). Old-style `f()`, unnamed prototypes, C variadics, and C function-pointer calls are positional-only.
 
-For C variadic functions (`printf`, `snprintf`), Titan checks the fixed prefix and passes explicit trailing arguments using their static types and C default promotions. Cast numeric variadic arguments to the exact C type expected by the format string, because Titan `integer` maps to `lua_Integer`:
+For C variadic functions (`printf`, `snprintf`), Titan checks the fixed prefix and passes explicit trailing arguments using their static types and C default promotions; a C array argument, including an `owned T[]`, decays to a pointer to its first element. Cast numeric variadic arguments to the exact C type expected by the format string, because Titan `integer` maps to `lua_Integer`:
 
 ```titan
 foreign import "stdio.h"
@@ -227,7 +227,7 @@ When at least one operand of an arithmetic, bitwise, or comparison operator is a
 
 C-mode operators emit direct C operations with C promotions, C signed/unsigned rules, truncating integer division, and C undefined behavior on signed overflow or invalid shifts:
 
-- An unsuffixed decimal literal next to a C operand takes its C99 type (`int`, `long`, or `long long`); a hexadecimal literal tries unsigned ranks too; a floating literal takes `double`. Thus `c_int + 1` computes in C `int`, not 64-bit Titan `integer`.
+- An unsuffixed decimal literal next to a C operand takes its C99 type (`int`, `long`, or `long long`); a hexadecimal literal tries unsigned ranks too; a floating literal takes `double`. Thus `c_int + 1` computes in C `int`, not 64-bit Titan `integer`. The usual arithmetic conversions then apply as in C, so `c_unsigned + -1` wraps to the unsigned result instead of rejecting `-1`.
 - A non-literal Titan `integer` or `float` participates as `lua_Integer` or `lua_Number`.
 - When you want Titan's wrapping arithmetic, floor division, or range-checked stores, cast to Titan `integer` *before* the operator:
 

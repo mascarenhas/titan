@@ -1,0 +1,11 @@
+-- S0 c_ffi_spec.lua@1225: C FFI code generation re-expands field macros after a later dependency redefinition
+foreign import "cffi_core_22.h"
+foreign import "cffi_core_23.h"
+local reader = function(): integer
+    return ffi.ffi_rescan_value.projected as integer
+end
+foreign import "cffi_core_24.h"
+
+function read_reexpanded(): integer
+    return reader()
+end

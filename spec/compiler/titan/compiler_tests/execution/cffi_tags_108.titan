@@ -1,0 +1,7 @@
+-- S0 c_ffi_tag_names_spec.lua@108: named C tag code generation renders an incomplete tag alias only through legal pointers
+foreign import "cffi_tags_3.h"
+
+local function pass(
+    pointer: foreign *Opaque): foreign *Opaque
+    return ffi.identity(pointer)
+end

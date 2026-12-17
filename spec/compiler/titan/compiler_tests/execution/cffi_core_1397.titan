@@ -1,0 +1,8 @@
+-- S0 c_ffi_spec.lua@1397: C FFI code generation executes a read of the real POSIX errno accessor macro
+foreign import "errno.h"
+foreign import "cffi_core_30.h"
+
+function current_errno(): integer
+    ffi.ffi_set_errno(37)
+    return ffi.errno
+end

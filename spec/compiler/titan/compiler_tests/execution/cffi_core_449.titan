@@ -1,0 +1,8 @@
+-- S0 c_ffi_spec.lua@449: C FFI code generation uses the active replacement of a macro-shadowed C typedef
+foreign import "cffi_core_9.h"
+
+function identity(x: float): float
+    const converted =
+        x as foreign ffi_public_number
+    return converted as float
+end

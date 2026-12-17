@@ -1,0 +1,41 @@
+-- S0 c_ffi_surface_types_spec.lua@46: surface C99 type code generation shares portable callable and owner identity across modules
+foreign function plus_one(item: int): int
+    return item + (1 as int)
+end
+
+callback_invocations: integer = 0
+stored_callback: foreign function (int): int = nil
+
+record CallbackBox
+    callback: foreign function (int): int
+end
+
+function callback(): foreign function (int): int
+    callback_invocations = callback_invocations + 1
+    return plus_one
+end
+
+function invoke_boxed(raw: value): integer
+    const restored = raw as foreign function (int): int
+    return restored(41 as foreign int) as integer
+end
+
+function boxed_callback(): CallbackBox
+    return CallbackBox(plus_one)
+end
+
+function expose(): value
+    const identity: function (foreign int): (foreign int) =
+        function(item: foreign int): foreign int return item end
+    return identity
+end
+
+function make(): owned int[]
+    const items: owned int[] = foreign int.new_array(2)
+    items[0] = 41
+    return items
+end
+
+do
+    stored_callback = plus_one
+end

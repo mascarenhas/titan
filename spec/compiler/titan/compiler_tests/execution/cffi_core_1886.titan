@@ -1,0 +1,11 @@
+-- S0 c_ffi_spec.lua@1886: C FFI code generation renders qualified callback returns in locals and calls
+foreign import "cffi_core_41.h"
+
+function qualified_callbacks(): integer
+    const direct: foreign ffi_qualified_callback =
+        ffi.ffi_qualified_answer
+    const chosen = ffi.ffi_choose_qualified()
+    return (direct() as integer)
+        + (ffi.ffi_apply_qualified(direct) as integer)
+        + (chosen() as integer)
+end

@@ -1,0 +1,10 @@
+-- S0 c_ffi_spec.lua@230: C FFI code generation passes the built-in Lua state and module pointers to C functions
+foreign import "cffi_core_3.h"
+
+function has_state(): integer
+    return ffi.ffi_has_state(L)
+end
+
+function has_module(): integer
+    return ffi.ffi_has_module(M as foreign *Udata)
+end

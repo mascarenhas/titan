@@ -1,0 +1,6 @@
+-- S0 c_ffi_owned_types_spec.lua@352: source-written owned C type code generation covers temporary counted-character owner rooting during string creation
+foreign import "cffi_owned_5.h"
+
+function temporary(size: integer): string
+    return foreign ffi_char.new_array(size) as string
+end

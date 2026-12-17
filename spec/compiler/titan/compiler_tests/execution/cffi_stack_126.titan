@@ -1,0 +1,95 @@
+-- S0 c_ffi_stack_objects_spec.lua@126: automatic C object code generation emits exact zero-initialized declarations and distinct address rules
+foreign import "cffi_stack_1.h"
+
+anonymous_seen: integer = 0
+
+local function anonymous_index(): integer
+    anonymous_seen = anonymous_seen * 10 + 1
+    return 1
+end
+
+local function anonymous_rhs(): integer
+    anonymous_seen = anonymous_seen * 10 + 2
+    return 17
+end
+
+function all_zero(): boolean
+    local point = foreign ffi_point.new()
+    local cell = foreign ffi_cell.new()
+    local values = foreign ffi_int.new_array(3)
+    local matrix = foreign ffi_row.new_array(2)
+    local tag_point = foreign ffi_tag_point.new()
+    local tag_cell = foreign ffi_tag_cell.new()
+    return ffi.ffi_all_zero(
+        point, cell, values, matrix, tag_point, tag_cell
+    ) ~= 0
+end
+
+function direct_fill(): integer
+    local point = foreign ffi_point.new()
+    local values = foreign ffi_int.new_array(3)
+    ffi.ffi_fill_point(point)
+    ffi.ffi_fill_values(values)
+    return point.x as integer
+        + point.y as integer
+        + values[0] as integer
+        + values[1] as integer
+        + values[2] as integer
+        + #values
+end
+
+function pointer_fill(): integer
+    local point = foreign ffi_point.new()
+    local values = foreign ffi_int.new_array(3)
+    const point_pointer: foreign *ffi_point = point
+    const values_pointer: foreign *ffi_int = values
+    ffi.ffi_fill_point(point_pointer)
+    ffi.ffi_fill_values(values_pointer)
+    return point_pointer.x as integer
+        + values_pointer[2] as integer
+end
+
+function indexed(): integer
+    local values = foreign ffi_int.new_array(3)
+    values[0] = 5
+    values[1] = 7
+    values[2] = 11
+    return values[0] as integer
+        + values[1] as integer
+        + values[2] as integer
+        + #values
+end
+
+function out_of_range(): integer
+    local values = foreign ffi_int.new_array(3)
+    return values[3] as integer
+end
+
+function struct_copy(): integer
+    local source: foreign ffi_point =
+        ffi.ffi_make_point(43, 47)
+    local target = foreign ffi_point.new()
+    target = source
+    return target.x as integer + target.y as integer
+end
+
+function anonymous_subobjects(): integer
+    local holder = foreign ffi_anonymous_holder.new()
+    anonymous_seen = 0
+    holder.cell.count = 13
+    holder.items[anonymous_index()].number =
+        anonymous_rhs()
+    return anonymous_seen * 100
+        + ffi.ffi_read_anonymous(holder) as integer
+end
+
+function anonymous_longjmp(): integer
+    local holder = foreign ffi_anonymous_holder.new()
+    do
+        holder.cell.count = 19
+        holder.items[1].number = 23
+        raise "anonymous"
+    catch
+        return ffi.ffi_read_anonymous(holder) as integer
+    end
+end

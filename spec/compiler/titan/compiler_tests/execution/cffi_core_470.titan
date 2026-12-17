@@ -1,0 +1,16 @@
+-- S0 c_ffi_spec.lua@470: C FFI code generation executes self-referential and non-self object and callable aliases
+foreign import "cffi_core_10.h"
+
+function streams_are_null(): boolean
+    const original: foreign *FILE = ffi.s
+    const alias: foreign *FILE = ffi.stream_alias
+    const chain: foreign *FILE = ffi.stream_chain
+    return original == nil and alias == original
+        and chain == original
+end
+
+function read_aliases(): integer
+    return ffi.function_alias(ffi.values_alias[0])
+        + ffi.callback(ffi.values_alias[1])
+        + ffi.callback_alias(ffi.values_alias[2])
+end

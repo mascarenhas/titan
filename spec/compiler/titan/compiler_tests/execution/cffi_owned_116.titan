@@ -1,0 +1,34 @@
+-- S0 c_ffi_owned_types_spec.lua@116: source-written owned C type code generation uses source annotations for scalar, counted, and pointer payloads
+foreign import "cffi_owned_2.h"
+
+local type Item = owned *ffi_item
+local type Items = owned ffi_item[]
+local type PointerSlot = owned *ffi_item_pointer
+
+record Holder
+    local const item: Item?
+    local const items: Items
+end
+
+function exercise(): integer
+    const one: Item = foreign ffi_item.new()
+    const many: Items = foreign ffi_item.new_array(2)
+    const slot: PointerSlot =
+        foreign ffi_item_pointer.new()
+    const mutable: foreign *ffi_item = one
+    const immutable: foreign const *ffi_item = many
+    const erased: foreign *ffi_void = one
+
+    ffi.ffi_write(mutable, 37)
+    ffi.ffi_write(
+        (many as foreign *ffi_item) + 1, 41)
+    ffi.ffi_store_pointer(slot, one)
+
+    const holder = Holder(one, many)
+    return ffi.ffi_read(immutable)
+        + ffi.ffi_read(
+            (holder.items as foreign *ffi_item) + 1)
+        + ffi.ffi_read_pointer(slot)
+        + ffi.ffi_present(erased)
+        + #holder.items
+end

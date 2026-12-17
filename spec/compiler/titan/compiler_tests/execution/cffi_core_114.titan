@@ -1,0 +1,11 @@
+-- S0 c_ffi_spec.lua@114: C FFI code generation preserves literal format strings under hardened native warnings
+foreign import "stdio.h"
+function direct(): integer
+    return ffi.printf("ok\n")
+end
+local foreign function raw(): int
+    return ffi.printf("ok\n")
+end
+function through_raw(): integer
+    return raw()
+end

@@ -1,0 +1,26 @@
+-- S0 c_ffi_surface_types_spec.lua@46: surface C99 type code generation shares portable callable and owner identity across modules
+local provider = import "compiler_tests.execution.cffi_surface_46_surface_provider"
+
+function call_foreign(): integer
+    const callback: foreign function (int): int = provider.callback()
+    const item: foreign int = 41
+    return callback(item) as integer
+end
+
+function call_stored(): integer
+    const box = provider.boxed_callback()
+    return box.callback(40 as foreign int) as integer
+        + provider.stored_callback(0 as foreign int) as integer
+end
+
+function invoke(): integer
+    const raw: value = provider.expose()
+    const identity: function (foreign int): (foreign int) = raw
+    const item: foreign int = 41
+    return identity(item) as integer
+end
+
+function count(): integer
+    const items: owned int[] = provider.make()
+    return #items + items[0] as integer
+end
