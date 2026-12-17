@@ -408,7 +408,8 @@ function DummyStage:object(_: types.InterfaceSnapshot, files: backend.ObjectSet,
   return diagnostic.Result.ok(files.primary.name)
 end
 function DummyStage:launcher(file: backend.ObjectFile): diagnostic.Result<|string|> return diagnostic.Result.ok(file.name) end
-function DummyStage:compile_c(_: const {string}, _: checker.ForeignConfig?, _: boolean, _: boolean, _: diagnostic.Cancel): diagnostic.Result<|const {build.CompiledC}|>
+function DummyStage:compile_c(_: const {string}, _: checker.ForeignConfig?, _: boolean, _: boolean, _: diagnostic.Cancel,
+                              _: build.Progress?): diagnostic.Result<|const {build.CompiledC}|>
   return diagnostic.Result.ok({})
 end
 function DummyStage:link_reuse(_: build.Product, _: const {string}, _: string, _: boolean, _: diagnostic.Cancel,
@@ -418,7 +419,7 @@ end
 function DummyStage:link(_: build.Product, _: const {string}, _: const {string}, _: diagnostic.Cancel,
                          _: string?, _: const {types.LinkInput}, _: (const {backend.ObjectFile})?,
                          _: (const {build.LinkArg})?, _: boolean?, _: (const {string})?,
-                         _: string?): diagnostic.Result<|const {string}|>
+                         _: build.Progress?, _: string?): diagnostic.Result<|const {string}|>
   return diagnostic.Result.ok({})
 end
 function DummyStage:publish(_: diagnostic.Cancel): diagnostic.Result<|const {string}|> return diagnostic.Result.ok({}) end
@@ -457,7 +458,7 @@ function test_build_preflight_rejects_library_empty_selection_and_browser_covera
   -- Library build with --coverage rejected before emitting any object.
   const lib_cov = build.CoverageConfig({}, "/repo", "/repo/out/.coverage/report", {})
   const lib_req = build.Request({"calc"}, "out", build.Product.infer(false), false, false, nil, nil,
-                                false, nil, 1, false, nil, nil, false, lib_cov)
+                                false, nil, 1, false, nil, nil, false, nil, lib_cov)
   case build.run(files, {"src"}, {}, nil, services, lib_req, Never(), nil)
   when failed(issues) then
     test.assert(#issues > 0)
@@ -472,7 +473,7 @@ function test_build_preflight_rejects_library_empty_selection_and_browser_covera
   -- Empty selection rejected before emitting any object.
   const empty_cov = build.CoverageConfig({"missing.*"}, "/repo", "/repo/out/.coverage/report", {})
   const empty_req = build.Request({"checks"}, "out", build.Product.objects(false), false, false, nil, nil,
-                                  false, nil, 1, false, nil, nil, false, empty_cov)
+                                  false, nil, 1, false, nil, nil, false, nil, empty_cov)
   case build.run(files, {"src"}, {}, nil, services, empty_req, Never(), nil)
   when failed(issues) then
     case issues[1].reason
@@ -552,7 +553,7 @@ function format(fmt: string, ...: value): string return fmt end
   for i = 1, 3 do
     const exe = i == 1 and "rep/sub/coverage.info" or (i == 2 and "rep/sub" or "rep")
     const req = build.Request({"entry"}, "out", build.Product.program(exe, false), false, false, nil, nil,
-                              false, nil, 1, false, nil, nil, false, report_cov)
+                              false, nil, 1, false, nil, nil, false, nil, report_cov)
     case build.run(app_files, {"src"}, {}, nil, services, req, Never(), nil)
     when failed(issues) then
       case issues[1].reason
@@ -566,7 +567,7 @@ function format(fmt: string, ...: value): string return fmt end
   const sibling_cov = build.CoverageConfig({"entry"}, "/repo", ".",
       {build.CoverageFormat.lcov(), build.CoverageFormat.cobertura(), build.CoverageFormat.html()})
   const sibling_req = build.Request({"entry"}, "measured", build.Product.infer(false), false, false, nil, nil,
-                                    false, nil, 1, false, nil, nil, false, sibling_cov)
+                                    false, nil, 1, false, nil, nil, false, nil, sibling_cov)
   case build.run(app_files, {"src"}, {}, nil, services, sibling_req, Never(), nil)
   when ok() then
   when failed(issues) then
