@@ -2,21 +2,47 @@
 // standalone WASI host with different suspension or stack semantics.
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
-import {readFileSync} from 'node:fs';
+import {existsSync, readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import instantiate from '../titan-runtime/browser/titan-wasm-factory.mjs';
 
+export function resolveNativeAssets(sdk, explicitBtDir) {
+  const sealed = join(sdk, 'lib/titan/0.7');
+  const luaInclude = existsSync(join(sealed, 'include/lua/lua.h'))
+    ? join(sealed, 'include/lua') : join(sdk, 'src/lua-5.5.1');
+  const libLua = existsSync(join(sealed, 'lib/liblua.a'))
+    ? join(sealed, 'lib/liblua.a') : join(sdk, 'lib/liblua.a');
+  const libBacktrace = existsSync(join(sealed, 'lib/libbacktrace.a'))
+    ? join(sealed, 'lib/libbacktrace.a') : join(sdk, 'lib/libbacktrace.a');
+  const btDir = explicitBtDir || (existsSync(join(sealed, 'include/deps/backtrace.h'))
+    ? join(sealed, 'include/deps') : 'libbacktrace');
+  return {luaInclude, libLua, libBacktrace, btDir};
+}
+
+export function assertSanitized(binary, nm = process.env.NM || 'llvm-nm') {
+  const syms = execFileSync(nm, ['--defined-only', binary], {encoding: 'utf8', maxBuffer: 64 << 20});
+  assert.match(syms, /\b__asan_init\b/, `${binary}: missing ASan instrumentation (__asan_init)`);
+}
+
 export function reactorToolchain(sdk, wasi) {
-  const browser = join(sdk, 'lib/browser');
-  const record = readFileSync(join(browser, 'liblua-config.txt'), 'utf8');
-  assert.match(record, /^sjlj=wasm-exnref$/m);
-  const defines = record.match(/^lua_defines=(.*)$/m)[1].split(' ');
+  const legacy = join(sdk, 'lib/browser');
+  const sealed = join(sdk, 'lib/titan-browser/0.7');
+  const useSealed = !existsSync(join(legacy, 'liblua-config.txt')) && existsSync(join(sealed, 'lib/liblua.a'));
+  const browser = useSealed ? join(sealed, 'lib') : legacy;
+  const includeDir = useSealed ? join(sealed, 'include/lua') : join(legacy, 'include');
+  const defines = useSealed
+    ? ['-DLUA_USE_BROWSER', '-DLUAI_MAXCCALLS=100', '-DLUA_USE_OFF_T', '-Dl_signalT=int']
+    : (() => {
+        const record = readFileSync(join(legacy, 'liblua-config.txt'), 'utf8');
+        assert.match(record, /^sjlj=wasm-exnref$/m);
+        return record.match(/^lua_defines=(.*)$/m)[1].split(' ');
+      })();
   const exceptions = ['-mexception-handling', '-mllvm', '-wasm-enable-sjlj', '-mllvm', '-wasm-use-legacy-eh=false'];
   return {
     cc: join(wasi, 'bin/clang'), ar: join(wasi, 'bin/llvm-ar'), browser, exceptions,
     flags: ['-std=c99', '-O2', '-Ititan-runtime', '-gdwarf-4', '-gline-tables-only',
       ...defines, ...exceptions, '-DTITAN_TARGET_BROWSER=1', '-DTITAN_COROUTINE_STACK_SIZE=262144',
-      `-I${browser}/include`],
+      `-I${includeDir}`],
   };
 }
 

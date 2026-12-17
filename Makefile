@@ -22,7 +22,9 @@ TITAN_LIBRARY_VERSION      := $(word 1,$(TITAN_VERSION_COMPONENTS)).$(word 2,$(T
 TITAN_LIBRARY_VERSION_SUFFIX := _$(subst .,_,$(TITAN_LIBRARY_VERSION))
 
 TITAN_TEST_GOALS := test rock-test compiler-test compiler-test-build compiler-test-run \
-	compiler-browser-test compiler-lint runtime-check \
+	compiler-posix-test compiler-host-test compiler-browser-gates-test compiler-ffi-test \
+	compiler-browser-test compiler-lint compiler-browser-lint compiler-test-inventory \
+	runtime-check sanitizer-test browser-stdlib-audit \
 	titan-stdlib-test titan-stdlib-test-build titan-stdlib-test-objects titan-stdlib-test-run \
 	titan-stdlib-test-run-parallel titan-stdlib-browser-test titan-stdlib-lint titan-stdlib-browser-lint \
 	titan-native-coverage titan-native-coverage-build titan-native-coverage-run
@@ -119,6 +121,7 @@ TITAN_VERBOSE_FLAG = $(if $(filter 1,$(TITAN_VERBOSE)),-v)
 ABI3_OUTPUT      ?= $(TITAN_OUTPUT_DIR)/abi3
 ABI3_BUILDER     ?= scripts/bootstrap_sdk.mjs
 ABI3_NATIVE_LABEL := $(if $(filter Darwin,$(HOST_OS)),darwin,linux)
+DISTFILES        ?= distfiles
 
 # Guard recursive Make/+ recipes against executing under -n, -q, or -t.
 RECURSIVE_WRAPPER_GUARD = titan_mode=; set -f; set -- $$MAKEFLAGS; set +f; \
@@ -134,9 +137,13 @@ COMPILER_MODULES := source diagnostic sha256 target syntax parser cmodel bridge 
 	resolver browsertrace build driver lint
 COMPILER_ROOTS := $(addprefix titan-compiler.,$(COMPILER_MODULES))
 
-.PHONY: all help lua luarocks install rock-build \
+.PHONY: all help lua luarocks luarocks-deps luarocks-browser-deps distfiles bootstrap-distfiles sqlite3-sources \
+	install install-local rock-build \
 	bootstrap-full bootstrap-check bootstrap-update pack-source-rocks \
-	compiler-lint compiler-test-build compiler-test-run compiler-test compiler-browser-test runtime-check \
+	compiler-lint compiler-browser-lint compiler-test-inventory \
+	compiler-test-build compiler-test-run compiler-test \
+	compiler-posix-test compiler-host-test compiler-browser-gates-test compiler-ffi-test \
+	compiler-browser-test runtime-check sanitizer-test \
 	check-titan-test-sdk titan-stdlib-lint titan-stdlib-test-objects \
 	titan-stdlib-test-build titan-stdlib-test-run titan-stdlib-test-run-parallel titan-stdlib-test \
 	titan-native-coverage-build titan-native-coverage-run titan-native-coverage \
@@ -194,6 +201,27 @@ $(LUAROCKS_TARBALL):
 	  echo "ERROR: need 'curl' or 'wget' to download LuaRocks" >&2; exit 1; \
 	fi
 
+luarocks-deps: luarocks ## Install pinned external native Lua runtime rocks (luafilesystem, luv)
+	@"$(LUAROCKS_BIN)" --lua-version=$(LUA_ABI_VERSION) --tree="$(TITAN_INSTALL_TREE)" install luafilesystem 1.9.0-1
+	@"$(LUAROCKS_BIN)" --lua-version=$(LUA_ABI_VERSION) --tree="$(TITAN_INSTALL_TREE)" install luv 1.53.0-1
+
+luarocks-browser-deps: luarocks ## Install pinned external browser SDK Lua rocks (lpeglabel, argparse) without registry lookup of titan
+	@"$(LUAROCKS_BIN)" --lua-version=$(LUA_ABI_VERSION) --tree="$(TITAN_INSTALL_TREE)" install lpeglabel 1.6.2-1
+	@"$(LUAROCKS_BIN)" --lua-version=$(LUA_ABI_VERSION) --tree="$(TITAN_INSTALL_TREE)" install argparse 0.7.2-1
+
+distfiles: ## Fetch and SHA-256-verify the pinned C SDK distfiles into DISTFILES (zero Python)
+	@$(call make_shell_quote,$(TEST_LUA)) -E scripts/fetch_distfiles.lua sdk $(call make_shell_quote,$(DISTFILES))
+
+bootstrap-distfiles: ## Fetch and SHA-256-verify all pinned historical S0 + C SDK bootstrap distfiles into DISTFILES
+	@$(call make_shell_quote,$(TEST_LUA)) -E scripts/fetch_distfiles.lua bootstrap $(call make_shell_quote,$(DISTFILES))
+
+sqlite3-sources: distfiles ## Extract verified sqlite-autoconf-$(SQLITE3_RELEASE)/sqlite3.c for browser storage unit tests
+	@set -e; \
+	if test ! -f "sqlite-autoconf-$(SQLITE3_RELEASE)/sqlite3.c"; then \
+	  tar -xzf $(call make_shell_quote,$(DISTFILES)/sqlite-autoconf-$(SQLITE3_RELEASE).tar.gz); \
+	fi; \
+	test -f "sqlite-autoconf-$(SQLITE3_RELEASE)/sqlite3.c"
+
 # ---------------------------------------------------------------------------
 # ABI 3 SDK build, install, bootstrap proof, and release packaging
 # ---------------------------------------------------------------------------
@@ -206,6 +234,7 @@ all: ## Build the native ABI 3 compiler, runtime, and standard library via scrip
 	  TITAN_JOBS=$(call make_shell_quote,$(TITAN_JOBS)) \
 	  ABI3_OUTPUT=$(call make_shell_quote,$(ABI3_OUTPUT)) \
 	  ABI3_BUILDER=$(call make_shell_quote,$(ABI3_BUILDER)) \
+	  DISTFILES=$(call make_shell_quote,$(DISTFILES)) \
 	  SEED_SHA256=$(call make_shell_quote,$(SEED_SHA256))
 
 rock-build: all
@@ -231,6 +260,10 @@ install: ## Publish the built ABI 3 native compiler, SDK, and standard library i
 	  $(call make_shell_quote,$(ABI3_OUTPUT)/$(ABI3_NATIVE_LABEL)/pkg) $(call make_shell_quote,$(TITAN_INSTALL_TREE)) \
 	  $(call make_shell_quote,$(PREFIX)) $(call make_shell_quote,$(LUAROCKS_BIN))
 endif
+
+install-local: ## Sequentially build and publish the native ABI 3 SDK into PREFIX (safe under -j)
+	+@$(RECURSIVE_WRAPPER_GUARD) \
+	$(MAKE) --no-print-directory all && $(MAKE) --no-print-directory install
 
 bootstrap-full: ## Run the offline 7-stage ABI 3 fixed-point bootstrap proof (Linux x64)
 	+$(MAKE) -f scripts/abi3.mk bootstrap-full \
@@ -270,6 +303,8 @@ include $(TITAN_MAKEFILE_DIR)scripts/browser.mk
 # ---------------------------------------------------------------------------
 TITAN_TEST_MODULE_MANIFEST := $(TITAN_MAKEFILE_DIR)spec/support/stdlib_test_modules.mk
 include $(TITAN_TEST_MODULE_MANIFEST)
+TITAN_COMPILER_TEST_MANIFEST := $(TITAN_MAKEFILE_DIR)spec/support/compiler_test_modules.mk
+include $(TITAN_COMPILER_TEST_MANIFEST)
 
 TEST_TITANC ?= $(if $(wildcard $(PREFIX)/bin/titanc),$(call make_shell_quote,$(PREFIX)/bin/titanc),titanc)
 TEST_LUA    ?= $(if $(wildcard $(PREFIX)/bin/lua),$(PREFIX)/bin/lua,lua)
@@ -279,7 +314,7 @@ TITAN_TEST_TIMEOUT ?= 600
 TITAN_TEST_JOBS    ?= 4
 
 TITAN_COMPILER_TEST_BUILD_DIR ?= $(TITAN_OUTPUT_DIR)/compiler-tests
-TITAN_COMPILER_TEST_EXECUTABLE := $(TITAN_COMPILER_TEST_BUILD_DIR)/compiler_tests
+TITAN_COMPILER_TEST_EXECUTABLE := $(TITAN_COMPILER_TEST_BUILD_DIR)/compiler_tests_bin
 TITAN_COMPILER_BROWSER_TEST_BUILD_DIR ?= $(TITAN_OUTPUT_DIR)/compiler-browser-tests
 TITAN_COMPILER_TEST_INCLUDES := -I $(call make_shell_quote,$(abspath spec/compiler/titan/compiler_tests/execution))
 
@@ -340,7 +375,27 @@ compiler-lint: | check-titan-test-sdk ## Lint the self-hosted Titan compiler, CL
 	  --test-dir $(call make_shell_quote,$(abspath spec/compiler/titan/compiler_tests)) || status=1; \
 	test "$$status" = 0
 
-compiler-test-build: | check-titan-test-sdk ## Build all self-hosted ABI 3 Titan compiler test suites into one executable
+compiler-browser-lint: | check-titan-test-sdk ## Strict -T browser lint of the compiler, browser runner, and portable compiler tests
+	+@$(RECURSIVE_WRAPPER_GUARD) unset LUA_PATH LUA_CPATH LUA_PATH_5_5 LUA_CPATH_5_5 TITAN_TARGET TITAN_PATH; \
+	status=0; \
+	$(BROWSER_SDK_ENV) $(TEST_TITANC) -q --lint $(TITAN_LINT_FLAGS) --target browser \
+	  --tree $(call make_shell_quote,$(abspath src);$(abspath tools)) \
+	  $(COMPILER_ROOTS) titanc_runner || status=1; \
+	$(BROWSER_SDK_ENV) $(TEST_TITANC) -q --lint $(TITAN_LINT_FLAGS) --target browser --test \
+	  $(TITAN_COMPILER_TEST_INCLUDES) \
+	  --tree $(call make_shell_quote,$(abspath src);$(abspath spec/compiler/titan)) \
+	  --test-dir $(call make_shell_quote,$(abspath spec/compiler/titan/compiler_tests)) || status=1; \
+	test "$$status" = 0
+
+compiler-test-inventory: ## Verify every compiler test module belongs to exactly one disjoint partition (zero dropped)
+	@$(call make_shell_quote,$(TEST_LUA)) -E scripts/check_compiler_tests.lua inventory \
+	  spec/compiler/titan/compiler_tests \
+	  --ffi $(TITAN_COMPILER_TEST_FFI_HARNESS_ROOTS) \
+	  --posix-host $(TITAN_COMPILER_TEST_POSIX_HOST_ROOTS) \
+	  --linux-host $(TITAN_COMPILER_TEST_LINUX_HOST_ROOTS) \
+	  --browser-gate $(TITAN_COMPILER_TEST_BROWSER_GATE_ROOTS)
+
+compiler-test-build: compiler-test-inventory | check-titan-test-sdk ## Build cross-OS portable ABI 3 compiler tests into one executable
 	+@$(RECURSIVE_WRAPPER_GUARD) $(TITAN_JOBS_CHECK) set -e; \
 	unset LUA_PATH LUA_CPATH LUA_PATH_5_5 LUA_CPATH_5_5 TITAN_TARGET; \
 	mkdir -p $(call make_shell_quote,$(TITAN_COMPILER_TEST_BUILD_DIR)); \
@@ -351,13 +406,17 @@ compiler-test-build: | check-titan-test-sdk ## Build all self-hosted ABI 3 Titan
 	  $(TITAN_COMPILER_TEST_INCLUDES) $(TITAN_TEST_EXTRA_LINK_FLAGS) \
 	  --tree $(call make_shell_quote,$(abspath src);$(abspath spec/compiler/titan)) \
 	  --test-dir $(call make_shell_quote,$(abspath spec/compiler/titan/compiler_tests)) \
+	  $(TITAN_COMPILER_TEST_PORTABLE_EXCLUDES) \
 	  --exe $(call make_shell_quote,$(abspath $(TITAN_COMPILER_TEST_EXECUTABLE)))
 
-compiler-test-run: ## Run the built ABI 3 compiler test executable, optionally with TITAN_FILTER
-	@test -x $(call make_shell_quote,$(TITAN_COMPILER_TEST_EXECUTABLE)) || { \
+compiler-test-run: ## Run the cross-OS portable compiler test executable and verify non-empty passing IDs
+	@set -e; \
+	test -x $(call make_shell_quote,$(TITAN_COMPILER_TEST_EXECUTABLE)) || { \
 	  echo "ERROR: run 'make compiler-test-build' first" >&2; exit 1; \
-	}
-	@TITAN_ROOT=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)) \
+	}; \
+	log=$(call make_shell_quote,$(abspath $(TITAN_COMPILER_TEST_BUILD_DIR)/native.log)); \
+	ids=$(call make_shell_quote,$(abspath $(TITAN_COMPILER_TEST_BUILD_DIR)/native.ids)); \
+	TITAN_ROOT=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)) \
 	TITAN_PATH_0_7=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)/lib/titan/$(TITAN_LIBRARY_VERSION)) \
 	TITAN_ABI3_PREFIX=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)) \
 	TITAN_LUA_PREFIX=$(call make_shell_quote,$(PREFIX)) \
@@ -365,17 +424,101 @@ compiler-test-run: ## Run the built ABI 3 compiler test executable, optionally w
 	TITAN_FILTER=$(call make_shell_quote_value,TITAN_FILTER) \
 	bash -o pipefail -c ' \
 	  if [[ -n $${TITAN_FILTER:-} ]]; then \
-	    exec "$$1" -v "--filter=$$TITAN_FILTER"; \
+	    "$$1" -v "--filter=$$TITAN_FILTER" | tee "$$2"; \
 	  else \
-	    exec "$$1" -v; \
-	  fi' -- $(call make_shell_quote,$(abspath $(TITAN_COMPILER_TEST_EXECUTABLE)))
+	    "$$1" -v | tee "$$2"; \
+	  fi' -- $(call make_shell_quote,$(abspath $(TITAN_COMPILER_TEST_EXECUTABLE))) "$$log"; \
+	$(call make_shell_quote,$(TEST_LUA)) -E scripts/check_compiler_tests.lua output "$$log" --ids "$$ids"
 
-compiler-test: compiler-test-build ## Build and run all self-hosted ABI 3 Titan compiler tests
+compiler-test: compiler-test-build ## Build and run cross-OS portable ABI 3 compiler tests
 	+$(MAKE) --no-print-directory compiler-test-run
 
-compiler-browser-test: | check-titan-test-sdk ## Build and run portable ABI 3 compiler tests on Browser Node 26 JSPI
+compiler-posix-test: compiler-test-inventory | check-titan-test-sdk ## Build and run POSIX-host compiler tests (Linux & macOS)
 	+@$(RECURSIVE_WRAPPER_GUARD) $(TITAN_JOBS_CHECK) set -e; \
 	unset LUA_PATH LUA_CPATH LUA_PATH_5_5 LUA_CPATH_5_5 TITAN_TARGET; \
+	out=$(call make_shell_quote,$(abspath $(TITAN_OUTPUT_DIR)/compiler-posix-tests)); \
+	mkdir -p "$$out"; \
+	TITAN_ROOT=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)) \
+	TITAN_PATH_0_7=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)/lib/titan/$(TITAN_LIBRARY_VERSION)) \
+	$(TEST_TITANC) --output "$$out" --test --incremental -j$(TITAN_JOBS) $(TITAN_VERBOSE_FLAG) \
+	  $(TITAN_COMPILER_TEST_INCLUDES) \
+	  --tree $(call make_shell_quote,$(abspath src);$(abspath spec/compiler/titan)) \
+	  --exe "$$out/compiler_posix_tests" $(TITAN_COMPILER_TEST_POSIX_HOST_ROOTS); \
+	TITAN_ROOT=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)) \
+	TITAN_PATH_0_7=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)/lib/titan/$(TITAN_LIBRARY_VERSION)) \
+	TITAN_EXEC_TITANC=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)/bin/titanc) \
+	TITAN_ABI3_PREFIX=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)) \
+	TITAN_LUA_PREFIX=$(call make_shell_quote,$(PREFIX)) \
+	bash -o pipefail -c '"$$1" -v | tee "$$2"' -- "$$out/compiler_posix_tests" "$$out/posix.log"; \
+	$(call make_shell_quote,$(TEST_LUA)) -E scripts/check_compiler_tests.lua output "$$out/posix.log"
+
+compiler-host-test: compiler-test-inventory | check-titan-test-sdk ## Build and run Linux ELF/DSO/installer compiler host tests
+	+@$(RECURSIVE_WRAPPER_GUARD) $(TITAN_JOBS_CHECK) set -e; \
+	unset LUA_PATH LUA_CPATH LUA_PATH_5_5 LUA_CPATH_5_5 TITAN_TARGET; \
+	out=$(call make_shell_quote,$(abspath $(TITAN_OUTPUT_DIR)/compiler-host-tests)); \
+	mkdir -p "$$out"; \
+	TITAN_ROOT=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)) \
+	TITAN_PATH_0_7=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)/lib/titan/$(TITAN_LIBRARY_VERSION)) \
+	$(TEST_TITANC) --output "$$out" --test --incremental -j$(TITAN_JOBS) $(TITAN_VERBOSE_FLAG) \
+	  $(TITAN_COMPILER_TEST_INCLUDES) \
+	  --tree $(call make_shell_quote,$(abspath src);$(abspath spec/compiler/titan)) \
+	  --exe "$$out/compiler_host_tests" $(TITAN_COMPILER_TEST_LINUX_HOST_ROOTS); \
+	TITAN_ROOT=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)) \
+	TITAN_PATH_0_7=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)/lib/titan/$(TITAN_LIBRARY_VERSION)) \
+	TITAN_ABI3_PREFIX=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)) \
+	TITAN_LUA_PREFIX=$(call make_shell_quote,$(PREFIX)) \
+	TITAN_DISTFILES=$(call make_shell_quote,$(abspath $(DISTFILES))) \
+	TITAN_CLANG=$(call make_shell_quote,$(CC)) \
+	TITAN_AR=$(call make_shell_quote,$(AR)) \
+	TITAN_NODE=$(call make_shell_quote,$(TITAN_NODE)) \
+	bash -o pipefail -c '"$$1" -v | tee "$$2"' -- "$$out/compiler_host_tests" "$$out/host.log"; \
+	$(call make_shell_quote,$(TEST_LUA)) -E scripts/check_compiler_tests.lua output "$$out/host.log"
+
+compiler-browser-gates-test: compiler-test-inventory | check-titan-test-sdk ## Build and run browser-SDK/WASI/Chrome compiler gate suites
+	+@$(RECURSIVE_WRAPPER_GUARD) $(TITAN_JOBS_CHECK) set -e; \
+	unset LUA_PATH LUA_CPATH LUA_PATH_5_5 LUA_CPATH_5_5 TITAN_TARGET; \
+	out=$(call make_shell_quote,$(abspath $(TITAN_OUTPUT_DIR)/compiler-browser-gates)); \
+	mkdir -p "$$out"; \
+	TITAN_ROOT=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)) \
+	TITAN_PATH_0_7=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)/lib/titan/$(TITAN_LIBRARY_VERSION)) \
+	$(TEST_TITANC) --output "$$out" --test --incremental -j$(TITAN_JOBS) $(TITAN_VERBOSE_FLAG) \
+	  $(TITAN_COMPILER_TEST_INCLUDES) \
+	  --tree $(call make_shell_quote,$(abspath src);$(abspath spec/compiler/titan)) \
+	  --exe "$$out/compiler_browser_gates" $(TITAN_COMPILER_TEST_BROWSER_GATE_ROOTS); \
+	TITAN_ROOT=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)) \
+	TITAN_PATH_0_7=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)/lib/titan/$(TITAN_LIBRARY_VERSION)) \
+	TITAN_ABI3_PREFIX=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)) \
+	TITAN_LUA_PREFIX=$(call make_shell_quote,$(PREFIX)) \
+	TITAN_CLANG=$(call make_shell_quote,$(CC)) \
+	TITAN_AR=$(call make_shell_quote,$(AR)) \
+	TITAN_NODE=$(call make_shell_quote,$(TITAN_NODE)) \
+	bash -o pipefail -c '"$$1" -v | tee "$$2"' -- "$$out/compiler_browser_gates" "$$out/browser-gates.log"; \
+	$(call make_shell_quote,$(TEST_LUA)) -E scripts/check_compiler_tests.lua output "$$out/browser-gates.log"
+
+compiler-ffi-test: compiler-test-inventory | check-titan-test-sdk ## Run dedicated checker_ffi_test, tir_ffi_test, and clang_test harnesses on both hosts
+	@set -e; \
+	work=$(call make_shell_quote,$(abspath $(TITAN_OUTPUT_DIR)/compiler-ffi-tests)); \
+	mkdir -p "$$work"; \
+	worker=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)/libexec/titan/$(TITAN_LIBRARY_VERSION)/query); \
+	test -x "$$worker" || worker="-"; \
+	linux_pack=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)/lib/titan/$(TITAN_LIBRARY_VERSION)); \
+	browser_pack=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)/lib/titan-browser/$(TITAN_LIBRARY_VERSION)); \
+	PATH=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)/bin):$$PATH \
+	TITAN_ROOT=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)) \
+	TITAN_NODE=$(call make_shell_quote,$(TITAN_NODE)) \
+	$(call make_shell_quote,$(TITAN_NODE)) scripts/check_frontend_ffi.mjs "$$work/checker" "$$worker" "$$linux_pack" "$$browser_pack"; \
+	PATH=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)/bin):$$PATH \
+	TITAN_ROOT=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)) \
+	TITAN_NODE=$(call make_shell_quote,$(TITAN_NODE)) \
+	$(call make_shell_quote,$(TITAN_NODE)) scripts/check_frontend_ffi.mjs "$$work/tir" "$$worker" "$$linux_pack" "$$browser_pack" --tir; \
+	PATH=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)/bin):$$PATH \
+	TITAN_ROOT=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)) \
+	TITAN_NODE=$(call make_shell_quote,$(TITAN_NODE)) \
+	$(call make_shell_quote,$(TITAN_NODE)) scripts/check_clang_bridge.mjs "$$work/clang"
+
+compiler-browser-test: compiler-test-inventory | check-titan-test-sdk ## Build and run portable ABI 3 compiler tests on Browser Node 26 JSPI with exact-ID parity
+	+@$(RECURSIVE_WRAPPER_GUARD) $(TITAN_JOBS_CHECK) set -e; \
+	unset LUA_PATH LUA_CPATH LUA_PATH_5_5 LUA_CPATH_5_5 TITAN_TARGET TITAN_PATH; \
 	build_dir=$(call make_shell_quote,$(abspath $(TITAN_COMPILER_BROWSER_TEST_BUILD_DIR))); \
 	mkdir -p "$$build_dir/images"; \
 	$(BROWSER_SDK_ENV) \
@@ -383,22 +526,32 @@ compiler-browser-test: | check-titan-test-sdk ## Build and run portable ABI 3 co
 	  -j$(TITAN_JOBS) $(TITAN_VERBOSE_FLAG) $(TITAN_COMPILER_TEST_INCLUDES) \
 	  --tree $(call make_shell_quote,$(abspath src);$(abspath spec/compiler/titan)) \
 	  --test-dir $(call make_shell_quote,$(abspath spec/compiler/titan/compiler_tests)) \
+	  $(TITAN_COMPILER_TEST_BROWSER_EXCLUDES) \
 	  --output "$$build_dir/objects" --exe "$$build_dir/images/compiler_tests.mjs"; \
 	filter=$(call make_shell_quote_value,TITAN_FILTER); \
 	set --; \
 	if test -n "$$filter"; then set -- "--filter=$$filter"; fi; \
-	$(TITAN_BROWSER_TEST_RUNNER) --engine node --timeout 300000 --grace 2000 \
-	  --root "$$build_dir/images" "$$build_dir/images/compiler_tests.mjs" -- -v "$$@"
+	TITAN_LOG="$$build_dir/browser.log" bash -o pipefail -c '"$$@" | tee "$$TITAN_LOG"' _ \
+	  $(TITAN_BROWSER_TEST_RUNNER) --engine node --timeout 300000 --grace 2000 \
+	  --root "$$build_dir/images" "$$build_dir/images/compiler_tests.mjs" -- -v "$$@"; \
+	$(call make_shell_quote,$(TEST_LUA)) -E scripts/check_compiler_tests.lua output \
+	  "$$build_dir/browser.log" --ids "$$build_dir/browser.ids"; \
+	native_ids=$(call make_shell_quote,$(abspath $(TITAN_COMPILER_TEST_BUILD_DIR)/native.ids)); \
+	if test -z "$$filter" && test -f "$$native_ids"; then \
+	  $(call make_shell_quote,$(TEST_LUA)) -E scripts/check_compiler_tests.lua compare-ids \
+	    "$$native_ids" "$$build_dir/browser.ids"; \
+	fi
 
-runtime-check: lua-browser | check-titan-test-sdk ## Run ABI 3 C runtime, reflection, target-pack, and Clang bridge verifiers
+runtime-check: | check-titan-test-sdk ## Run ABI 3 C runtime, reflection, target-pack, and Clang bridge verifiers against sealed SDK
 	@set -e; \
 	work=$(call make_shell_quote,$(abspath $(TITAN_OUTPUT_DIR)/runtime-check)); \
 	mkdir -p "$$work"; \
 	runtime_env() { \
-	  TITAN_S0_PREFIX=$(call make_shell_quote,$(PREFIX)) \
-	  LIBBT_DIR=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)/lib/titan/$(TITAN_LIBRARY_VERSION)/include/deps) \
+	  PATH=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)/bin):$$PATH \
+	  TITAN_S0_PREFIX=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)) \
 	  TITAN_ROOT=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)) \
 	  TITAN_NODE=$(call make_shell_quote,$(TITAN_NODE)) \
+	  CC=$(call make_shell_quote,$(CC)) AR=$(call make_shell_quote,$(AR)) \
 	  $(call make_shell_quote,$(TITAN_NODE)) "$$@"; \
 	}; \
 	runtime_env scripts/check_runtime_views.mjs "$$work/views"; \
@@ -407,6 +560,32 @@ runtime-check: lua-browser | check-titan-test-sdk ## Run ABI 3 C runtime, reflec
 	runtime_env scripts/check_runtime_protect.mjs "$$work/protect"; \
 	runtime_env scripts/check_target_pack.mjs "$$work/pack"; \
 	runtime_env scripts/check_clang_bridge.mjs "$$work/bridge"
+
+sanitizer-test: | check-titan-test-sdk ## Build and run genuinely ASan+UBSan-instrumented ABI 3 runtime, coroutine, and dense-array suites
+	@set -e; \
+	work=$(call make_shell_quote,$(abspath $(TITAN_OUTPUT_DIR)/sanitizer-check)); \
+	mkdir -p "$$work"; \
+	sdk=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)); \
+	san_flags="-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all"; \
+	for script in check_runtime_views check_runtime_reflect check_runtime_closures check_runtime_protect; do \
+	  PATH="$$sdk/bin:$$PATH" TITAN_S0_PREFIX="$$sdk" TITAN_ROOT="$$sdk" \
+	  TITAN_NODE=$(call make_shell_quote,$(TITAN_NODE)) CC=$(call make_shell_quote,$(CC)) AR=$(call make_shell_quote,$(AR)) \
+	    $(call make_shell_quote,$(TITAN_NODE)) "scripts/$${script}.mjs" "$$work/$$script"; \
+	done; \
+	$(call make_shell_quote,$(CC)) -std=c99 $$san_flags -D_GNU_SOURCE -DLUA_USE_LINUX -DTITAN_BUILD_ABI3 \
+	  -Ititan-runtime -I"$$sdk/lib/titan/$(TITAN_LIBRARY_VERSION)/include/lua" \
+	  -I"$$sdk/lib/titan/$(TITAN_LIBRARY_VERSION)/include/deps" \
+	  spec/compiler/runtime/dense_array_harness.c titan-runtime/titan.c titan-runtime/titan_path.c \
+	  "$$sdk/lib/titan/$(TITAN_LIBRARY_VERSION)/lib/liblua.a" \
+	  "$$sdk/lib/titan/$(TITAN_LIBRARY_VERSION)/lib/libbacktrace.a" \
+	  -lm -ldl -pthread -o "$$work/dense_array_asan"; \
+	llvm-nm --defined-only "$$work/dense_array_asan" | grep -q '__asan_init'; \
+	ASAN_OPTIONS="detect_leaks=1" UBSAN_OPTIONS="halt_on_error=1" "$$work/dense_array_asan"; \
+	$(call make_shell_quote,$(CC)) -std=c99 $$san_flags -D_GNU_SOURCE -I. \
+	  spec/compiler/runtime/minicoro_suite.c \
+	  -lm -ldl -pthread -o "$$work/minicoro_asan"; \
+	llvm-nm --defined-only "$$work/minicoro_asan" | grep -q '__asan_init'; \
+	ASAN_OPTIONS="detect_leaks=1" UBSAN_OPTIONS="halt_on_error=1" "$$work/minicoro_asan"
 
 $(TITAN_TEST_CONFIG_STAMP): FORCE | check-titan-test-sdk
 	@set -e; tmp="$@.tmp"; \
@@ -594,16 +773,21 @@ titan-native-coverage-run: ## Run native coverage tests and emit built-in ABI 3 
 titan-native-coverage: titan-native-coverage-build ## Compile and run ABI 3 native coverage tests
 	+$(MAKE) --no-print-directory titan-native-coverage-run
 
-rock-test: ## Run ABI 3 self-hosted compiler tests and native stdlib tests (zero Busted)
-	+@$(RECURSIVE_WRAPPER_GUARD) \
-	compiler_status=0; stdlib_status=0; \
-	$(MAKE) --no-print-directory compiler-test || compiler_status=$$?; \
-	$(MAKE) --no-print-directory titan-stdlib-test || stdlib_status=$$?; \
-	test "$$compiler_status" = 0 || echo "compiler test phase failed (status $$compiler_status)" >&2; \
-	test "$$stdlib_status" = 0 || echo "native stdlib phase failed (status $$stdlib_status)" >&2; \
-	test "$$compiler_status" = 0 && test "$$stdlib_status" = 0
+rock-test: ## Run the full local ABI 3 lint, compiler, native stdlib, and (when installed) browser suites
+	+@$(RECURSIVE_WRAPPER_GUARD) set -e; \
+	$(MAKE) --no-print-directory compiler-lint; \
+	$(MAKE) --no-print-directory compiler-test; \
+	$(MAKE) --no-print-directory compiler-posix-test; \
+	$(MAKE) --no-print-directory titan-stdlib-lint; \
+	$(MAKE) --no-print-directory titan-stdlib-test; \
+	if test -f $(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)/lib/titan-browser/$(TITAN_LIBRARY_VERSION)/titan.a); then \
+	  $(MAKE) --no-print-directory compiler-browser-lint; \
+	  $(MAKE) --no-print-directory compiler-browser-test; \
+	  $(MAKE) --no-print-directory titan-stdlib-browser-lint; \
+	  $(MAKE) --no-print-directory titan-stdlib-browser-test; \
+	fi
 
-test: ## Run the ABI 3 compiler and native stdlib suites against the prepared SDK
+test: ## Run the full local ABI 3 verification suite against the prepared SDK
 	+$(MAKE) --no-print-directory rock-test
 
 clean: ## Remove generated ABI 3 build and test artifacts (keeps Lua and distfiles)

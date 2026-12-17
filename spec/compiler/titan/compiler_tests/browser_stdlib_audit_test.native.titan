@@ -108,7 +108,7 @@ plan:
   -- L157: ABI 3 browser base builder feeds ONLY the 5 LPegLabel support objects into browser TPS
   -- (never libuv, llhttp, OpenSSL, or native sqlite3.o; sqlite3 stays isolated in titan-sqlite3-service.wasm).
   const abi3_base = fs.read_file("scripts/abi3_base.mjs")
-  test.assert(strings.find(abi3_base, "if (ctx.wasi) return groups;") ~= nil)
+  test.assert(strings.find(abi3_base, "if (ctx.wasi || ctx.windows) return groups;") ~= nil)
   test.assert(strings.find(abi3_base, "titan-sqlite3-service.wasm") ~= nil)
 
   -- L183: every initializer fixture in spec/fixtures/browser_stdlib/ matches the 24 browser stdlib roots.

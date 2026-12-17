@@ -5,12 +5,13 @@ import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {mkdirSync, readFileSync} from 'node:fs';
 import {join, resolve} from 'node:path';
-import {reactorToolchain, runReactor} from './runtime_reactor.mjs';
+import {assertSanitized, reactorToolchain, resolveNativeAssets, runReactor} from './runtime_reactor.mjs';
 
-const {TITAN_S0_PREFIX: sdk, WASI_SDK_PATH: wasi, LIBBT_DIR = 'libbacktrace',
+const {TITAN_S0_PREFIX: sdk, WASI_SDK_PATH: wasi, LIBBT_DIR,
   CC = 'clang', AR = 'llvm-ar', NM = 'llvm-nm'} = process.env;
 assert.ok(sdk && wasi && process.argv[2], 'set TITAN_S0_PREFIX, WASI_SDK_PATH, and the output directory');
 const out = resolve(process.argv[2]);
+const assets = resolveNativeAssets(sdk, LIBBT_DIR);
 const reactor = reactorToolchain(sdk, wasi);
 const run = (tool, args) => execFileSync(tool, args, {stdio: 'inherit'});
 const compiler = 'TTMD-COMPILER-ONLY-b7189d28';
@@ -33,7 +34,7 @@ for (const target of ['native', 'browser', 'lto', 'sanitize']) {
     ? ['-O1', '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-fno-omit-frame-pointer']
     : target === 'lto' ? ['-O2', '-flto=thin'] : ['-O2'];
   const flags = wasm ? reactor.flags : [...optimize, '-std=c99', '-D_GNU_SOURCE', '-DLUA_USE_LINUX',
-    '-Ititan-runtime', `-I${sdk}/src/lua-5.5.1`, `-I${LIBBT_DIR}`];
+    '-Ititan-runtime', `-I${assets.luaInclude}`, `-I${assets.btDir}`];
   const compile = (name, source, options = []) => {
     const object = join(root, `${name}.o`);
     run(cc, [...flags, ...common, ...options, '-c', source, '-o', object]);
@@ -61,8 +62,9 @@ for (const target of ['native', 'browser', 'lto', 'sanitize']) {
     } else {
       // Keep the native Clang driver's LLVMgold plugin. The `ld.lld` found
       // beside `wasm-ld` in wasi-sdk supports only the Wasm code generator.
-      run(cc, [...optimize, ...inputs, `${sdk}/lib/liblua.a`, '-lm', '-ldl', '-pthread',
+      run(cc, [...optimize, ...inputs, assets.libLua, '-lm', '-ldl', '-pthread',
         '-Wl,--gc-sections', '-o', program]);
+      if (target === 'sanitize') assertSanitized(program, NM);
       execFileSync(program, [], {stdio: 'inherit', env: {...process.env,
         ASAN_OPTIONS: 'detect_leaks=1', UBSAN_OPTIONS: 'halt_on_error=1'}});
     }

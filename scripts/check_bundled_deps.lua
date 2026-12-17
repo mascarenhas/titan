@@ -293,22 +293,63 @@ local function is_main_titan_rockspec(name)
     return true
 end
 
-function M.read_rockspec(root)
-    local candidates = {}
-    for _, name in ipairs(list_dir_entries(root)) do
+local function merge_dep_lists(primary, secondary, skip)
+    local out, seen = {}, {}
+    for _, list in ipairs({ primary, secondary }) do
+        for _, dep in ipairs(list or {}) do
+            local name, constraint = dep[1], dep[2]
+            if not (skip and skip[name]) then
+                if not seen[name] then
+                    seen[name] = constraint
+                    out[#out + 1] = { name, constraint }
+                elseif constraint ~= "" and seen[name] == "" then
+                    seen[name] = constraint
+                    for _, existing in ipairs(out) do
+                        if existing[1] == name then existing[2] = constraint; break end
+                    end
+                elseif constraint ~= "" and seen[name] ~= constraint then
+                    out[#out + 1] = { name, constraint }
+                end
+            end
+        end
+    end
+    return out
+end
+
+function M.read_rockspec(root, preferred_version)
+    local entries = list_dir_entries(root)
+    local candidates, present = {}, {}
+    for _, name in ipairs(entries) do
+        present[name] = true
         if is_main_titan_rockspec(name) then
             candidates[#candidates + 1] = name
         end
     end
     table.sort(candidates)
-    if #candidates ~= 1 then
+    local filename
+    if #candidates == 1 then
+        filename = candidates[1]
+    elseif #candidates > 1 and preferred_version then
+        local wanted = "titan-" .. preferred_version .. ".rockspec"
+        if present[wanted] then filename = wanted end
+    end
+    if not filename then
         error(string.format("expected exactly one titan-<ver>-<rev>.rockspec in %s, found %d",
             root, #candidates), 0)
     end
-    local filename = candidates[1]
     local full_path = join_path(root, filename)
     local env = eval_lua_data(read_file(full_path), full_path)
-    return full_path, filename, parse_dep_list(env.dependencies), parse_dep_list(env.test_dependencies)
+    local deps = parse_dep_list(env.dependencies)
+    local test_deps = parse_dep_list(env.test_dependencies)
+    local ver_rev = filename:match("^titan%-(.+)%.rockspec$")
+    local browser_name = ver_rev and ("titan-browser-" .. ver_rev .. ".rockspec") or nil
+    if browser_name and present[browser_name] then
+        local browser_path = join_path(root, browser_name)
+        local browser_env = eval_lua_data(read_file(browser_path), browser_path)
+        deps = merge_dep_lists(deps, parse_dep_list(browser_env.dependencies), { titan = true })
+        test_deps = merge_dep_lists(test_deps, parse_dep_list(browser_env.test_dependencies), { titan = true })
+    end
+    return full_path, filename, deps, test_deps
 end
 
 function M.read_luarocks_lock(path)
@@ -335,7 +376,13 @@ function M.load_repo_pins(root)
     local lpeg_md = M.read_upstream_md(join_path(root, "vendor/lpeglabel/UPSTREAM.md"))
     local uwasi_md = M.read_upstream_md(join_path(root, "vendor/uwasi/UPSTREAM.md"))
     local uwasi_builder_sha = M.read_uwasi_builder_commit(join_path(root, "scripts/build_uwasi_bundle.mjs"))
-    local _, rockspec_name, rock_deps, rock_test_deps = M.read_rockspec(root)
+    local preferred_version = nil
+    if mk.TITAN_ROCK_VERSION and not mk.TITAN_ROCK_VERSION:find("$", 1, true) then
+        preferred_version = mk.TITAN_ROCK_VERSION
+    elseif mk.TITAN_VERSION and not mk.TITAN_VERSION:find("$", 1, true) then
+        preferred_version = mk.TITAN_VERSION .. "-1"
+    end
+    local _, rockspec_name, rock_deps, rock_test_deps = M.read_rockspec(root, preferred_version)
     local lock_deps = M.read_luarocks_lock(join_path(root, "luarocks.lock"))
 
     local expected_win = {

@@ -16,8 +16,8 @@ LUA_BROWSER_RANLIB ?=
 LUA_BROWSER_MYCFLAGS ?= $(MYCFLAGS)
 LUA_BROWSER_MYLDFLAGS ?= $(MYLDFLAGS)
 
-.PHONY: lua-browser browser-sdk install-browser-sdk uninstall-browser-sdk \
-	playground-sdk playground-provider titan-stdlib-browser-test titan-stdlib-browser-lint
+.PHONY: lua-browser browser-sdk install-browser-sdk install-browser-sdk-local uninstall-browser-sdk \
+	browser-stdlib-audit playground-sdk playground-provider titan-stdlib-browser-test titan-stdlib-browser-lint
 
 lua-browser: ## Build and install the fork's WebAssembly Lua library with configuration + digest reuse
 	+@$(RECURSIVE_WRAPPER_GUARD) \
@@ -39,7 +39,6 @@ BROWSER_SDK_ENV = PREFIX=$(call make_shell_quote,$(call BROWSER_NATIVE_PATH,$(PR
 	TITAN_ROOT=$(call make_shell_quote,$(BROWSER_INSTALL_TREE)) \
 	TITAN_BROWSER_SDK=$(call make_shell_quote,$(TITAN_BROWSER_TEST_SDK)) \
 	TITAN_PATH$(TITAN_LIBRARY_VERSION_SUFFIX)=$(call make_shell_quote,$(TITAN_BROWSER_TEST_SDK)) \
-	TITAN_PATH= \
 	TITAN_BUILD_PROFILE=$(call make_shell_quote,$(TITAN_BUILD_PROFILE)) \
 	TITAN_VERBOSE=$(call make_shell_quote,$(TITAN_VERBOSE)) \
 	TITAN_NODE=$(call make_shell_quote,$(TITAN_NODE))
@@ -53,6 +52,7 @@ browser-sdk: ## Build the ABI 3 browser SDK (runtime, SQLite service, 24 stdlib 
 	  TITAN_JOBS=$(call make_shell_quote,$(TITAN_JOBS)) \
 	  ABI3_OUTPUT=$(call make_shell_quote,$(ABI3_OUTPUT)) \
 	  ABI3_BUILDER=$(call make_shell_quote,$(ABI3_BUILDER)) \
+	  DISTFILES=$(call make_shell_quote,$(DISTFILES)) \
 	  SEED_SHA256=$(call make_shell_quote,$(SEED_SHA256))
 
 ifneq ($(strip $(INST_PREFIX)),)
@@ -78,13 +78,17 @@ install-browser-sdk: ## Publish the built ABI 3 browser SDK into PREFIX
 	  $(call make_shell_quote,$(PREFIX)/bin/luarocks$(BROWSER_EXE_SUFFIX))
 endif
 
+install-browser-sdk-local: ## Sequentially build and publish the ABI 3 browser SDK into PREFIX (safe under -j)
+	+@$(RECURSIVE_WRAPPER_GUARD) \
+	$(MAKE) --no-print-directory browser-sdk && $(MAKE) --no-print-directory install-browser-sdk
+
 PLAYGROUND_OUT ?= $(TITAN_OUTPUT_DIR)/playground
 TITAN_PLAYGROUND_BUILD_DIR ?= $(TITAN_OUTPUT_DIR)/playground-build
 # Implementation notes: doc/implementation/playground-bundle.md
 # Wired cleanly for ABI 3 Node-based scripts/playground_sdk.mjs (Stage M6-C Playground).
 playground-sdk: ## Build the ABI 3 browser playground compiler and link-only SDK bundle into PLAYGROUND_OUT
 	+@$(RECURSIVE_WRAPPER_GUARD) $(TITAN_JOBS_CHECK) \
-	unset LUA_PATH LUA_CPATH LUA_PATH_5_5 LUA_CPATH_5_5 TITAN_TARGET; \
+	unset LUA_PATH LUA_CPATH LUA_PATH_5_5 LUA_CPATH_5_5 TITAN_TARGET TITAN_PATH; \
 	$(BROWSER_SDK_ENV) TITAN_JOBS=$(call make_shell_quote,$(TITAN_JOBS)) \
 	$(call make_shell_quote,$(TITAN_NODE)) scripts/playground_sdk.mjs \
 	  --build-dir $(call make_shell_quote,$(call BROWSER_NATIVE_PATH,$(TITAN_PLAYGROUND_BUILD_DIR))) \
@@ -101,7 +105,7 @@ playground-provider: ## Package one extra playground provider (PROVIDER_NAME, PR
 	@test -n $(call make_shell_quote,$(strip $(PROVIDER_ROOTS))) || { echo 'playground-provider: PROVIDER_ROOTS is required' >&2; exit 2; }
 	@test -n $(call make_shell_quote,$(strip $(PROVIDER_OUT))) || { echo 'playground-provider: PROVIDER_OUT is required' >&2; exit 2; }
 	+@$(RECURSIVE_WRAPPER_GUARD) $(TITAN_JOBS_CHECK) \
-	unset LUA_PATH LUA_CPATH LUA_PATH_5_5 LUA_CPATH_5_5 TITAN_TARGET; \
+	unset LUA_PATH LUA_CPATH LUA_PATH_5_5 LUA_CPATH_5_5 TITAN_TARGET TITAN_PATH; \
 	$(BROWSER_SDK_ENV) TITAN_JOBS=$(call make_shell_quote,$(TITAN_JOBS)) \
 	$(call make_shell_quote,$(TITAN_NODE)) scripts/playground_sdk.mjs \
 	  --provider $(call make_shell_quote,$(call BROWSER_NATIVE_PATH,$(PLAYGROUND_OUT))) \
@@ -123,9 +127,32 @@ uninstall-browser-sdk: ## Remove the files browser-sdk installed, keeping other 
 TITAN_BROWSER_TEST_ENGINES ?= node chromium
 TITAN_BROWSER_TEST_RUNNER ?= $(call make_shell_quote,$(TITAN_NODE)) $(call make_shell_quote,$(TITAN_BROWSER_TEST_SDK)/titan-browser-run.mjs)
 
-titan-stdlib-browser-test: ## Build one complete ABI 3 browser stdlib image, audit imports & output, and run on each test engine
+browser-stdlib-audit: ## Verify ABI 3 native-vs-browser TTMD provider inventory parity and archive symbol closure
+	+@$(RECURSIVE_WRAPPER_GUARD) $(TITAN_JOBS_CHECK) set -e; \
+	unset LUA_PATH LUA_CPATH LUA_PATH_5_5 LUA_CPATH_5_5 TITAN_TARGET TITAN_PATH; \
+	native_archive=$(call make_shell_quote,$(call BROWSER_NATIVE_PATH,$(BROWSER_INSTALL_TREE)/lib/titan/$(TITAN_LIBRARY_VERSION)/titan.a)); \
+	if test -f "$$native_archive"; then \
+	  audit_dir=$(call make_shell_quote,$(call BROWSER_NATIVE_PATH,$(TITAN_BROWSER_TEST_BUILD_DIR)/audit)); \
+	  mkdir -p "$$audit_dir"; \
+	  TITAN_ROOT=$(call make_shell_quote,$(call BROWSER_NATIVE_PATH,$(BROWSER_INSTALL_TREE))) \
+	  TITAN_PATH_0_7=$(call make_shell_quote,$(call BROWSER_NATIVE_PATH,$(BROWSER_INSTALL_TREE)/lib/titan/$(TITAN_LIBRARY_VERSION))) \
+	  $(call make_shell_quote,$(BROWSER_INSTALL_TREE)/bin/titanc$(BROWSER_EXE_SUFFIX)) -q --test --incremental \
+	    -j$(TITAN_JOBS) --output "$$audit_dir" \
+	    --tree $(call make_shell_quote,$(call BROWSER_NATIVE_PATH,src);$(call BROWSER_NATIVE_PATH,spec/compiler/titan)) \
+	    --exe "$$audit_dir/browser_stdlib_audit$(BROWSER_EXE_SUFFIX)" \
+	    compiler_tests.browser_stdlib_audit_test; \
+	  TITAN_ABI3_PREFIX=$(call make_shell_quote,$(call BROWSER_NATIVE_PATH,$(BROWSER_INSTALL_TREE))) \
+	  TITAN_LUA_PREFIX=$(call make_shell_quote,$(call BROWSER_NATIVE_PATH,$(PREFIX))) \
+	  TITAN_CLANG=$(call make_shell_quote,$(CC)) \
+	  TITAN_NODE=$(call make_shell_quote,$(TITAN_NODE)) \
+	  "$$audit_dir/browser_stdlib_audit$(BROWSER_EXE_SUFFIX)" -v; \
+	fi
+
+BROWSER_NATIVE_PARITY ?= $(MAKE) --no-print-directory browser-stdlib-audit
+
+titan-stdlib-browser-test: ## Build one complete ABI 3 browser stdlib image, audit closure/imports/inventory & output, and run on each test engine
 	+@$(strip $(TITAN_STDLIB_BROWSER_TEST_ROOTS_CHECK)) $(RECURSIVE_WRAPPER_GUARD) $(TITAN_JOBS_CHECK) set -e; \
-	unset LUA_PATH LUA_CPATH LUA_PATH_5_5 LUA_CPATH_5_5 TITAN_TARGET; \
+	unset LUA_PATH LUA_CPATH LUA_PATH_5_5 LUA_CPATH_5_5 TITAN_TARGET TITAN_PATH; \
 	build_dir=$(call make_shell_quote,$(call BROWSER_NATIVE_PATH,$(TITAN_BROWSER_TEST_BUILD_DIR))); \
 	compiler_dir="$$build_dir/objects"; \
 	mkdir -p "$$build_dir/images"; \
@@ -142,8 +169,10 @@ titan-stdlib-browser-test: ## Build one complete ABI 3 browser stdlib image, aud
 	  --c-source $(call make_shell_quote,$(call BROWSER_NATIVE_PATH,spec/fixtures/browser_runtime/close.c)) "$$@"; \
 	elapsed=$$(($$(date +%s) - $$started)); \
 	echo "Browser stdlib image stdlib build_seconds=$$elapsed"; \
+	$(call make_shell_quote,$(TITAN_LUA)) -E scripts/check_browser_gate.lua closure "$$build_dir/images/stdlib.wasm"; \
 	$(call make_shell_quote,$(TITAN_LUA)) -E scripts/check_browser_gate.lua imports \
 	  entry,vfs,sqlite3,process "$$build_dir/images/stdlib.wasm"; \
+	$(BROWSER_NATIVE_PARITY); \
 	filter=$(call make_shell_quote_value,TITAN_FILTER); \
 	overall=0; \
 	for engine in $(TITAN_BROWSER_TEST_ENGINES); do \
@@ -172,7 +201,7 @@ TITAN_STDLIB_LINT_ROOTS_CHECK = $(call make_shell_quote,$(TITAN_LUA)) -E \
 	$(TITAN_STDLIB_BROWSER_HELPER_ROOTS)
 
 titan-stdlib-browser-lint: ## Lint the browser stdlib, test owners and helpers under every rule
-	+@$(RECURSIVE_WRAPPER_GUARD) unset LUA_PATH LUA_CPATH LUA_PATH_5_5 LUA_CPATH_5_5 TITAN_TARGET; \
+	+@$(RECURSIVE_WRAPPER_GUARD) unset LUA_PATH LUA_CPATH LUA_PATH_5_5 LUA_CPATH_5_5 TITAN_TARGET TITAN_PATH; \
 	status=0; \
 	$(BROWSER_SDK_ENV) $(call make_shell_quote,$(BROWSER_INSTALL_TREE)/bin/titanc$(BROWSER_EXE_SUFFIX)) \
 	  -q --lint $(TITAN_LINT_FLAGS) --target browser \

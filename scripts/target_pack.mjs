@@ -218,8 +218,16 @@ export function createTargetPack(root, label, profile, probe, runtimeDir = resol
   const driver = join(bin, `clang${exe}`);
   const cc = wasm ? join(wasi, `bin/clang${exe}`) : driver;
   const ar = wasm ? join(wasi, `bin/llvm-ar${exe}`) : join(bin, `llvm-ar${exe}`);
-  const source = wasm ? join(sdk, 'lib/browser/include') : join(sdk, 'src/lua-5.5.1');
-  const lib = wasm ? join(sdk, 'lib/browser') : join(sdk, 'lib');
+  const sealedNative = !wasm && basePrefix === undefined &&
+    !existsSync(join(sdk, 'src/lua-5.5.1/lua.h')) && existsSync(join(sdk, 'lib/titan/0.7/include/lua/lua.h'));
+  const sealedBrowser = wasm && basePrefix === undefined &&
+    !existsSync(join(sdk, 'lib/browser/liblua-config.txt')) && existsSync(join(sdk, 'lib/titan-browser/0.7/lib/liblua.a'));
+  const source = wasm
+    ? (sealedBrowser ? join(sdk, 'lib/titan-browser/0.7/include/lua') : join(sdk, 'lib/browser/include'))
+    : (sealedNative ? join(sdk, 'lib/titan/0.7/include/lua') : join(sdk, 'src/lua-5.5.1'));
+  const lib = wasm
+    ? (sealedBrowser ? join(sdk, 'lib/titan-browser/0.7/lib') : join(sdk, 'lib/browser'))
+    : (sealedNative ? join(sdk, 'lib/titan/0.7/lib') : join(sdk, 'lib'));
   const sysroot = wasm ? 'sysroot' : '';
   const headers = [];
   const copy = (from, relative) => {
@@ -258,14 +266,21 @@ export function createTargetPack(root, label, profile, probe, runtimeDir = resol
   const flags = ['-std=c99', '-ffunction-sections', '-fdata-sections', profile === 'validation' ? '-O0' : '-O2'];
   let luaConfig = 'lua-5.5.1;bf74ad6ef643eba5b7c9724ffc5378d295a5edef;integer=long long;number=double';
   if (wasm) {
-    const config = readFileSync(join(lib, 'liblua-config.txt'), 'utf8');
-    assert.match(config, /^sjlj=wasm-exnref$/m);
-    assert.match(config, /^wasi_sdk_version=34$/m);
-    assert.match(config, /^fork_revision=bf74ad6ef643eba5b7c9724ffc5378d295a5edef$/m);
-    features = config.match(/^wasm_features=(.*)$/m)[1].split(' ');
-    const luaDefines = config.match(/^lua_defines=(.*)$/m)[1].split(' ').map(flag => flag.slice(2));
-    assert(luaDefines.includes('LUAI_MAXCCALLS=100'));
-    defines.push(...luaDefines, 'TITAN_TARGET_BROWSER=1', 'TITAN_COROUTINE_STACK_SIZE=262144');
+    if (sealedBrowser) {
+      features = ['+bulk-memory', '+call-indirect-overlong', '+exception-handling', '+multivalue',
+        '+mutable-globals', '+nontrapping-fptoint', '+reference-types', '+sign-ext'];
+      defines.push('LUA_USE_BROWSER', 'LUAI_MAXCCALLS=100', 'LUA_USE_OFF_T', 'l_signalT=int',
+        'TITAN_TARGET_BROWSER=1', 'TITAN_COROUTINE_STACK_SIZE=262144');
+    } else {
+      const config = readFileSync(join(lib, 'liblua-config.txt'), 'utf8');
+      assert.match(config, /^sjlj=wasm-exnref$/m);
+      assert.match(config, /^wasi_sdk_version=34$/m);
+      assert.match(config, /^fork_revision=bf74ad6ef643eba5b7c9724ffc5378d295a5edef$/m);
+      features = config.match(/^wasm_features=(.*)$/m)[1].split(' ');
+      const luaDefines = config.match(/^lua_defines=(.*)$/m)[1].split(' ').map(flag => flag.slice(2));
+      assert(luaDefines.includes('LUAI_MAXCCALLS=100'));
+      defines.push(...luaDefines, 'TITAN_TARGET_BROWSER=1', 'TITAN_COROUTINE_STACK_SIZE=262144');
+    }
     luaConfig += ';wasi-sdk=34;sjlj=wasm-exnref;LUAI_MAXCCALLS=100';
     for (const kind of ['include', 'lib']) {
       const directory = join(kind, 'wasm32-wasip1');
@@ -284,7 +299,12 @@ export function createTargetPack(root, label, profile, probe, runtimeDir = resol
       const sdkRoot = process.env.SDKROOT || execFileSync('xcrun', ['--show-sdk-path'], { encoding: 'utf8' }).trim();
       if (sdkRoot) flags.push('-isysroot', sdkRoot);
     }
-    if (basePrefix === undefined) flags.push(`-I${resolve(LIBBT_DIR)}`);
+    if (basePrefix === undefined) {
+      const btInclude = sealedNative && process.env.LIBBT_DIR === undefined &&
+        existsSync(join(sdk, 'lib/titan/0.7/include/deps/backtrace.h'))
+        ? join(sdk, 'lib/titan/0.7/include/deps') : resolve(LIBBT_DIR);
+      flags.push(`-I${btInclude}`);
+    }
   }
   flags.push(...defines.map(d => `-D${d}`), ...includes.map(dir => `-I${join(root, dir)}`));
   const layout = execFileSync(probe, [driver, triple, ...flags]);

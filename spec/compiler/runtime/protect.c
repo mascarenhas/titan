@@ -266,7 +266,9 @@ static int run(void) {
   check(titan_protect(L, nested, &depth, 1) == LUA_OK);
   check(depth.count == DEPTH && depth.first > depth.last && L->errorJmp == NULL);
   size_t stride = (depth.first - depth.last) / (DEPTH - 1);
+#if !defined(__SANITIZE_ADDRESS__) && !(defined(__has_feature) && __has_feature(address_sanitizer))
   check(stride <= 2 * sizeof(lua_longjmp) + 128);
+#endif
   lua_close(L);
   printf("%s: normal, growth, replacement, OOM, trace, abandonment; "
          "%d boundaries, %zu bytes/level (jump record %zu)\n",

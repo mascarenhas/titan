@@ -6,6 +6,7 @@ TITAN_BUILD_PROFILE ?= production
 TITAN_JOBS ?= 4
 ABI3_OUTPUT ?= .abi3
 ABI3_BUILDER ?= scripts/bootstrap_sdk.mjs
+DISTFILES ?= distfiles
 export TITAN_BUILD_PROFILE TITAN_JOBS
 
 ifeq ($(OS),Windows_NT)
@@ -29,7 +30,8 @@ all: private label := $(ABI3_NATIVE_LABEL)
 browser-sdk: private label := browser
 all browser-sdk:
 	@test -n "$(SEED_SHA256)" || { echo 'Missing seed lock: use a verified source rock or make bootstrap-full' >&2; exit 1; }
-	PREFIX="$(PREFIX)" LUA="$(ROCK_LUA)" "$(TITAN_NODE)" "$(ABI3_BUILDER)" build "$(label)" "$(ABI3_OUTPUT)/$(label)" "$(SEED_SHA256)"
+	rm -rf "$(ABI3_OUTPUT)/$(label)"
+	PREFIX="$(PREFIX)" LUA="$(ROCK_LUA)" TITAN_DISTFILES="$(DISTFILES)" "$(TITAN_NODE)" "$(ABI3_BUILDER)" build "$(label)" "$(ABI3_OUTPUT)/$(label)" "$(SEED_SHA256)"
 
 install: private label := $(ABI3_NATIVE_LABEL)
 install-browser-sdk: private label := browser

@@ -643,7 +643,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     dir(dirname(root));
     mkdirSync(root, {mode: 0o700});
     job = {root, target: resolvedTarget, profile: process.env.TITAN_BUILD_PROFILE || 'production', source: sourceDigest(),
-      distfiles: resolve('distfiles'), producer: {seed: resolve('bootstrap/verified'), lock: digest}};
+      distfiles: resolve(process.env.TITAN_DISTFILES || 'distfiles'), producer: {seed: resolve('bootstrap/verified'), lock: digest}};
   }
   const {root, target, profile, distfiles, producer} = job;
   const receipt = await buildSdk(root, target, profile, distfiles, producer);
