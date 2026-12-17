@@ -334,11 +334,51 @@ public:
             sema.MarkDeclarationsReferencedInExpr(designator);
             if (spec.direction != TITAN_CLANG_DESIGNATOR) {
                 auto *id = &ctx.Idents.get(spec.bridge);
-                if (!witness.isNull() || extras.size() != 1 || !tu->lookup(id).empty()) {
+                if (!witness.isNull() || extras.size() > 1 || !tu->lookup(id).empty()) {
                     error = "invalid C value adapter";
                     return nullptr;
                 }
-                auto result = extras[0].getUnqualifiedType();
+                auto hasAnonymousTag = [](QualType t) {
+                    auto visit = [](auto &&self, QualType q, unsigned depth) -> bool {
+                        if (q.isNull() || depth > 48) return false;
+                        const Type *raw = q.getTypePtr();
+                        if (llvm::isa<TypedefType>(raw)) return false;
+                        if (auto *tag = raw->getAsTagDecl()) {
+                            if (tag->getName().empty() || !tag->getDeclContext()->isTranslationUnit())
+                                return true;
+                        }
+                        if (auto *ptr = raw->getAs<PointerType>())
+                            return self(self, ptr->getPointeeType(), depth + 1);
+                        if (auto *arr = llvm::dyn_cast<ArrayType>(raw))
+                            return self(self, arr->getElementType(), depth + 1);
+                        return false;
+                    };
+                    return visit(visit, t, 0);
+                };
+                QualType result;
+                bool inferred = extras.empty();
+                if (!inferred) {
+                    result = extras[0].getUnqualifiedType();
+                } else if (spec.direction == TITAN_CLANG_PLACE) {
+                    result = ctx.getPointerType(designator->getType());
+                    if (!hasAnonymousTag(designator->getType())) {
+                        error = "invalid C value adapter";
+                        return nullptr;
+                    }
+                } else {
+                    if (!hasAnonymousTag(designator->getType())) {
+                        error = "invalid C value adapter";
+                        return nullptr;
+                    }
+                    if (designator->getType()->isArrayType()) {
+                        result = designator->getType().getUnqualifiedType();
+                    } else {
+                        auto promoted = sema.DefaultFunctionArrayLvalueConversion(designator);
+                        if (promoted.isInvalid()) return nullptr;
+                        designator = promoted.get();
+                        result = designator->getType().getUnqualifiedType();
+                    }
+                }
                 if (!result->isObjectType() || result->isIncompleteType()) {
                     error = "invalid C operand storage";
                     return nullptr;
@@ -359,7 +399,7 @@ public:
                     auto address = sema.BuildUnaryOp(nullptr, loc, UO_AddrOf, designator);
                     if (address.isInvalid()) return nullptr;
                     designator = address.get();
-                } else if (!result->isArrayType()) {
+                } else if (!inferred && !result->isArrayType()) {
                     auto value = sema.DefaultFunctionArrayLvalueConversion(designator);
                     if (value.isInvalid()) return nullptr;
                     designator = value.get();

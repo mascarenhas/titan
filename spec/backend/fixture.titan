@@ -1184,6 +1184,39 @@ end
 function i58_strict_add(n: integer): integer return n + 10 end
 function i58_call_wide(fn: function (...: value): (...: value), ...: value): (...: value) return fn(...) end
 
+maybe_slot: integer? = 1
+
+record ZBoundTrace
+  const msg: string
+end
+
+function ZBoundTrace:fail()
+  raise self.msg
+end
+
+function bound_trace_run(): string
+  const rec = ZBoundTrace("bound-boom")
+  const m = rec:fail
+  do
+    m()
+  catch
+    return traceback
+  end
+  return ""
+end
+
+function accept_unguardable(...: {foreign *void}): integer
+  return #...
+end
+
+function passthrough_unguardable(f: function (): (...: {foreign *void})): (...: {foreign *void})
+  return f()
+end
+
+function empty_int_array(): {integer}
+  return {}
+end
+
 function main(args: {string}): integer
   return 63
 end

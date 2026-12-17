@@ -28,11 +28,21 @@ const checks = resolve('spec/compiler/titan/compiler_tests/checker_ffi');
 const cases = [
   ['ffi_fixture', resolve('spec/backend'), '', readFileSync('spec/backend/foreign_fixture.titan')],
   ['byte_reader', resolve('spec/backend'), '', `foreign import "ffi_values.h"
+    foreign type LocalSharedPtr = SharedSamplePtr
+    foreign type LocalSharedArr = SharedSampleArr
     function accept(bytes: owned unsigned char[]): integer
       return bytes[1] as integer
     end
     function accept_alias(bytes: owned Byte[]): integer
       return bytes[1] as integer
+    end
+    function accept_shared_ptr(v: value): integer
+      const p: owned LocalSharedPtr = v
+      return p.value as integer
+    end
+    function accept_shared_arr(v: value): integer
+      const a: owned LocalSharedArr = v
+      return a[1].value as integer
     end`],
   ['dep', checks, '', `foreign import "./counter.h"
     local foreign function increment(): int return ffi.next_val() end

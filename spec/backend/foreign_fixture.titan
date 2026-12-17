@@ -3,6 +3,8 @@ foreign import "lobject.h"
 foreign import "lauxlib.h"
 foreign import "ffi_tvalue_out.h"
 foreign type FixtureSample = Sample
+foreign type LocalSharedPtr = SharedSamplePtr
+foreign type LocalSharedArr = SharedSampleArr
 
 local foreign function identity(x: int): int return x end
 
@@ -123,9 +125,10 @@ function tail_part(n: integer, step: function(): string): integer
   case owner
   when packed(fixed, batch) then
     batch.n = n
-    batch.data[n - 1] = 37.0
+    const data: foreign *double = batch.data
+    data[n - 1] = 37.0
     const label = step()
-    return fixed[2] as integer + batch.n as integer + (batch.data[n - 1] as float) as integer + #label
+    return fixed[2] as integer + batch.n as integer + (data[n - 1] as float) as integer + #label
   else return -1 end
 end
 
@@ -377,9 +380,9 @@ function borrowed_case_all(): integer
   const c4 = CaseStruct.data(foreign Sample.new())
   case c4 when data(s) then defer ffi.set_sample(s) end
   case c4 when data(s) then total = total + s.value as integer end
-  -- (c) field out-address ffi.set_int(s.value)
+  -- (c) field out-address ffi.set_int(s.value as foreign *int)
   const c5 = CaseStruct.data(foreign Sample.new())
-  case c5 when data(s) then ffi.set_int(s.value) end
+  case c5 when data(s) then ffi.set_int(s.value as foreign *int) end
   case c5 when data(s) then total = total + s.value as integer end
   -- (d) nested fixed-array field write s.elements[1] = 37
   const c6 = CaseStruct.data(foreign Sample.new())
@@ -591,6 +594,91 @@ end
 
 function tvalue_out_finalized_count(): integer
   return ffi.get_tvalue_out_finalized() as integer
+end
+
+function auto_fam_ok(): integer
+  local pkt = foreign FlexPacket.new(4)
+  pkt.tag = 5
+  pkt.items[0] = 10
+  pkt.items[3] = 27
+  return pkt.tag as integer + pkt.items[0] as integer + pkt.items[3] as integer + #pkt.items
+end
+
+function auto_fam_oob(index: integer): integer
+  local pkt = foreign FlexPacket.new(2)
+  return pkt.items[index] as integer
+end
+
+function owned_fam_ok(n: integer): integer
+  local pkt: owned *FlexPacket = foreign FlexPacket.new(n)
+  pkt.tag = 3
+  pkt.items[0] = 11
+  pkt.items[n - 1] = 29
+  return pkt.tag as integer + pkt.items[0] as integer + pkt.items[n - 1] as integer + #pkt.items
+end
+
+function owned_fam_oob(n: integer, index: integer): integer
+  local pkt: owned *FlexPacket = foreign FlexPacket.new(n)
+  return pkt.items[index] as integer
+end
+
+local foreign function raw_auto_fam(): int
+  local pkt = foreign FlexPacket.new(3)
+  pkt.tag = 2
+  pkt.items[2] = 40
+  return pkt.tag + pkt.items[2]
+end
+
+function call_raw_auto_fam(): integer
+  return raw_auto_fam() as integer
+end
+
+function anon_objects_ok(): integer
+  return ffi.anon_enum_object as integer + ffi.anon_struct_object.number as integer
+end
+
+function callable_is_void_ptr(v: value): boolean
+  const f: function (): () = v
+  return f is foreign *void
+end
+
+function shared_ptr_make(): value
+  local p: owned LocalSharedPtr = foreign Sample.new()
+  p.value = 51
+  return p
+end
+
+function shared_arr_make(): value
+  local a: owned LocalSharedArr = foreign Sample.new_array(2)
+  a[1].value = 53
+  return a
+end
+
+function c_bool_strict(v: value): integer
+  const b: foreign bool = v
+  return ffi.c_bool_as_int(b) as integer
+end
+
+function c_bool_dynamic(v: value): integer
+  return ffi.c_bool_as_int(v as foreign bool) as integer
+end
+
+function c_bool_is(v: value): boolean
+  return v is foreign bool
+end
+
+function c_bool_param(b: foreign bool): integer
+  return ffi.c_bool_as_int(b) as integer
+end
+
+function c_bool_lua_call(f: function (): foreign bool): integer
+  return ffi.c_bool_as_int(f()) as integer
+end
+
+c_bool_global: foreign bool = false
+
+function c_bool_read_global(): integer
+  return ffi.c_bool_as_int(c_bool_global) as integer
 end
 
 function main(_: {string}): integer return 37 end

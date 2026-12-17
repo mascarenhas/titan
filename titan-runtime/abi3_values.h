@@ -41,6 +41,7 @@ TITAN_RUNTIME_FUNC void *titan_checked_pointer(lua_State *L, const TValue *value
 TITAN_RUNTIME_FUNC Udata *titan_checked_udata(lua_State *L, const TValue *value);
 TITAN_RUNTIME_FUNC Udata *titan_raw_udata(const TValue *value);
 TITAN_RUNTIME_FUNC void *titan_function_identity(lua_State *L, const TValue *value, const char *file, int line, int column);
+TITAN_RUNTIME_FUNC int titan_value_is_collectable(const TValue *value);
 TITAN_RUNTIME_FUNC Udata *titan_array_proxy(Table *array);
 TITAN_RUNTIME_FUNC void titan_value_udata_pointer(lua_State *L, TValue *out, Udata *value);
 TITAN_RUNTIME_FUNC double titan_capture_long_double(lua_State *L, const void *input);
@@ -69,6 +70,15 @@ TITAN_RUNTIME_FUNC int titan_c_fits_double(const void *input);
 TITAN_RUNTIME_FUNC int titan_c_fits_float(double number);
 TITAN_RUNTIME_FUNC int titan_c_fits_int(double number, int bits, int is_signed);
 TITAN_RUNTIME_FUNC int titan_c_bool(double number);
+TITAN_RUNTIME_FUNC int titan_test_c_bool(const TValue *value, int dynamic);
+TITAN_RUNTIME_FUNC int titan_checked_c_bool(lua_State *L, const TValue *value, int dynamic,
+    const char *file, int line, int column);
+TITAN_RUNTIME_FUNC int titan_c_i128_fits_float(const void *input, int is_signed);
+TITAN_RUNTIME_FUNC double titan_c_i128_to_double(const void *input, int is_signed);
+TITAN_RUNTIME_FUNC uint32_t titan_c_i128_to_float_bits(const void *input, int is_signed);
+TITAN_RUNTIME_FUNC int titan_c_i128_fits_int(const void *input, int is_signed, int dest_bits, int dest_signed);
+TITAN_RUNTIME_FUNC uint64_t titan_c_i128_low(const void *input);
+TITAN_RUNTIME_FUNC void titan_c_int_to_i128(void *out, uint64_t input, int is_signed);
 TITAN_RUNTIME_FUNC double titan_c_long_double_cast(const void *value);
 TITAN_RUNTIME_FUNC void titan_c_integer_to_long_double(void *result, uint64_t input, int is_signed);
 TITAN_RUNTIME_FUNC uint64_t titan_c_read_bits(const void *source, size_t offset, int width, int is_signed);

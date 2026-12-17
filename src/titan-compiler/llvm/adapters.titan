@@ -85,6 +85,16 @@ local function c_adapter(out: strings.StringWriter, item: cmodel.Adapter)
   out:write(strings.pack("<s4", signature:drain()))
 end
 
+local function has_anonymous_tag(ty: cmodel.CType, depth: integer): boolean
+  if depth > 48 then return false end
+  case ty
+  when tag(origin) then return #origin.name == 0 or strings.byte(origin.name, 1) == 64 or origin.scope ~= "file"
+  when qualified(base) then return has_anonymous_tag(base, depth + 1)
+  when pointer(target) then return has_anonymous_tag(target, depth + 1)
+  when array(item) then return has_anonymous_tag(item, depth + 1)
+  else return false end
+end
+
 local function Worker:clang_unit(job: Job): string
   const accesses? = job.accesses
   const total = #job.adapters + (accesses and #accesses or 0)
@@ -104,8 +114,12 @@ local function Worker:clang_unit(job: Job): string
       const access = accesses[i]
       const signature = strings.writer()
       defer signature:close()
-      signature:write(strings.pack("<BI4", 0, 1))
-      c_type(signature, access.result, 0)
+      if has_anonymous_tag(access.result, 0) then
+        signature:write(strings.pack("<BI4", 0, 0))
+      else
+        signature:write(strings.pack("<BI4", 0, 1))
+        c_type(signature, access.result, 0)
+      end
       out:write(strings.pack("<Bs4s4s4", access.address and 6 or 5, access.name, access.symbol, signature:drain()))
     end
   end

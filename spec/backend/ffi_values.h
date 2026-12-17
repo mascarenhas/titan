@@ -42,4 +42,10 @@ static inline int same_address(int *a, int *b) { *a = 9; *b += 7; return a == b;
 static inline Identity no_callback(void) { return (Identity)0; }
 static inline void set_sample(Sample *s) { s->value = 37; }
 static inline void set_int(int *p) { *p = 37; }
+typedef struct { int tag; int items[]; } FlexPacket;
+typedef Sample *SharedSamplePtr;
+typedef Sample SharedSampleArr[];
+static const enum { ANON_ENUM_VAL = 77 } anon_enum_object = ANON_ENUM_VAL;
+static struct { int number; } anon_struct_object = { 88 };
+static inline int c_bool_as_int(_Bool b) { return b ? 10 : 20; }
 #endif

@@ -98,6 +98,7 @@ union Helper
   byte_copy()
   c_index_check()
   from_long_double()
+  checked_c_bool()
 end
 
 record Contract
@@ -232,6 +233,7 @@ function Helper:effects(): Effects
   when byte_copy() then return poll
   when c_index_check() then return poll
   when from_long_double() then return poll
+  when checked_c_bool() then return poll
   end
 end
 
@@ -321,6 +323,7 @@ function Helper:symbol(): string
   when byte_copy() then return "titan_byte_copy"
   when c_index_check() then return "titan_c_index_check"
   when from_long_double() then return "titan_c_from_long_double"
+  when checked_c_bool() then return "titan_checked_c_bool"
   end
 end
 
@@ -410,6 +413,7 @@ local const owned_new = Signature({pointer, collectable, i64, i64, i64, i64, off
 local const byte_copy = Signature({pointer, pointer, i64, i64, i32, pointer, i32, i32}, collectable)
 local const c_index_check = Signature({pointer, pointer, i64, i64, pointer, i32, i32}, nil)
 local const from_long_double = Signature({pointer, pointer, pointer, i32, i32}, f64)
+local const checked_c_bool = Signature({pointer, boxed, i32, pointer, i32, i32}, i32)
 
 local function Helper:signature(target: targets.TargetSpec): Signature
   case self
@@ -502,6 +506,7 @@ local function Helper:signature(target: targets.TargetSpec): Signature
   when byte_copy() then return byte_copy
   when c_index_check() then return c_index_check
   when from_long_double() then return from_long_double
+  when checked_c_bool() then return checked_c_bool
   end
 end
 

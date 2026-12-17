@@ -35,7 +35,7 @@ local function Builder:place(plan: checker.PlacePlan, decl_span: source.Span, ad
   when c_index(receiver, index, element, bounds) then
     -- Freeze receiver and key before any RHS. The final bounds or NULL
     -- check belongs to this particular store, not to place preparation.
-    const base = self:c_base(receiver)
+    const base = self:c_index_base(receiver, bounds)
     const key = self:expression(index)
     return Place.c_index(base, key, element, bounds, index.span)
   when index(receiver, index) then

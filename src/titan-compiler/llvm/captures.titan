@@ -20,7 +20,13 @@ local function Image:box_capture(state: integer, out: integer, ty: types.Type, v
       return
     end
     const slot = self:c_object(ct)
-    if slot.size < 8 then value = self:cast(slot.signed and sext or zext, value, i64)
+    if slot.size == 16 then
+      const fits = self:external("titan_c_i128_fits_int", i32, {ptr, i32, i32, i32},
+                                 {value, self:int(flag(slot.signed)), self:int(64), self:int(1)})
+      Numeric(self, self.active, state, nil, false):c_guard(self:binary(ne, fits, self:int(0)), nil,
+          "type error, C scalar is outside its Titan carrier range")
+      value = self:external("titan_c_i128_low", i64, {ptr}, {value})
+    elseif slot.size < 8 then value = self:cast(slot.signed and sext or zext, value, i64)
     elseif not slot.signed then
       self:external("titan_capture_unsigned", void, {ptr,i64}, {state,value})
     end
@@ -44,7 +50,8 @@ local function Flow:cell_item(home: tir.Home): integer
   return self.image:offset(cell, self.image:uv(0))
 end
 
-local function Numeric:capture_value(module: integer, address: integer, ty: types.Type, span: source.Span?): integer
+local function Numeric:capture_value(module: integer, address: integer, ty: types.Type, span: source.Span?,
+                                     dynamic: boolean?): integer
   const image = self.image
   case ty
   when foreign(ct) then
@@ -52,7 +59,14 @@ local function Numeric:capture_value(module: integer, address: integer, ty: type
     case cmodel.normalized(ct)
     when pointer() then return image:external("titan_read_pointer", ptr, {ptr,ptr}, {self.state,address})
     when function_type() then return image:external("titan_read_pointer", ptr, {ptr,ptr}, {self.state,address})
-    when c_bool() then return image:checked(self.fn, self.state, module, types.Type.boolean(), address, span, self.body_scope)
+    when c_bool() then
+      local file, line, column = image:none(), 0, 0
+      if span then
+        file = image:c_string(span.file.display_path)
+        line, column = span:line_column()
+      end
+      return image:helper(abi.Helper.checked_c_bool(),
+                          {self.state, address, image:int(flag(dynamic == true)), file, image:int(line), image:int(column)})
     when floating() then
       const value = image:checked(self.fn, self.state, module, types.Type.float(), address, span, self.body_scope)
       return self:to_c(types.Type.float(), value, ct, span)

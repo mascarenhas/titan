@@ -81,15 +81,66 @@ local function index_shape(storage: cmodel.CType, counted: boolean, element: cmo
   return false
 end
 
+local function Module:flexible_member(storage: cmodel.CType, field: cmodel.CField,
+                                      element: cmodel.CType, span: source.Span): boolean
+  if not field.is_flexible or field.bit_offset % 8 ~= 0 then return false end
+  const elem? = element_of(field.ty)
+  if not elem or not elem:same(element) then return false end
+  case cmodel.normalized(storage)
+  when pointer(item) then
+    case cmodel.normalized(item)
+    when tag(_, kind, complete) then
+      case kind
+      when c_struct() then
+        if not complete then return false end
+        const layout = self:c_layout(types.Type.foreign(item), span, false)
+        const n = layout:physical_count()
+        return n > 0 and field_matches(field, layout.fields[n])
+      end
+    end
+  end
+  return false
+end
+
+local function Graph:flexible_home_count(owner: tir.Def): integer?
+  const op? = self:producer(owner)
+  if not op then return nil end
+  case op
+  when address(home) then
+    case home.kind
+    when stable_local(flexible) then return flexible
+    when foreign_auto(flexible) then return flexible
+    end
+  end
+  return nil
+end
+
 local function Graph:element_address(owner: tir.Def, key: tir.Def, element: cmodel.CType,
                                       bounds: types.IndexBounds?, outputs: const {tir.Def}, span: source.Span)
   local valid = false
   case self.fn.role
   when raw() then if bounds then raise problem(span, "RawOperation", "raw C indexing cannot invoke a Titan guard") end
   else if not bounds then raise problem(span, "IndexBounds", "unchecked C arithmetic outside a raw body") end end
-  case owner.ty
-  when foreign(storage) then valid = index_shape(storage, false, element, bounds)
-  when owned(storage) then valid = bounds ~= nil and index_shape(storage, true, element, bounds)
+  if bounds then
+    case bounds
+    when flexible(field, count) then
+      case owner.ty
+      when owned(storage) then
+        valid = count == nil and self.module:flexible_member(storage, field, element, span)
+      when foreign(storage) then
+        valid = count ~= nil and count >= 0 and self:flexible_home_count(owner) == count and
+                self.module:flexible_member(storage, field, element, span)
+      end
+    else
+      case owner.ty
+      when foreign(storage) then valid = index_shape(storage, false, element, bounds)
+      when owned(storage) then valid = index_shape(storage, true, element, bounds)
+      end
+    end
+  else
+    case owner.ty
+    when foreign(storage) then valid = index_shape(storage, false, element, nil)
+    end
   end
   case cmodel.normalized(element)
   when void_type() then valid = false
@@ -149,6 +200,7 @@ local function allocation_type(payload: cmodel.CType, storage: types.CStorage, t
       end
     end
   when automatic_object() then return count == nil and ty:same(types.Type.foreign(payload))
+  when automatic_fam(size) then return count ~= nil and size >= 0 and ty:same(types.Type.foreign(payload))
   when automatic_array(size) then
     return count ~= nil and size > 0 and ty:same(types.Type.foreign(cmodel.CType.array(payload, size)))
   when automatic_view(size) then
@@ -184,6 +236,7 @@ local function Graph:allocation_plan(payload: cmodel.CType, count: tir.Def?, sto
   case storage
   when automatic_array(n) then automatic = n
   when automatic_view(n) then automatic = n
+  when automatic_fam(n) then automatic = n
   end
   if automatic and automatic ~= self:literal_count(count) then
     raise problem(span, "CExtent", "automatic extent differs from its checked constant")
@@ -206,6 +259,10 @@ local function Graph:allocation_plan(payload: cmodel.CType, count: tir.Def?, sto
   case storage
   when automatic_object() then
     if not aggregate or flexible then raise problem(span, "CStorage", "automatic object requires a complete fixed aggregate") end
+  when automatic_fam() then
+    if not aggregate or not flexible then
+      raise problem(span, "CStorage", "automatic flexible allocation requires a complete flexible struct")
+    end
   when owned() then
     case result.ty when owned(raw) then
       case cmodel.normalized(raw)

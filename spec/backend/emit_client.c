@@ -503,7 +503,19 @@ static int consume(lua_State *L) {
         "assert(f.i58_required_adapter(true) == 7)\n"
         "local ok_p, err_p = pcall(f.i58_required_adapter, false); assert(not ok_p and err_p:find('adapter [callable adapter ', 1, true) and err_p:find('expected result 1', 1, true), err_p)\n"
         "assert(f.i58_strict_add(8.0) == 18)\n"
-        "local ok_t, err_t = pcall(f.i58_call_wide, f.i58_strict_add, 8.0); assert(not ok_t and err_t:find('expected integer tag', 1, true), err_t) end\n"
+        "local ok_t, err_t = pcall(f.i58_call_wide, f.i58_strict_add, 8.0); assert(not ok_t and err_t:find('expected integer tag', 1, true), err_t)\n"
+        "f.maybe_slot = nil; assert(f.maybe_slot == nil); f.maybe_slot = 9.0; assert(f.maybe_slot == 9)\n"
+        "assert(not pcall(function() f.maybe_slot = 'bad' end) and f.maybe_slot == 9)\n"
+        "do local tb = f.bound_trace_run(); assert(type(tb) == 'string')\n"
+#ifndef TITAN_TARGET_BROWSER
+        "local n = 0; for _ in tb:gmatch('fixture%.ZBoundTrace:fail') do n = n + 1 end\n"
+        "assert(n == 1, tb)\n"
+#endif
+        "end\n"
+        "do local ok_u1, err_u1 = pcall(f.accept_unguardable, f.empty_int_array())\n"
+        "assert(not ok_u1 and err_u1:find('type error, dynamic coercion to { foreign *void } is unavailable', 1, true), err_u1)\n"
+        "local ok_u2, err_u2 = pcall(f.passthrough_unguardable, function() return f.empty_int_array() end)\n"
+        "assert(not ok_u2 and err_u2:find('type error, dynamic coercion to function (): (...: { foreign *void }) is unavailable', 1, true), err_u2) end end\n"
         "do local weak = setmetatable({}, {__mode='v'})\n"
         "assert(f.loop_defer_gc_probe(function(k) local t = {k}; weak[k] = t; return t end,\n"
         "    function() collectgarbage('collect'); collectgarbage('collect') end,\n"
@@ -536,7 +548,7 @@ static int consume(lua_State *L) {
     }
     lua_getfield(L, LUA_REGISTRYINDEX, TITAN_NAMES_KEY);
     CHECK(lua_istable(L, -1));
-    int saw_method = 0, saw_lambda = 0, saw_call_adapter = 0, saw_iface_adapter = 0;
+    int saw_method = 0, saw_lambda = 0, saw_call_adapter = 0, saw_iface_adapter = 0, saw_bound_fail = 0;
     lua_pushnil(L);
     while (lua_next(L, -2) != 0) {
         const char *val = lua_tostring(L, -1);
@@ -544,10 +556,11 @@ static int consume(lua_State *L) {
         if (val && strncmp(val, "anonymous function at fixture.titan:", 36) == 0) saw_lambda = 1;
         if (val && strncmp(val, "[callable adapter ", 18) == 0 && strstr(val, "at fixture.titan:")) saw_call_adapter = 1;
         if (val && strcmp(val, "fixture.ZAdapterIface:adapt [adapter for fixture.ZAdapterBox:adapt]") == 0) saw_iface_adapter = 1;
+        if (val && strcmp(val, "fixture.ZBoundTrace:fail") == 0) saw_bound_fail++;
         lua_pop(L, 1);
     }
     lua_pop(L, 1);
-    CHECK(saw_method && saw_lambda && saw_call_adapter && saw_iface_adapter);
+    CHECK(saw_method && saw_lambda && saw_call_adapter && saw_iface_adapter && saw_bound_fail == 1);
     lua_getglobal(L, "require");
     lua_pushliteral(L, "fixture");
     lua_call(L, 1, 1);

@@ -95,6 +95,10 @@ void *titan_function_identity(lua_State *L, const TValue *value, const char *fil
     return gcvalue(value);
 }
 
+int titan_value_is_collectable(const TValue *value) {
+    return iscollectable(value) ? 1 : 0;
+}
+
 Udata *titan_array_proxy(Table *array) { return titan_array_require_proxy(array); }
 
 void titan_value_udata_pointer(lua_State *L, TValue *out, Udata *value) {
@@ -260,6 +264,114 @@ int titan_c_fits_int(double number, int bits, int is_signed) {
 }
 
 int titan_c_bool(double number) { return number != 0; }
+
+int titan_test_c_bool(const TValue *value, int dynamic) {
+    if (ttisboolean(value)) return 1;
+    if (ttisinteger(value)) {
+        lua_Integer n = ivalue(value);
+        return n == 0 || n == 1;
+    }
+    if (dynamic) {
+        lua_Integer n;
+        if (luaV_tointegerns(value, &n, F2Ieq)) return n == 0 || n == 1;
+    }
+    return 0;
+}
+
+int titan_checked_c_bool(lua_State *L, const TValue *value, int dynamic,
+                         const char *file, int line, int column) {
+    if (ttisboolean(value)) return !l_isfalse(value);
+    if (ttisinteger(value)) {
+        lua_Integer n = ivalue(value);
+        if (n == 0 || n == 1) return (int)n;
+        if (file) titan_c_conversion_error(L, file, line, column, "type error, numeric value is outside the range of foreign _Bool");
+        luaL_error(L, "type error, numeric value is outside the range of foreign _Bool");
+    }
+    if (dynamic) {
+        lua_Integer n;
+        if (luaV_tointegerns(value, &n, F2Ieq)) {
+            if (n == 0 || n == 1) return (int)n;
+            if (file) titan_c_conversion_error(L, file, line, column, "type error, numeric value is outside the range of foreign _Bool");
+            luaL_error(L, "type error, numeric value is outside the range of foreign _Bool");
+        }
+    }
+    if (file) titan_value_failure(L, value, "representable C-integer", file, line, column);
+    luaL_error(L, "type error, expected representable C-integer but found %s",
+               luaT_objtypename(L, value));
+    return 0;
+}
+
+static void read_i128_words(const void *input, uint64_t *lo, uint64_t *hi) {
+    memcpy(lo, input, sizeof(*lo));
+    memcpy(hi, (const unsigned char *)input + sizeof(*lo), sizeof(*hi));
+}
+
+int titan_c_i128_fits_float(const void *input, int is_signed) {
+    if (is_signed) return 1;
+    uint64_t lo, hi;
+    read_i128_words(input, &lo, &hi);
+    (void)lo;
+    return hi < UINT64_C(0xFFFFFF8000000000);
+}
+
+double titan_c_i128_to_double(const void *input, int is_signed) {
+    uint64_t lo, hi;
+    read_i128_words(input, &lo, &hi);
+    if (is_signed && (hi & (UINT64_C(1) << 63))) {
+        uint64_t mag_lo = ~lo + 1u;
+        uint64_t mag_hi = ~hi + (mag_lo == 0 ? 1u : 0u);
+        return -(ldexp((double)mag_hi, 64) + (double)mag_lo);
+    }
+    return ldexp((double)hi, 64) + (double)lo;
+}
+
+uint32_t titan_c_i128_to_float_bits(const void *input, int is_signed) {
+    uint64_t lo, hi;
+    read_i128_words(input, &lo, &hi);
+    int neg = is_signed && (hi & (UINT64_C(1) << 63)) != 0;
+    if (neg) {
+        lo = ~lo + 1u;
+        hi = ~hi + (lo == 0 ? 1u : 0u);
+    }
+    /* Collapse low sticky bits so single rounding to binary32 has no double-rounding. */
+    if (hi != 0) {
+        if ((lo & UINT64_C(0xFFFFFFFF)) != 0) lo |= UINT64_C(0x100000000);
+        lo &= ~UINT64_C(0xFFFFFFFF);
+    }
+    double d = ldexp((double)hi, 64) + (double)lo;
+    float f = (float)(neg ? -d : d);
+    uint32_t bits = 0;
+    memcpy(&bits, &f, sizeof(bits));
+    return bits;
+}
+
+int titan_c_i128_fits_int(const void *input, int is_signed, int dest_bits, int dest_signed) {
+    uint64_t lo, hi;
+    read_i128_words(input, &lo, &hi);
+    if (is_signed && (hi & (UINT64_C(1) << 63))) {
+        if (!dest_signed) return 0;
+        if (hi != UINT64_MAX) return 0;
+        if (dest_bits >= 64) return (lo & (UINT64_C(1) << 63)) != 0;
+        uint64_t min_u = UINT64_MAX << (dest_bits - 1);
+        return lo >= min_u;
+    }
+    if (hi != 0) return 0;
+    if (dest_bits >= 64) return dest_signed ? lo <= (uint64_t)INT64_MAX : 1;
+    uint64_t max_u = (UINT64_C(1) << (dest_bits - (dest_signed ? 1 : 0))) - 1u;
+    return lo <= max_u;
+}
+
+uint64_t titan_c_i128_low(const void *input) {
+    uint64_t lo;
+    memcpy(&lo, input, sizeof(lo));
+    return lo;
+}
+
+void titan_c_int_to_i128(void *out, uint64_t input, int is_signed) {
+    uint64_t hi = (is_signed && (input & (UINT64_C(1) << 63))) ? UINT64_MAX : 0;
+    memcpy(out, &input, sizeof(input));
+    memcpy((unsigned char *)out + sizeof(input), &hi, sizeof(hi));
+}
 
 double titan_c_long_double_cast(const void *input) {
     long double value;
@@ -1340,10 +1452,12 @@ static void trace_table(lua_State *L, const char *key) {
 void titan_trace_function(lua_State *L, const char *symbol, const char *name,
                            lua_CFunction coercive, lua_CFunction strict) {
     luaL_checkstack(L, 3, "registering Titan trace names");
-    trace_table(L, TITAN_NAMES_KEY);
-    lua_pushstring(L, name);
-    lua_setfield(L, -2, symbol);
-    lua_pop(L, 1);
+    if (symbol && name) {
+        trace_table(L, TITAN_NAMES_KEY);
+        lua_pushstring(L, name);
+        lua_setfield(L, -2, symbol);
+        lua_pop(L, 1);
+    }
 #ifdef TITAN_TARGET_BROWSER
     if (coercive || strict) {
         trace_table(L, TITAN_ENTRIES_KEY);

@@ -88,6 +88,10 @@ local function Numeric:from_c(ct: cmodel.CType, value: integer, target: types.Ty
   if test then
     case base
     when integer(_, bits, signed) then
+      if bits == 128 then
+        return image:external("titan_c_i128_fits_int", i32, {ptr, i32, i32, i32},
+                              {value, image:int(flag(signed)), image:int(64), image:int(1)})
+      end
       if bits == 64 and not signed then return image:cast(zext, image:fits_unsigned_carrier(value), i32) end
     when floating(kind) then
       case kind when long_double() then return image:external("titan_c_fits_double", i32, {ptr}, {value}) end
@@ -96,6 +100,12 @@ local function Numeric:from_c(ct: cmodel.CType, value: integer, target: types.Ty
   end
   case base
   when integer(_, bits, signed) then
+    if bits == 128 then
+      const fits = image:external("titan_c_i128_fits_int", i32, {ptr, i32, i32, i32},
+                                  {value, image:int(flag(signed)), image:int(64), image:int(1)})
+      self:range(image:binary(ne, fits, image:int(0)), target, span)
+      return image:external("titan_c_i128_low", i64, {ptr}, {value})
+    end
     if bits < 64 then return image:cast(signed and sext or zext, value, i64) end
     if not signed then self:range(image:fits_unsigned_carrier(value), target, span) end
     return value
@@ -114,7 +124,14 @@ local function Numeric:to_c(source_type: types.Type, value: integer, destination
   case base when tag(_, _, _, _, carrier) then
     if carrier then return self:to_c(source_type, value, carrier:ty(), span, test) end
   end
-  if test then case base when pointer() then return image:int(1) end end
+  if test then
+    case base
+    when pointer() then
+      case source_type
+      when callable() then return image:external("titan_value_is_collectable", i32, {ptr}, {value})
+      else return image:int(1) end
+    end
+  end
   local integral, signed, checked = true, true, not self.raw
   case source_type
   when nominal() then return value
@@ -138,6 +155,44 @@ local function Numeric:to_c(source_type: types.Type, value: integer, destination
       if carrier then return self:to_c(types.Type.foreign(carrier:ty()), value, destination, span, test) end
       raise located(span, "unsupported C aggregate conversion")
     when integer(_, bits, sign) then
+      if bits == 128 then
+        case base
+        when floating(kind) then
+          case kind
+          when f32() then
+            const valid = image:external("titan_c_i128_fits_float", i32, {ptr, i32}, {value, image:int(flag(sign))})
+            if test then return valid end
+            if checked then self:range(image:binary(ne, valid, image:int(0)), types.Type.foreign(destination), span) end
+            return image:external("titan_c_i128_to_float_bits", i32, {ptr, i32}, {value, image:int(flag(sign))})
+          when f64() then
+            if test then return image:int(1) end
+            return image:external("titan_c_i128_to_double", f64, {ptr, i32}, {value, image:int(flag(sign))})
+          when long_double() then
+            if test then return image:int(1) end
+            const slot = image:c_object(destination)
+            const out = image:storage(slot.size, slot.align)
+            const dbl = image:external("titan_c_i128_to_double", f64, {ptr, i32}, {value, image:int(flag(sign))})
+            image:external("titan_c_to_long_double", void, {ptr, f64}, {out, dbl})
+            return out
+          end
+        when c_bool() then
+          const fits = image:external("titan_c_i128_fits_int", i32, {ptr, i32, i32, i32},
+                                      {value, image:int(flag(sign)), image:int(1), image:int(0)})
+          if test then return fits end
+          if checked then self:range(image:binary(ne, fits, image:int(0)), types.Type.foreign(destination), span) end
+          const lo = image:external("titan_c_i128_low", i64, {ptr}, {value})
+          return image:cast(zext, image:binary(ne, lo, image:integer(0)), i32)
+        end
+        const dst = image:c_object(destination)
+        if dst.size == 16 then
+          if test then return image:int(1) end
+          const out = image:storage(16, 16)
+          image:copy_bytes(out, value, 16)
+          return out
+        end
+        const lo = image:external("titan_c_i128_low", i64, {ptr}, {value})
+        return self:to_integer(lo, destination, dst.size * 8, dst.signed, false, span, test)
+      end
       signed, checked = sign, false
       if bits < 64 then value = image:cast(sign and sext or zext, value, i64) end
     when plain_char(sign) then signed, checked, value = sign, false, image:cast(sign and sext or zext, value, i64)
@@ -201,6 +256,18 @@ local function Numeric:to_c(source_type: types.Type, value: integer, destination
     return test and image:int(1) or image:cast(zext, truth, i32)
   end
   const slot = image:c_object(destination)
+  if slot.size == 16 then
+    if not integral then raise located(span, "unsupported float to 128-bit integer conversion") end
+    if checked and not slot.signed and signed then
+      const valid = image:fits_unsigned_carrier(value)
+      if test then return image:cast(zext, valid, i32) end
+      self:range(valid, types.Type.foreign(destination), span)
+    end
+    if test then return image:int(1) end
+    const out = image:storage(16, 16)
+    image:external("titan_c_int_to_i128", void, {ptr, i64, i32}, {out, value, image:int(flag(signed))})
+    return out
+  end
   if not integral then
     if checked then
       const valid = image:external("titan_c_fits_int", i32, {f64, i32, i32},

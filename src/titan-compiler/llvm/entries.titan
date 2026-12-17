@@ -79,6 +79,11 @@ local function Wrapper:input(ty: types.Type, index: integer, module: integer): i
       return image:external("lua_touserdata", ptr, {ptr, i32}, {state, arg})
     when pointer() then
       return image:external("titan_checked_pointer",ptr,{ptr,ptr},{state,self:argument(index)})
+    when c_bool() then
+      const line, column = self.span:line_column()
+      return image:helper(abi.Helper.checked_c_bool(),
+                          {state, self:argument(index), image:int(flag(not self.strict)),
+                           image:c_string(self.span.file.display_path), image:int(line), image:int(column)})
     end
     const source_type = scalar_boundary(ct, self.span)
     return self:numeric():to_c(source_type, self:input(source_type, index, module), ct, self.span)
@@ -106,7 +111,13 @@ local function Wrapper:input(ty: types.Type, index: integer, module: integer): i
     end
     return image:external("lua_tonumberx", f64, {ptr, i32, ptr}, {state, arg, image:none()})
   when string() then self:tag(index, 4, "string"); return image:pointer(self:argument(index), 0)
-  when map() then self:tag(index, 5, "table"); return image:pointer(self:argument(index), 0)
+  when map() then
+    if unguardable_boundary(ty) then
+      image:reject_unavailable(self.fn, state, ty, self.strict, self.span, self.scope)
+      return image:none()
+    end
+    self:tag(index, 5, "table")
+    return image:pointer(self:argument(index), 0)
   when nominal(id) then
     self:tag(index, 7, ty:display())
     case id.kind
@@ -121,8 +132,17 @@ local function Wrapper:input(ty: types.Type, index: integer, module: integer): i
   when value() then return image:copy(state, self:argument(index))
   when owned() then
     return image:checked(self.fn, state, module, ty, image:copy(state, self:argument(index)), self.span, self.scope)
-  when callable() then return image:copy(state, self:argument(index))
+  when callable() then
+    if unguardable_boundary(ty) then
+      image:reject_unavailable(self.fn, state, ty, self.strict, self.span, self.scope)
+      return image:snapshot()
+    end
+    return image:copy(state, self:argument(index))
   when option(base) then
+    if unguardable_boundary(ty) then
+      image:reject_unavailable(self.fn, state, ty, self.strict, self.span, self.scope)
+      return image:result_slot(ty)
+    end
     const value = image:copy(state, self:argument(index))
     case base
     when nominal(owner) then
@@ -140,6 +160,10 @@ local function Wrapper:input(ty: types.Type, index: integer, module: integer): i
     if not self.strict then return image:dynamic(self.fn, state, module, ty, value, self.span, self.scope) end
     return image:checked(self.fn, state, module, ty, value, self.span, self.scope, true)
   when array(q) then
+    if unguardable_boundary(ty) then
+      image:reject_unavailable(self.fn, state, ty, self.strict, self.span, self.scope)
+      return image:none()
+    end
     const input = image:copy(state, self:argument(index))
     return image:check_array(self.fn, state, input, q, self.span, self.scope)
   else raise located(self.span, "unsupported input boundary: " .. ty:display())
@@ -254,7 +278,7 @@ local function Image:stack_call(wrapper: Wrapper, carrier: integer, native: Func
       const index = self:binary(add,self:int(count + hidden + 1),self:cast(trunc,i,i32))
       self:external("titan_stack_argument",void,{ptr,i32,i32,i32,ptr},
                     {state,index,self:int(lua_result_kind(item)),self:int(hidden),tag})
-      const value = self:checked(wrapper.fn,state,module,item,tag,wrapper.span,wrapper.scope,wrapper.strict)
+      const value = self:checked(wrapper.fn,state,module,item,tag,wrapper.span,wrapper.scope,wrapper.strict,not wrapper.strict)
       if abi.traced(item) then self:box(state,self:dynamic_root(state,base,i),item,value) end
       self:tail_store(state,desc,item,i,value)
     end)

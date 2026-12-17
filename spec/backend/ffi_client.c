@@ -244,7 +244,26 @@ int check(void) {
         "assert(not pcall(m.rvalue_macro_index, 4) and not pcall(m.rvalue_macro_index, -1))\n"
         "assert(m.tvalue_out_anchor_named() == 1); collectgarbage('collect'); collectgarbage('collect'); assert(m.tvalue_out_finalized_count() == 1)\n"
         "assert(m.tvalue_out_anchor_cast() == 1); collectgarbage('collect'); collectgarbage('collect'); assert(m.tvalue_out_finalized_count() == 1)\n"
-        "assert(m.tvalue_out_anchor_catch() == 42); collectgarbage('collect'); collectgarbage('collect'); assert(m.tvalue_out_finalized_count() == 1)\n");
+        "assert(m.tvalue_out_anchor_catch() == 42); collectgarbage('collect'); collectgarbage('collect'); assert(m.tvalue_out_finalized_count() == 1)\n"
+        "assert(m.auto_fam_ok() == 46 and m.owned_fam_ok(4) == 47 and m.call_raw_auto_fam() == 42)\n"
+        "assert(not pcall(m.auto_fam_oob, 2) and not pcall(m.auto_fam_oob, -1))\n"
+        "assert(not pcall(m.owned_fam_oob, 3, 3) and not pcall(m.owned_fam_oob, 3, -1))\n"
+        "assert(m.anon_objects_ok() == 165)\n"
+        "assert(m.callable_is_void_ptr(function() end) and not m.callable_is_void_ptr(42))\n"
+        "do local br = require('byte_reader')\n"
+        "assert(br.accept_shared_ptr(m.shared_ptr_make()) == 51 and br.accept_shared_arr(m.shared_arr_make()) == 53) end\n"
+        "for _, name in ipairs({'c_bool_strict', 'c_bool_dynamic', 'c_bool_param'}) do\n"
+        "  local fn = m[name]\n"
+        "  assert(fn(true) == 10 and fn(false) == 20 and fn(1) == 10 and fn(0) == 20, name)\n"
+        "  assert(not pcall(fn, 2) and not pcall(fn, 'x') and not pcall(fn, nil), name)\n"
+        "end\n"
+        "assert(not pcall(m.c_bool_strict, 1.0) and m.c_bool_dynamic(1.0) == 10 and m.c_bool_param(0.0) == 20)\n"
+        "assert(m.c_bool_is(true) and m.c_bool_is(false) and m.c_bool_is(1) and m.c_bool_is(0))\n"
+        "assert(not m.c_bool_is(2) and not m.c_bool_is('x') and not m.c_bool_is(nil))\n"
+        "assert(m.c_bool_lua_call(function() return true end) == 10 and m.c_bool_lua_call(function() return 1 end) == 10 and not pcall(m.c_bool_lua_call, function() return 2 end))\n"
+        "m.c_bool_global = true; assert(m.c_bool_read_global() == 10 and m.c_bool_global == 1)\n"
+        "m.c_bool_global = 0; assert(m.c_bool_read_global() == 20 and m.c_bool_global == 0)\n"
+        "assert(not pcall(function() m.c_bool_global = 2 end))\n");
     if (status != LUA_OK) {
         fprintf(stderr, "foreign client: %s\n", lua_tostring(L, -1));
     } else {

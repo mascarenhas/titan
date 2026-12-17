@@ -109,12 +109,26 @@ local function unary_type(op: tir.Unary): types.Type
   end
 end
 
-local function measurable(ty: types.Type): boolean
+local function Module:measurable(ty: types.Type, span: source.Span): boolean
   case ty
   when array() then return true
   when map(key) then return key:same(integer_type)
   when foreign(ct) then case cmodel.normalized(ct) when array(_, size) then return size ~= nil end
-  when owned(ct) then case cmodel.normalized(ct) when array() then return true end
+  when owned(ct) then
+    case cmodel.normalized(ct)
+    when array() then return true
+    when pointer(item) then
+      case cmodel.normalized(item)
+      when tag(_, kind, complete) then
+        case kind
+        when c_struct() then
+          if not complete then return false end
+          const layout = self:c_layout(types.Type.foreign(item), span, false)
+          const n = layout:physical_count()
+          return n > 0 and layout.fields[n].is_flexible
+        end
+      end
+    end
   end
   return false
 end

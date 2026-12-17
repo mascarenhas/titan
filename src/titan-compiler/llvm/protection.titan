@@ -363,15 +363,19 @@ local function activation(image: Image, ir: tir.Func, fn: Function): Activation
       locals[home] = bytes
       bytes = bytes + image:tail_size(home.ty, extents[home] or 200)
       if bytes > wire_limit then raise located(home.span, "tail storage exceeds frame limit") end
-    when stable_local() then
+    when stable_local(flexible) then
       local size, alignment = 8, 8
       case home.ty
       when option() then
         const layout = image:native_option(home.ty)
         size, alignment = layout.extent.size, layout.extent.align
       when foreign(ct) then
-        const object = image:c_object(ct)
-        size, alignment = object.size, object.align
+        if flexible ~= nil then
+          size, alignment = image:fam_extent(ct, flexible, home.span)
+        else
+          const object = image:c_object(ct)
+          size, alignment = object.size, object.align
+        end
       end
       if alignment > align then align = alignment end
       bytes = (bytes + alignment - 1) & -alignment
@@ -632,6 +636,28 @@ local function Flow:success(plan: Outline)
   end
 end
 
+local function Flow:sync_protect_mirrors(target: tir.Block)
+  const image = self.image
+  const insts = target:body().instructions
+  const loaded: {tir.Def: tir.Home} = {}
+  for i = 1, #insts do
+    const inst = insts[i]
+    case inst.op
+    when load(home) then
+      case home.kind
+      when stable_local() then
+        if #inst.outputs > 0 and self.frame.locals[home] ~= nil then loaded[inst.outputs[1]] = home end
+      else break end
+    when root_publish(slot_home, input) then
+      const src? = loaded[input]
+      if src and self.slots[slot_home] ~= nil then
+        image:box(self.state, self:slot(self.slots[slot_home]), input.ty, self:read_home(src))
+      end
+    when root_clear() then
+    else break end
+  end
+end
+
 local function Flow:protect(plan: Outline, failure: tir.ExitEdge, abandon: tir.Edge, span: source.Span)
   const image, state = self.image, self.state
   const marked = image:int(flag(plan.cleanup ~= nil))
@@ -643,6 +669,7 @@ local function Flow:protect(plan: Outline, failure: tir.ExitEdge, abandon: tir.E
   self:success(plan)
   image:position(failed)
   image:location(self.body_scope, span)
+  self:sync_protect_mirrors(failure.continuation.target)
   const level = self:offset(self.frame.depth)
   local dropped: integer?
   if plan.cleanup then

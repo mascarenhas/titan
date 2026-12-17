@@ -33,14 +33,30 @@ local function Image:ffi_scope(origin: cmodel.Origin): string
   return "c-header-" .. hex_bytes(sha256.digest(payload))
 end
 
+local function Image:scoped_c_name(ct: cmodel.CType): string
+  case ct
+  when typedef(origin) then return self:ffi_scope(origin) .. "." .. origin.name
+  when tag(origin, kind) then
+    local prefix = "struct "
+    case kind when c_union() then prefix = "union " when c_enum() then prefix = "enum " end
+    return self:ffi_scope(origin) .. "." .. prefix .. origin.name
+  when qualified(base, immutable, volatile) then
+    local out = ""
+    if immutable then out = out .. "const " end
+    if volatile then out = out .. "volatile " end
+    return out .. self:scoped_c_name(base)
+  when pointer(target) then return "*" .. self:scoped_c_name(target)
+  when array(item, count) then
+    return self:scoped_c_name(item) .. (count and ("[" .. count .. "]") or "[]")
+  else return strings.sub(types.Type.foreign(ct):display(), 9) end
+end
+
 local function Image:owned_name(plan: Owned): string
   case plan.ty
   when owned(storage) then
     case cmodel.normalized(storage)
-    when array(item) then
-      case item
-      when typedef(origin) then return "Titan owned C owned " .. self:ffi_scope(origin) .. "." .. origin.name .. "[] metatable"
-      end
+    when array(item) then return "Titan owned C owned " .. self:scoped_c_name(item) .. "[] metatable"
+    when pointer(item) then return "Titan owned C owned *" .. self:scoped_c_name(item) .. " metatable"
     end
   end
   return "Titan owned C " .. plan.ty:display() .. " metatable"
@@ -61,14 +77,19 @@ end
 -- prefix = -1 marks an object without a count UV. An Array has a zero
 -- minimum and prefix; a flexible object has its Clang sizeof/offsetof facts.
 local function Image:owned_spec(storage: cmodel.CType): Owned
-  const ty = types.Type.owned(storage)
+  local canonical: cmodel.CType = storage
+  case cmodel.normalized(storage)
+  when array(item) then canonical = cmodel.CType.array(item, nil)
+  when pointer(item) then canonical = cmodel.CType.pointer(item)
+  else raise Failure("LLVMStorage", "owned storage needs a pointer or an Array") end
+  const ty = types.Type.owned(canonical)
   const key = abi.reflection_key(ty)
   const previous? = self.owned_types[key]
   if previous then return previous end
   if self.module_slots then raise Failure("LLVMLayout", "owned metatable added after freezing module layout") end
   local builtin: string?
   local minimum, prefix, stride = 0, -1, 0
-  case cmodel.normalized(storage)
+  case canonical
   when array(item) then
     builtin = primitive_array(item)
     prefix, stride = 0, (abi.allocated_storage(item, self.spec, self.c_declarations))
@@ -87,7 +108,7 @@ local function Image:owned_spec(storage: cmodel.CType): Owned
       end
     end
     if prefix < 0 then minimum = abi.allocated_storage(item, self.spec, self.c_declarations) end
-  else raise Failure("LLVMStorage", "owned storage needs a pointer or an Array") end
+  end
   const plan = Owned(self.owned_start + #self.owned_order, ty, key, builtin, minimum, prefix, stride)
   self.owned_order[#self.owned_order + 1], self.owned_types[key] = plan, plan
   return plan
@@ -146,16 +167,46 @@ local function Flow:owned_new(plan: Owned, length: integer, span: source.Span): 
   return obj
 end
 
+local function Image:fam_extent(payload: cmodel.CType, count: integer, span: source.Span?): (integer, integer)
+  const layout? = self:c_layout(cmodel.normalized(payload))
+  if not layout or layout:physical_count() == 0 then
+    raise located(span, "missing flexible struct layout")
+  end
+  const tail = layout.fields[layout:physical_count()]
+  if not tail.is_flexible or tail.bit_offset % 8 ~= 0 then
+    raise located(span, "expected a byte-aligned flexible array member")
+  end
+  const prefix = tail.bit_offset // 8
+  local stride = 0
+  case cmodel.normalized(tail.ty)
+  when array(element) then stride = self:c_object(element).size
+  else raise located(span, "flexible member is not an array") end
+  if count < 0 or prefix > wire_limit or (stride > 0 and count > (wire_limit - prefix) // stride) then
+    raise located(span, "automatic C object exceeds frame limit")
+  end
+  local bytes = prefix + count * stride
+  if layout.size > bytes then bytes = layout.size end
+  if bytes > wire_limit then raise located(span, "automatic C object exceeds frame limit") end
+  return bytes, layout.alignment
+end
+
 local function Flow:allocate_c(payload: cmodel.CType, count: tir.Def?, storage: types.CStorage,
-                               output: types.Type, span: source.Span): integer
+                               output: tir.Def, span: source.Span): integer
   const image = self.image
   local extent = 1
   case storage
   when owned() then
-    case output
+    case output.ty
     when owned(raw) then
       return self:owned_new(image:owned_spec(raw), count and self:integer_operand(count, true) or image:integer(1), span)
     else raise located(span, "missing owned object type") end
+  when automatic_fam(n) then
+    const bytes, align = image:fam_extent(payload, n, span)
+    const address = image:storage(bytes, align)
+    image:command(40, strings.pack("<I4I4", address, bytes))
+    if not self.fam_defs then self.fam_defs = {} end
+    self.fam_defs[output] = n
+    return address
   when automatic_array(n) then extent = n
   when automatic_view(n) then extent = n
   when automatic_object() then
@@ -196,13 +247,17 @@ end
 
 local function Flow:c_index(owner: tir.Def, key: tir.Def, element: cmodel.CType,
                             bounds: types.IndexBounds?, span: source.Span): integer
-  const image, base = self.image, self:borrow(owner)
+  const image = self.image
+  local base = self:borrow(owner)
   const index = self:integer_operand(key, bounds ~= nil)
   if bounds then
     const length = self:index_bound(owner, bounds)
     const line, column = span:line_column()
     image:helper(abi.Helper.c_index_check(), {self.state,base,index,length,
         image:c_string(span.file.display_path),image:int(line),image:int(column)})
+    case bounds
+    when flexible(field) then base = image:offset(base, field.bit_offset // 8)
+    end
   end
   const stride = image:c_object(element).size
   local offset = stride == 1 and index or image:binary(37,index,image:integer(stride))

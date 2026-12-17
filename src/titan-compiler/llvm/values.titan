@@ -101,13 +101,63 @@ local function Image:require(fn: Function, valid: integer, state: integer, value
   if span and scope then self:location(scope, span) end
 end
 
+local function guardable_value(ty: types.Type): boolean
+  case ty
+  when foreign(raw) then
+    case abi.parameter(ty) when boxed() then return true end
+    case cmodel.normalized(raw)
+    when c_bool() then return true
+    when plain_char() then return true
+    when integer() then return true
+    when floating() then return true
+    when tag(_, _, _, _, carrier) then return carrier ~= nil
+    else return false end
+  when option(inner) then return guardable_value(inner)
+  when array(_, item) then return guardable_value(item)
+  when map(key, item) then return guardable_value(key) and guardable_value(item)
+  when callable(sig) then
+    for i = 1, #sig.inputs do if not guardable_value(sig.inputs[i]) then return false end end
+    for i = 1, #sig.results do if not guardable_value(sig.results[i]) then return false end end
+    return (not sig.vararg or guardable_value(sig.vararg)) and (not sig.flex or guardable_value(sig.flex))
+  else return true end
+end
+
+local function unguardable_boundary(ty: types.Type): boolean
+  case ty:required()
+  when array() then return not guardable_value(ty)
+  when map() then return not guardable_value(ty)
+  when callable() then return not guardable_value(ty)
+  else return false end
+end
+
+local function Image:reject_unavailable(fn: Function, state: integer, ty: types.Type, strict: boolean?,
+                                        span: source.Span?, scope: integer?)
+  const verb = strict and "strict observation of " or "dynamic coercion to "
+  const message = "type error, " .. verb .. ty:display() .. " is unavailable"
+  if span then
+    if scope then self:location(scope, span) end
+    const line, column = span:line_column()
+    self:helper(abi.Helper.c_conversion_error(),
+                {state, self:c_string(span.file.display_path), self:int(line), self:int(column), self:c_string(message)})
+  else
+    self:helper(abi.Helper.value_error(), {state, self:c_string(message)})
+  end
+  self:command(25, "")
+  self:position(self:block(fn))
+end
+
 local function Image:unbox(ty: types.Type, value: integer): integer
   case ty
   when nil_type() then return self:int(0)
   when boolean() then return self:external("titan_value_truth", i32, {ptr}, {value})
-  when foreign() then
+  when foreign(ct) then
     case abi.parameter(ty)
     when collectable() then return self:external("titan_raw_udata", ptr, {ptr}, {value})
+    end
+    case cmodel.normalized(ct)
+    when c_bool() then
+      const address = self:offset(value, self:field("TValue", "value_"))
+      return self:cast(trunc, self:load(address, i64, self.spec.runtime_layout:structure("TValue").alignment), i32)
     end
   when array() then
     const proxy = self:pointer(value, self:field("TValue", "value_"))
@@ -151,11 +201,18 @@ local function Image:dynamic(fn: Function, state: integer, module: integer, ty: 
     self:external("titan_dynamic_scalar", i32, {ptr, i32, ptr}, {value, self:int(kind), out})
     value = out
   end
-  return self:checked(fn, state, module, ty, value, span, scope)
+  return self:checked(fn, state, module, ty, value, span, scope, false, true)
 end
 
 local function Image:checked(fn: Function, state: integer, module: integer, ty: types.Type,
-                             value: integer, span: source.Span?, scope: integer?, strict: boolean?): integer
+                             value: integer, span: source.Span?, scope: integer?,
+                             strict: boolean?, dynamic: boolean?): integer
+  if unguardable_boundary(ty) then
+    self:reject_unavailable(fn, state, ty, strict, span, scope)
+    case abi.parameter(ty)
+    when boxed() then return self:result_slot(ty)
+    else return self:none() end
+  end
   case ty
   when value() then return value
   when foreign(ct) then
@@ -169,7 +226,7 @@ local function Image:checked(fn: Function, state: integer, module: integer, ty: 
     when array(_, count) then
       if not count then return self:external("titan_checked_pointer",ptr,{ptr,ptr},{state,value}) end
     end
-    return Numeric(self,fn,state,scope,false):capture_value(module,value,ty,span)
+    return Numeric(self,fn,state,scope,false):capture_value(module,value,ty,span,dynamic and not strict)
   when array(q) then return self:check_array(fn, state, value, q, span, scope)
   when owned(storage) then
     const object = self:owned_match(module, storage, value)
@@ -184,7 +241,7 @@ local function Image:checked(fn: Function, state: integer, module: integer, ty: 
       self:branch(self:binary(ne,kind,self:int(1)),present,done)
       self:position(present)
       if span and scope then self:location(scope,span) end
-      self:present_slot(state,out,ty,self:checked(fn,state,module,base,value,span,scope))
+      self:present_slot(state,out,ty,self:checked(fn,state,module,base,value,span,scope,strict,dynamic))
       self:jump(done)
       self:position(done)
       if span and scope then self:location(scope,span) end
@@ -202,7 +259,7 @@ local function Image:checked(fn: Function, state: integer, module: integer, ty: 
     self:branch(self:binary(eq, kind, self:int(1)), done, present)
     self:position(present)
     if span and scope then self:location(scope, span) end
-    const item = self:checked(fn, state, module, base, value, span, scope, strict)
+    const item = self:checked(fn, state, module, base, value, span, scope, strict, dynamic)
     if result ~= value then self:box(state, result, base, item) end
     self:jump(done)
     self:position(done)

@@ -345,6 +345,8 @@ local function Flow:boxed_predicate(boxed: integer, target: types.Type, dynamic:
   when foreign(ct) then
     case abi.parameter(target) when boxed() then return image:int(1) end
     case cmodel.normalized(ct)
+    when c_bool() then
+      return image:external("titan_test_c_bool", i32, {ptr, i32}, {boxed, image:int(flag(dynamic))})
     when pointer() then
       const kind = image:external("titan_value_kind",i32,{ptr},{boxed})
       const nil_value = image:binary(eq,kind,image:int(1))

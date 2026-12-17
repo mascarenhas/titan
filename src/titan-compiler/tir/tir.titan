@@ -225,12 +225,12 @@ end
 
 union HomeKind
   cell()
-  stable_local()
+  stable_local(flexible: integer?)
   recovery_field()
   root_slot()
   tail_backing(roots: Home?)
   tail_roots(capacity: integer)
-  foreign_auto()
+  foreign_auto(flexible: integer?)
   external(ordinal: integer)
 end
 

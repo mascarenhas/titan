@@ -491,6 +491,8 @@ local function Graph:prepare(fn: tir.Func): const {tir.Region}
       when boxed() then kind = tir.HomeKind.root_slot()
       when collectable() then kind = tir.HomeKind.root_slot()
       else kind = tir.HomeKind.stable_local() end
+    when foreign_auto(flexible) then
+      kind = tir.HomeKind.stable_local(flexible)
     end
     const home = tir.Home(ty, kind, old.span)
     self.storage[old], self.homes[i] = home, home

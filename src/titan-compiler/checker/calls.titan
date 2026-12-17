@@ -59,7 +59,12 @@ local function Frame:callee(expr: syntax.Expr, checked: Expression?, received: E
   end
   if access then
     const direct? = access.direct
-    if direct then return Callee.direct(direct), direct.declared, direct, nil, nil end
+    if direct then
+      if direct.module == "titan.gc" and direct.name == "keep_alive" and not direct.owner then
+        self.current.retains_owner = true
+      end
+      return Callee.direct(direct), direct.declared, direct, nil, nil
+    end
     computed = Expression(access.ty, expr.span, ExpressionKind.read(access.place))
   end
   if not computed then return nil, nil, nil, nil, nil end

@@ -221,10 +221,16 @@ local function Image:initialize(init: Function, resolver: Function, view: intege
   end
   for i = 1, #traced do
     const entry = traced[i]
-    const display = trace_display(self.name, entry.symbol, entry.span, entry.captures ~= nil)
-    self:helper(abi.Helper.trace_function(),
-                {state, self:c_string(entry.native.name), self:c_string(display),
-                 self:address(entry.lua), self:address(entry.strict)})
+    if entry.bound then
+      self:helper(abi.Helper.trace_function(),
+                  {state, self:none(), self:none(),
+                   self:address(entry.lua), self:address(entry.strict)})
+    else
+      const display = trace_display(self.name, entry.symbol, entry.span, entry.captures ~= nil)
+      self:helper(abi.Helper.trace_function(),
+                  {state, self:c_string(entry.native.name), self:c_string(display),
+                   self:address(entry.lua), self:address(entry.strict)})
+    end
   end
   for i = 1, #raw_traced do
     const item = raw_traced[i]

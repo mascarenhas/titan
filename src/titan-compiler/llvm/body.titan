@@ -108,6 +108,7 @@ local record Flow
   environment: integer
   inline_frame: tir.InlineFrame?
   placements: {tir.Def: Placement}?
+  fam_defs: {tir.Def: integer}?
 end
 
 -- Breadth-first discovery puts every strict dominator before its uses, with
@@ -397,7 +398,7 @@ local function Flow:operation(inst: tir.Inst): integer
     image:atomic_inc(image:element(image.coverage_counters, site - 1))
     return 0
   when allocate_c(payload, count, storage) then
-    return self:allocate_c(payload, count, storage, inst.outputs[1].ty, inst.span)
+    return self:allocate_c(payload, count, storage, inst.outputs[1], inst.span)
   when own_c(input, count) then return self:own_c(input, count, inst.outputs[1].ty, inst.span)
   when c_bytes(input, count, test) then return self:c_bytes(input, count, test, inst.span)
   when borrow(owner) then return self:borrow(owner)
@@ -491,7 +492,17 @@ local function Flow:operation(inst: tir.Inst): integer
   when store(home, input) then
     const destination = self:local_address(home)
     case home.ty
-    when foreign(ct) then image:store_c(destination, image:c_object(ct), values[input], nil)
+    when foreign(ct) then
+      local fam_copied = false
+      case home.kind
+      when stable_local(flexible) then
+        if flexible ~= nil and self.fam_defs and self.fam_defs[input] == flexible then
+          const bytes = image:fam_extent(ct, flexible, inst.span)
+          image:copy_bytes(destination, values[input], bytes)
+          fam_copied = true
+        end
+      end
+      if not fam_copied then image:store_c(destination, image:c_object(ct), values[input], nil) end
     else image:store_result(self.state,destination,home.ty,values[input]) end
     return 0
   when save_exit(region, action) then

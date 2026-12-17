@@ -153,7 +153,7 @@ local function Builder:c_place(receiver: checker.Expression, fields: {cmodel.CFi
       const base? = self:c_place(outer, fields)
       if base then fields[#fields + 1] = field; return base end
     when c_index(outer, index, element, bounds) then
-      const input = self:c_base(outer)
+      const input = self:c_index_base(outer, bounds)
       const key = self:expression(index)
       return CBase.address(self:index_address(input, key, element, bounds, index.span))
     end
@@ -208,6 +208,34 @@ local function Builder:c_base(expr: checker.Expression): tir.Def
             return view
           end
         end
+      else
+        case expr.kind
+        when read(place) then
+          case place
+          when c_field(object, field) then
+            if field.is_flexible then
+              const pointee? = pointer_type(object.ty)
+              if pointee then
+                const owner = self:expression(object)
+                const address = self:dereference(owner, pointee, object.span)
+                const view = self:define(tir.Op.c_member(address, field), expr.ty, expr.span)
+                if self.borrows and self.borrows[address] then self:companion(view, self.borrows[address]) end
+                return view
+              end
+              const base? = self:c_place(object, {})
+              if base then
+                case object.ty
+                when foreign(ct) then
+                  const pointer = self:field_root(base, object.span)
+                  const checked = self:dereference(pointer, ct, object.span)
+                  const view = self:define(tir.Op.c_member(checked, field), expr.ty, expr.span)
+                  if self.borrows and self.borrows[pointer] then self:companion(view, self.borrows[pointer]) end
+                  return view
+                end
+              end
+            end
+          end
+        end
       end
     end
   end
@@ -226,6 +254,25 @@ local function Builder:copy_source(expr: checker.Expression, count: integer?, sp
     end
   end
   return self:c_base(expr)
+end
+
+local function Builder:c_index_base(receiver: checker.Expression, bounds: types.IndexBounds): tir.Def
+  case bounds
+  when flexible(_, count) then
+    case self.role
+    when raw() then return self:c_base(receiver)
+    end
+    case receiver.kind
+    when read(place) then
+      case place
+      when c_field(object) then
+        if count == nil then return (self:expression(object)) end
+        const base? = self:c_place(object, {})
+        if base then return self:field_root(base, object.span) end
+      end
+    end
+  end
+  return self:c_base(receiver)
 end
 
 local function Builder:index_address(owner: tir.Def, index: tir.Def, element: cmodel.CType,

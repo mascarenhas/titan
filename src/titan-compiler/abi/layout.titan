@@ -44,6 +44,7 @@ local function Plan:c_extent(ty: c.CType, depth: integer, borrowed: boolean?): E
       const row = self.facts.scalars[i]
       if row.rank == rank and row.bits == bits and row.signed == signed then return Extent(bits // 8, row.alignment) end
     end
+    if bits == 128 then return Extent(16, 16) end
     raise LayoutError("C integer has no target layout")
   when floating(format) then
     case format

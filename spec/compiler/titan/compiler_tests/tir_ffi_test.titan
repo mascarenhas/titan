@@ -1204,3 +1204,127 @@ function f(): integer return ffi.invoke_now(identity, 7) as integer end]]
   const changed = strings.gsub(text, [[invoke\.h]], function(_: string): string return "counter.h" end)
   test.assert(not observe(changed))
 end
+
+function test_fam_lowering_and_verifier(_: test.Context)
+  const text = [[foreign import "foreign_functions/14.h"
+function auto_fam(): integer
+  local t = foreign ffi_tail.new(3)
+  t.items[2] = 19
+  return t.items[2] as integer + #t.items
+end
+function owned_fam(n: integer): integer
+  local t: owned *ffi_tail = foreign ffi_tail.new(n)
+  t.items[0] = 7
+  return t.items[0] as integer + #t.items
+end
+local foreign function raw_fam(): int
+  local t = foreign ffi_tail.new(2)
+  t.items[1] = 11
+  return t.items[1]
+end
+function call_raw_fam(): integer return raw_fam() as integer end]]
+  const result = graph(text)
+  const module = verified(result.ordered[1])
+  const by_name = function(name: string): tir.Func
+    for i = 1, #module.functions do
+      if module.functions[i].symbol.name == name then return module.functions[i] end
+    end
+    raise "missing " .. name
+  end
+
+  -- Automatic FAM: stable_local(3), flexible(field, 3), constant #t.items.
+  const af = by_name("auto_fam")
+  local saw_home3, saw_flex3 = false, false
+  for i = 1, #af.homes do
+    case af.homes[i].kind when stable_local(n) then if n == 3 then saw_home3 = true end end
+  end
+  for i = 1, #af.blocks do
+    case af.blocks[i]:body().terminator
+    when invoke(op) then
+      case op
+      when c_index(_, _, _, bounds) then
+        case bounds when flexible(_, n) then if n == 3 then saw_flex3 = true end end
+      end
+    end
+  end
+  test.assert(saw_home3 and saw_flex3)
+
+  -- Owned FAM: flexible(field, nil) and Op.length on owned *ffi_tail.
+  const of = by_name("owned_fam")
+  local saw_flex_owned, saw_len = false, false
+  for i = 1, #of.blocks do
+    const body = of.blocks[i]:body()
+    for j = 1, #body.instructions do
+      case body.instructions[j].op when length() then saw_len = true end
+    end
+    case body.terminator
+    when invoke(op) then
+      case op
+      when c_index(_, _, _, bounds) then
+        case bounds when flexible(_, n) then if n == nil then saw_flex_owned = true end end
+      when length() then saw_len = true
+      end
+    end
+  end
+  test.assert(saw_flex_owned and saw_len)
+
+  -- Raw automatic FAM: stable_local(2).
+  const rf = by_name(c.raw_body("app", "raw_fam", "app"))
+  local saw_raw2 = false
+  for i = 1, #rf.homes do
+    case rf.homes[i].kind when stable_local(n) then if n == 2 then saw_raw2 = true end end
+  end
+  test.assert(saw_raw2)
+
+  -- Forged negative control: mismatching flexible count (4 vs stable_local(3)) must fail verifier with IndexBounds.
+  const forged_blocks: {tir.Block} = {}
+  const remap: {tir.Block: tir.Block} = {}
+  for i = 1, #af.blocks do
+    const b = tir.Block(af.blocks[i].span)
+    forged_blocks[i], remap[af.blocks[i]] = b, b
+  end
+  const map_edge = function(e: tir.Edge): tir.Edge
+    return tir.Edge(remap[e.target], e.arguments)
+  end
+  const map_exit = function(x: tir.ExitEdge?): tir.ExitEdge?
+    if not x then return nil end
+    return tir.ExitEdge(x.produced, map_edge(x.continuation))
+  end
+  for i = 1, #af.blocks do
+    const body = af.blocks[i]:body()
+    local term = body.terminator
+    case term
+    when jump(e) then term = tir.Term.jump(map_edge(e))
+    when branch(cnd, y, n) then term = tir.Term.branch(cnd, map_edge(y), map_edge(n))
+    when invoke(op, normal, failure, abandon, sp) then
+      local next_op = op
+      case op
+      when c_index(base, key, elem, bounds) then
+        case bounds
+        when flexible(field) then next_op = tir.Op.c_index(base, key, elem, types.IndexBounds.flexible(field, 4))
+        end
+      end
+      local mapped_ab: tir.Edge?
+      if abandon then mapped_ab = map_edge(abandon) end
+      term = tir.Term.invoke(next_op, map_exit(normal) as tir.ExitEdge, map_exit(failure), mapped_ab, sp)
+    end
+    forged_blocks[i]:seal(tir.Body(body.parameters, body.instructions, term, body.scope, body.inline_frame, body.root_frame))
+  end
+  const forged_fn = tir.Func(af.symbol, af.role, af.signature, remap[af.entry],
+                             forged_blocks as const {tir.Block}, af.homes, af.regions)
+  const forged_funcs: {tir.Func} = {}
+  for i = 1, #module.functions do
+    forged_funcs[i] = module.functions[i] == af and forged_fn or module.functions[i]
+  end
+  const forged_mod = tir.TirModule(module.name, module.target, module.phase, module.declared,
+                                   module.requirements, forged_funcs as const {tir.Func}, module.environment,
+                                   module.adapters, module.local_entries, module.imported_layouts,
+                                   module.local_layouts, module.c_declarations, module.source_shapes,
+                                   module.witnesses, module.method_sites, module.local_surface)
+  case verifier.semantic(forged_mod, active)
+  when failed(issues) then
+    case issues[1].reason
+    when located(p) then test.assert(p.label == "IndexBounds", p.label)
+    else raise "expected located IndexBounds" end
+  else raise "verifier accepted mismatched flexible count 4 on stable_local(3)" end
+end

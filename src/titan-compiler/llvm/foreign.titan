@@ -60,7 +60,8 @@ local function Image:c_object(ct: cmodel.CType): CObject
   const size, align = abi.allocated_storage(exact, self.spec, self.c_declarations)
   local memory, signed = void, false
   case base
-  when integer(_, bits, sign) then memory, signed = width(bits), sign
+  when integer(_, bits, sign) then
+    if bits <= 64 then memory, signed = width(bits), sign else signed = sign end
   when plain_char(sign) then memory, signed = width(size * 8), sign
   when c_bool() then memory = width(size * 8)
   when pointer() then memory = ptr

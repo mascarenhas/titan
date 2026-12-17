@@ -38,7 +38,16 @@ local function Image:global_slot(module: integer, owner: string, name: string): 
 end
 
 local function Image:write_global(state: integer, module: integer, address: integer, ty: types.Type, value: integer)
-  self:box(state, address, ty, value)
+  local boxed_c_bool = false
+  case ty
+  when foreign(ct) then
+    case cmodel.normalized(ct)
+    when c_bool() then
+      self:external("titan_value_integer", void, {ptr, i64}, {address, self:cast(zext, value, i64)})
+      boxed_c_bool = true
+    end
+  end
+  if not boxed_c_bool then self:box(state, address, ty, value) end
   case abi.parameter(ty)
   when boxed() then self:external("titan_value_barrier", void, {ptr, ptr, ptr}, {state, module, address})
   when collectable() then self:external("titan_value_barrier", void, {ptr, ptr, ptr}, {state, module, address})
@@ -60,8 +69,8 @@ local function Image:variable_accessor(prefix: string, name: string, slot: integ
   self:position(write)
   const module = self:helper(abi.Helper.global_owner(), {state, self:c_string(self.name), self:size(#self.name)})
   const input = self:snapshot()
-  self:external("titan_lua_argument", void, {ptr, i32, i32, ptr}, {state, self:int(3), self:int(type_id(ty)), input})
-  const item = self:checked(fn, state, module, ty, input)
+  self:external("titan_lua_argument", void, {ptr, i32, i32, ptr}, {state, self:int(3), self:int(0), input})
+  const item = self:dynamic(fn, state, module, ty, input)
   self:write_global(state, module, self:offset(module, self:uv(slot)), ty, item)
   self:ret(self:int(0))
   return self:address(fn)

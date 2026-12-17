@@ -394,6 +394,7 @@ local function raw_instruction(inst: tir.Inst)
     when automatic_array() then return
     when automatic_object() then return
     when automatic_view() then return
+    when automatic_fam() then return
     end
   when borrow(owner) then case owner.ty when foreign() then return end
   when c_field_address() then return

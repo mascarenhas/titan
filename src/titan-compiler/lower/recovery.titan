@@ -27,13 +27,14 @@ local function Builder:home(ty: types.Type, kind: tir.HomeKind, span: source.Spa
   return home
 end
 
-local function Builder:carry(binding: checker.Binding)
+local function Builder:carry(binding: checker.Binding, fam: integer?)
   if self.locations[binding] then return end
   local kind = tir.HomeKind.recovery_field()
   case self.unit.checked:storage(binding)
   when captured_cell() then kind = tir.HomeKind.cell()
-  when stable() then kind = tir.HomeKind.stable_local()
-  when foreign_auto() then kind = tir.HomeKind.foreign_auto()
+  when stable() then kind = tir.HomeKind.stable_local(fam)
+  when foreign_auto() then kind = tir.HomeKind.foreign_auto(fam)
+  else if fam then kind = tir.HomeKind.stable_local(fam) end
   end
   self.locations[binding] = self:home(binding.ty, kind, binding.span)
 end
@@ -84,10 +85,18 @@ local function Builder:storage_in(block: checker.Block, pending: {checker.Block}
         crosses = true
       end
       if plan.close then crosses = true end
-    when bind(bindings) then
+    when bind(bindings, expressions) then
       for j = 1, #bindings do
         const binding = bindings[j]
-        if crosses then self:carry(binding)
+        local fam: integer?
+        if j <= #expressions then
+          case expressions[j].kind
+          when allocate_c(_, _, storage) then
+            case storage when automatic_fam(count) then fam = count end
+          end
+        end
+        if fam then self:carry(binding, fam)
+        elseif crosses then self:carry(binding)
         else self:storage(binding) end
       end
     end

@@ -270,7 +270,7 @@ local function Graph:operation(op: tir.Op, outputs: const {tir.Def}, span: sourc
     if physical_phase then ordinary_carrier(input) end
     self:result(outputs, boolean_type, span)
   when length(owner) then
-    if not measurable(owner.ty) then raise problem(span, "Length", "expected a counted collection") end
+    if not self.module:measurable(owner.ty, span) then raise problem(span, "Length", "expected a counted collection") end
     if physical_phase then ordinary_carrier(owner) end
     self:result(outputs, integer_type, span)
   when alloc_array(ty, count) then
