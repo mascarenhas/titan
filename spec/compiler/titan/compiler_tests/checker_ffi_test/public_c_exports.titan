@@ -1,0 +1,49 @@
+-- C types in public module surfaces: the 0.6 public_c_exports_spec.lua checks over the fixture
+-- headers in checker_ffi/public_c_exports/.
+function test_public_c_export_cases(_: test.Context)
+  const out = Mismatches("")
+  -- S0 public_c_exports_spec.lua@35: checks compiled aggregate fields against the consumer's real header
+  out:module([[foreign import "public_c_exports/1.h"
+local provider = import "provider"
+function read(box: provider.Box): integer
+    return box.point.x + box.point.samples[0]
+end
+]],
+    [[]],
+    {Provider("provider", [[foreign import "public_c_exports/1.h"
+record Box
+    point: foreign public_native_point
+end
+]])})
+  -- S0 public_c_exports_spec.lua@59: rejects missing headers and same-spelled declarations from another header
+  out:module([[local provider = import "provider"
+]],
+    [[test.titan:1:25: type error: imported C declaration 'foreign public_native_point' from module 'provider' is not visible with its original identity and layout; foreign import its declaring header or use an explicit .titan source import
+]],
+    {Provider("provider", [[foreign import "public_c_exports/1.h"
+record Box
+    point: foreign public_native_point
+end
+]])})
+  out:module([[foreign import "public_c_exports/2.h"
+local provider = import "provider"
+]],
+    [[test.titan:2:25: type error: imported C declaration 'foreign public_native_point' from module 'provider' is not visible with its original identity and layout; foreign import its declaring header or use an explicit .titan source import
+]],
+    {Provider("provider", [[foreign import "public_c_exports/1.h"
+record Box
+    point: foreign public_native_point
+end
+]])})
+  -- S0 public_c_exports_spec.lua@77: retains explicit source-import C header inheritance
+  out:module([[local provider = import "provider.titan"
+function read(box: provider.Box): integer return box.point.x end
+]],
+    [[]],
+    {Provider("provider", [[foreign import "public_c_exports/1.h"
+record Box
+    point: foreign public_native_point
+end
+]])})
+  if out.text ~= "" then raise out.text end
+end

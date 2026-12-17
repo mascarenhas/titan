@@ -31,7 +31,13 @@ end
 
 local function temporary_owner(input: Expression): boolean
   case input.kind
-  when read() then return false
+  when read(place) then
+    -- An owner read out of a temporary value dies with it.
+    case place
+    when field(receiver) then return temporary_owner(receiver)
+    when index(receiver) then return temporary_owner(receiver)
+    end
+    return false
   when logical(a, b) then return temporary_owner(a) or temporary_owner(b)
   when convert(operand) then return temporary_owner(operand)
   else return true
@@ -49,14 +55,50 @@ local function borrowable(owner_type: types.Type, target: cmodel.CType, explicit
     return item ~= nil and compatible_pointee(item, to)
   when foreign(storage) then
     case cmodel.normalized(storage) when array(item) then
-      return compatible_pointee(item, to) or (explicit and pointer_conversion(cmodel.CType.pointer(item), target, true))
+      -- An array decays to a pointer to its elements, which then converts
+      -- as any C object pointer does.
+      return compatible_pointee(item, to) or pointer_conversion(cmodel.CType.pointer(item), target, explicit)
+    end
+  end
+  return false
+end
+
+-- An owned value that nothing retains cannot lend its storage to a sink that
+-- outlives the expression.
+local function State:temporary_decay(at: source.Span, from: types.Type, to: types.Type, context: string): boolean
+  const raw? = borrow_target(to)
+  if not raw or from ~= from:required() or not borrowable(from, raw, false) then return false end
+  case from when owned() then
+    self:problem(at, "TemporaryOwner", "temporary owned C value of type '" .. from:display() ..
+                 "' cannot implicitly decay to borrowed pointer '" .. to:display() .. "' in " .. context ..
+                 " because no variable or owner retains it; store it in an 'owned' field or local, or use a " ..
+                 "synthesized record constructor for fused storage")
+    return true
+  end
+  return false
+end
+
+-- A borrowed pointer local keeps a hidden frame owner only for its own direct
+-- allocation: a struct or union `.new()`, or a `.new_array(...)`, of the
+-- pointer's element type.
+local function hidden_owner(expr: Expression?, ty: types.Type): boolean
+  if not expr then return false end
+  case expr.kind when allocate_c(payload, count, storage) then
+    case storage when owned() then
+      const target? = borrow_target(ty)
+      const item? = target and c_element(target)
+      if not item or not cmodel.normalized(item):same(cmodel.normalized(payload)) then return false end
+      case cmodel.normalized(payload) when tag(_, kind) then
+        case kind when c_enum() then else return true end
+      end
+      return count ~= nil
     end
   end
   return false
 end
 
 local function State:borrow(input: Expression, target: types.Type, explicit: boolean, temporary_ok: boolean,
-                             context: string): Expression?
+                             context: string, call_scoped: boolean): Expression?
   const raw? = borrow_target(target)
   const owner_type = input.ty:required()
   if not raw or owner_type:same(target:required()) or not borrowable(owner_type, raw, explicit) then return nil end
@@ -71,19 +113,16 @@ local function State:borrow(input: Expression, target: types.Type, explicit: boo
   end
   case owner_type
   when foreign(storage) then
-    if not self:check_temporary(input, raw, temporary_ok and not explicit) then return nil end
+    if not self:check_temporary(input, raw, call_scoped, context) then return nil end
     const _, readonly = cmodel.normalized(c_element(raw))
     if not readonly then
       case cmodel.normalized(storage)
       when array(_, count) then
-        if count then self:check_c_storage(input, input.span, true) end
+        if count then self:check_c_storage(input, input.span, " in " .. context) end
       end
     end
   when owned() then
-    if not temporary_ok and temporary_owner(input) then
-      self:problem(input.span, "TemporaryOwner", "temporary owned C value of type '" .. input.ty:display() ..
-                   "' cannot implicitly decay to borrowed pointer '" .. target:display() .. "' in " .. context ..
-                   " because no variable or owner retains it; store it in an 'owned' field or local, or use a non-escaping argument")
+    if not temporary_ok and temporary_owner(input) and self:temporary_decay(input.span, input.ty, target, context) then
       return nil
     end
   end
@@ -231,6 +270,16 @@ local function as_foreign(ty: types.Type?): cmodel.CType?
   return nil
 end
 
+-- Automatic C storage lives outside the Lua heap, where the collector never
+-- sees a Lua reference it holds.
+local function State:automatic(ty: types.Type, payload: cmodel.CType, count: Expression?, storage: types.CStorage,
+                               span: source.Span): Expression?
+  local kind = "automatic C array element type"
+  case storage when automatic_object() then kind = "automatic C object type" end
+  if self:untraced(payload, span, kind, "automatic C objects") then return nil end
+  return Expression(ty, span, ExpressionKind.allocate_c(payload, count, storage))
+end
+
 local function Frame:allocate_c(span: source.Span, annotation: syntax.TypeSyntax, operation: syntax.Identifier,
                                  args: const {syntax.Expr}, expected: types.Type?, direct: boolean,
                                  site: AllocationSite?, slot: integer?): Expression?
@@ -271,9 +320,18 @@ local function Frame:allocate_c(span: source.Span, annotation: syntax.TypeSyntax
     return nil
   end
   local count: Expression?
-  if arity == 1 then
+  if arity == 1 and is_run(args[1]) then
+    -- A spread supplies the count as its first element.
+    const given? = self:values(args, 1, {integer_type})
+    if not given or not self.state:enough(given, 1, args) then return nil end
+    self.state:adjust_slot(given, 1, integer_type, "C allocation count")
+    if not given:finish(self.state, nil, nil, true) then return nil end
+    count = given.expressions[1]
+  elseif arity == 1 then
     count = self:expression(args[1], 1, integer_type)
     if not count then return nil end
+  end
+  if count then
     if not integral_index(count.ty) then
       self.state:problem(count.span, "CCount", "C allocation count must be an integer")
       return nil
@@ -283,27 +341,41 @@ local function Frame:allocate_c(span: source.Span, annotation: syntax.TypeSyntax
   if raw and site and slot and site.fields[slot] then
     const field = site.fields[slot]
     local storage: types.CStorage?
-    if not array and not flex and aggregate and raw:same(payload) then
+    -- `.new()` of a fixed array typedef initializes a field of that typedef.
+    local fixed = aggregate
+    case cmodel.normalized(payload) when array(_, size) then fixed = size ~= nil end
+    if not array and not flex and fixed and raw:same(payload) then
       storage = types.CStorage.inline_field(field)
     else
       case cmodel.normalized(raw)
       when array(item, size) then
         if array and item:same(payload) then
           if size then
-            if literal_extent(args[1]) ~= size then
-              self.state:problem(span, "CArrayExtent", "fixed nominal C array initialization must match its declared extent")
+            const extent? = constant_extent(args[1], count)
+            if not extent then
+              self.state:problem(span, "CArrayExtent", "fixed nominal C array initialization requires a positive " ..
+                                 "compile-time allocation count")
+              return nil
+            elseif extent ~= size then
+              self.state:problem(span, "CArrayExtent", "fixed nominal C array has extent " .. size ..
+                                 " but '.new_array' allocates " .. extent .. " element(s)")
               return nil
             end
             storage = types.CStorage.inline_field(field)
           elseif field.is_const or site.variant then storage = types.CStorage.inline_tail(field) end
         end
       when pointer(item) then
-        if (array or flex) and item:same(payload) and (field.is_const or site.variant) then
+        -- A tail may add qualifiers to its own elements.
+        if (array or flex) and cmodel.normalized(item):same(cmodel.normalized(payload)) and
+           compatible_pointee(payload, item) and (field.is_const or site.variant) then
           storage = types.CStorage.inline_tail(field)
         end
       end
     end
     if storage then
+      case storage when inline_tail() then
+        if self.state:untraced(payload, span, "fused nominal tail of type", "payload bytes") then return nil end
+      end
       site.fused = true
       return Expression(expected, span, ExpressionKind.allocate_c(payload, count, storage))
     end
@@ -319,22 +391,27 @@ local function Frame:allocate_c(span: source.Span, annotation: syntax.TypeSyntax
             self.state:problem(span, "CArrayExtent", "fixed C array allocation must match its element type and extent " .. size)
             return nil
           end
-          return Expression(expected, span, ExpressionKind.allocate_c(payload, count, types.CStorage.automatic_array(size)))
+          return self.state:automatic(expected, payload, count, types.CStorage.automatic_array(size), span)
         end
       end
     end
     if extent then
       const fixed = cmodel.CType.array(payload, extent)
-      if not expected then return Expression(types.Type.foreign(fixed), span,
-                        ExpressionKind.allocate_c(payload, count, types.CStorage.automatic_array(extent))) end
+      if not expected then
+        return self.state:automatic(types.Type.foreign(fixed), payload, count, types.CStorage.automatic_array(extent), span)
+      end
       const target? = borrow_target(expected)
       const item? = target and c_element(target)
       if item and compatible_pointee(payload, item) then
-        return Expression(expected, span, ExpressionKind.allocate_c(payload, count, types.CStorage.automatic_view(extent)))
+        return self.state:automatic(expected, payload, count, types.CStorage.automatic_view(extent), span)
       end
     end
   elseif direct and not array and aggregate and not flex and (not expected or (raw and raw:same(payload))) then
-    return Expression(types.Type.foreign(payload), span, ExpressionKind.allocate_c(payload, nil, types.CStorage.automatic_object()))
+    return self.state:automatic(types.Type.foreign(payload), payload, nil, types.CStorage.automatic_object(), span)
+  end
+  case cmodel.normalized(payload) when array() then
+    self.state:problem(operation.span, "CAllocation", "cannot allocate C array typedefs as owned storage in this FFI version")
+    return nil
   end
   if self.raw then
     self.state:problem(operation.span, "RawAllocation", "a foreign function cannot allocate or root a Lua-owned object; " ..

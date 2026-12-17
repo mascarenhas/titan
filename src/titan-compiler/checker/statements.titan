@@ -132,10 +132,11 @@ local function Frame:bind(is_const: boolean, names: const {syntax.Binding},
         else self.state:check_uninitialized(binding.name, ty) end
       end
       if not empty then
-        if i <= #expressions and borrow_target(ty) then
-          self.state:check_temporary(values.expressions[i], borrow_target(ty), false)
+        self.state:adjust_slot(values, i, ty, "declaration of local variable " .. binding.name.text,
+                               hidden_owner(values.expressions[i], ty))
+        if whole_array(ty) and not fresh_array(values.expressions[i]) then
+          self.state:problem(binding.name.span, "CArrayCopy", "cannot initialize a local by copying a whole C array")
         end
-        self.state:adjust_slot(values, i, ty, "declaration of local variable " .. binding.name.text, true)
       end
       local owner? = anchor(values.expressions[i])
       if values.projections and i >= #values.expressions then
@@ -162,7 +163,17 @@ local function Frame:assign(targets: const {syntax.Expr}, expressions: const {sy
   local valid = true
   for i = 1, #targets do
     const access? = self:access(targets[i], true)
-    if access then places[i], expected[i] = access.place, access.ty else valid = false end
+    if access then
+      places[i], expected[i] = access.place, access.ty
+      -- Only a nominal value's embedded storage takes a whole C array.
+      case access.place when field() then else
+        if whole_array(access.ty) then
+          self.state:problem(targets[i].span, "CArrayCopy",
+                             "cannot assign to a whole C array; assign its elements or retain a pointer instead")
+          valid = false
+        end
+      end
+    else valid = false end
   end
   const values? = self:values(expressions, #targets, expected)
   if not valid or values == nil or not self.state:enough(values, #targets, expressions) then return nil end

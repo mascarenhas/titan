@@ -61,6 +61,12 @@ local function State:callable(span: source.Span, id: syntax.Identifier, owner: t
     self:tail_type(vararg, tail.annotation.span, false)
   end
   const outputs? = self:resolve_list(results)
+  for i = 1, outputs and #outputs or 0 do
+    if whole_array(outputs[i]) then
+      self:problem(results[i].span, "CArrayResult",
+                   "a whole C array cannot be returned by value; return a pointer to its storage instead")
+    end
+  end
   if flex_tail then
     flex = self:resolve(flex_tail.annotation)
     self:tail_type(flex, flex_tail.annotation.span, true)

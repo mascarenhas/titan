@@ -242,9 +242,9 @@ function test_original_interior_owners_survive_reassignment(_: test.Context)
   const ir = verified(graph([[foreign import "invoke.h"
 record Row native:foreign Element end
 function use(row:Row, items:owned int[], external:foreign *int):integer
-  local address:foreign *int=items[0]
+  local address:foreign *int=items[0] as foreign *int
   local field:foreign *Element=row.native
-  local raw:foreign *int=external[1]
+  local raw:foreign *int=external[1] as foreign *int
   items=foreign int.new_array(4)
   row=Row(foreign Element.new())
   return (address[0] as integer)+(field.x as integer)+(raw[0] as integer)
@@ -391,9 +391,9 @@ end
 function test_stable_subobject_address(_: test.Context)
   const ir = verified(graph([[foreign import "invoke.h"
 function f(p:foreign *Element)
-  ffi.modify(p.x)
+  ffi.modify(p.x as foreign *int)
   local row = foreign Element {x=2}
-  ffi.modify(row.x)
+  ffi.modify(row.x as foreign *int)
   ffi.inspect_int(ffi.CURRENT_CELL)
 end]]).ordered[1])
   const fn = ir.functions[1]

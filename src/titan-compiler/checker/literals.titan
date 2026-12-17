@@ -37,11 +37,6 @@ local function Frame:record_literal(span: source.Span, written: const {syntax.In
   for i = 1, #written do
     case written[i] when named(name) then final[name.text] = i end
   end
-  const shape = self.state:shape(owner)
-  local site: AllocationSite?
-  case shape when record_type(_, original) then
-    site = AllocationSite(shape, Construction.record_type(owner), original, false, false)
-  end
   const actuals: {Actual}, slots: {Slot} = {}, {}
   local valid = true
   for i = 1, #written do
@@ -55,7 +50,8 @@ local function Frame:record_literal(span: source.Span, written: const {syntax.In
         const field = fields[index]
         self.state:field_fact(name.span, owner, field)
         const want? = closed(field.ty, use)
-        const expr? = self:component(item, want, field.ty, use, final[name.text] ~= i, final[name.text] == i and site, index)
+        -- Only a constructor call fuses C storage into the value it builds.
+        const expr? = self:component(item, want, field.ty, use, final[name.text] ~= i, nil, index)
         if expr then
           const actual? = self.state:actual(expr, want or settle(field.ty, use, expr.ty), name.span, "field " .. name.text)
           if actual then actuals[i], slots[index] = actual, Slot.take(i, 1) else valid = false end

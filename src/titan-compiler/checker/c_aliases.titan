@@ -105,7 +105,9 @@ local function Frame:c_value(name: syntax.Identifier, write: boolean): Access?
   -- A C variable is written through its fields, elements, a pointer or a C
   -- setter, never rebound by name.
   if write then
-    self.state:problem(name.span, "ReadonlyCValue", "cannot assign to foreign variable '" .. name.text .. "'")
+    case decl.category
+    when rvalue() then self.state:problem(name.span, "ReadonlyCValue", "cannot assign to C macro constant '" .. name.text .. "'")
+    else self.state:problem(name.span, "ReadonlyCValue", "cannot assign to foreign variable '" .. name.text .. "'") end
   end
   if not self.raw then
     if decl.enum_owner then

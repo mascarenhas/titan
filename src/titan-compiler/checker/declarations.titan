@@ -101,13 +101,17 @@ local function State:type_alias(alias: Alias): types.Type?
   return target
 end
 
-local function State:type_parameter(name: string): types.Type?
+-- The innermost type parameter of that name and the binder declaring it.
+local function State:type_parameter(name: string): (types.Type?, source.Span?)
   local here? = self.defs.current
   while here do
-    if here.names[name] then return here.names[name] end
+    const ty? = here.names[name]
+    if ty then
+      case ty when parameter(_, ordinal) then return ty, here.written[ordinal + 1].name.span end
+    end
     here = here.parent
   end
-  return nil
+  return nil, nil
 end
 
 local function State:parameter_scope(owner: types.Owner?, kind: types.BinderKind, name: string,
@@ -396,8 +400,12 @@ local function State:local_type(name: syntax.Identifier, args: syntax.TypeArgume
     return nil
   end
   if not qualified then
-    const parameter? = self:type_parameter(name.text)
-    if parameter and not args then return parameter end
+    const parameter?, binder? = self:type_parameter(name.text)
+    if parameter and not args then
+      self.facts[#self.facts + 1] = {span = name.span, definition = binder, ty = parameter, detail = name.text,
+                                     documentation = nil, owner = nil, member = nil}
+      return parameter
+    end
   end
   const owner? = self.nominals[name.text]
   if owner then return self:annotation_application(name, owner, args) end

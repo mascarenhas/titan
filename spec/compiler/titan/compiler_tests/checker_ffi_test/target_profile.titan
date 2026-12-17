@@ -1,0 +1,12 @@
+-- Checking C values against the target pack alone: the 0.6 c_ffi_target_profile_spec.lua checks.
+function test_target_profile_cases(_: test.Context)
+  const out = Mismatches("")
+  -- S0 c_ffi_target_profile_spec.lua@78: checks contextual scalars and callback results with only a semantic profile
+  out:module([[function identity(number: foreign int): foreign int return number end
+function answer(callback: foreign function (*lua_State): int): integer
+    return callback(L)
+end
+]],
+    [[]])
+  if out.text ~= "" then raise out.text end
+end

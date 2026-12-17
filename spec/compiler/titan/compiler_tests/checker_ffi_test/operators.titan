@@ -1,0 +1,447 @@
+-- C operators: the 0.6 c_ffi_operators_spec.lua checks over the fixture
+-- headers in checker_ffi/c_ffi_operators/.
+function test_c_operator_cases(_: test.Context)
+  const out = Mismatches("")
+  -- S0 c_ffi_operators_spec.lua@124: widens decimal integers
+  out:module([[local function literal(
+    c_int: foreign int,
+    c_unsigned: foreign unsigned int,
+    c_float: foreign float
+)
+    local result = c_int + 3000000000                end
+]],
+    [[]])
+  out:module([[local function literal(
+    c_int: foreign int,
+    c_unsigned: foreign unsigned int,
+    c_float: foreign float
+)
+    local result = c_unsigned & 0xFFFFFFFF                end
+]],
+    [[]])
+  out:module([[local function literal(
+    c_int: foreign int,
+    c_unsigned: foreign unsigned int,
+    c_float: foreign float
+)
+    local result = c_unsigned + (-1)                end
+]],
+    [[]])
+  out:module([[local function literal(
+    c_int: foreign int,
+    c_unsigned: foreign unsigned int,
+    c_float: foreign float
+)
+    local result = c_float * 2                end
+]],
+    [[]])
+  out:module([[local function literal(
+    c_int: foreign int,
+    c_unsigned: foreign unsigned int,
+    c_float: foreign float
+)
+    local result = c_float * 0.5                end
+]],
+    [[]])
+  out:module([[local function literal(
+    c_int: foreign int,
+    c_unsigned: foreign unsigned int,
+    c_float: foreign float
+)
+    local result = 2 * c_float                end
+]],
+    [[]])
+  out:module([[local function literal(
+    c_int: foreign int,
+    c_unsigned: foreign unsigned int,
+    c_float: foreign float
+)
+    local result = c_unsigned & (~0xFFFFFFFF)                end
+]],
+    [[]])
+  out:module([[local function literal(
+    c_int: foreign int,
+    c_unsigned: foreign unsigned int,
+    c_float: foreign float
+)
+    local result = c_int + 04000000000                end
+]],
+    [[]])
+  out:module([[local function literal(
+    c_int: foreign int,
+    c_unsigned: foreign unsigned int,
+    c_float: foreign float
+)
+    local result = c_unsigned & 0xFFFFFFFFFFFFFFFF                end
+]],
+    [[]])
+  -- S0 c_ffi_operators_spec.lua@140: uses C literals across arithmetic, bitwise and shift operators
+  out:module([[local function literal(number: foreign int)
+    local right = number + ((1))
+    local left = ((1)) + number
+end
+]],
+    [[]])
+  out:module([[local function literal(number: foreign int)
+    local right = number - ((1))
+    local left = ((1)) - number
+end
+]],
+    [[]])
+  out:module([[local function literal(number: foreign int)
+    local right = number * ((1))
+    local left = ((1)) * number
+end
+]],
+    [[]])
+  out:module([[local function literal(number: foreign int)
+    local right = number / ((1))
+    local left = ((1)) / number
+end
+]],
+    [[]])
+  out:module([[local function literal(number: foreign int)
+    local right = number % ((1))
+    local left = ((1)) % number
+end
+]],
+    [[]])
+  out:module([[local function literal(number: foreign int)
+    local right = number & ((1))
+    local left = ((1)) & number
+end
+]],
+    [[]])
+  out:module([[local function literal(number: foreign int)
+    local right = number | ((1))
+    local left = ((1)) | number
+end
+]],
+    [[]])
+  out:module([[local function literal(number: foreign int)
+    local right = number ~ ((1))
+    local left = ((1)) ~ number
+end
+]],
+    [[]])
+  out:module([[local function literal(number: foreign int)
+    local right = number << ((1))
+    local left = ((1)) << number
+end
+]],
+    [[]])
+  out:module([[local function literal(number: foreign int)
+    local right = number >> ((1))
+    local left = ((1)) >> number
+end
+]],
+    [[]])
+  -- S0 c_ffi_operators_spec.lua@156: leaves non-literal Titan operands, comparisons and offsets unchanged
+  out:module([[local function unchanged(number: foreign unsigned int,
+                         floating: foreign float,
+                         offset: integer, scale: float,
+                         pointer: foreign *int)
+    local integer_mix = number + offset
+    local float_mix = floating * scale
+    local forced_titan = number + (1 as integer)
+    local comparison = number < -1
+    local equality = number == 1
+    local pointer_offset = pointer + 1
+end
+]],
+    [[]])
+  -- S0 c_ffi_operators_spec.lua@186: requires explicit casts for newly narrower C results
+  out:module([[local function rejected(number: foreign int,
+                        floating: foreign float)
+    local wide: foreign long long = number + 1                end
+]],
+    [[test.titan:3:37: type error: types in declaration of local variable wide do not match, expected foreign long long but found foreign int (only compile-time C constants convert implicitly; write 'as foreign long long')
+]])
+  out:module([[local function rejected(number: foreign int,
+                        floating: foreign float)
+    local narrow: foreign float = floating * 0.5                end
+]],
+    [[test.titan:3:35: type error: types in declaration of local variable narrow do not match, expected foreign float but found foreign double
+]])
+  -- S0 c_ffi_operators_spec.lua@204: rejects floating bitwise operands even under unary complement
+  out:module([[local function rejected(number: foreign int)
+    local result = number & ~0.5                end
+]],
+    [[test.titan:2:29: type error: C unary operator '~' requires a C integer operand, not 'foreign double'
+]])
+  out:module([[local function rejected(number: foreign int)
+    local result = ~0.5 & number                end
+]],
+    [[test.titan:2:20: type error: C unary operator '~' requires a C integer operand, not 'foreign double'
+]])
+  -- S0 c_ffi_operators_spec.lua@216: reports the C99 candidate list when an integer spelling cannot fit
+  out:module([[local function rejected(number: foreign double)
+    local result = number + 9223372036854775808                end
+]],
+    [[test.titan:2:29: type error: C integer literal '9223372036854775808' does not fit any C99 candidate type (int, long, long long)
+]])
+  out:module([[local function rejected(number: foreign double)
+    local result = number + 0x1FFFFFFFFFFFFFFFF                end
+]],
+    [[test.titan:2:29: type error: C integer literal '0x1FFFFFFFFFFFFFFFF' does not fit any C99 candidate type (int, unsigned int, long, unsigned long, long long, unsigned long long)
+]])
+  -- S0 c_ffi_operators_spec.lua@234: reports each rejected assignment once at the delivered value
+  out:module([[foreign import "c_ffi_operators/1.h"
+local function mismatch(response: foreign *ffi_store, elements: foreign *int)                            local local_value: foreign int = 0
+    response.fills = response.big + 1                        end
+]],
+    [[test.titan:3:22: type error: types in assignment do not match, expected foreign int but found foreign long long (only compile-time C constants convert implicitly; write 'as foreign int')
+]])
+  out:module([[foreign import "c_ffi_operators/1.h"
+local foreign function mismatch(response: *ffi_store, elements: *int)                            local local_value: int = 0
+    response.fills = response.big + 1                        end
+]],
+    [[test.titan:3:22: type error: types in assignment do not match, expected foreign int but found foreign long long (only compile-time C constants convert implicitly; write 'as foreign int')
+]])
+  out:module([[foreign import "c_ffi_operators/1.h"
+local function mismatch(response: foreign *ffi_store, elements: foreign *int)                            local local_value: foreign int = 0
+    elements[0] = response.big + 1                        end
+]],
+    [[test.titan:3:19: type error: types in assignment do not match, expected foreign int but found foreign long long (only compile-time C constants convert implicitly; write 'as foreign int')
+]])
+  out:module([[foreign import "c_ffi_operators/1.h"
+local foreign function mismatch(response: *ffi_store, elements: *int)                            local local_value: int = 0
+    elements[0] = response.big + 1                        end
+]],
+    [[test.titan:3:19: type error: types in assignment do not match, expected foreign int but found foreign long long (only compile-time C constants convert implicitly; write 'as foreign int')
+]])
+  out:module([[foreign import "c_ffi_operators/1.h"
+local function mismatch(response: foreign *ffi_store, elements: foreign *int)                            local local_value: foreign int = 0
+    local_value = response.big + 1                        end
+]],
+    [[test.titan:3:19: type error: types in assignment do not match, expected foreign int but found foreign long long (only compile-time C constants convert implicitly; write 'as foreign int')
+]])
+  out:module([[foreign import "c_ffi_operators/1.h"
+local foreign function mismatch(response: *ffi_store, elements: *int)                            local local_value: int = 0
+    local_value = response.big + 1                        end
+]],
+    [[test.titan:3:19: type error: types in assignment do not match, expected foreign int but found foreign long long (only compile-time C constants convert implicitly; write 'as foreign int')
+]])
+  out:module([[foreign import "c_ffi_operators/1.h"
+local function mismatch(response: foreign *ffi_store, elements: foreign *int)                            local local_value: foreign int = 0
+    response.fills, elements[0] = response.big + 1, response.big + 2                        end
+]],
+    [[test.titan:3:35: type error: types in assignment do not match, expected foreign int but found foreign long long (only compile-time C constants convert implicitly; write 'as foreign int')
+test.titan:3:53: type error: types in assignment do not match, expected foreign int but found foreign long long (only compile-time C constants convert implicitly; write 'as foreign int')
+]])
+  out:module([[foreign import "c_ffi_operators/1.h"
+local foreign function mismatch(response: *ffi_store, elements: *int)                            local local_value: int = 0
+    response.fills, elements[0] = response.big + 1, response.big + 2                        end
+]],
+    [[test.titan:3:35: type error: types in assignment do not match, expected foreign int but found foreign long long (only compile-time C constants convert implicitly; write 'as foreign int')
+test.titan:3:53: type error: types in assignment do not match, expected foreign int but found foreign long long (only compile-time C constants convert implicitly; write 'as foreign int')
+]])
+  -- S0 c_ffi_operators_spec.lua@276: classifies literals beside C typedefs, enums and bools
+  out:module([[foreign import "c_ffi_operators/2.h"
+local function categories(count: foreign ffi_count,
+                          flag: foreign bool)
+    local typedef_result = count + 1
+    local enum_result = ffi.FFI_CHOICE_ONE + 1
+    local bool_result = flag + 1
+end
+]],
+    [[]])
+  -- S0 c_ffi_operators_spec.lua@297: keeps an unsigned macro at unsigned rank without pre-narrowing
+  out:module([[foreign import "c_ffi_operators/3.h"
+
+local function exceeds_buffer_limit(length: integer): boolean
+    return length > ffi.FFI_UNSIGNED_MAX
+end
+]],
+    [[]])
+  -- S0 c_ffi_operators_spec.lua@321: covers the accepted matrix with complete frozen traits
+  out:module([[foreign import "c_ffi_operators/4.h"
+
+local function matrix(
+    small: foreign ffi_uchar,
+    wide: foreign ffi_ulong,
+    number: foreign ffi_float,
+    other_number: foreign ffi_double,
+    offset: integer,
+    pointer: foreign *ffi_item,
+    second: foreign const *ffi_item,
+    unrelated: foreign ffi_volatile_other_pointer,
+    callback: foreign ffi_callback,
+    other_callback: foreign ffi_callback
+)
+    local unary_minus = -small
+    local unary_bits = ~small
+    local add = small + offset
+    local subtract = wide - small
+    local multiply = small * wide
+    local divide = wide / small
+    local remainder = wide % small
+    local float_add = number + other_number
+    local less = small < wide
+    local less_equal = number <= other_number
+    local greater = offset > small
+    local greater_equal = wide >= small
+    local equal = small == wide
+    local unequal = small ~= wide
+    local bit_and = small & wide
+    local bit_or = small | wide
+    local bit_xor = small ~ wide
+    local shift_left = small << wide
+    local shift_right = wide >> small
+    local pointer_add = pointer + offset
+    local commuted_add = offset + pointer
+    local pointer_subtract = pointer - offset
+    local pointer_difference = pointer - second
+    local pointer_order = pointer < second
+    local pointer_nil = pointer == nil
+    local nil_pointer = nil ~= pointer
+    local unrelated_equal = pointer == unrelated
+    local function_equal = callback == other_callback
+    local array_decay = ffi.ffi_array + offset
+end
+]],
+    [[]])
+  -- S0 c_ffi_operators_spec.lua@491: rejects every unsupported C operand combination before Titan paths
+  out:module([[foreign import "c_ffi_operators/4.h"
+local function rejected(number: foreign ffi_float, wide: foreign ffi_ulong)
+    local result = number % wide                    end
+]],
+    [[test.titan:3:20: type error: C binary operator '%' requires C integer operands; floating remainder is not part of C operator mode (found 'foreign ffi_float' and 'foreign ffi_ulong')
+]])
+  out:module([[foreign import "c_ffi_operators/4.h"
+local function rejected(pointer: foreign *ffi_item, offset: integer)
+    local result = pointer * offset                    end
+]],
+    [[test.titan:3:20: type error: C binary operator '*' requires arithmetic operands (found 'foreign *ffi_item' and 'integer')
+]])
+  out:module([[foreign import "c_ffi_operators/4.h"
+local function rejected(pointer: foreign *ffi_item, offset: integer)
+    local result = pointer / offset                    end
+]],
+    [[test.titan:3:20: type error: C binary operator '/' requires arithmetic operands (found 'foreign *ffi_item' and 'integer')
+]])
+  out:module([[foreign import "c_ffi_operators/4.h"
+local function rejected(pointer: foreign *ffi_item, offset: integer)
+    local result = pointer % offset                    end
+]],
+    [[test.titan:3:20: type error: C binary operator '%' requires C integer operands; floating remainder is not part of C operator mode (found 'foreign *ffi_item' and 'integer')
+]])
+  out:module([[foreign import "c_ffi_operators/4.h"
+local function rejected(pointer: foreign *ffi_item, offset: integer)
+    local result = pointer & offset                    end
+]],
+    [[test.titan:3:20: type error: C binary operator '&' requires C integer operands (found 'foreign *ffi_item' and 'integer')
+]])
+  out:module([[foreign import "c_ffi_operators/4.h"
+local function rejected(pointer: foreign *ffi_item, offset: integer)
+    local result = pointer | offset                    end
+]],
+    [[test.titan:3:20: type error: C binary operator '|' requires C integer operands (found 'foreign *ffi_item' and 'integer')
+]])
+  out:module([[foreign import "c_ffi_operators/4.h"
+local function rejected(pointer: foreign *ffi_item, offset: integer)
+    local result = pointer ~ offset                    end
+]],
+    [[test.titan:3:20: type error: C binary operator '~' requires C integer operands (found 'foreign *ffi_item' and 'integer')
+]])
+  out:module([[foreign import "c_ffi_operators/4.h"
+local function rejected(pointer: foreign *ffi_item, offset: integer)
+    local result = pointer << offset                    end
+]],
+    [[test.titan:3:20: type error: C binary operator '<<' requires C integer operands (found 'foreign *ffi_item' and 'integer')
+]])
+  out:module([[foreign import "c_ffi_operators/4.h"
+local function rejected(pointer: foreign *ffi_item, offset: integer)
+    local result = pointer >> offset                    end
+]],
+    [[test.titan:3:20: type error: C binary operator '>>' requires C integer operands (found 'foreign *ffi_item' and 'integer')
+]])
+  out:module([[foreign import "c_ffi_operators/4.h"
+local function rejected(pointer: foreign *ffi_item, offset: integer)
+    local result = pointer == offset                    end
+]],
+    [[test.titan:3:20: type error: C binary operator '==' requires arithmetic operands, object pointers, a pointer and nil, or matching function pointers (found 'foreign *ffi_item' and 'integer')
+]])
+  out:module([[foreign import "c_ffi_operators/4.h"
+local function rejected(pointer: foreign *ffi_opaque, offset: integer)
+    local result = pointer + offset                    end
+]],
+    [[test.titan:3:20: type error: C operator '+' pointer arithmetic requires complete C struct type 'foreign ffi_opaque', but its definition is incomplete or not yet visible
+]])
+  out:module([[foreign import "c_ffi_operators/4.h"
+local function rejected(pointer: foreign *ffi_void, offset: integer)
+    local result = pointer + offset                    end
+]],
+    [[test.titan:3:20: type error: C binary operator '+' pointer arithmetic requires a complete non-void object type (found 'foreign *ffi_void' and 'integer')
+]])
+  out:module([[foreign import "c_ffi_operators/4.h"
+local function rejected(callback: foreign ffi_callback)
+    local result = callback < callback                    end
+]],
+    [[test.titan:3:20: type error: C binary operator '<' only matching function pointers support equality (found 'foreign ffi_callback' and 'foreign ffi_callback')
+]])
+  out:module([[foreign import "c_ffi_operators/4.h"
+local function rejected(left: foreign ffi_item, right: foreign ffi_item)
+    local result = left == right                    end
+]],
+    [[test.titan:3:20: type error: C binary operator '==' requires arithmetic operands, object pointers, a pointer and nil, or matching function pointers (found 'foreign ffi_item' and 'foreign ffi_item')
+]])
+  out:module([[foreign import "c_ffi_operators/4.h"
+local function rejected(left: foreign ffi_item, right: foreign ffi_item)
+    local result = left + right                    end
+]],
+    [[test.titan:3:20: type error: C binary operator '+' requires an arithmetic pair or a complete object pointer/array and an integer (found 'foreign ffi_item' and 'foreign ffi_item')
+]])
+  -- S0 c_ffi_operators_spec.lua@587: requires a cast before operating on a C bit-field
+  out:module([[foreign import "c_ffi_operators/4.h"
+local function rejected()
+    local result = ffi.ffi_flags.bits + 1
+end
+]],
+    [[test.titan:3:20: type error: C operator '+' cannot be applied directly to bit-field 'bits'; cast the bit-field to an ordinary C or Titan integer type first
+]])
+  out:module([[foreign import "c_ffi_operators/4.h"
+local function accepted()
+    local c_value =
+        (ffi.ffi_flags.bits as foreign ffi_uint) + 1
+    local titan_value =
+        (ffi.ffi_flags.bits as integer) + 1
+end
+]],
+    [[]])
+  -- S0 c_ffi_operators_spec.lua@617: leaves explicitly excluded syntax on the Titan paths
+  out:module([[foreign import "c_ffi_operators/4.h"
+local function accepted(
+    pointer: foreign *ffi_item,
+    wide: foreign ffi_ulong,
+    exponent: float
+)
+    local truth = not pointer
+    local length = #ffi.ffi_array
+    local floor = (wide as integer) // 2
+    local power = exponent ^ 2.0
+end
+]],
+    [[]])
+  -- S0 c_ffi_operators_spec.lua@637: uses complete module C types in pointer initializers
+  out:module([[foreign import "c_ffi_operators/5.h"
+local early = ffi.ffi_late_pointer + 1                    foreign import "c_ffi_operators/6.h"
+]],
+    [[]])
+  out:module([[foreign import "c_ffi_operators/5.h"
+local early = ffi.ffi_late_pointer - ffi.ffi_late_pointer                    foreign import "c_ffi_operators/6.h"
+]],
+    [[]])
+  out:module([[foreign import "c_ffi_operators/5.h"
+foreign import "c_ffi_operators/6.h"
+
+local function body_after_imports(): integer
+    local later = ffi.ffi_late_pointer + 1
+    local ignored = later
+    return ffi.ffi_late_pointer -
+        ffi.ffi_late_pointer
+end
+]],
+    [[]])
+  if out.text ~= "" then raise out.text end
+end

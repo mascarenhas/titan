@@ -60,6 +60,17 @@ local function proof_fits(proof: Proof, target: cmodel.CInteger, width: integer?
   return integer_fits(proof.bits, bits, target.signed)
 end
 
+-- The exact range of a C integer type, or of a bit-field `width` bits wide.
+local function range_text(traits: cmodel.CInteger, width: integer?): string
+  const bits = width or traits.bits
+  if not traits.signed then
+    if bits >= 64 then return "0..18446744073709551615" end
+    return strings.format("0..%d", (1 << bits) - 1)
+  end
+  const limit = 1 << (bits - 1)
+  return strings.format("%d..%d", -limit, limit - 1)
+end
+
 local function State:constant_sink(expr: Expression, to: types.Type, context: string,
                                     field: cmodel.CField?): Expression?
   const target? = as_foreign(to)
@@ -74,7 +85,7 @@ local function State:constant_sink(expr: Expression, to: types.Type, context: st
     const value = proof.negative and strings.format("%d", proof.bits) or strings.format("%u", proof.bits)
     const detail = width and " bit-field '" .. field.name .. "' of width " .. width or ""
     self:problem(expr.span, "CConstantRange", "C constant '" .. proof.name .. "' (= " .. value .. ") does not fit '" ..
-                 to:display() .. "'" .. detail .. " in " .. context)
+                 to:display() .. "'" .. detail .. " (" .. range_text(traits, width) .. ") in " .. context)
     return expr
   end
   if expr.ty:same(to) then return expr end

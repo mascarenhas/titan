@@ -162,21 +162,16 @@ local function as_c(expr: Expression, target: cmodel.CType): Expression
   return Expression(ty, expr.span, ExpressionKind.convert(expr, types.Conversion.foreign(target)))
 end
 
-local function State:operand_type(expr: Expression, literal: syntax.Expr?): cmodel.CType?
+-- A Titan number meets C as lua_Integer or a double; any other Titan value
+-- has no C operand type.
+local function State:operand_type(expr: Expression): cmodel.CType?
   case expr.ty
   when foreign(raw) then
     const ty = cmodel.normalized(raw)
     case ty when array(element) then return cmodel.CType.pointer(element) end
     return ty
-  when integer() then
-    if literal then
-      case literal.kind when literal(item) then
-        case item when integer(_, spelling) then return self:numeral_type(expr.span, spelling) end
-      end
-    end
-    return self:c_builtin("lua_Integer", expr.span)
+  when integer() then return self:c_builtin("lua_Integer", expr.span)
   when float() then return cmodel.CType.floating(cmodel.FloatKind.f64())
-  when boolean() then return cmodel.CType.c_bool()
   end
   return nil
 end
@@ -228,102 +223,257 @@ local function c_compatible(a: cmodel.CType, b: cmodel.CType): boolean
   return false
 end
 
+-- The qualifier converting a pointer to `a` into one to `b` would discard,
+-- at the pointee or through the pointees of nested pointers.
+local function discarded_qualifier(a: cmodel.CType, b: cmodel.CType): string?
+  const immutable, volatile = c_qualifiers(a)
+  const readonly, target_volatile = c_qualifiers(b)
+  if immutable and not readonly then return "const" end
+  if volatile and not target_volatile then return "volatile" end
+  const p?, q? = pointer_item(a), pointer_item(b)
+  if p and q then return discarded_qualifier(p, q) end
+  return nil
+end
+
 local function pointer_conversion(from: cmodel.CType, to: cmodel.CType, written: boolean): boolean
   const a?, b? = pointer_item(from), pointer_item(to)
   if not a or not b then return false end
   if function_pointer(a) or function_pointer(b) then
     return c_compatible(a, b) or (written and (c_void(a) or c_void(b)))
   end
-  const source_type, immutable, volatile = cmodel.normalized(a)
-  const target, readonly, target_volatile = cmodel.normalized(b)
-  if (immutable and not readonly) or (volatile and not target_volatile) then return false end
+  const source_type = cmodel.normalized(a)
+  const target = cmodel.normalized(b)
+  if discarded_qualifier(a, b) then return false end
   if written or c_void(target) then return true end
   return not c_void(source_type) or not character_buffer(target)
 end
 
-local function Frame:c_pointer_op(span: source.Span, op: syntax.BinaryOp, a: Expression, b: Expression,
-                                 l: cmodel.CType?, r: cmodel.CType?, token: source.Span): Expression?
-  const p?, q? = pointer_item(l), pointer_item(r)
-  if comparison(op) then
-    local equality = false
-    case op when eq() then equality = true when ne() then equality = true end
-    local valid = false
-    if p and q then
-      -- Ordering needs a complete object type; `void` has none.
-      if function_pointer(p) or function_pointer(q) then valid = equality and p:same(q)
-      else valid = equality or (not c_void(p) and cmodel.normalized(p):same(cmodel.normalized(q))) end
-    elseif equality then
-      if p and b.ty:same(nil_type) then r, valid = l, true
-      elseif q and a.ty:same(nil_type) then l, valid = r, true end
-    end
-    if valid then
-      const ty = self.raw and types.Type.foreign(self.state:c_builtin("int", token)) or boolean_type
-      return Expression(ty, span, ExpressionKind.compare(op, as_c(a, l), as_c(b, r), types.Comparison.foreign()), token)
-    end
-    const found = " (found '" .. a.ty:display() .. "' and '" .. b.ty:display() .. "')"
-    if p and q and (function_pointer(p) or function_pointer(q)) then
-      self.state:problem(span, "Incomparable", "C binary operator '" .. token:text() ..
-                         "' only matching function pointers support equality" .. found)
-    elseif p and q then
-      self.state:problem(span, "Incomparable", "C binary operator '" .. token:text() ..
-                         "' pointer ordering requires qualification-compatible object types" .. found)
-    else
-      const operands = equality and "arithmetic operands, object pointers, a pointer and nil, or matching function pointers"
-                       or "arithmetic operands or qualification-compatible object pointers"
-      self.state:problem(span, "Incomparable", "C binary operator '" .. token:text() .. "' requires " .. operands .. found)
-    end
-    return nil
+-- The operand kinds C operator mode tells apart. An array operand has
+-- already decayed to a pointer.
+local function operand_kind(ty: cmodel.CType?, titan: types.Type): string
+  if titan:same(nil_type) then return "nil" end
+  if not ty then return "unsupported" end
+  if c_integral(ty) then return "integer" end
+  if float_rank(ty) > 0 then return "float" end
+  case ty
+  when pointer() then return "pointer"
+  when tag() then return "object"
+  when void_type() then return "void"
+  when function_type() then return "function"
   end
-  local result: cmodel.CType?
-  local difference = false
+  return "unsupported"
+end
+
+local function arithmetic_kind(kind: string): boolean
+  return kind == "integer" or kind == "float"
+end
+
+-- Why a pointer cannot take part in arithmetic, if it cannot.
+local function pointer_arithmetic(pointer: cmodel.CType?): string?
+  const item? = pointer_item(pointer)
+  if item and not c_void(item) and not function_pointer(item) then return nil end
+  return "pointer arithmetic requires a complete non-void object type"
+end
+
+-- Why two pointers do not relate under `mode`, if they do not. Any two object
+-- pointers are equality-comparable; ordering and subtraction need the same
+-- object type, which `void` is not.
+local function pointer_pair(p: cmodel.CType?, q: cmodel.CType?, mode: string): string?
+  if not p or not q then return nil end
+  if function_pointer(p) or function_pointer(q) then
+    if mode == "equality" and p:same(q) then return nil end
+    return "only matching function pointers support equality"
+  end
+  if mode == "equality" then return nil end
+  if not c_void(p) and cmodel.normalized(p):same(cmodel.normalized(q)) then return nil end
+  if mode == "ordering" then return "pointer ordering requires qualification-compatible object types" end
+  return "pointer subtraction requires compatible complete non-void object types"
+end
+
+-- Why C operator mode rejects these operand kinds, if it does.
+local function shape_error(op: syntax.BinaryOp, l: cmodel.CType?, r: cmodel.CType?,
+                           left: string, right: string): string?
+  const arithmetic = arithmetic_kind(left) and arithmetic_kind(right)
+  const integers = left == "integer" and right == "integer"
   case op
   when add() then
-    if p and r and c_integral(r) then result = l
-    elseif q and l and c_integral(l) then result = r end
+    if arithmetic then return nil end
+    if left == "pointer" and right == "integer" then return pointer_arithmetic(l) end
+    if left == "integer" and right == "pointer" then return pointer_arithmetic(r) end
+    return "requires an arithmetic pair or a complete object pointer/array and an integer"
   when sub() then
-    if p and r and c_integral(r) then result = l
-    elseif p and q and cmodel.normalized(p):same(cmodel.normalized(q)) then
-      result, difference = self.state:c_builtin("ptrdiff_t", token), true
+    if arithmetic then return nil end
+    if left == "pointer" and right == "integer" then return pointer_arithmetic(l) end
+    if left == "pointer" and right == "pointer" then return pointer_pair(pointer_item(l), pointer_item(r), "subtraction") end
+    return "requires an arithmetic pair, a complete object pointer/array minus an integer, or compatible " ..
+           "complete object pointers"
+  when mul() then if not arithmetic then return "requires arithmetic operands" end
+  when div() then if not arithmetic then return "requires arithmetic operands" end
+  when mod() then
+    if not integers then return "requires C integer operands; floating remainder is not part of C operator mode" end
+  when eq() then
+    if arithmetic then return nil end
+    if (left == "pointer" or left == "nil") and (right == "pointer" or right == "nil") then
+      return pointer_pair(pointer_item(l), pointer_item(r), "equality")
+    end
+    return "requires arithmetic operands, object pointers, a pointer and nil, or matching function pointers"
+  when ne() then
+    if arithmetic then return nil end
+    if (left == "pointer" or left == "nil") and (right == "pointer" or right == "nil") then
+      return pointer_pair(pointer_item(l), pointer_item(r), "equality")
+    end
+    return "requires arithmetic operands, object pointers, a pointer and nil, or matching function pointers"
+  else
+    if comparison(op) then
+      if arithmetic then return nil end
+      if left == "pointer" and right == "pointer" then return pointer_pair(pointer_item(l), pointer_item(r), "ordering") end
+      return "requires arithmetic operands or qualification-compatible object pointers"
+    end
+    if not integers then return "requires C integer operands" end
+  end
+  return nil
+end
+
+-- A bit-field has no address and no type of its own to promote from.
+-- The C bit-field an expression reads directly.
+local function bit_field(input: Expression): cmodel.CField?
+  case input.kind when read(place) then
+    case place when c_field(_, field) then if field.bit_width then return field end end
+  end
+  return nil
+end
+
+local function State:bit_field_operand(input: Expression, token: source.Span): boolean
+  const field? = bit_field(input)
+  if not field then return false end
+  self:problem(input.span, "BitFieldOperand", "C operator '" .. token:text() .. "' cannot be applied directly to bit-field '" ..
+               field.name .. "'; cast the bit-field to an ordinary C or Titan integer type first")
+  return true
+end
+
+-- Pointer arithmetic steps by the size of a pointee the module can see.
+local function State:visible_pointee(input: Expression, pointer: cmodel.CType?, subject: string): boolean
+  const item? = pointer_item(pointer)
+  if not item then return true end
+  case cmodel.normalized(item) when tag(_, kind, complete) then
+    case kind when c_enum() then return true end
+    if not complete then
+      self:problem(input.span, "IncompleteType", subject .. " requires complete C " .. tag_kind(kind) .. " type '" ..
+                   types.Type.foreign(item):display() .. "', but its definition is incomplete or not yet visible")
+      return false
     end
   end
-  const item = p or q
-  if not result or c_void(item) or function_pointer(item) then
-    self.state:problem(token, "COperator", "invalid C pointer operands for '" .. token:text() .. "'")
-    return nil
+  return true
+end
+
+-- The C99 type of a numeral written beside a C arithmetic operand, through
+-- any `-` and `~` around it. The second result says the operand is such a
+-- numeral; a numeral that has no C type was reported.
+local function Frame:literal_operand(expr: syntax.Expr): (cmodel.CType?, boolean)
+  case expr.kind
+  when literal(item) then
+    case item
+    when integer(_, spelling) then return self.state:numeral_type(expr.span, spelling), true
+    when float(_, spelling) then
+      if integer_token(spelling) then return self.state:numeral_type(expr.span, spelling), true end
+      return cmodel.CType.floating(cmodel.FloatKind.f64()), true
+    end
+  when unary(op, operand) then
+    local complement = false
+    case op when negate() then complement = false when bit_not() then complement = true else return nil, false end
+    const ty?, literal = self:literal_operand(operand)
+    if not literal or not ty then return nil, literal end
+    if complement and not c_integral(ty) then
+      self.state:problem(expr.span, "COperator", "C unary operator '~' requires a C integer operand, not '" ..
+                         types.Type.foreign(ty):display() .. "'")
+      return nil, true
+    end
+    if c_integral(ty) then return self.state:promote(ty, expr.span), true end
+    return ty, true
   end
-  self.state:need_layout(item, token)
-  const expr = Expression(types.Type.foreign(result), span, ExpressionKind.binary(op, as_c(a, l), as_c(b, r)), token)
-  if difference and not self.raw then return Expression(integer_type, span, ExpressionKind.from_foreign(expr, integer_type), token) end
-  return expr
+  return nil, false
+end
+
+local function literal_operator(op: syntax.BinaryOp): boolean
+  return not comparison(op)
 end
 
 local function Frame:c_binary(span: source.Span, left: syntax.Expr, op: syntax.BinaryOp, right: syntax.Expr,
                               a: Expression, b: Expression, token: source.Span): Expression?
-  const l? = self.state:operand_type(a, left)
-  const r? = self.state:operand_type(b, right)
-  if pointer_item(l) or pointer_item(r) then return self:c_pointer_op(span, op, a, b, l, r, token) end
-  if not l or not r or (not c_integral(l) and float_rank(l) == 0) or (not c_integral(r) and float_rank(r) == 0) then
+  if self.state:bit_field_operand(a, token) or self.state:bit_field_operand(b, token) then return nil end
+  local l?, r? = self.state:operand_type(a), self.state:operand_type(b)
+  local x, y = a.ty, b.ty
+  -- An ordinary Titan numeral beside a C number is written C.
+  if literal_operator(op) then
+    if l and arithmetic_kind(operand_kind(l, x)) and not as_foreign(y) then
+      const ty?, literal = self:literal_operand(right)
+      if literal then
+        if not ty then return nil end
+        r, y = ty, types.Type.foreign(ty)
+      end
+    elseif r and arithmetic_kind(operand_kind(r, y)) and not as_foreign(x) then
+      const ty?, literal = self:literal_operand(left)
+      if literal then
+        if not ty then return nil end
+        l, x = ty, types.Type.foreign(ty)
+      end
+    end
+  end
+  const left_kind, right_kind = operand_kind(l, x), operand_kind(r, y)
+  case op
+  when add() then
+    if left_kind == "pointer" and right_kind == "integer" then
+      if not self.state:visible_pointee(a, l, "C operator '+' pointer arithmetic") then return nil end
+    elseif left_kind == "integer" and right_kind == "pointer" then
+      if not self.state:visible_pointee(b, r, "C operator '+' pointer arithmetic") then return nil end
+    end
+  when sub() then
+    if left_kind == "pointer" and right_kind == "integer" then
+      if not self.state:visible_pointee(a, l, "C operator '-' pointer arithmetic") then return nil end
+    elseif left_kind == "pointer" and right_kind == "pointer" then
+      if not self.state:visible_pointee(a, l, "C operator '-' pointer subtraction") or
+         not self.state:visible_pointee(b, r, "C operator '-' pointer subtraction") then return nil end
+    end
+  end
+  const problem? = shape_error(op, l, r, left_kind, right_kind)
+  if problem then
     const label = comparison(op) and "Incomparable" or "COperator"
-    self.state:problem(token, label, "C operator '" .. token:text() .. "' requires arithmetic or compatible pointer operands")
+    self.state:problem(span, label, "C binary operator '" .. token:text() .. "' " .. problem .. " (found '" ..
+                       x:display() .. "' and '" .. y:display() .. "')")
     return nil
   end
-  local ints = bitwise(op)
-  case op when mod() then ints = true end
-  if ints and not (c_integral(l) and c_integral(r)) then
-    self.state:problem(token, "CIntegerOperator", "C operator '" .. token:text() .. "' requires integer operands")
-    return nil
+  -- nil compares as a null pointer of the other operand's type.
+  const lc?, rc? = l or r, r or l
+  if not lc or not rc then return nil end
+  const p?, q? = pointer_item(lc), pointer_item(rc)
+  const item? = p or q
+  if comparison(op) then
+    local lhs, rhs = lc, rc
+    if not item then
+      lhs = arithmetic_result(self.state:promote(lc, token), self.state:promote(rc, token))
+      rhs = lhs
+    end
+    const ty = self.raw and types.Type.foreign(self.state:c_builtin("int", token)) or boolean_type
+    return Expression(ty, span, ExpressionKind.compare(op, as_c(a, lhs), as_c(b, rhs), types.Comparison.foreign()), token)
   end
-  const x, y = self.state:promote(l, token), self.state:promote(r, token)
-  local lhs, rhs = x, y
+  if item then
+    local result = lc
+    local difference = false
+    if q and not p then result = rc
+    elseif p and q then result, difference = self.state:c_builtin("ptrdiff_t", token), true end
+    self.state:need_layout(item, token)
+    const expr = Expression(types.Type.foreign(result), span, ExpressionKind.binary(op, as_c(a, lc), as_c(b, rc)), token)
+    if difference and not self.raw then
+      return Expression(integer_type, span, ExpressionKind.from_foreign(expr, integer_type), token)
+    end
+    return expr
+  end
+  const promoted_l, promoted_r = self.state:promote(lc, token), self.state:promote(rc, token)
+  local lhs, rhs = promoted_l, promoted_r
   local shift = false
   case op when shl() then shift = true when shr() then shift = true end
-  if not shift then lhs = arithmetic_result(x, y); rhs = lhs end
-  const first, second = as_c(a, lhs), as_c(b, rhs)
-  if comparison(op) then
-    const ty = self.raw and types.Type.foreign(self.state:c_builtin("int", token)) or boolean_type
-    return Expression(ty, span, ExpressionKind.compare(op, first, second, types.Comparison.foreign()), token)
-  end
-  return Expression(types.Type.foreign(lhs), span, ExpressionKind.binary(op, first, second), token)
+  if not shift then lhs = arithmetic_result(promoted_l, promoted_r); rhs = lhs end
+  return Expression(types.Type.foreign(lhs), span, ExpressionKind.binary(op, as_c(a, lhs), as_c(b, rhs)), token)
 end
 
 local function Frame:condition_test(input: Expression): Expression?

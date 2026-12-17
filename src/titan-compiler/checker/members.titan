@@ -36,17 +36,22 @@ end
 
 local function Frame:nominal_namespace(expr: syntax.Expr): Symbol?
   local symbol: Symbol?
+  local occurrence: source.Span?
   case expr.kind
   when type_apply(input) then return self:nominal_namespace(input)
   when name(name) then
-    symbol = self:lookup(name.text)
+    symbol, occurrence = self:lookup(name.text), name.span
     if not symbol then
       const alias? = self.state.defs.aliases[name.text]
-      if alias and alias.resolved then return self:alias_namespace(alias.resolved, alias.name.span) end
+      if alias and alias.resolved then
+        self.state:fact(name.span, Symbol(name.text, SymbolKind.declaration(self.state.module.name,
+                        types.Export.alias(name.text, alias.resolved)), alias.name.span, nil, 0), alias.resolved)
+        return self:alias_namespace(alias.resolved, alias.name.span)
+      end
     end
   when member(receiver, name) then
     const members? = self:namespace(receiver)
-    if members then symbol = members.names[name.text] end
+    if members then symbol, occurrence = members.names[name.text], name.span end
   end
   if symbol then
     case symbol.kind
@@ -56,6 +61,7 @@ local function Frame:nominal_namespace(expr: syntax.Expr): Symbol?
       when union_type() then return symbol
       when alias(_, ty) then
         self.state:require_entry(module, item)
+        if occurrence then self.state:fact(occurrence, symbol, ty) end
         return self:alias_namespace(ty, expr.span)
       end
     end

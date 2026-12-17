@@ -19,6 +19,7 @@ local function State:variant(owner: types.Owner, result: types.Type, variant: sy
     const ty? = self:resolve(part.annotation)
     if ty then
       if exported then self:public_type(part.annotation.span, ty) end
+      self:embedded_storage(ty, part.annotation.span, "union variant '" .. name .. "' in union '" .. owner.name .. "'")
       const pos = #parts + 1
       inputs[pos], names[pos] = ty, label
       parts[pos] = types.Field(label, ty, false, i - 1)

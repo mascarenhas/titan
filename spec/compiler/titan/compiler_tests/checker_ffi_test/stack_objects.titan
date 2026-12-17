@@ -1,0 +1,203 @@
+-- Automatic C objects: the 0.6 c_ffi_stack_objects_spec.lua checks over the fixture
+-- headers in checker_ffi/c_ffi_stack_objects/.
+function test_stack_object_cases(_: test.Context)
+  const out = Mismatches("")
+  -- S0 c_ffi_stack_objects_spec.lua@76: selects automatic, owned, and borrowed allocation storage from the local sink
+  out:module([[foreign import "c_ffi_stack_objects/1.h"
+local function allocations(count: integer)
+    local inferred = foreign ffi_point.new()
+    local exact: foreign ffi_point = foreign ffi_point.new()
+    local cell = foreign ffi_cell.new()
+    local owner: owned *ffi_point = foreign ffi_point.new()
+    local borrowed: foreign *ffi_point = foreign ffi_point.new()
+
+    local literal = foreign ffi_point.new_array(3)
+    local dynamic = foreign ffi_point.new_array(count)
+    local fixed =
+        foreign ffi_point.new_array(3)
+    local array_owner: owned ffi_point[] =
+        foreign ffi_point.new_array(3)
+    local literal_view: foreign ffi_point[] =
+        foreign ffi_point.new_array(3)
+    local dynamic_view: foreign ffi_point[] =
+        foreign ffi_point.new_array(count)
+    local zero = foreign ffi_point.new_array(0)
+end
+]],
+    [[]])
+  -- S0 c_ffi_stack_objects_spec.lua@149: diagnoses invalid automatic-allocation targets and counts
+  out:module([[foreign import "c_ffi_stack_objects/1.h"
+local function bad()
+                          local object = foreign ffi_opaque.new()
+                      end
+]],
+    [[test.titan:3:50: type error: cannot allocate incomplete C struct type 'foreign ffi_opaque' in this FFI version because its definition is incomplete or not yet visible
+]])
+  out:module([[foreign import "c_ffi_stack_objects/1.h"
+local function bad()
+                          local object = foreign ffi_row.new()
+                      end
+]],
+    [[test.titan:3:58: type error: cannot allocate C array typedefs as owned storage in this FFI version
+]])
+  out:module([[foreign import "c_ffi_stack_objects/1.h"
+local function bad(count: integer)
+                          local objects = foreign ffi_row.new_array(count)
+                      end
+]],
+    [[test.titan:3:59: type error: cannot allocate C array typedefs as owned storage in this FFI version
+]])
+  out:module([[foreign import "c_ffi_stack_objects/1.h"
+local function bad()
+                          local object: foreign ffi_int = foreign ffi_int.new()
+                      end
+]],
+    [[test.titan:3:59: type error: types in declaration of local variable object do not match, expected foreign ffi_int but found owned *ffi_int
+]])
+  -- S0 c_ffi_stack_objects_spec.lua@185: rejects transitively GC-bearing automatic allocation storage
+  out:module([[foreign import "c_ffi_stack_objects/2.h"
+local function bad()
+    local inferred = foreign ffi_value_holder.new()
+    local exact: foreign ffi_value_holder =
+        foreign ffi_value_holder.new()
+    local owner_pointer = foreign ffi_owner_holder.new()
+    local inferred_array =
+        foreign ffi_value_holder.new_array(2)
+    local exact_array =
+        foreign ffi_value_holder.new_array(2)
+end
+]],
+    [[test.titan:3:22: type error: automatic C object type 'foreign ffi_value_holder' transitively contains GC-bearing FFI storage 'foreign TValue', which automatic C objects do not trace
+test.titan:5:9: type error: automatic C object type 'foreign ffi_value_holder' transitively contains GC-bearing FFI storage 'foreign TValue', which automatic C objects do not trace
+test.titan:6:27: type error: automatic C object type 'foreign ffi_owner_holder' transitively contains GC-bearing FFI storage 'foreign *Udata', which automatic C objects do not trace
+test.titan:8:9: type error: automatic C array element type 'foreign ffi_value_holder' transitively contains GC-bearing FFI storage 'foreign TValue', which automatic C objects do not trace
+test.titan:10:9: type error: automatic C array element type 'foreign ffi_value_holder' transitively contains GC-bearing FFI storage 'foreign TValue', which automatic C objects do not trace
+]])
+  -- S0 c_ffi_stack_objects_spec.lua@220: rejects whole-array copies, assignments, and returns
+  out:module([[foreign import "c_ffi_stack_objects/1.h"
+local function bad()
+    local source = foreign ffi_int.new_array(3)
+    local copy = source
+end
+]],
+    [[test.titan:4:11: type error: cannot initialize a local by copying a whole C array
+]])
+  out:module([[foreign import "c_ffi_stack_objects/1.h"
+local function bad()
+    local source = foreign ffi_int.new_array(3)
+    local copy = source
+end
+]],
+    [[test.titan:4:11: type error: cannot initialize a local by copying a whole C array
+]])
+  out:module([[foreign import "c_ffi_stack_objects/1.h"
+local function bad()
+    local source = foreign ffi_int.new_array(3)
+    local target = foreign ffi_int.new_array(3)
+    target = source
+end
+]],
+    [[test.titan:5:5: type error: cannot assign to a whole C array; assign its elements or retain a pointer instead
+]])
+  out:module([[foreign import "c_ffi_stack_objects/1.h"
+local function bad(): foreign ffi_vector
+    return ffi.ffi_global_vector
+end
+]],
+    [[test.titan:2:23: type error: a whole C array cannot be returned by value; return a pointer to its storage instead
+]])
+  -- A string-literal macro is a fresh value at each use; a C array object is not.
+  out:module([[foreign import "c_ffi_stack_objects/6.h"
+local foreign function first(): int
+    local profile = ffi.STACK_PROFILE
+    local text = ffi.STACK_TEXT
+    if profile[0] ~= 0 then return 1 end
+    if text[1] ~= 98 then return 2 end
+    return 0
+end
+local function bad()
+    local label = ffi.STACK_TEXT
+    local copy = ffi.stack_table
+end
+]],
+    [[test.titan:11:11: type error: cannot initialize a local by copying a whole C array
+]])
+  -- S0 c_ffi_stack_objects_spec.lua@255: rejects aggregate capture but permits pointer capture
+  out:module([[foreign import "c_ffi_stack_objects/3.h"
+local function bad(): integer
+    local point = foreign ffi_point.new()
+    local read = function(): integer
+        return point.x as integer
+    end
+    return read()
+end
+]],
+    [[test.titan:5:16: type error: cannot capture C aggregate variable 'point'; capture an explicit pointer to its automatic storage instead
+]])
+  out:module([[foreign import "c_ffi_stack_objects/3.h"
+local function accepted(): integer
+    local point: foreign ffi_point = ffi.ffi_make_point()
+    local pointer: foreign *ffi_point = point
+    local read = function(): integer
+        return pointer.x as integer
+    end
+    return read()
+end
+]],
+    [[]])
+  -- S0 c_ffi_stack_objects_spec.lua@288: treats T[] constructor targets as uncounted borrowed views
+  out:module([[foreign import "c_ffi_stack_objects/1.h"
+local function accepted(count: integer)
+    local literal: foreign ffi_point[] =
+        foreign ffi_point.new_array(3)
+    local dynamic: foreign ffi_point[] =
+        foreign ffi_point.new_array(count)
+    literal[0].x = 1
+    dynamic[0].x = 2
+end
+]],
+    [[]])
+  out:module([[foreign import "c_ffi_stack_objects/1.h"
+local function bad(count: integer)
+    local view: foreign ffi_point[] = foreign ffi_point.new_array(3)                        local length = #view
+end
+]],
+    [[test.titan:3:108: type error: trying to take the length of a foreign ffi_point[] instead of an array, integer-keyed map, string, C array, or counted owned C array
+]])
+  out:module([[foreign import "c_ffi_stack_objects/1.h"
+local function bad(count: integer)
+    local view: foreign ffi_point[] = foreign ffi_point.new_array(count)                        local length = #view
+end
+]],
+    [[test.titan:3:112: type error: trying to take the length of a foreign ffi_point[] instead of an array, integer-keyed map, string, C array, or counted owned C array
+]])
+  -- S0 c_ffi_stack_objects_spec.lua@327: records only direct mutable-address call roots
+  out:module([[foreign import "c_ffi_stack_objects/4.h"
+local function calls()
+    local point = foreign ffi_point.new()
+    local vector = foreign ffi_int.new_array(3)
+    local pointer: foreign *ffi_point = point
+    ffi.ffi_fill_point(point)
+    ffi.ffi_fill_vector(vector)
+    ffi.ffi_fill_point(pointer)
+    ffi.ffi_read_point(point)
+    ffi.ffi_fill_other_point(point)
+    ffi.ffi_fill_other_point(
+        point as foreign *ffi_point)
+end
+]],
+    [[]])
+  -- S0 c_ffi_stack_objects_spec.lua@388: records direct mutable-address roots in C variadic tails
+  out:module([[foreign import "c_ffi_stack_objects/5.h"
+local function calls()
+    local direct = foreign ffi_point.new()
+    local indirect = foreign ffi_point.new()
+    ffi.ffi_variadic_fill(
+        1, direct as foreign *ffi_point)
+    local fill = ffi.ffi_get_variadic_fill()
+    fill(2, indirect as foreign *ffi_point)
+end
+]],
+    [[]])
+  if out.text ~= "" then raise out.text end
+end

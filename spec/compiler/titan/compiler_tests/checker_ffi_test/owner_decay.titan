@@ -1,0 +1,550 @@
+-- Owned C storage decaying to borrowed pointers: the 0.6 ffi_owner_decay_spec.lua checks over the fixture
+-- headers in checker_ffi/ffi_owner_decay/.
+function test_owner_decay_cases(_: test.Context)
+  const out = Mismatches("")
+  -- S0 ffi_owner_decay_spec.lua@67: keeps the decays whose owner is retained or outlives the use
+  out:module([[foreign import "ffi_owner_decay/1.h"
+record Fused
+    local const cell: foreign bool[]
+end
+
+record Mutable
+    cell: foreign bool[]
+end
+
+record Holder
+    ptr: foreign *int
+    local const buf: owned char[]
+end
+
+local function make_owned(): owned int[]
+    return foreign int.new_array(1)
+end
+        function f(holder: Holder, existing: owned int[]): boolean
+            local p: foreign *dc_point = foreign dc_point.new()
+            local q: foreign *bool = foreign bool.new_array(4)
+            local r: foreign *bool = foreign bool.new_array(4)
+            local fused = Fused(foreign bool.new_array(1))
+            local named = Fused { cell = foreign bool.new_array(1) }
+            ffi.dc_take(foreign bool.new_array(1))
+            ffi.dc_take_int(make_owned())
+            local text: foreign *char = holder.buf
+            local count = ffi.dc_count(holder.buf)
+            local held: foreign *int = existing
+            local cast = foreign int.new() as foreign *int
+            return q == r and p ~= nil
+        end
+]],
+    [[]])
+  -- S0 ffi_owner_decay_spec.lua@86: rejects a temporary owner stored where nothing retains it
+  out:module([[foreign import "ffi_owner_decay/1.h"
+record Fused
+    local const cell: foreign bool[]
+end
+
+record Mutable
+    cell: foreign bool[]
+end
+
+record Holder
+    ptr: foreign *int
+    local const buf: owned char[]
+end
+
+local function make_owned(): owned int[]
+    return foreign int.new_array(1)
+end
+        function f(): Fused
+            return { cell = foreign bool.new_array(1) }
+        end
+]],
+    [[test.titan:19:29: type error: temporary owned C value of type 'owned bool[]' cannot implicitly decay to borrowed pointer 'foreign bool[]' in field cell because no variable or owner retains it; store it in an 'owned' field or local, or use a synthesized record constructor for fused storage
+]])
+  out:module([[foreign import "ffi_owner_decay/1.h"
+record Fused
+    local const cell: foreign bool[]
+end
+
+record Mutable
+    cell: foreign bool[]
+end
+
+record Holder
+    ptr: foreign *int
+    local const buf: owned char[]
+end
+
+local function make_owned(): owned int[]
+    return foreign int.new_array(1)
+end
+        function f(): Mutable
+            return Mutable(foreign bool.new_array(1))
+        end
+]],
+    [[test.titan:19:28: type error: temporary owned C value of type 'owned bool[]' cannot implicitly decay to borrowed pointer 'foreign bool[]' in argument 1 of call to function 'Mutable.new' because no variable or owner retains it; store it in an 'owned' field or local, or use a synthesized record constructor for fused storage
+]])
+  out:module([[foreign import "ffi_owner_decay/1.h"
+record Fused
+    local const cell: foreign bool[]
+end
+
+record Mutable
+    cell: foreign bool[]
+end
+
+record Holder
+    ptr: foreign *int
+    local const buf: owned char[]
+end
+
+local function make_owned(): owned int[]
+    return foreign int.new_array(1)
+end
+        function f(holder: Holder)
+            holder.ptr = foreign int.new()
+        end
+]],
+    [[test.titan:19:26: type error: temporary owned C value of type 'owned *int' cannot implicitly decay to borrowed pointer 'foreign *int' in assignment because no variable or owner retains it; store it in an 'owned' field or local, or use a synthesized record constructor for fused storage
+]])
+  out:module([[foreign import "ffi_owner_decay/1.h"
+record Fused
+    local const cell: foreign bool[]
+end
+
+record Mutable
+    cell: foreign bool[]
+end
+
+record Holder
+    ptr: foreign *int
+    local const buf: owned char[]
+end
+
+local function make_owned(): owned int[]
+    return foreign int.new_array(1)
+end
+        function f(items: {foreign *int})
+            items[1] = foreign int.new_array(1)
+        end
+]],
+    [[test.titan:19:24: type error: temporary owned C value of type 'owned int[]' cannot implicitly decay to borrowed pointer '(foreign *int)?' in assignment because no variable or owner retains it; store it in an 'owned' field or local, or use a synthesized record constructor for fused storage
+]])
+  out:module([[foreign import "ffi_owner_decay/1.h"
+record Fused
+    local const cell: foreign bool[]
+end
+
+record Mutable
+    cell: foreign bool[]
+end
+
+record Holder
+    ptr: foreign *int
+    local const buf: owned char[]
+end
+
+local function make_owned(): owned int[]
+    return foreign int.new_array(1)
+end
+        function f(): {foreign *int}
+            return { foreign int.new_array(1) }
+        end
+]],
+    [[test.titan:19:22: type error: temporary owned C value of type 'owned int[]' cannot implicitly decay to borrowed pointer 'foreign *int' in array initializer because no variable or owner retains it; store it in an 'owned' field or local, or use a synthesized record constructor for fused storage
+test.titan:19:20: type error: cannot construct an array with element type foreign *int because genuine Lua writes have no sound dynamic coercion for that type
+]])
+  out:module([[foreign import "ffi_owner_decay/1.h"
+record Fused
+    local const cell: foreign bool[]
+end
+
+record Mutable
+    cell: foreign bool[]
+end
+
+record Holder
+    ptr: foreign *int
+    local const buf: owned char[]
+end
+
+local function make_owned(): owned int[]
+    return foreign int.new_array(1)
+end
+        function f()
+            local p: foreign *void = foreign int.new()
+        end
+]],
+    [[test.titan:19:38: type error: temporary owned C value of type 'owned *int' cannot implicitly decay to borrowed pointer 'foreign *void' in declaration of local variable p because no variable or owner retains it; store it in an 'owned' field or local, or use a synthesized record constructor for fused storage
+]])
+  out:module([[foreign import "ffi_owner_decay/1.h"
+record Fused
+    local const cell: foreign bool[]
+end
+
+record Mutable
+    cell: foreign bool[]
+end
+
+record Holder
+    ptr: foreign *int
+    local const buf: owned char[]
+end
+
+local function make_owned(): owned int[]
+    return foreign int.new_array(1)
+end
+        function f()
+            local p: foreign *int = foreign int.new()
+        end
+]],
+    [[test.titan:19:37: type error: temporary owned C value of type 'owned *int' cannot implicitly decay to borrowed pointer 'foreign *int' in declaration of local variable p because no variable or owner retains it; store it in an 'owned' field or local, or use a synthesized record constructor for fused storage
+]])
+  out:module([[foreign import "ffi_owner_decay/1.h"
+record Fused
+    local const cell: foreign bool[]
+end
+
+record Mutable
+    cell: foreign bool[]
+end
+
+record Holder
+    ptr: foreign *int
+    local const buf: owned char[]
+end
+
+local function make_owned(): owned int[]
+    return foreign int.new_array(1)
+end
+        function f()
+            local p: foreign *int = make_owned()
+        end
+]],
+    [[test.titan:19:37: type error: temporary owned C value of type 'owned int[]' cannot implicitly decay to borrowed pointer 'foreign *int' in declaration of local variable p because no variable or owner retains it; store it in an 'owned' field or local, or use a synthesized record constructor for fused storage
+]])
+  out:module([[foreign import "ffi_owner_decay/1.h"
+record Fused
+    local const cell: foreign bool[]
+end
+
+record Mutable
+    cell: foreign bool[]
+end
+
+record Holder
+    ptr: foreign *int
+    local const buf: owned char[]
+end
+
+local function make_owned(): owned int[]
+    return foreign int.new_array(1)
+end
+        function f(): foreign *int
+            return foreign int.new_array(1)
+        end
+]],
+    [[test.titan:19:20: type error: temporary owned C value of type 'owned int[]' cannot implicitly decay to borrowed pointer 'foreign *int' in return because no variable or owner retains it; store it in an 'owned' field or local, or use a synthesized record constructor for fused storage
+]])
+  out:module([[foreign import "ffi_owner_decay/1.h"
+record Fused
+    local const cell: foreign bool[]
+end
+
+record Mutable
+    cell: foreign bool[]
+end
+
+record Holder
+    ptr: foreign *int
+    local const buf: owned char[]
+end
+
+local function make_owned(): owned int[]
+    return foreign int.new_array(1)
+end
+        function f(): foreign *int
+            return make_owned()
+        end
+]],
+    [[test.titan:19:20: type error: temporary owned C value of type 'owned int[]' cannot implicitly decay to borrowed pointer 'foreign *int' in return because no variable or owner retains it; store it in an 'owned' field or local, or use a synthesized record constructor for fused storage
+]])
+  out:module([[foreign import "ffi_owner_decay/1.h"
+record Fused
+    local const cell: foreign bool[]
+end
+
+record Mutable
+    cell: foreign bool[]
+end
+
+record Holder
+    ptr: foreign *int
+    local const buf: owned char[]
+end
+
+local function make_owned(): owned int[]
+    return foreign int.new_array(1)
+end
+        function f()
+            ffi.dc_take_int(foreign dc_box { value = foreign int.new_array(1) }.value)
+        end
+]],
+    [[test.titan:19:54: type error: temporary owned C value of type 'owned int[]' cannot implicitly decay to borrowed pointer 'foreign *int' in field 'value' of C struct literal because no variable or owner retains it; store it in an 'owned' field or local, or use a synthesized record constructor for fused storage
+]])
+  out:module([[foreign import "ffi_owner_decay/1.h"
+record Fused
+    local const cell: foreign bool[]
+end
+
+record Mutable
+    cell: foreign bool[]
+end
+
+record Holder
+    ptr: foreign *int
+    local const buf: owned char[]
+end
+
+local function make_owned(): owned int[]
+    return foreign int.new_array(1)
+end
+        function f(existing: (owned int[])?)
+            local p: foreign *int = existing or foreign int.new_array(1)
+        end
+]],
+    [[test.titan:19:37: type error: temporary owned C value of type 'owned int[]' cannot implicitly decay to borrowed pointer 'foreign *int' in declaration of local variable p because no variable or owner retains it; store it in an 'owned' field or local, or use a synthesized record constructor for fused storage
+]])
+  out:module([[foreign import "ffi_owner_decay/1.h"
+record Fused
+    local const cell: foreign bool[]
+end
+
+record Mutable
+    cell: foreign bool[]
+end
+
+record Holder
+    ptr: foreign *int
+    local const buf: owned char[]
+end
+
+local function make_owned(): owned int[]
+    return foreign int.new_array(1)
+end
+        local function make_pair(): (integer, owned int[])
+            return 1, foreign int.new_array(1)
+        end
+        function f(): (integer, foreign *int)
+            return make_pair()
+        end
+]],
+    [[test.titan:22:20: type error: temporary owned C value of type 'owned int[]' cannot implicitly decay to borrowed pointer 'foreign *int' in return because no variable or owner retains it; store it in an 'owned' field or local, or use a synthesized record constructor for fused storage
+]])
+  out:module([[foreign import "ffi_owner_decay/1.h"
+record Fused
+    local const cell: foreign bool[]
+end
+
+record Mutable
+    cell: foreign bool[]
+end
+
+record Holder
+    ptr: foreign *int
+    local const buf: owned char[]
+end
+
+local function make_owned(): owned int[]
+    return foreign int.new_array(1)
+end
+        local function make_pair(): (integer, owned int[])
+            return 1, foreign int.new_array(1)
+        end
+        function f()
+            local a: integer, p: foreign *int = make_pair()
+        end
+]],
+    [[test.titan:22:49: type error: temporary owned C value of type 'owned int[]' cannot implicitly decay to borrowed pointer 'foreign *int' in declaration of local variable p because no variable or owner retains it; store it in an 'owned' field or local, or use a synthesized record constructor for fused storage
+]])
+  out:module([[foreign import "ffi_owner_decay/1.h"
+record Fused
+    local const cell: foreign bool[]
+end
+
+record Mutable
+    cell: foreign bool[]
+end
+
+record Holder
+    ptr: foreign *int
+    local const buf: owned char[]
+end
+
+local function make_owned(): owned int[]
+    return foreign int.new_array(1)
+end
+        local function make_holder(): Holder
+            return Holder { ptr = nil, buf = foreign char.new_array(4) }
+        end
+        function f()
+            local text: foreign *char = make_holder().buf
+        end
+]],
+    [[test.titan:22:41: type error: temporary owned C value of type 'owned char[]' cannot implicitly decay to borrowed pointer 'foreign *char' in declaration of local variable text because no variable or owner retains it; store it in an 'owned' field or local, or use a synthesized record constructor for fused storage
+]])
+  out:module([[foreign import "ffi_owner_decay/1.h"
+record Fused
+    local const cell: foreign bool[]
+end
+
+record Mutable
+    cell: foreign bool[]
+end
+
+record Holder
+    ptr: foreign *int
+    local const buf: owned char[]
+end
+
+local function make_owned(): owned int[]
+    return foreign int.new_array(1)
+end
+        local function make_array(): {owned int[]}
+            return { foreign int.new_array(1) }
+        end
+        function f(fallback: owned int[])
+            local p: foreign *int = make_array()[1] or fallback
+        end
+]],
+    [[test.titan:22:37: type error: temporary owned C value of type 'owned int[]' cannot implicitly decay to borrowed pointer 'foreign *int' in declaration of local variable p because no variable or owner retains it; store it in an 'owned' field or local, or use a synthesized record constructor for fused storage
+]])
+  out:module([[foreign import "ffi_owner_decay/1.h"
+record Fused
+    local const cell: foreign bool[]
+end
+
+record Mutable
+    cell: foreign bool[]
+end
+
+record Holder
+    ptr: foreign *int
+    local const buf: owned char[]
+end
+
+local function make_owned(): owned int[]
+    return foreign int.new_array(1)
+end
+        local function make_flex(): (...: owned int[])
+            return foreign int.new_array(1)
+        end
+        function f(): {foreign *int}
+            return { make_flex() }
+        end
+]],
+    [[test.titan:22:22: type error: temporary owned C value of type 'owned int[]' cannot implicitly decay to borrowed pointer 'foreign *int' in array initializer because no variable or owner retains it; store it in an 'owned' field or local, or use a synthesized record constructor for fused storage
+test.titan:22:20: type error: cannot construct an array with element type foreign *int because genuine Lua writes have no sound dynamic coercion for that type
+]])
+  out:module([[foreign import "ffi_owner_decay/1.h"
+record Fused
+    local const cell: foreign bool[]
+end
+
+record Mutable
+    cell: foreign bool[]
+end
+
+record Holder
+    ptr: foreign *int
+    local const buf: owned char[]
+end
+
+local function make_owned(): owned int[]
+    return foreign int.new_array(1)
+end
+        local function make_flex(): (...: owned int[])
+            return foreign int.new_array(1)
+        end
+        function f(): {integer: foreign *int}
+            return { make_flex() }
+        end
+]],
+    [[test.titan:22:22: type error: temporary owned C value of type 'owned int[]' cannot implicitly decay to borrowed pointer 'foreign *int' in positional map initializer because no variable or owner retains it; store it in an 'owned' field or local, or use a synthesized record constructor for fused storage
+]])
+  out:module([[foreign import "ffi_owner_decay/1.h"
+record Fused
+    local const cell: foreign bool[]
+end
+
+record Mutable
+    cell: foreign bool[]
+end
+
+record Holder
+    ptr: foreign *int
+    local const buf: owned char[]
+end
+
+local function make_owned(): owned int[]
+    return foreign int.new_array(1)
+end
+        local function make_array(): {owned int[]}
+            return { foreign int.new_array(1) }
+        end
+        function f(): {foreign *int}
+            return { ...make_array()[1, 1] }
+        end
+]],
+    [[test.titan:22:22: type error: temporary owned C value of type 'owned int[]' cannot implicitly decay to borrowed pointer 'foreign *int' in array initializer because no variable or owner retains it; store it in an 'owned' field or local, or use a synthesized record constructor for fused storage
+test.titan:22:20: type error: cannot construct an array with element type foreign *int because genuine Lua writes have no sound dynamic coercion for that type
+]])
+  out:module([[foreign import "ffi_owner_decay/1.h"
+record Fused
+    local const cell: foreign bool[]
+end
+
+record Mutable
+    cell: foreign bool[]
+end
+
+record Holder
+    ptr: foreign *int
+    local const buf: owned char[]
+end
+
+local function make_owned(): owned int[]
+    return foreign int.new_array(1)
+end
+        local function make_flag(): boolean return true end
+        local function make_holder(): Holder
+            return Holder { ptr = nil, buf = foreign char.new_array(4) }
+        end
+        local function make_pair(): (integer, owned int[])
+            return 1, foreign int.new_array(1)
+        end
+        local function take_two(n: integer, p: foreign *int): integer
+            return n
+        end
+        function f(holders: {Holder}, maybe_existing: (owned int[])?, existing: owned int[]): integer
+            local from_rooted: foreign *char = holders[1].buf
+            local guarded: foreign *int = maybe_existing or existing
+            local count = ffi.dc_count(make_holder().buf)
+            return take_two(make_pair()) + count
+        end
+]],
+    [[]])
+  -- S0 ffi_owner_decay_spec.lua@227: reports ordinary diagnostics on incompatible open elements in generic positional constructors
+  out:module([[local function make_ints(): (...: integer)
+    return 1, 2
+end
+local function wrap<|T|>(x: T): {T}
+    return { x, make_ints() }
+end
+function f(): {string}
+    return wrap("hi")
+end
+]],
+    [[test.titan:5:17: type error: open result element type integer is not coerceable to array element type T
+]])
+  if out.text ~= "" then raise out.text end
+end

@@ -439,6 +439,25 @@ function read_physical(): integer
 end
 ]],
     [[]])
+  -- S0 c_ffi_spec.lua@896: blocks a physical field behind an active object-like macro
+  out:module([[foreign import "c_ffi/71.h"
+foreign import "c_ffi/72.h"
+
+function read_physical(): integer
+    return ffi.ffi_unsupported_value.projected as integer
+end
+]],
+    [[test.titan:5:38: type error: C field token 'projected' is an active object-like macro whose final expansion '42' is not a supported pure dotted field projection in C type 'foreign ffi_unsupported_record'
+]])
+  -- S0 c_ffi_spec.lua@924: rejects a field macro whose final expansion names no physical path
+  out:module([[foreign import "c_ffi/65.h"
+
+function invalid_projection(): integer
+    return ffi.ffi_projection_bad_value.projected as integer
+end
+]],
+    [[test.titan:4:41: type error: C field macro 'projected' expands to 'nested.leaf', which is not a valid physical field path in C type 'foreign ffi_projection_bad': physical field 'nested' is not present in C type 'foreign ffi_projection_bad'
+]])
   -- S0 c_ffi_spec.lua@945: types scalar cast macros and skips unsupported cast targets
   out:module([[foreign import "c_ffi/70.h"
 
@@ -472,6 +491,18 @@ function read_streams(): integer
 end
 ]],
     [[]])
+  -- S0 c_ffi_spec.lua@1007: CRT call and indexed-call macros are not C values
+  const streams = {"ffi_crt_stdout", "ffi_crt_stderr", "ffi_crt_indexed"}
+  for i = 1, #streams do
+    const name = streams[i]
+    out:module([[foreign import "c_ffi/1.h"
+local function read(): value
+return ffi.]] .. name .. [[
+
+end
+]],
+      "test.titan:3:12: member '" .. name .. "' not found inside module 'ffi'\n")
+  end
   -- S0 c_ffi_spec.lua@1049: imports floating constants with their C ranks including math sentinels
   out:module([[foreign import "c_ffi/2.h"
 function read(): float
@@ -666,6 +697,7 @@ function bad_incomplete()
 end
 ]],
     [[test.titan:4:32: type error: cannot allocate C void type in this FFI version
+test.titan:7:33: type error: cannot allocate C array typedefs as owned storage in this FFI version
 test.titan:10:23: type error: cannot allocate incomplete C struct type 'foreign ffi_incomplete' in this FFI version because its definition is incomplete or not yet visible
 ]])
   -- S0 c_ffi_spec.lua@1412: requires a FAM count and rejects arrays of extended structs

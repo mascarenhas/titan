@@ -2990,3 +2990,159 @@ function test_named_and_import_diagnostics(_: test.Context)
     test.assert(tree == nil and problem.label == labels[i] and problem.span.first == columns[i])
   end
 end
+
+-- A definition query at the `nth` occurrence of `use` in file `from` lands
+-- on the first occurrence of `target` in file `into`.
+local record Binding
+  const from: integer
+  const use: string
+  const nth: integer
+  const into: integer
+  const target: string
+end
+
+local function occurrence(input: source.SourceFile, needle: string, nth: integer): integer
+  local at = 0
+  for _ = 1, nth do at = strings.find(input.bytes, needle, at + 1, true) end
+  return at
+end
+
+-- Check `files` in order, each importing the earlier ones through their
+-- public interface (or their source view when `sources` is set), then answer
+-- every binding from one snapshot.
+local function definitions(files: const {source.SourceFile}, sources: boolean, bindings: const {Binding})
+  const modules: {analysis.Module} = {}
+  const imports: {checker.Imported} = {}
+  for i = 1, #files do
+    const name = strings.sub(files[i].display_path, 1, -7)
+    const tree = ok(checker.assemble(name, {parse(files[i])}))
+    const result = inspect(tree, imports as const {checker.Imported})
+    modules[i] = analysis.Module(tree, result)
+    imports[i] = sources and checked(result):source_view() or checker.Imported.public(checked(result):declared_interface())
+  end
+  const snapshot = analysis.snapshot(1, modules as const {analysis.Module}, {})
+  local failures = ""
+  for i = 1, #bindings do
+    const b = bindings[i]
+    const at = occurrence(files[b.from], b.use, b.nth)
+    const range? = snapshot:definition(analysis.Point(files[b.from].canonical_path, files[b.from].revision, at))
+    const wanted = strings.find(files[b.into].bytes, b.target, 1, true)
+    if not range or range.canonical_path ~= files[b.into].canonical_path or range.first ~= wanted then
+      failures = failures .. b.use .. "#" .. b.nth .. " -> " .. b.target .. "\n"
+    end
+  end
+  test.assert(failures == "", failures)
+end
+
+-- S0 semantic_metadata_spec.lua@42, @69: source declarations, type
+-- parameters and the members selected by field reads, method references
+-- and calls, record initializers and case arms.
+function test_source_definitions(_: test.Context)
+  const input = file("test", [[interface Show
+  function show(): string
+end
+function identity<|T: Show|>(item: T): T
+  return item
+end
+record Box<|T|>
+  item: T
+end
+union Maybe
+  Some(Box<|integer|>)
+  None()
+end
+local type Alias = Box<|integer|>
+function Box:get(): T return self.item end
+function Box:replace<|U|>(item: U): T return self.item end
+function inspect<|T|>(box: Box<|T|>, alias: Alias, maybe: Maybe): T
+  local field = box.item
+  local bound = box:get
+  local got = box:get()
+  local replaced = box:replace{item = 1}
+  local made: Box<|T|> = { item = field }
+  case maybe
+  when Some(some) then
+  else
+  end
+  return field
+end]], 1)
+  definitions({input}, false, {
+    Binding(1, "Show|>", 1, 1, "Show\n"),
+    Binding(1, "T)", 1, 1, "T: Show"),
+    Binding(1, "Box<|T|>, alias", 1, 1, "Box<|T|>\n"),
+    Binding(1, "Alias, maybe", 1, 1, "Alias ="),
+    Binding(1, "Maybe): T", 1, 1, "Maybe\n"),
+    Binding(1, "T\n  local field", 1, 1, "T|>(box"),
+    Binding(1, "item\n  local bound", 1, 1, "item: T\nend\nunion"),
+    Binding(1, "get\n  local got", 1, 1, "get():"),
+    Binding(1, "get()\n", 1, 1, "get():"),
+    Binding(1, "replace{", 1, 1, "replace<|U|>"),
+    Binding(1, "item = field", 1, 1, "item: T\nend\nunion"),
+    Binding(1, "Some(some)", 1, 1, "Some(Box"),
+  })
+end
+
+-- S0 semantic_metadata_spec.lua@199, @240, @300: qualified type members of
+-- an imported module, its local and public aliases, and named arguments
+-- bound to imported parameters and fields.
+function test_imported_definitions(_: test.Context)
+  const library = file("library", [[record Item
+  data: integer
+end
+interface Reader
+  function read(): integer
+end
+type Alias = Item
+function choose(first: integer, second: integer): integer
+  return first + second
+end
+function Item:add(delta: integer): integer
+  return self.data + delta
+end]], 1)
+  const consumer = file("consumer", [[local lib = import "library"
+function use(item: lib.Item, alias: lib.Alias, reader: lib.Reader): lib.Item
+  local chosen = lib.choose { second = 2, first = 1 }
+  local added = item:add { delta = 3 }
+  local aliased: lib.Alias = lib.Alias.new { data = 4 }
+  return item
+end]], 1)
+  definitions({library, consumer}, false, {
+    Binding(2, "Item, alias", 1, 1, "Item\n"),
+    Binding(2, "Alias, reader", 1, 1, "Alias ="),
+    Binding(2, "Reader)", 1, 1, "Reader\n"),
+    Binding(2, "Item\n", 1, 1, "Item\n"),
+    Binding(2, "choose {", 1, 1, "choose("),
+    Binding(2, "second = 2", 1, 1, "second: integer"),
+    Binding(2, "first = 1", 1, 1, "first: integer"),
+    Binding(2, "add {", 1, 1, "add("),
+    Binding(2, "delta = 3", 1, 1, "delta: integer"),
+    Binding(2, "Alias.new", 1, 1, "Alias ="),
+    Binding(2, "data = 4", 1, 1, "data: integer"),
+  })
+  const provider = file("provider", [[record Box<|T|>
+  item: T
+end
+local type Hidden = integer
+type Public = Hidden
+local type HiddenBox = Box
+type PublicBox = HiddenBox]], 1)
+  const user = file("user", [[local provider = import "provider.titan"
+local type ForwardHiddenBox = provider.HiddenBox
+type ForwardPublicBox = provider.PublicBox
+function use(number: provider.Hidden): provider.Public
+  local hidden: provider.HiddenBox<|string|> = provider.HiddenBox<|string|>.new("hidden")
+  local public: provider.PublicBox<|string|> = hidden
+  if public.item == "" then return 0 end
+  return number
+end]], 1)
+  definitions({provider, user}, true, {
+    Binding(2, "HiddenBox\n", 1, 1, "HiddenBox ="),
+    Binding(2, "PublicBox\n", 1, 1, "PublicBox ="),
+    Binding(2, "Hidden)", 1, 1, "Hidden ="),
+    Binding(2, "Public\n", 1, 1, "Public ="),
+    Binding(2, "HiddenBox<|string|> =", 1, 1, "HiddenBox ="),
+    Binding(2, "HiddenBox<|string|>.new", 1, 1, "HiddenBox ="),
+    Binding(2, "PublicBox<|string|> =", 1, 1, "PublicBox ="),
+    Binding(2, "item ==", 1, 1, "item: T"),
+  })
+end

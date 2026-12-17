@@ -47,17 +47,43 @@ end
 
 -- Both aliases name the same storage, even for a typed Titan sink. A by-value
 -- temporary is handled separately and can only lend a read-only call address.
-local function State:c_address(expr: Expression, target: cmodel.CType, context: string?): Expression?
+-- `context` names the sink for diagnostics; without one the address is only
+-- probed. `call_scoped` marks an argument that lives only until its call returns.
+-- Only a written cast takes the mutable address of a field, an element or a
+-- C variable; an implicit one lends a whole local object.
+local function State:c_address(expr: Expression, target: cmodel.CType, context: string?,
+                               call_scoped: boolean?, explicit: boolean?): Expression?
   case cmodel.normalized(target)
   when pointer(pointee) then
+    const raw? = as_foreign(expr.ty)
+    if not raw or c_prototype(raw) then return nil end
+    const target_base, target_const, target_volatile = cmodel.normalized(pointee)
+    const base = cmodel.normalized(raw)
+    if not target_base:same(base) and not (c_void(target_base) and not c_element(base)) then
+      -- A mutable local C object lends its address to an unrelated object
+      -- pointer as a written cast of that address would.
+      case expr.kind when read(place) then case place when binding(binding) then
+        const natural = cmodel.CType.pointer(cmodel.CType.qualified(base, target_const, target_volatile))
+        if not binding.is_const and not c_element(base) and pointer_conversion(natural, target, false) then
+          const address? = self:c_address(expr, natural, context, call_scoped, explicit)
+          if address then
+            return Expression(types.Type.foreign(target), expr.span, ExpressionKind.convert(address, types.Conversion.foreign(target)))
+          end
+        end
+      end end
+      return nil
+    end
+    if temporary_origin(expr) then
+      -- A written cast to a mutable pointer asks for the temporary's own
+      -- address, which a C rvalue does not have.
+      if explicit and not target_const then
+        self:problem(expr.span, "TemporaryCAddress", "cannot take a mutable C address of non-addressable expression of type '" ..
+                     expr.ty:display() .. "'")
+      elseif context then self:check_temporary(expr, target, call_scoped == true, context) end
+      return nil
+    end
     case expr.kind
     when read(place) then
-      const raw? = as_foreign(expr.ty)
-      if not raw or c_prototype(raw) then return nil end
-      const target_base, target_const, target_volatile = cmodel.normalized(pointee)
-      const base = cmodel.normalized(raw)
-      if not target_base:same(base) and not (c_void(target_base) and not c_element(base)) then return nil end
-      if temporary_object(expr) then return nil end
       local declared = raw
       case place
       when binding(binding) then
@@ -65,7 +91,7 @@ local function State:c_address(expr: Expression, target: cmodel.CType, context: 
           case base
           when tag(_, kind) then
             case kind when c_enum() then return nil end
-            self:check_c_storage(expr, expr.span, true)
+            self:check_c_storage(expr, expr.span, context and " in " .. context or "")
           else
             -- A const scalar or pointer binding has no mutable address to lend.
             if context then
@@ -77,13 +103,17 @@ local function State:c_address(expr: Expression, target: cmodel.CType, context: 
         end
         declared = as_foreign(binding.ty)
       when c_field(receiver, field) then
-        if field.bit_width then return nil end
-        if not target_const then self:check_c_receiver(receiver, expr.span, true) end
+        if field.bit_width or not (target_const or explicit) then return nil end
+        if not target_const then self:check_c_receiver(receiver, expr.span, context and " in " .. context or "") end
         declared = field.ty
       when c_index(receiver, _, element, bounds) then
-        if not target_const then case bounds when fixed() then self:check_c_storage(receiver, expr.span, true) end end
+        if not (target_const or explicit) then return nil end
+        if not target_const then
+          case bounds when fixed() then self:check_c_storage(receiver, expr.span, context and " in " .. context or "") end
+        end
         declared = element
       when c_value(decl) then
+        if not (target_const or explicit) then return nil end
         case decl.category when lvalue(readonly) then
           if c_object_readonly(decl.ty, readonly) and not target_const then return nil end
         else return nil end

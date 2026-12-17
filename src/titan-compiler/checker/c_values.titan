@@ -46,14 +46,39 @@ local function State:c_field(layout: cmodel.CRecordLayout, ty: cmodel.CType,
   end
   const field? = layout:lookup(name.text)
   if field then return field end
-  self:problem(name.span, "MissingCField", "field '" .. name.text .. "' not found in C type '" ..
-               types.Type.foreign(ty):display() .. "'")
+  const root = types.Type.foreign(ty):display()
+  -- Preprocessing comes before member lookup: an active macro spelling the
+  -- name hides any physical field of that name.
+  const blocked? = layout:blocked_field(name.text)
+  if blocked then
+    local reason: string
+    case blocked.kind
+    when unsupported() then
+      self:problem(name.span, "BlockedCField", "C field token '" .. name.text .. "' is an active object-like macro whose " ..
+                   "final expansion '" .. blocked.expansion .. "' is not a supported pure dotted field projection in C type '" ..
+                   root .. "'")
+      return nil
+    when missing_segment(segment, owner) then
+      reason = "physical field '" .. segment .. "' is not present in C type '" .. types.Type.foreign(owner):display() .. "'"
+    when non_aggregate(segment, owner) then
+      reason = "segment '" .. segment .. "' follows non-aggregate C type '" .. types.Type.foreign(owner):display() .. "'"
+    when incomplete_owner(segment, owner) then
+      reason = "C type '" .. types.Type.foreign(owner):display() .. "' is incomplete or not yet visible before segment '" ..
+               segment .. "'"
+    end
+    self:problem(name.span, "BlockedCField", "C field macro '" .. name.text .. "' expands to '" .. blocked.expansion ..
+                 "', which is not a valid physical field path in C type '" .. root .. "': " .. reason)
+    return nil
+  end
+  self:problem(name.span, "MissingCField", "field '" .. name.text .. "' not found in C type '" .. root .. "'")
   return nil
 end
 
 -- A pointer starts a new storage chain: the pointed qualifiers matter,
 -- but constness of the pointer's own binding or containing field does not.
-local function State:check_c_receiver(base: Expression, at: source.Span, address: boolean?)
+-- `address`, when given, marks a mutable address and is the sink suffix of
+-- its diagnostic.
+local function State:check_c_receiver(base: Expression, at: source.Span, address: string?)
   local raw? = as_foreign(base.ty)
   case base.ty when owned(storage) then raw = storage end
   const pointed? = pointer_item(raw)
@@ -72,9 +97,18 @@ local function c_object_readonly(ty: cmodel.CType, readonly: boolean): boolean
   return readonly
 end
 
+-- A C struct literal, even behind a cast to its own type.
+local function struct_literal(expr: Expression): boolean
+  case expr.kind
+  when c_literal() then return true
+  when convert(inner) then return struct_literal(inner)
+  end
+  return false
+end
+
 -- A by-value member read drops its top-level qualifiers. For a write or a
 -- writable borrow, walk the actual places back to the storage declaration.
-local function State:check_c_storage(expr: Expression, at: source.Span, address: boolean?)
+local function State:check_c_storage(expr: Expression, at: source.Span, address: string?)
   case expr.kind
   when read(place) then
     case place
@@ -84,7 +118,7 @@ local function State:check_c_storage(expr: Expression, at: source.Span, address:
         const _, immutable = cmodel.normalized(ty)
         if address and binding.is_const then
           self:problem(at, "ConstCField", "cannot take a mutable C address of inline storage from const local '" ..
-                       binding.name .. "'")
+                       binding.name .. "'" .. address)
         elseif immutable or binding.is_const then
           self:problem(at, "ConstCField", "cannot mutate inline C storage of const local '" .. binding.name .. "'")
         end
@@ -96,11 +130,17 @@ local function State:check_c_storage(expr: Expression, at: source.Span, address:
       else case bounds when fixed() then self:check_c_storage(base, at, address) end end
       return
     when c_value(declaration) then
-      case declaration.category when lvalue(readonly) then
+      case declaration.category
+      when lvalue(readonly) then
         if c_object_readonly(declaration.ty, readonly) then
           self:problem(at, "ConstCField", "cannot mutate inline storage of a const C object")
         end
         return
+      when rvalue() then
+        if not address then
+          self:problem(at, "ReadonlyCValue", "cannot assign to C macro constant '" .. declaration.origin.name .. "'")
+          return
+        end
       end
     when c_field(base, field) then
       const _, immutable = cmodel.normalized(field.ty)
@@ -108,7 +148,8 @@ local function State:check_c_storage(expr: Expression, at: source.Span, address:
       else self:check_c_receiver(base, at, address) end
       return
     end
-  when c_literal() then
+  end
+  if struct_literal(expr) then
     self:problem(at, "TemporaryCField", "a C struct literal is a temporary; bind it to a local to assign its members")
     return
   end
@@ -126,7 +167,10 @@ local function Frame:c_member(base: Expression, ty: cmodel.CType, name: syntax.I
                          "' has no member '" .. name.text .. "' visible to Titan")
       return nil
     end
-    if write then self.state:problem(name.span, "ScopeTokenWrite", "the 'token' of a 'titan_scope' is read-only") end
+    if write then
+      self.state:problem(name.span, "ScopeTokenWrite", "the 'token' of a 'titan_scope' is read-only; " ..
+                         "publish the scope with 'in <scope> do ... end'")
+    end
   end
   const layout? = self.state:c_layout(ty, name.span)
   if not layout then

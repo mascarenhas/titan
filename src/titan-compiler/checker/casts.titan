@@ -158,7 +158,8 @@ local function Frame:cast(span: source.Span, written: syntax.Expr, annotation: s
         local base = source
         if c_void(pointee) then base = pointee end
         const snapshot = cmodel.CType.pointer(cmodel.CType.qualified(base, immutable, volatile))
-        const address? = self.state:c_address(expr, snapshot)
+        const address? = self.state:c_address(expr, snapshot, "explicit C cast", nil, true)
+        if #self.state.issues > before then return nil end
         if address then
           const conversion = types.Conversion.foreign(to)
           if test_only then return Expression(boolean_type, span, ExpressionKind.type_test(address, target, types.Adjustment.scalar(conversion))) end
@@ -166,7 +167,7 @@ local function Frame:cast(span: source.Span, written: syntax.Expr, annotation: s
         end
       end
     end
-    const borrowed? = self.state:borrow(expr, target, true, true, "cast")
+    const borrowed? = self.state:borrow(expr, target, true, true, "explicit C cast", false)
     if borrowed then
       if test_only then
         const plan = types.Adjustment.scalar(types.Conversion.foreign(borrow_target(target)))
@@ -183,8 +184,17 @@ local function Frame:cast(span: source.Span, written: syntax.Expr, annotation: s
     return nil
   end
   if test_only then return Expression(boolean_type, span, ExpressionKind.type_test(expr, target, plan)) end
-  case plan when array_freeze() then
+  case plan
+  when array_freeze() then
     if self.state.linear:direct(expr) then self.state.linear.consume[plan] = true end
+  when scalar(step) then
+    -- A written C cast yields a plain C value, never a compile-time C
+    -- constant or a bit-field, even to the operand's own type.
+    case step when identity() then
+      if as_foreign(target) and (c_proof(expr) ~= nil or bit_field(expr) ~= nil) then
+        return Expression(target, span, ExpressionKind.convert(expr, step))
+      end
+    end
   end
   const result = apply_plan(expr, target, plan)
   return Expression(target, span, result.kind)

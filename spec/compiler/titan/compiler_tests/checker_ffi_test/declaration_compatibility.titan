@@ -55,11 +55,10 @@ end
   out:module([[foreign import "c_ffi_declaration_compatibility/5/header1.h"
 foreign import "c_ffi_declaration_compatibility/5/header2.h"
 local function use(): integer
-  local row = foreign int.new_array(6)
-  return ffi.ffi_array_pointer(row)
+  return ffi.ffi_array_pointer(6)
 end
 ]],
-    [[test.titan:5:32: type error: types in argument 1 of call to function 'ffi.ffi_array_pointer' do not match, expected foreign *(int[7]) but found foreign int[6]
+    [[test.titan:4:32: type error: types in argument 1 of call to function 'ffi.ffi_array_pointer' do not match, expected foreign *(int[7]) but found integer
 ]])
   -- S0 c_ffi_declaration_compatibility_spec.lua@163: accepts function and object redeclarations through equivalent typedefs
   out:module([[foreign import "c_ffi_declaration_compatibility/6/header1.h"
@@ -418,6 +417,14 @@ foreign import "c_ffi_declaration_compatibility/608/header2.h"
 
 function run(): integer
   return ffi.ffi_first(1) + ffi.ffi_second(2)
+end
+]],
+    [[]])
+  -- S0 c_ffi_declaration_compatibility_spec.lua@432: casts through a macro-renamed typedef
+  out:module([[foreign import "c_ffi_declaration_compatibility/432/header1.h"
+function identity(x: float): float
+    local converted = x as foreign ffi_number
+    return converted as float
 end
 ]],
     [[]])

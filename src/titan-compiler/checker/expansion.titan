@@ -212,6 +212,8 @@ local function State:project(from: types.Type, to: types.Type, at: source.Span, 
     end
     return types.Projection(from, to, plan, nil_fill)
   end
+  -- A projected owner is a call result or a spread element: nothing retains it.
+  if argument ~= true and self:temporary_decay(at, from, to, context) then return nil end
   const step? = self:match(at, from, to, context)
   if not step then return nil end
   return types.Projection(from, to, step, nil_fill)
@@ -254,6 +256,7 @@ local function Values:finish(state: State, target: types.Type?, forwarding: stri
     end
     local mismatch: string?
     if container then
+      if state:temporary_decay(input.span, source_type, sink, container .. " initializer") then return false end
       mismatch = open_source(input, expansion.bare) .. " element type " .. source_type:display() ..
                  " is not coerceable to " .. container .. " element type " .. sink:display()
     end

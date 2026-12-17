@@ -311,7 +311,7 @@ function collect
     return { "head", ... }
 end
 ]], [[function collect
-  return {["head"]="head",[...]=expand(<...>;;tail@1 identity:string)} : { integer : string }
+  return {["head"]="head",[...]=expand(...[nil,nil] of string;;tail@1 identity:string)} : { integer : string }
 ]])
   plans([[function pair(): (integer, integer)
     return 1, 2
@@ -512,7 +512,7 @@ end
 ]], [[function step
   return wrap(value)(nil) : value
 function run
-  iterate slots[function (value, value): value,value,value,nil] sig function (value, value): value bind[x:value<-value by identity] state identity initial identity values[test.step:function (value, value): value,expand(<...>;identity:value?fill,identity:value?fill):value]
+  iterate slots[function (value, value): value,value,value,nil] sig function (value, value): value bind[x:value<-value by identity] state identity initial identity values[test.step:function (value, value): value,expand(...[nil,nil] of value;identity:value?fill,identity:value?fill):value]
   return nil : nil
 ]])
   plans([[function step(_: nil, n: integer): integer?
@@ -533,7 +533,7 @@ end
 function close
   return nil : nil
 function run
-  iterate slots[function (nil, integer): integer?,nil,integer,function (nil): nil] sig function (nil, integer): integer? bind[x:integer<-integer by identity] state identity initial identity close function (nil): nil values[test.step:function (nil, integer): integer?,nil:nil,0:integer,expand(<...>;identity:function (nil): nil!present):function (nil): nil]
+  iterate slots[function (nil, integer): integer?,nil,integer,function (nil): nil] sig function (nil, integer): integer? bind[x:integer<-integer by identity] state identity initial identity close function (nil): nil values[test.step:function (nil, integer): integer?,nil:nil,0:integer,expand(...[nil,nil] of function (nil): nil;identity:function (nil): nil!present):function (nil): nil]
   return nil : nil
 ]])
 end
@@ -697,3 +697,35 @@ end
 ]])
 end
 
+
+-- Dynamic writes, written casts, type tests, comparisons and spread bounds
+-- after checking (S0 optional_metadata_spec.lua @4, @29).
+function test_optional_metadata_plans(_: test.Context)
+  plans([[local count = 0
+function f(x: value): boolean
+    local converted = x as integer
+    local predicate = x is integer
+    local incremented = converted + 1
+    return incremented == count
+end
+]], [[function f
+  bind converted:integer = dynamic(integer)(x) : integer
+  bind predicate:boolean = is integer by dynamic(integer)(x) : boolean
+  bind incremented:integer = (converted + 1) : integer
+  return compare numeric(incremented, test.count) : boolean
+initializer
+  assign 0 : integer
+]])
+  plans([[function first(items: {integer}): integer?
+    local unbounded: integer? = ...items
+    local lower: integer? = ...items[2,]
+    local upper: integer? = ...items[,2]
+    return unbounded
+end
+]], [[function first
+  bind unbounded:integer? = expand(...array items[nil,nil] of integer;identity:integer??fill) : integer?
+  bind lower:integer? = expand(...array items[2,nil] of integer;identity:integer??fill) : integer?
+  bind upper:integer? = expand(...array items[nil,2] of integer;identity:integer??fill) : integer?
+  return unbounded : integer?
+]])
+end

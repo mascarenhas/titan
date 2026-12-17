@@ -1,0 +1,233 @@
+-- Implicit C constant conversions: the 0.6 ffi_constant_conversion_spec.lua checks over the fixture
+-- headers in checker_ffi/ffi_constant_conversion/.
+function test_constant_conversion_cases(_: test.Context)
+  const out = Mismatches("")
+  -- S0 ffi_constant_conversion_spec.lua@84: converts a constant that fits the sink's target range
+  out:module([[foreign import "ffi_constant_conversion/1.h"
+function sinks(): foreign short
+    local s: foreign short = ffi.FD_SMALL
+    local b: foreign signed char = ffi.FD_NEG
+    local u: foreign fd_u32 = ffi.FD_SMALL
+    local w: foreign uint64_t = ffi.FD_U64MAX
+    local h: foreign unsigned int = ffi.FD_HIGH
+    local p: foreign fd_u16 = (ffi.FD_SMALL)
+    local flag: foreign bool = ffi.FD_ONE
+    local off: foreign bool = ffi.FD_ZERO
+    s = ffi.FD_BIG
+    ffi.fd_take_short(ffi.FD_BIG)
+    ffi.fd_take_u32(ffi.FD_ONE)
+    return ffi.FD_SMALL
+end
+]],
+    [[]])
+  -- S0 ffi_constant_conversion_spec.lua@103: rejects a constant outside the sink's range
+  out:module([[foreign import "ffi_constant_conversion/1.h"
+function f() local b: foreign signed char = ffi.FD_BIG end
+]],
+    [[test.titan:2:45: type error: C constant 'FD_BIG' (= 3553) does not fit 'foreign signed char' (-128..127) in declaration of local variable b
+]])
+  out:module([[foreign import "ffi_constant_conversion/1.h"
+function f() local u: foreign unsigned char = ffi.FD_NEG end
+]],
+    [[test.titan:2:47: type error: C constant 'FD_NEG' (= -1) does not fit 'foreign unsigned char' (0..255) in declaration of local variable u
+]])
+  out:module([[foreign import "ffi_constant_conversion/1.h"
+function f() local i: foreign int = ffi.FD_HIGH end
+]],
+    [[test.titan:2:37: type error: C constant 'FD_HIGH' (= 2147483648) does not fit 'foreign int' (-2147483648..2147483647) in declaration of local variable i
+]])
+  out:module([[foreign import "ffi_constant_conversion/1.h"
+function f() local b: foreign bool = ffi.FD_TWO end
+]],
+    [[test.titan:2:38: type error: C constant 'FD_TWO' (= 2) does not fit 'foreign bool' (0..1) in declaration of local variable b
+]])
+  out:module([[foreign import "ffi_constant_conversion/1.h"
+function f() ffi.fd_take_short(ffi.FD_U64MAX) end
+]],
+    [[test.titan:2:32: type error: C constant 'FD_U64MAX' (= 18446744073709551615) does not fit 'foreign short' (-32768..32767) in argument 1 of call to function 'ffi.fd_take_short'
+]])
+  out:module([[foreign import "ffi_constant_conversion/1.h"
+function f(): foreign unsigned char return ffi.FD_256 end
+]],
+    [[test.titan:2:44: type error: C constant 'FD_256' (= 256) does not fit 'foreign unsigned char' (0..255) in return
+]])
+  -- S0 ffi_constant_conversion_spec.lua@118: folds |, & and ~ of non-negative constants after the usual conversions
+  out:module([[foreign import "ffi_constant_conversion/1.h"
+function f(): foreign fd_u16
+    local both: foreign unsigned short = ffi.FD_FLAG_A | ffi.FD_FLAG_B
+    local none: foreign unsigned char = ffi.FD_FLAG_A & ffi.FD_FLAG_B
+    local xor: foreign signed char = ffi.FD_SMALL ~ ffi.FD_FLAG_A
+    return both
+end
+]],
+    [[]])
+  out:module([[foreign import "ffi_constant_conversion/1.h"
+function f() local b: foreign signed char = ffi.FD_BIG | ffi.FD_ONE end
+]],
+    [[test.titan:2:45: type error: C constant 'FD_BIG | FD_ONE' (= 3553) does not fit 'foreign signed char' (-128..127) in declaration of local variable b
+]])
+  -- S0 ffi_constant_conversion_spec.lua@131: keeps the ordinary rules for anything that is not a proof
+  out:module([[foreign import "ffi_constant_conversion/1.h"
+function f(n: foreign int)
+    local s: foreign short = ffi.FD_FLAG_A | n
+end
+]],
+    [[test.titan:3:30: type error: types in declaration of local variable s do not match, expected foreign short but found foreign int (only compile-time C constants convert implicitly; write 'as foreign short')
+]])
+  out:module([[foreign import "ffi_constant_conversion/1.h"
+function f()
+    local s: foreign short = ffi.FD_SMALL as foreign int
+end
+]],
+    [[test.titan:3:30: type error: types in declaration of local variable s do not match, expected foreign short but found foreign int (only compile-time C constants convert implicitly; write 'as foreign short')
+]])
+  out:module([[foreign import "ffi_constant_conversion/1.h"
+function f(n: foreign int)
+    local s: foreign short = n
+end
+]],
+    [[test.titan:3:30: type error: types in declaration of local variable s do not match, expected foreign short but found foreign int (only compile-time C constants convert implicitly; write 'as foreign short')
+]])
+  out:module([[foreign import "ffi_constant_conversion/1.h"
+function f() local s: foreign short = ffi.FD_SIZE end
+]],
+    [[]])
+  out:module([[foreign import "ffi_constant_conversion/1.h"
+function f() local s: foreign short = ffi.FD_NEG | ffi.FD_ONE end
+]],
+    [[test.titan:2:39: type error: types in declaration of local variable s do not match, expected foreign short but found foreign int (only compile-time C constants convert implicitly; write 'as foreign short')
+]])
+  -- S0 ffi_constant_conversion_spec.lua@154: checks a bit-field's width even for its own base type
+  out:module([[foreign import "ffi_constant_conversion/1.h"
+function f(bits: foreign *fd_bits)
+    bits.u3 = ffi.FD_SMALL
+    bits.i3 = ffi.FD_THREE
+    bits.s3 = ffi.FD_THREE
+    bits.b = ffi.FD_ONE
+    bits.whole = ffi.FD_BIG
+    local literal = foreign fd_bits { u3 = ffi.FD_SMALL, s3 = ffi.FD_ZERO, b = true }
+end
+]],
+    [[]])
+  out:module([[foreign import "ffi_constant_conversion/1.h"
+function f(bits: foreign *fd_bits) bits.u3 = ffi.FD_EIGHT end
+]],
+    [[test.titan:2:46: type error: C constant 'FD_EIGHT' (= 8) does not fit 'foreign unsigned int' bit-field 'u3' of width 3 (0..7) in assignment
+]])
+  out:module([[foreign import "ffi_constant_conversion/1.h"
+function f(bits: foreign *fd_bits) bits.i3 = ffi.FD_FOUR end
+]],
+    [[test.titan:2:46: type error: C constant 'FD_FOUR' (= 4) does not fit 'foreign int' bit-field 'i3' of width 3 (-4..3) in assignment
+]])
+  out:module([[foreign import "ffi_constant_conversion/1.h"
+function f(bits: foreign *fd_bits) bits.i3 = ffi.FD_NEG end
+]],
+    [[]])
+  out:module([[foreign import "ffi_constant_conversion/1.h"
+function f(bits: foreign *fd_bits) bits.u3 = ffi.FD_NEG end
+]],
+    [[test.titan:2:46: type error: C constant 'FD_NEG' (= -1) does not fit 'foreign unsigned int' bit-field 'u3' of width 3 (0..7) in assignment
+]])
+  out:module([[foreign import "ffi_constant_conversion/1.h"
+function f() local b = foreign fd_bits { u3 = ffi.FD_EIGHT } end
+]],
+    [[test.titan:2:47: type error: C constant 'FD_EIGHT' (= 8) does not fit 'foreign unsigned int' bit-field 'u3' of width 3 (0..7) in field 'u3' of C struct literal
+]])
+  out:module([[foreign import "ffi_constant_conversion/1.h"
+function f(bits: foreign *fd_bits) bits.s3 = ffi.FD_NEG4 end
+]],
+    [[]])
+  out:module([[foreign import "ffi_constant_conversion/1.h"
+function f(bits: foreign *fd_bits) bits.s3 = ffi.FD_NEG5 end
+]],
+    [[test.titan:2:46: type error: C constant 'FD_NEG5' (= -5) does not fit 'foreign int' bit-field 's3' of width 3 (-4..3) in assignment
+]])
+  out:module([[foreign import "ffi_constant_conversion/1.h"
+function f(bits: foreign *fd_bits) bits.s3 = ffi.FD_FOUR end
+]],
+    [[test.titan:2:46: type error: C constant 'FD_FOUR' (= 4) does not fit 'foreign int' bit-field 's3' of width 3 (-4..3) in assignment
+]])
+  out:module([[foreign import "ffi_constant_conversion/1.h"
+function f(bits: foreign *fd_bits)
+    bits.u_div3 = ffi.FD_SMALL
+    bits.u_div2 = ffi.FD_THREE
+end
+]],
+    [[]])
+  out:module([[foreign import "ffi_constant_conversion/1.h"
+function f(bits: foreign *fd_bits) bits.u_div3 = ffi.FD_EIGHT end
+]],
+    [[test.titan:2:50: type error: C constant 'FD_EIGHT' (= 8) does not fit 'foreign unsigned int' bit-field 'u_div3' of width 3 (0..7) in assignment
+]])
+  out:module([[foreign import "ffi_constant_conversion/1.h"
+function f(bits: foreign *fd_bits) bits.u_div2 = ffi.FD_FOUR end
+]],
+    [[test.titan:2:50: type error: C constant 'FD_FOUR' (= 4) does not fit 'foreign unsigned int' bit-field 'u_div2' of width 2 (0..3) in assignment
+]])
+  out:module([[foreign import "ffi_constant_conversion/1.h"
+function f(bits: foreign *fd_bits) bits.u_sym = ffi.FD_ONE end
+]],
+    [[]])
+  out:module([[foreign import "ffi_constant_conversion/1.h"
+function f(bits: foreign *fd_bits) bits.u_sym = ffi.FD_TWO_U end
+]],
+    [[test.titan:2:49: type error: C constant 'FD_TWO_U' (= 2) does not fit 'foreign unsigned int' bit-field 'u_sym' of width 1 (0..1) in assignment
+]])
+  out:module([[foreign import "ffi_constant_conversion/1.h"
+function f(bits: foreign *fd_bits) bits.u_enum = ffi.FD_ONE end
+]],
+    [[]])
+  out:module([[foreign import "ffi_constant_conversion/1.h"
+function f(bits: foreign *fd_bits) bits.u_sym = ffi.FD_TWO_U as foreign unsigned int end
+]],
+    [[]])
+  out:module([[foreign import "ffi_constant_conversion/1.h"
+function f(bits: foreign *fd_bits, n: foreign unsigned int) bits.u_sym = n end
+]],
+    [[]])
+  out:module([[foreign import "ffi_constant_conversion/1.h"
+function f(bits: foreign *fd_bits, n: foreign unsigned int) bits.u3 = n end
+]],
+    [[]])
+  -- S0 ffi_constant_conversion_spec.lua@207: uses the probed carrier of an enum sink
+  out:module([[foreign import "ffi_constant_conversion/1.h"
+local function f(): foreign fd_color
+    local c: foreign fd_color = ffi.FD_BLUE
+    local from_other: foreign fd_color = ffi.FD_Y
+    local small: foreign fd_small = ffi.FD_Y
+    ffi.fd_take_color(ffi.FD_X)
+    ffi.fd_take_small(ffi.FD_S1)
+    return ffi.FD_SMALL
+end
+]],
+    [[]])
+  out:module([[foreign import "ffi_constant_conversion/1.h"
+function f() local small: foreign fd_small = ffi.FD_256 end
+]],
+    [[test.titan:2:46: type error: C constant 'FD_256' (= 256) does not fit 'foreign fd_small' (0..255) in declaration of local variable small
+]])
+  out:module([[foreign import "ffi_constant_conversion/1.h"
+function f() ffi.fd_take_small(ffi.FD_NEG) end
+]],
+    [[test.titan:2:32: type error: C constant 'FD_NEG' (= -1) does not fit 'foreign fd_small' (0..255) in argument 1 of call to function 'ffi.fd_take_small'
+]])
+  -- S0 ffi_constant_conversion_spec.lua@224: applies in a foreign function body only where raw C rejects the pair
+  out:module([[foreign import "ffi_constant_conversion/1.h"
+foreign function raw(bits: *fd_bits): short
+    bits.u3 = ffi.FD_EIGHT
+    local c: signed char = ffi.FD_SMALL
+    return ffi.FD_BIG
+end
+]],
+    [[]])
+  out:module([[foreign import "ffi_constant_conversion/1.h"
+foreign function raw(): int
+    local c: signed char = ffi.FD_BIG
+    return c
+end
+]],
+    [[test.titan:3:28: type error: C constant 'FD_BIG' (= 3553) does not fit 'foreign signed char' (-128..127) in declaration of local variable c
+test.titan:4:12: type error: types in return do not match, expected foreign int but found foreign signed char (only compile-time C constants convert implicitly; write 'as foreign int')
+]])
+  if out.text ~= "" then raise out.text end
+end

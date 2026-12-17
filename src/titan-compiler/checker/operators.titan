@@ -277,9 +277,19 @@ local function State:unary(span: source.Span, op: syntax.UnaryOp, input: Express
   const ty = input.ty:required()
   const raw? = as_foreign(ty)
   if raw then
-    local arithmetic = false
-    case op when negate() then arithmetic = c_numeric(raw) when bit_not() then arithmetic = c_integral(cmodel.normalized(raw)) end
-    if arithmetic then
+    local requirement: string? = nil
+    local c_operator = true
+    case op
+    when negate() then if not c_numeric(raw) then requirement = "a C integer or C floating operand" end
+    when bit_not() then if not c_integral(cmodel.normalized(raw)) then requirement = "a C integer operand" end
+    else c_operator = false end
+    if c_operator then
+      if self:bit_field_operand(input, token) then return nil end
+      if requirement then
+        self:problem(span, "COperator", "C unary operator '" .. token:text() .. "' requires " .. requirement ..
+                     ", not '" .. input.ty:display() .. "'")
+        return nil
+      end
       const promoted = self:promote(cmodel.normalized(raw), token)
       return Expression(types.Type.foreign(promoted), span, ExpressionKind.unary(op, as_c(input, promoted)), token)
     end

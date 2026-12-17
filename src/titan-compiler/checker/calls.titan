@@ -171,14 +171,14 @@ local function State:actual(expr: Expression, target: types.Type, span: source.S
   const pointer? = borrow_target(target)
   if pointer then
     const before = #self.issues
-    const address? = self:c_address(expr, pointer, context)
+    const address? = self:c_address(expr, pointer, context, temporary_ok == true)
     if address then return Actual(address, types.Conversion.identity()) end
     if #self.issues > before then return nil end
     if temporary_ok == true then
       const temporary? = self:c_reference(expr, pointer)
       if temporary then return Actual(temporary, types.Conversion.identity()) end
     end
-    const borrowed? = self:borrow(expr, target, false, temporary_ok == true, context)
+    const borrowed? = self:borrow(expr, target, false, temporary_ok == true, context, temporary_ok == true)
     if borrowed then return Actual(borrowed, types.Conversion.identity()) end
     if #self.issues > before then return nil end
   end
@@ -237,7 +237,7 @@ local function Frame:named(callable: types.Callable, inputs: const {types.Type},
       self.state:label(field.name, callable, index)
       if expr then
         const context = "named argument '" .. name .. "' of " .. subject
-        const actual? = self.state:actual(expr, inputs[index], field.name.span, context, true)
+        const actual? = self.state:actual(expr, inputs[index], field.name.span, context, site == nil)
         if actual then actuals[i], slots[index] = actual, Slot.take(i, 1) end
       end
     end
@@ -269,8 +269,11 @@ local function remaining(wanted: integer, index: integer): integer
   return wanted - index + 1
 end
 
+-- A generated constructor stores its arguments, so they cannot borrow from
+-- an owner that nothing retains.
 local function Frame:pass(values: Values, sig: types.Signature, name: string, opener: source.Span,
-                          actuals: {Actual}, slots: {Slot}, direct: types.Callable?, generic: boolean): Varargs?
+                          actuals: {Actual}, slots: {Slot}, direct: types.Callable?, generic: boolean,
+                          stored: boolean): Varargs?
   local subject = "function '" .. name .. "'"
   if direct and direct.receiver then subject = named_subject(direct)
   elseif generic then subject = "'" .. name .. "'" end
@@ -282,10 +285,10 @@ local function Frame:pass(values: Values, sig: types.Signature, name: string, op
     const target? = sig.inputs[i] or sig.vararg
     if not target then break end
     const where = "argument " .. i .. suffix
-    if values.expansion and i >= n then self.state:adjust_slot(values, i, target, where, true)
+    if values.expansion and i >= n then self.state:adjust_slot(values, i, target, where, not stored)
     else
       const item = values.expressions[i]
-      actuals[i] = self.state:actual(item, target, item.span, where, true)
+      actuals[i] = self.state:actual(item, target, item.span, where, not stored)
     end
     const ref = i > n and Slot.take(n, i - n + 1) or Slot.take(i, 1)
     if i <= fixed then slots[i] = ref else rest[i - fixed] = ref end
@@ -448,7 +451,7 @@ local function Frame:finish_call(span: source.Span, start: source.Span, callee: 
     -- Only an inferred application names the callee without its kind.
     const _, explicit? = strip_application(callee)
     varargs = self:pass(evaluated, sig, direct and direct:qualified_name() or callee.span:text(), start,
-                        actuals, slots, direct, application ~= nil and not explicit)
+                        actuals, slots, direct, application ~= nil and not explicit, site ~= nil)
   end
   const results? = self.state:result_plan(sig, demand, list, start)
   if not results then return nil end

@@ -223,6 +223,13 @@ end
 -- Advice for a rejected sink whose fix is a different spelling rather than a
 -- different value.
 local function sink_hint(from: types.Type, to: types.Type): string
+  const pointee? = pointer_item(as_foreign(to))
+  if from:same(string_type) and pointee and character_buffer(pointee) and not c_qualifiers(pointee) then
+    -- Only the missing `const` separates this sink from the implicit conversion.
+    return ": a Titan string is immutable and converts only to a const pointer ('const *char', 'const *void'); " ..
+           "copy it into an 'owned char[]' for a writable buffer, or write 'as " .. to:display() ..
+           "' if the callee does not write"
+  end
   const source? = as_foreign(from)
   if not source then return "" end
   const integral = c_integral((cmodel.normalized(source)))
@@ -243,11 +250,16 @@ local function discarded(from: types.Type, to: types.Type): string?
   const source? = as_foreign(from)
   const p?, q? = source and c_element(source), pointer_item(as_foreign(to))
   if not p or not q then return nil end
-  const source_const, source_volatile = c_qualifiers(p)
-  const target_const, target_volatile = c_qualifiers(q)
-  if source_const and not target_const then return "const" end
-  if source_volatile and not target_volatile then return "volatile" end
-  return nil
+  return discarded_qualifier(p, q)
+end
+
+-- What a C pointer points to: an object, a function or void.
+local function pointer_category(ty: types.Type): string?
+  const item? = pointer_item(as_foreign(ty))
+  if not item then return nil end
+  if function_pointer(item) then return "function" end
+  if c_void(item) then return "void" end
+  return "object"
 end
 
 local function mismatch_text(context: string, from: types.Type, to: types.Type): string
@@ -261,6 +273,11 @@ local function mismatch_text(context: string, from: types.Type, to: types.Type):
     end
     return "unsafe C conversion from '" .. source:display() .. "' to '" .. to:display() .. "' would discard " ..
            qualifier .. " in " .. context
+  end
+  const source?, target? = pointer_category(from), pointer_category(to)
+  if source and target and source ~= target and source ~= "void" and target ~= "void" then
+    return "cannot convert " .. source .. " pointer '" .. from:display() .. "' to " .. target .. " pointer '" ..
+           to:display() .. "' in " .. context
   end
   return "types in " .. context .. " do not match, expected " .. to:display() .. " but found " .. from:display() ..
          sink_hint(from, to)
@@ -305,7 +322,7 @@ local function State:adjust(expr: Expression, to: types.Type, context: string, t
     const address? = self:c_address(expr, pointer, context)
     if address then return address end
     if #self.issues > before then return nil end
-    const borrowed? = self:borrow(expr, to, false, temporary_ok == true, context)
+    const borrowed? = self:borrow(expr, to, false, temporary_ok == true, context, false)
     if borrowed then return borrowed end
     if #self.issues > before then return nil end
   end

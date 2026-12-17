@@ -85,6 +85,7 @@ local function State:record_signature(decl: syntax.Decl, order: integer, name: s
     const ty? = self:resolve(field.annotation)
     if ty then
       if not decl.is_local and not field.is_local then self:public_type(field.span, ty) end
+      self:embedded_storage(ty, field.span, "record field '" .. key .. "' in record '" .. name.text .. "'")
       -- Provisional C questions can leave any earlier annotation unresolved.
       -- Keep the collector dense so a missing field prevents publication.
       const pos = #members + 1

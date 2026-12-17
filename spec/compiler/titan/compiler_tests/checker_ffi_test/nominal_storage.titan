@@ -1,0 +1,349 @@
+-- Native storage in records and unions: the 0.6 nominal_storage_spec.lua checks over the fixture
+-- headers in checker_ffi/nominal_storage/.
+function test_nominal_storage_cases(_: test.Context)
+  const out = Mismatches("")
+  -- S0 nominal_storage_spec.lua@67: normalizes written unsized nominal arrays and constructor parameters to borrowed pointers
+  out:module([[local record Buffer
+    const length: integer
+    local const data: foreign int[]
+end
+local union Buffers
+    empty()
+    present(data: foreign int[], size: integer)
+end
+local function use(b: Buffer, u: Buffers): integer
+    b.data[0] = 7
+    case u
+    when empty() then return b.data[0]
+    when present(data, size) then return data[0] + size
+    end
+end
+local function create(): Buffer
+    return Buffer.new(0, nil)
+end
+]],
+    [[]])
+  -- S0 nominal_storage_spec.lua@107: admits fixed native members and checks borrowed projections independently of storage types
+  out:module([[foreign import "nominal_storage/1.h"
+local record Box
+    const point: foreign ns_point
+    cell: foreign ns_cell
+    row: foreign ns_row
+end
+local function create(): Box
+    local point = foreign ns_point.new()
+    local cell = foreign ns_cell.new()
+    return Box.new(point, cell, ffi.ns_source_row)
+end
+local function change(box: Box, replacement: foreign ns_cell)
+    local point = box.point
+    point.x = 11
+    local row = box.row
+    row[1] = 12
+    box.cell = replacement
+    box.row = ffi.ns_source_row
+    box.point.y = 13
+end
+]],
+    [[]])
+  -- S0 nominal_storage_spec.lua@151: keeps declared C qualification on projected pointers
+  out:module([[foreign import "nominal_storage/1.h"
+local record Readonly
+    point: foreign ns_const_point
+    row: foreign ns_const_row
+end
+local function view(holder: Readonly)
+    local point = holder.point
+    local row = holder.row
+end
+]],
+    [[]])
+  out:module([[foreign import "nominal_storage/1.h"
+local record Readonly
+    point: foreign ns_const_point
+end
+local function view(holder: Readonly): foreign *ns_point
+    return holder.point
+end
+]],
+    [[test.titan:6:12: type error: unsafe C conversion from 'foreign *ns_const_point' to 'foreign *ns_point' would discard const in return
+]])
+  -- S0 nominal_storage_spec.lua@181: projects union parts as mutable borrowed addresses without changing part ordinals or const flags
+  out:module([[foreign import "nominal_storage/1.h"
+local union Native
+    empty()
+    pair(number: integer, point: foreign ns_point, row: foreign ns_row)
+end
+local function alter(value: Native): integer
+    case value
+    when empty() then return 0
+    when pair { point = point, row = row } then
+        point.x = 5
+        row[0] = 6
+        return point.x + row[0]
+    end
+end
+]],
+    [[]])
+  -- S0 nominal_storage_spec.lua@213: rejects const field replacement and unproven fixed-array extents
+  out:module([[foreign import "nominal_storage/1.h"
+local record Box const point: foreign ns_point end
+local function change(box: Box, point: foreign ns_point)
+    box.point = point
+end
+]],
+    [[test.titan:4:9: type error: cannot assign to const field 'point'
+]])
+  out:module([[foreign import "nominal_storage/1.h"
+local record Box row: foreign ns_row end
+local function create(): Box
+    return Box.new(ffi.ns_source_short_row)
+end
+]],
+    [[test.titan:4:20: type error: types in argument 1 of call to function 'Box.new' do not match, expected foreign ns_row but found foreign ns_short_row
+]])
+  out:module([[foreign import "nominal_storage/1.h"
+local record Box row: foreign ns_row end
+local function create(pointer: foreign *int): Box
+    return Box.new(pointer)
+end
+]],
+    [[test.titan:4:20: type error: types in argument 1 of call to function 'Box.new' do not match, expected foreign ns_row but found foreign *int
+]])
+  -- S0 nominal_storage_spec.lua@244: rejects incomplete, flexible, and recursively GC-bearing embedded storage
+  out:module([[foreign import "nominal_storage/1.h"
+local record Bad field: foreign ns_incomplete end
+]],
+    [[test.titan:2:25: type error: incomplete C type 'ns_incomplete'
+]])
+  out:module([[foreign import "nominal_storage/1.h"
+local union Bad part(foreign ns_incomplete) end
+]],
+    [[test.titan:2:22: type error: incomplete C type 'ns_incomplete'
+]])
+  out:module([[foreign import "nominal_storage/1.h"
+local record Bad field: foreign ns_incomplete_row end
+]],
+    [[test.titan:2:18: type error: record field 'field' in record 'Bad': embedded nominal storage requires a complete C array type, but 'foreign int[]' has no known extent
+]])
+  out:module([[foreign import "nominal_storage/1.h"
+local union Bad part(foreign ns_incomplete_row) end
+]],
+    [[test.titan:2:22: type error: union variant 'part' in union 'Bad': embedded nominal storage requires a complete C array type, but 'foreign int[]' has no known extent
+]])
+  out:module([[foreign import "nominal_storage/1.h"
+local record Bad field: foreign ns_packet end
+]],
+    [[test.titan:2:18: type error: record field 'field' in record 'Bad': embedded nominal storage cannot contain C type 'foreign ns_packet' with a flexible array member
+]])
+  out:module([[foreign import "nominal_storage/1.h"
+local union Bad part(foreign ns_packet) end
+]],
+    [[test.titan:2:22: type error: union variant 'part' in union 'Bad': embedded nominal storage cannot contain C type 'foreign ns_packet' with a flexible array member
+]])
+  out:module([[foreign import "nominal_storage/1.h"
+local record Bad field: foreign ns_packet_union end
+]],
+    [[test.titan:2:18: type error: record field 'field' in record 'Bad': embedded nominal storage cannot contain C type 'foreign ns_packet' with a flexible array member
+]])
+  out:module([[foreign import "nominal_storage/1.h"
+local union Bad part(foreign ns_packet_union) end
+]],
+    [[test.titan:2:22: type error: union variant 'part' in union 'Bad': embedded nominal storage cannot contain C type 'foreign ns_packet' with a flexible array member
+]])
+  out:module([[foreign import "nominal_storage/1.h"
+local record Bad field: foreign ns_packet_outer end
+]],
+    [[test.titan:2:18: type error: record field 'field' in record 'Bad': embedded nominal storage cannot contain C type 'foreign ns_packet' with a flexible array member
+]])
+  out:module([[foreign import "nominal_storage/1.h"
+local union Bad part(foreign ns_packet_outer) end
+]],
+    [[test.titan:2:22: type error: union variant 'part' in union 'Bad': embedded nominal storage cannot contain C type 'foreign ns_packet' with a flexible array member
+]])
+  out:module([[foreign import "nominal_storage/1.h"
+local record Bad field: foreign ns_gc_value end
+]],
+    [[test.titan:2:18: type error: record field 'field' in record 'Bad': embedded nominal storage of type 'foreign ns_gc_value' transitively contains GC-bearing FFI storage 'foreign TValue', which payload bytes do not trace
+]])
+  out:module([[foreign import "nominal_storage/1.h"
+local union Bad part(foreign ns_gc_value) end
+]],
+    [[test.titan:2:22: type error: union variant 'part' in union 'Bad': embedded nominal storage of type 'foreign ns_gc_value' transitively contains GC-bearing FFI storage 'foreign TValue', which payload bytes do not trace
+]])
+  out:module([[foreign import "nominal_storage/1.h"
+local record Bad field: foreign ns_gc_outer end
+]],
+    [[test.titan:2:18: type error: record field 'field' in record 'Bad': embedded nominal storage of type 'foreign ns_gc_outer' transitively contains GC-bearing FFI storage 'foreign *Udata', which payload bytes do not trace
+]])
+  out:module([[foreign import "nominal_storage/1.h"
+local union Bad part(foreign ns_gc_outer) end
+]],
+    [[test.titan:2:22: type error: union variant 'part' in union 'Bad': embedded nominal storage of type 'foreign ns_gc_outer' transitively contains GC-bearing FFI storage 'foreign *Udata', which payload bytes do not trace
+]])
+  -- S0 nominal_storage_spec.lua@269: retains TValue and Udata tracing exceptions and rejects general aggregate boxing
+  out:module([[foreign import "nominal_storage/1.h"
+local record Traced
+    value: foreign TValue
+    object: foreign *Udata
+end
+local function read(holder: Traced): foreign TValue
+    return holder.value
+end
+]],
+    [[]])
+  out:module([[foreign import "nominal_storage/1.h"
+local function boxed(point: foreign ns_point): value
+    return point
+end
+]],
+    [[test.titan:3:12: type error: types in return do not match, expected value but found foreign ns_point
+]])
+  -- S0 nominal_storage_spec.lua@295: preserves fixed projections alongside erased generic member storage
+  out:module([[foreign import "nominal_storage/1.h"
+local record Box<|T|>
+    value: T
+    local const point: foreign ns_point
+end
+local union Slot<|T|>
+    present(value: T, point: foreign ns_point)
+end
+local function read(box: Box<|integer|>): integer
+    local point = box.point
+    point.x = 4
+    return box.value + point.x
+end
+local function read_slot(slot: Slot<|integer|>): integer
+    case slot
+    when present(value, point) then
+        point.x = 9
+        return value
+    end
+end
+]],
+    [[]])
+  -- S0 nominal_storage_spec.lua@333: retains direct fresh array plans through positional adjustment and surplus effects
+  out:module([[local record NativeIntArray
+    const length: integer
+    local const array: foreign int[]
+end
+local function effect(): integer return 17 end
+local function create(count: integer): NativeIntArray
+    return NativeIntArray.new(count,
+        foreign int.new_array(count), effect())
+end
+]],
+    [[]])
+  -- S0 nominal_storage_spec.lua@362: retains named and generic constructor plans in lexical argument order
+  out:module([[local record Mixed<|T|>
+    value: T
+    const first: foreign int[]
+    const second: foreign long double[]
+end
+local function count(value: integer): integer return value end
+local function create(): Mixed<|integer|>
+    return Mixed.new{
+        second = foreign long double.new_array(count(0)),
+        value = 21,
+        first = foreign int.new_array(count(4)),
+    }
+end
+]],
+    [[]])
+  -- S0 nominal_storage_spec.lua@394: plans fixed object and fixed-array initialization without an owned intermediate
+  out:module([[foreign import "nominal_storage/1.h"
+local record Fixed
+    point: foreign ns_point
+    first: foreign ns_row
+    second: foreign ns_row
+    symbolic: foreign ns_symbolic_row
+end
+local function create(): Fixed
+    return Fixed.new(foreign ns_point.new(),
+        foreign ns_row.new(), foreign int.new_array(3),
+        foreign int.new_array(3))
+end
+]],
+    [[]])
+  -- S0 nominal_storage_spec.lua@423: plans array and FAM union tails without changing immutable part descriptors
+  out:module([[foreign import "nominal_storage/1.h"
+local union Native
+    pair(array: foreign const *int, packet: foreign *ns_packet)
+end
+local function create(count: integer): Native
+    return Native.pair(foreign int.new_array(0),
+        foreign ns_packet.new(count))
+end
+]],
+    [[]])
+  -- S0 nominal_storage_spec.lua@452: does not infer freshness through callable aliases, returned owners, or mutable fields
+  out:module([[local record Buffer const data: foreign int[] end
+local record Mutable data: foreign int[] end
+local function allocate(count: integer): owned int[]
+    return foreign int.new_array(count)
+end
+local function create(count: integer)
+    local constructor = Buffer.new
+    local aliased = constructor(foreign int.new_array(count))
+    local owner: owned int[] = foreign int.new_array(count)
+    local borrowed = Buffer.new(owner)
+end
+]],
+    [[]])
+  out:module([[local record Buffer const data: foreign int[] end
+local record Mutable data: foreign int[] end
+local function allocate(count: integer): owned int[]
+    return foreign int.new_array(count)
+end
+local function create(count: integer)
+    local value = Mutable.new(foreign int.new_array(count))
+end
+]],
+    [[test.titan:7:31: type error: temporary owned C value of type 'owned int[]' cannot implicitly decay to borrowed pointer 'foreign int[]' in argument 1 of call to function 'Mutable.new' because no variable or owner retains it; store it in an 'owned' field or local, or use a synthesized record constructor for fused storage
+]])
+  out:module([[local record Buffer const data: foreign int[] end
+local record Mutable data: foreign int[] end
+local function allocate(count: integer): owned int[]
+    return foreign int.new_array(count)
+end
+local function create(count: integer)
+    local value = Buffer.new(allocate(count))
+end
+]],
+    [[test.titan:7:30: type error: temporary owned C value of type 'owned int[]' cannot implicitly decay to borrowed pointer 'foreign int[]' in argument 1 of call to function 'Buffer.new' because no variable or owner retains it; store it in an 'owned' field or local, or use a synthesized record constructor for fused storage
+]])
+  -- S0 nominal_storage_spec.lua@495: rejects unproven fixed allocation extents and GC-bearing fused tails
+  out:module([[foreign import "nominal_storage/1.h"
+local record Fixed row: foreign ns_row end
+local function create(length: integer): Fixed
+    return Fixed.new(foreign int.new_array(2))
+end
+]],
+    [[test.titan:4:22: type error: fixed nominal C array has extent 3 but '.new_array' allocates 2 element(s)
+]])
+  out:module([[foreign import "nominal_storage/1.h"
+local record Fixed row: foreign ns_row end
+local function create(length: integer): Fixed
+    return Fixed.new(foreign int.new_array(0))
+end
+]],
+    [[test.titan:4:22: type error: fixed nominal C array initialization requires a positive compile-time allocation count
+]])
+  out:module([[foreign import "nominal_storage/1.h"
+local record Fixed row: foreign ns_row end
+local function create(length: integer): Fixed
+    return Fixed.new(foreign int.new_array(length))
+end
+]],
+    [[test.titan:4:22: type error: fixed nominal C array initialization requires a positive compile-time allocation count
+]])
+  out:module([[foreign import "nominal_storage/1.h"
+local record Hidden const data: foreign ns_gc_value[] end
+local function create(length: integer): Hidden
+    return Hidden.new(foreign ns_gc_value.new_array(length))
+end
+]],
+    [[test.titan:4:23: type error: fused nominal tail of type 'foreign ns_gc_value' transitively contains GC-bearing FFI storage 'foreign TValue', which payload bytes do not trace
+]])
+  if out.text ~= "" then raise out.text end
+end

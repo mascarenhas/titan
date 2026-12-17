@@ -200,3 +200,14 @@ function forward(...: {integer}?): ((const? {integer})?, (const? {integer})?)
 end]])
   test.assert(#actual.ir.functions == 2)
 end
+
+function test_spread_allocation_count_lowers(_: test.Context)
+  const actual = verify([[local function count(): {integer}
+  return {3}
+end
+function allocate(): integer
+  local values: owned int[] = foreign int.new_array(...count())
+  return #values
+end]])
+  test.assert(#actual.ir.functions == 2)
+end

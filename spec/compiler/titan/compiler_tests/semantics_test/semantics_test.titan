@@ -10,6 +10,7 @@ local parser = import "titan-compiler.parser"
 local target = import "titan-compiler.target"
 local types = import "titan-compiler.types"
 local checker = import "titan-compiler.checker"
+local metadata = import "titan-compiler.metadata"
 
 local record Never end
 function Never:cancelled(): boolean return false end
@@ -63,6 +64,13 @@ function Graph:private_label(module: string, owner: string?, name: string): stri
   return nil
 end
 
+-- A public import reads the provider's compiled interface back from its
+-- metadata bytes, as importing a compiled module does.
+local function compiled(snapshot: types.InterfaceSnapshot): types.InterfaceSnapshot
+  const bytes = ok(metadata.encode_public(snapshot, destination()))
+  return ok(metadata.read_public(bytes, snapshot.name, destination(), metadata.reader(), Never()))
+end
+
 local function imports_of(module: syntax.ModuleSyntax, graph: Graph): (const {checker.Imported}, boolean)
   const out: {checker.Imported} = {}
   for i = 1, #module.declarations do
@@ -72,7 +80,7 @@ local function imports_of(module: syntax.ModuleSyntax, graph: Graph): (const {ch
       const found? = graph.checked[name]
       if not found then return out as const {checker.Imported}, false end
       if required then out[#out + 1] = found:source_view()
-      else out[#out + 1] = checker.Imported.public(found:declared_interface()) end
+      else out[#out + 1] = checker.Imported.public(compiled(found:declared_interface())) end
     end
   end
   return out as const {checker.Imported}, true
@@ -301,6 +309,15 @@ local function shape(expr: checker.Expression): string
     end
     return "compare " .. how .. "(" .. shape(left) .. ", " .. shape(right) .. ")"
   when lambda(closure) then return "lambda " .. types.Type.callable(closure.signature):display()
+  when spread(source_kind, element, first, last) then
+    local base = "..."
+    case source_kind
+    when array(input) then base = "...array " .. shape(input)
+    when map(input) then base = "...map " .. shape(input)
+    end
+    const lower = first and shape(first) or "nil"
+    const upper = last and shape(last) or "nil"
+    return base .. "[" .. lower .. "," .. upper .. "] of " .. element:display()
   else return "<" .. expr.span:text() .. ">"
   end
 end

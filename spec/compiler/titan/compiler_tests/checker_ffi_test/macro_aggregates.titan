@@ -1,0 +1,174 @@
+-- Compound-literal C macro values: the 0.6 ffi_macro_aggregate_spec.lua checks over the fixture
+-- headers in checker_ffi/ffi_macro_aggregate/.
+function test_macro_aggregate_cases(_: test.Context)
+  const out = Mismatches("")
+  -- S0 ffi_macro_aggregate_spec.lua@57: reads, copies and passes a macro value
+  out:module([[foreign import "ffi_macro_aggregate/1.h"
+local function sink_by_value(s: foreign agg_size): integer
+    return s.kind as integer
+end
+
+function reads(): integer
+    local w = ffi.AGG_PLAIN
+    w.kind = 2
+    local color: foreign agg_color = ffi.AGG_RED
+    local kind = ffi.AGG_DESIGNATED.kind
+    local held = ffi.AGG_HOLDER.values[1]
+    local fraction = ffi.AGG_UNION.fraction
+    return w.kind as integer + color.r as integer + kind as integer
+        + held as integer + sink_by_value(ffi.AGG_PARENTHESIZED)
+end
+]],
+    [[]])
+  -- S0 ffi_macro_aggregate_spec.lua@61: rejects every write to a macro value
+  out:module([[foreign import "ffi_macro_aggregate/1.h"
+function f() ffi.AGG_RED.r = 3 end
+]],
+    [[test.titan:2:26: type error: cannot assign to C macro constant 'AGG_RED'
+]])
+  out:module([[foreign import "ffi_macro_aggregate/1.h"
+function f() ffi.AGG_HOLDER.values[1] = 3 end
+]],
+    [[test.titan:2:14: type error: cannot assign to C macro constant 'AGG_HOLDER'
+]])
+  out:module([[foreign import "ffi_macro_aggregate/1.h"
+function f(c: foreign agg_color) ffi.AGG_RED = c end
+]],
+    [[test.titan:2:38: type error: cannot assign to C macro constant 'AGG_RED'
+]])
+  -- S0 ffi_macro_aggregate_spec.lua@67: keeps the storage of a macro value from escaping
+  out:module([[foreign import "ffi_macro_aggregate/1.h"
+local foreign function by_const(s: const *agg_size): int
+    return s[0].kind
+end
+local foreign function by_mutable(s: *agg_size): int
+    return s[0].kind
+end
+function f(): integer
+    return by_const(ffi.AGG_PLAIN) as integer
+end
+]],
+    [[]])
+  out:module([[foreign import "ffi_macro_aggregate/1.h"
+local foreign function by_mutable(s: *agg_size): int
+    return s[0].kind
+end
+function f(): integer
+    return by_mutable(ffi.AGG_PLAIN) as integer
+end
+]],
+    [[test.titan:6:23: type error: C macro constant 'AGG_PLAIN' is a temporary; bind it to a local to pass it as a mutable 'foreign *agg_size'
+]])
+  out:module([[foreign import "ffi_macro_aggregate/1.h"
+function f()
+    local p: foreign const *int = ffi.AGG_HOLDER.values
+end
+]],
+    [[test.titan:3:35: type error: 'ffi.AGG_HOLDER.values' points into a temporary (C macro constant 'AGG_HOLDER') in declaration of local variable p
+]])
+  out:module([[foreign import "ffi_macro_aggregate/1.h"
+function f()
+    local p: foreign const *agg_size = ffi.AGG_PLAIN
+end
+]],
+    [[test.titan:3:40: type error: 'ffi.AGG_PLAIN' points into a temporary (C macro constant 'AGG_PLAIN') in declaration of local variable p
+]])
+  -- S0 ffi_macro_aggregate_spec.lua@100: has no Titan value form
+  out:module([[foreign import "ffi_macro_aggregate/1.h"
+local held = ffi.AGG_PLAIN
+]],
+    [[test.titan:2:7: type error: module variable 'held' in module 'test' cannot have type 'foreign agg_size' because it has no TValue representation
+]])
+  out:module([[foreign import "ffi_macro_aggregate/1.h"
+function f(): value
+    local copy = function(): foreign agg_size return ffi.AGG_PLAIN end
+    return copy
+end
+]],
+    [[test.titan:4:12: type error: types in return do not match, expected value but found function (): (foreign agg_size)
+]])
+  -- S0 ffi_macro_aggregate_spec.lua@110: explains a compound-literal macro that Titan does not import
+  out:module([[foreign import "ffi_macro_aggregate/1.h"
+function f() local x = ffi.AGG_CALL end
+]],
+    [[test.titan:2:28: C macro 'AGG_CALL' is a compound literal that Titan does not import: calls a function
+]])
+  out:module([[foreign import "ffi_macro_aggregate/1.h"
+function f() local x = ffi.AGG_ADDRESS end
+]],
+    [[test.titan:2:28: C macro 'AGG_ADDRESS' is a compound literal that Titan does not import: takes an address
+]])
+  out:module([[foreign import "ffi_macro_aggregate/1.h"
+function f() local x = ffi.AGG_STRING end
+]],
+    [[test.titan:2:28: C macro 'AGG_STRING' is a compound literal that Titan does not import: contains a string
+]])
+  out:module([[foreign import "ffi_macro_aggregate/1.h"
+function f() local x = ffi.AGG_SIZEOF_VARIABLE end
+]],
+    [[test.titan:2:28: C macro 'AGG_SIZEOF_VARIABLE' is a compound literal that Titan does not import: takes the size of a type whose size is not constant
+]])
+  out:module([[foreign import "ffi_macro_aggregate/1.h"
+function f() local x = ffi.AGG_SCALAR end
+]],
+    [[test.titan:2:28: C macro 'AGG_SCALAR' is a compound literal that Titan does not import: scalar compound literal
+]])
+  out:module([[foreign import "ffi_macro_aggregate/1.h"
+function f() local x = ffi.AGG_ARRAY end
+]],
+    [[test.titan:2:28: C macro 'AGG_ARRAY' is a compound literal that Titan does not import: array compound literal
+]])
+  out:module([[foreign import "ffi_macro_aggregate/1.h"
+function f() local x = ffi.AGG_FLEXIBLE end
+]],
+    [[test.titan:2:28: C macro 'AGG_FLEXIBLE' is a compound literal that Titan does not import: flexible array member
+]])
+  out:module([[foreign import "ffi_macro_aggregate/1.h"
+function f() local x = ffi.AGG_POINTER end
+]],
+    [[test.titan:2:28: C macro 'AGG_POINTER' is a compound literal that Titan does not import: contains a pointer
+]])
+  out:module([[foreign import "ffi_macro_aggregate/1.h"
+function f() local x = ffi.AGG_MEMBER end
+]],
+    [[test.titan:2:28: member 'AGG_MEMBER' not found inside module 'ffi'
+]])
+  -- S0 ffi_macro_aggregate_spec.lua@208: keeps the value category cold, from both caches and through a source import
+  out:module([[local provider = import "provider.titan"
+local function sink_by_value(s: foreign agg_size): integer
+    return s.kind as integer
+end
+
+function reads(): integer
+    local w = ffi.AGG_PLAIN
+    w.kind = 2
+    local color: foreign agg_color = ffi.AGG_RED
+    local kind = ffi.AGG_DESIGNATED.kind
+    local held = ffi.AGG_HOLDER.values[1]
+    local fraction = ffi.AGG_UNION.fraction
+    return w.kind as integer + color.r as integer + kind as integer
+        + held as integer + sink_by_value(ffi.AGG_PARENTHESIZED)
+end
+]],
+    [[]],
+    {Provider("provider", [[foreign import "ffi_macro_aggregate/1.h"
+function kind(): integer return ffi.AGG_GROW end
+]])})
+  out:module([[local provider = import "provider.titan"
+function write() ffi.AGG_RED.r = 3 end
+]],
+    [[test.titan:2:30: type error: cannot assign to C macro constant 'AGG_RED'
+]],
+    {Provider("provider", [[foreign import "ffi_macro_aggregate/1.h"
+function kind(): integer return ffi.AGG_GROW end
+]])})
+  out:module([[local provider = import "provider.titan"
+function call() local x = ffi.AGG_CALL end
+]],
+    [[test.titan:2:31: C macro 'AGG_CALL' is a compound literal that Titan does not import: calls a function
+]],
+    {Provider("provider", [[foreign import "ffi_macro_aggregate/1.h"
+function kind(): integer return ffi.AGG_GROW end
+]])})
+  if out.text ~= "" then raise out.text end
+end
