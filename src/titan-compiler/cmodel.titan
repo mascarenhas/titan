@@ -704,3 +704,65 @@ end
 function CType:compatible(other: CType): boolean
   return compatible_type(self, other, nil)
 end
+
+function strip_outer_qualifiers(ty: CType): CType
+  while true do
+    case ty
+    when qualified(base) then ty = base
+    else return ty
+    end
+  end
+end
+
+--- Whether two record declaration types denote the same outer typedef or both
+-- denote the bare tag (never equating an over-aligned typedef with its tag).
+function same_outer_layout_type(left: CType, right: CType): boolean
+  const a, b = strip_outer_qualifiers(left), strip_outer_qualifiers(right)
+  case a
+  when typedef(ao) then
+    case b when typedef(bo) then return same_origin(ao, bo) end
+    return false
+  when tag() then
+    case b when tag() then return a:same(b) end
+    return false
+  end
+  return false
+end
+
+--- Resolve the C record layout for `ty` from `declarations`, preserving
+-- typedef-level `__attribute__((aligned(N)))` overrides along the typedef chain
+-- while keeping explicit `struct/union` tags isolated from over-aligned typedefs.
+function find_layout(declarations: const {Declaration}, ty: CType): CRecordLayout?
+  const base = normalized(ty)
+  local current = strip_outer_qualifiers(ty)
+  while true do
+    case current
+    when typedef(origin, inner) then
+      for i = 1, #declarations do
+        const decl = declarations[i]
+        const layout? = decl.layout
+        if layout then
+          case strip_outer_qualifiers(decl.ty)
+          when typedef(decl_origin) then
+            if same_origin(origin, decl_origin) then return layout end
+          end
+        end
+      end
+      current = strip_outer_qualifiers(inner)
+    else break
+    end
+  end
+  local fallback: CRecordLayout? = nil
+  for i = 1, #declarations do
+    const decl = declarations[i]
+    const layout? = decl.layout
+    if layout then
+      const decl_ty = strip_outer_qualifiers(decl.ty)
+      case decl_ty
+      when tag() then if base:same(decl_ty) then return layout end
+      else if not fallback and base:same(normalized(decl_ty)) then fallback = layout end
+      end
+    end
+  end
+  return fallback
+end

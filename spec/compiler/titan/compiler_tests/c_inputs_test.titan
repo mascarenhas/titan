@@ -219,3 +219,20 @@ function test_blocked_field_evidence_validation(_: test.Context)
     c.CRecordLayout(4, 4, {container, alias_field}, {c.BlockedField("mtime", "42", c.BlockedFieldKind.unsupported())}), nil)
   checked({}, {collide, nested}, "collides with alias")
 end
+
+function test_overaligned_typedef_record_layout_validation(_: test.Context)
+  const tag_orig = origin("over_aligned", c.Namespace.tag())
+  const td_orig = origin("over_aligned", c.Namespace.ordinary())
+  const tag_ty = c.CType.tag(tag_orig, c.TagKind.c_struct(), true)
+  const td_ty = c.CType.typedef(td_orig, tag_ty)
+  const val_field = field("value", 0, {})
+  -- Typedef with __attribute__((aligned(32))) keeps sizeof == 4 while raising alignment to 32.
+  checked({}, {c.Declaration(td_orig, td_ty, c.CRecordLayout(4, 32, {val_field}), nil)})
+  checked({}, {c.Declaration(td_orig, c.CType.typedef(td_orig, c.CType.qualified(tag_ty, true, false)),
+                             c.CRecordLayout(4, 32, {val_field}), nil)})
+  checked({}, {c.Declaration(origin("g_over", c.Namespace.ordinary()), c.CType.qualified(td_ty, true, false),
+                             c.CRecordLayout(4, 32, {val_field}), nil, c.CValue.lvalue(true))})
+  -- Bare tag still requires size % alignment == 0, and non-power-of-2 alignments stay rejected.
+  checked({}, {c.Declaration(tag_orig, tag_ty, c.CRecordLayout(4, 32, {val_field}), nil)}, "invalid C record layout extent")
+  checked({}, {c.Declaration(td_orig, td_ty, c.CRecordLayout(4, 6, {val_field}), nil)}, "invalid C record layout extent")
+end

@@ -114,18 +114,28 @@ local function Module:c_layout(ty: types.Type, span: source.Span, writing: boole
   when foreign(ct) then
     const base, immutable = cmodel.normalized(ct)
     if writing and immutable then raise problem(span, "ConstCField", "write through a const C aggregate") end
-    local previous: cmodel.CRecordLayout?
     const declarations = self.ir.c_declarations
+    local seen_size: integer? = nil
     for i = 1, #declarations do
       const decl = declarations[i]
-      if decl.layout and base:same(cmodel.normalized(decl.ty)) then
-        if previous and (previous.size ~= decl.layout.size or previous.alignment ~= decl.layout.alignment) then
+      const candidate? = decl.layout
+      if candidate and base:same(cmodel.normalized(decl.ty)) then
+        if seen_size and seen_size ~= candidate.size then
           raise problem(span, "InvalidLayout", "conflicting layouts for the same C aggregate")
         end
-        previous = decl.layout
+        seen_size = candidate.size
+        for j = 1, i - 1 do
+          const prev = declarations[j]
+          const prev_layout? = prev.layout
+          if prev_layout and cmodel.same_outer_layout_type(prev.ty, decl.ty) and
+             prev_layout.alignment ~= candidate.alignment then
+            raise problem(span, "InvalidLayout", "conflicting layouts for the same C aggregate")
+          end
+        end
       end
     end
-    if previous then return previous end
+    const found? = cmodel.find_layout(declarations, ct)
+    if found then return found end
   end
   raise problem(span, "MissingLayout", "C aggregate lacks a layout from its translation unit")
 end

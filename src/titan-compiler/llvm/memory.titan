@@ -11,11 +11,7 @@ local record Owned
 end
 
 local function Image:c_layout(ty: cmodel.CType): cmodel.CRecordLayout?
-  for i = 1, #self.c_declarations do
-    const fact = self.c_declarations[i]
-    if fact.layout and fact.ty:same(ty) then return fact.layout end
-  end
-  return nil
+  return cmodel.find_layout(self.c_declarations, ty)
 end
 
 local function hex_bytes(raw: string): string

@@ -592,10 +592,16 @@ class Facts {
         if (!record || !record->getDefinition()) { byte(0); return; }
         byte(1);
         record = record->getDefinition();
-        emitted.insert(record);
         const auto &layout = ctx.getASTRecordLayout(record);
+        const uint64_t recordAlign = layout.getAlignment().getQuantity();
+        const uint64_t typeAlign = ctx.getTypeAlignInChars(q).getQuantity();
+        const uint64_t align = std::max(recordAlign, typeAlign);
+        if (align > UINT32_MAX) { error = "C type alignment is too large"; return; }
+        // Only suppress the tag closure entry when the layout has the tag's own
+        // alignment; an over-aligned typedef must not hide the underlying tag.
+        if (align == recordAlign) emitted.insert(record);
         wide(layout.getSize().getQuantity());
-        number(layout.getAlignment().getQuantity());
+        number(static_cast<uint32_t>(align));
         // Clang inserts IndirectFieldDecls immediately after their anonymous
         // container. Keep the promoted leaves in declaration order, with the
         // actual storage path rather than pretending they are extra fields.

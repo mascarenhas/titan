@@ -974,3 +974,46 @@ function test_noncanonical_option_and_mutable_interface_field_rejection(_: test.
                 iface_strings .. iface_owners .. iface_types .. iface_decls),
          "mutable interface field")
 end
+
+function test_owned_typedef_const_element_and_qualifier_rules(_: test.Context)
+  const hdr_char_orig = c.Origin("pack:include", "cffi_owned.h", c.Namespace.ordinary(), "file", "ffi_const_char")
+  const hdr_ptr_orig = c.Origin("pack:include", "cffi_owned.h", c.Namespace.ordinary(), "file", "ConstIntPtr")
+  const mod_ptr_orig = c.Origin("module:m", "m.titan", c.Namespace.ordinary(), "file", "ModConstPtr")
+  const c_char = c.CType.plain_char(true)
+  const c_int = c.CType.integer(3, 32, true)
+  const const_char = c.CType.qualified(c_char, true, false)
+  const const_int = c.CType.qualified(c_int, true, false)
+  const ffi_const_char = c.CType.typedef(hdr_char_orig, const_char)
+  const hdr_const_ptr = c.CType.typedef(hdr_ptr_orig, c.CType.pointer(const_int))
+  const mod_const_ptr = c.CType.typedef(mod_ptr_orig, c.CType.pointer(const_int))
+  const spec = destination()
+  const ok_types: const {types.Type} = {
+    types.Type.owned(c.CType.array(ffi_const_char, nil)),
+    types.Type.owned(c.CType.pointer(ffi_const_char)),
+    types.Type.owned(hdr_const_ptr),
+  }
+  for i = 1, #ok_types do
+    const var_exp = types.Export.variable("ok_" .. i, ok_types[i], false)
+    case metadata.encode_public(snapshot({var_exp}), spec)
+    when ok(bytes) then
+      case metadata.read_public(bytes, "m", spec, metadata.reader(), After(nil))
+      when ok(decoded) then
+        case decoded.exports[1]
+        when variable(_, got_ty) then test.assert(got_ty:same(ok_types[i]))
+        else raise "expected owned variable export" end
+      else raise "failed to decode accepted owned typedef const storage" end
+    when failed(issues) then raise "unexpectedly rejected owned typedef const storage: " .. message(issues[1])
+    when cancelled() then raise "unexpected cancellation" end
+  end
+  -- Direct const/volatile qualifiers and module-aliased `const *T` stay rejected.
+  reject(metadata.encode_public(snapshot({types.Export.variable("b1",
+    types.Type.owned(c.CType.pointer(const_int)), false)}), spec), "const owned element")
+  reject(metadata.encode_public(snapshot({types.Export.variable("b2",
+    types.Type.owned(c.CType.array(const_char, nil)), false)}), spec), "const owned element")
+  reject(metadata.encode_public(snapshot({types.Export.variable("b3",
+    types.Type.owned(mod_const_ptr), false)}), spec), "const owned element")
+  reject(metadata.encode_public(snapshot({types.Export.variable("b4",
+    types.Type.owned(c.CType.pointer(c.CType.qualified(c_int, false, true))), false)}), spec), "qualified owned storage")
+  reject(metadata.encode_public(snapshot({types.Export.variable("b5",
+    types.Type.owned(c.CType.qualified(c.CType.pointer(c_int), true, false)), false)}), spec), "qualified owned storage")
+end

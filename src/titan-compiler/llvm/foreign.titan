@@ -28,20 +28,21 @@ local function width(bits: integer): integer
 end
 
 local function Image:c_object(ct: cmodel.CType): CObject
-  const base = cmodel.normalized(ct)
-  const found? = self.c_extents[base]
+  const exact = cmodel.strip_outer_qualifiers(ct)
+  const found? = self.c_extents[exact]
   if found then return found end
+  const base = cmodel.normalized(exact)
   -- Borrowed raw arguments use the destination Lua representation. They
   -- remain traced at managed Titan boundaries, not inside a C descriptor.
   case abi.parameter(types.Type.foreign(base))
   when boxed() then
     const layout = self.spec.runtime_layout:structure("TValue")
     const slot = CObject(layout.size, layout.alignment, void, false)
-    self.c_extents[base] = slot
+    self.c_extents[exact] = slot
     return slot
   when collectable() then
     const slot = CObject(self.pointer_bytes, self.pointer_bytes, ptr, false)
-    self.c_extents[base] = slot
+    self.c_extents[exact] = slot
     return slot
   end
   -- An existing C lvalue can be a flexible header. Clang's sizeof is the
@@ -49,14 +50,14 @@ local function Image:c_object(ct: cmodel.CType): CObject
   case base
   when tag(_, _, _, _, carrier) then
     if carrier then return self:c_object(carrier:ty()) end
-    const aggregate? = self:c_layout(base)
+    const aggregate? = self:c_layout(exact)
     if aggregate then
-      const slot = CObject(aggregate.size,aggregate.alignment,void,false)
-      self.c_extents[base] = slot
+      const slot = CObject(aggregate.size, aggregate.alignment, void, false)
+      self.c_extents[exact] = slot
       return slot
     end
   end
-  const size, align = abi.allocated_storage(base, self.spec, self.c_declarations)
+  const size, align = abi.allocated_storage(exact, self.spec, self.c_declarations)
   local memory, signed = void, false
   case base
   when integer(_, bits, sign) then memory, signed = width(bits), sign
@@ -68,7 +69,7 @@ local function Image:c_object(ct: cmodel.CType): CObject
     case kind when f32() then memory = i32 when f64() then memory = f64 end
   end
   const object = CObject(size, align, memory, signed)
-  self.c_extents[base] = object
+  self.c_extents[exact] = object
   return object
 end
 

@@ -23,6 +23,7 @@ local os = import "os"
 local path = import "path"
 local strings = import "string"
 local test = import "test"
+local abi = import "titan-compiler.abi"
 local checker = import "titan-compiler.checker"
 local clang = import "titan-compiler.clang"
 local c = import "titan-compiler.cmodel"
@@ -1365,4 +1366,48 @@ end
     test.assert(res.checked == nil and #res.issues > 0, "forged titan_scope_token was unexpectedly accepted")
   when cancelled() then raise "unexpected cancellation"
   end
+
+  -- Item 62 #3 (nominal_storage@639): over-aligned typedef preserves __attribute__((aligned(N)))
+  -- without clobbering the underlying tag's natural alignment, and abi.layout rejects over-aligned
+  -- nominal fields while accepting the underlying tag in the same declaration list.
+  fs.write_file(path.join(work, "over_aligned.h"), [==[
+typedef struct over_aligned { int value; } over_aligned __attribute__((aligned(32)));
+typedef over_aligned over_alias;
+typedef struct over_aligned plain_alias;
+]==])
+  const over_env = header_env(work, "over_mod", "over_aligned.h")
+  const over_decls = ok(client:resolve(linux.spec, over_env, {
+    q_type("over_aligned"),
+    q_type("over_alias"),
+    q_tag("over_aligned"),
+    q_type("plain_alias"),
+  }, running)).declarations
+  test.assert(over_decls[1].layout ~= nil and over_decls[1].layout.size == 4 and over_decls[1].layout.alignment == 32,
+    "over_aligned typedef must report size=4, alignment=32")
+  test.assert(over_decls[2].layout ~= nil and over_decls[2].layout.size == 4 and over_decls[2].layout.alignment == 32,
+    "chained over_alias typedef must report size=4, alignment=32")
+  test.assert(over_decls[3].layout ~= nil and over_decls[3].layout.size == 4 and over_decls[3].layout.alignment == 4,
+    "underlying struct over_aligned tag must keep size=4, alignment=4")
+  test.assert(over_decls[4].layout ~= nil and over_decls[4].layout.size == 4 and over_decls[4].layout.alignment == 4,
+    "plain_alias typedef must report size=4, alignment=4")
+  const owner_id = types.Owner("over_mod", "Owner", types.OwnerKind.record_type())
+  const ok_lay = abi.layout(owner_id, {types.Field("ok_obj", types.Type.foreign(over_decls[3].ty), true, 0)},
+                            linux.spec, nil, over_decls)
+  test.assert(ok_lay.size == 4 and ok_lay.alignment == 4, "struct over_aligned field must succeed with align 4")
+  local over_err: string? = nil
+  do
+    const _ = abi.layout(owner_id, {types.Field("bad_obj", types.Type.foreign(over_decls[1].ty), true, 0)},
+                         linux.spec, nil, over_decls)
+  catch
+    if error is abi.LayoutError then over_err = (error as abi.LayoutError).message else raise end
+  end
+  test.assert(over_err ~= nil and strings.find(over_err, "field exceeds Lua payload alignment: bad_obj") ~= nil,
+    "expected over-aligned typedef field rejection, got: " .. (over_err or "<nil>"))
+  -- Also verify checker alignof/sizeof distinguish over_aligned (32) vs plain_alias (4).
+  const _ = check_ok(linux.spec, client, cfg, "over_chk", path.join(work, "over_chk.titan"), [[
+foreign import "over_aligned.h"
+function check_aligns(): integer
+  return foreign over_aligned.alignof + foreign over_alias.alignof + foreign plain_alias.alignof
+end
+]], {})
 end

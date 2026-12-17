@@ -164,15 +164,27 @@ local function scalar_bits(ty: cmodel.CType, target: targets.TargetSpec): intege
   return nil
 end
 
-local function Evidence:layout(layout: cmodel.CRecordLayout, ty: cmodel.CType)
+local function has_typedef(ty: cmodel.CType): boolean
+  case ty
+  when typedef() then return true
+  when qualified(inner) then return has_typedef(inner)
+  else return false end
+end
+
+local function Evidence:layout(layout: cmodel.CRecordLayout, ty: cmodel.CType, raw: cmodel.CType)
   local is_union = false
   case ty
   when tag(_, kind, complete) then
     if not complete then invalid("incomplete C layout owner") end
     case kind when c_union() then is_union = true when c_enum() then invalid("enum used as C layout") end
   else invalid("non-record C layout owner") end
+  -- A typedef with __attribute__((aligned(N))) raises alignment without
+  -- changing the underlying struct/union sizeof; bare tags still require
+  -- size to be a multiple of alignment.
   if layout.size < 0 or layout.size > 0x0fffffffffffffff or not aligned(layout.alignment) or
-     layout.size % layout.alignment ~= 0 or #layout.fields > 65535 then invalid("invalid C record layout extent") end
+     (not has_typedef(raw) and layout.size % layout.alignment ~= 0) or #layout.fields > 65535 then
+    invalid("invalid C record layout extent")
+  end
   const bits = layout.size * 8
   const names: {string: boolean} = {}
   const physical = layout:physical_count()
@@ -264,7 +276,7 @@ local function Evidence:declaration(decl: cmodel.Declaration)
   self:origin(decl.origin)
   self:visit(decl.ty, 1)
   const base, immutable = cmodel.normalized(decl.ty)
-  if decl.layout then self:layout(decl.layout, base) end
+  if decl.layout then self:layout(decl.layout, base, decl.ty) end
   local is_macro = false
   case decl.origin.namespace when macro() then is_macro = true end
   const macro? = decl.macro

@@ -83,11 +83,33 @@ local function owned_element(storage: cmodel.CType): cmodel.CType
   else raise Problem.invalid("owned storage must be a pointer or counted array") end
 end
 
+-- Match checker/relations.titan:outer_qualified: reject outer qualifiers on
+-- the owned shape itself, direct qualifiers on an array's elements, and direct
+-- qualifiers on a written (or module-aliased) pointer's pointee, while
+-- allowing typedef-carried const elements (e.g. `owned ffi_const_char[]` or a
+-- header typedef of `const T *`).
+local function check_owned_qualifiers(storage: cmodel.CType, written: boolean)
+  case storage
+  when typedef(origin, base) then
+    check_owned_qualifiers(base, written and strings.sub(origin.root, 1, 7) == "module:")
+  when qualified() then invalid("qualified owned storage")
+  when pointer(item) then
+    if written then
+      case item when qualified(_, immutable) then
+        invalid(immutable and "const owned element" or "qualified owned storage")
+      end
+    end
+  when array(item) then
+    case item when qualified(_, immutable) then
+      invalid(immutable and "const owned element" or "qualified owned storage")
+    end
+  end
+end
+
 local function check_storage(storage: cmodel.CType): cmodel.CType
+  check_owned_qualifiers(storage, true)
   const element = owned_element(storage)
-  const base, immutable = cmodel.normalized(element)
-  if immutable then invalid("const owned element") end
-  case base
+  case cmodel.normalized(element)
   when void_type() then invalid("void owned element")
   when function_type() then invalid("function owned element")
   when array(_, count) then if not count or count < 1 then invalid("incomplete owned element") end

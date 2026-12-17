@@ -68,21 +68,18 @@ local function Plan:c_extent(ty: c.CType, depth: integer, borrowed: boolean?): E
       return Extent(tvalue.size, tvalue.alignment)
     end
     if not complete then raise LayoutError("incomplete C type: " .. origin.name) end
-    for i = 1, #self.declarations do
-      const decl = self.declarations[i]
-      const layout? = decl.layout
-      if layout and base:same(c.normalized(decl.ty)) then
-        for j = 1, layout:physical_count() do
-          const field = layout.fields[j]
-          if field.is_flexible or not self:c_extent(field.ty, depth + 1, borrowed) then
-            raise LayoutError("C aggregate contains a flexible or traced member: " .. field.name)
-          end
+    const selected? = c.find_layout(self.declarations, ty)
+    if selected then
+      for j = 1, selected:physical_count() do
+        const field = selected.fields[j]
+        if field.is_flexible or not self:c_extent(field.ty, depth + 1, borrowed) then
+          raise LayoutError("C aggregate contains a flexible or traced member: " .. field.name)
         end
-        if layout.size < 1 or layout.alignment < 1 or (layout.alignment & (layout.alignment - 1)) ~= 0 then
-          raise LayoutError("invalid C object extent: " .. origin.name)
-        end
-        return Extent(layout.size, layout.alignment)
       end
+      if selected.size < 1 or selected.alignment < 1 or (selected.alignment & (selected.alignment - 1)) ~= 0 then
+        raise LayoutError("invalid C object extent: " .. origin.name)
+      end
+      return Extent(selected.size, selected.alignment)
     end
     raise LayoutError("missing complete C layout: " .. origin.name)
   else raise LayoutError("C field is not a storable object")

@@ -16,11 +16,8 @@ local function State:c_layout(ty: cmodel.CType, at: source.Span): cmodel.CRecord
     if not name or name == "" then return nil end
     const unit? = self.c
     if unit and unit.answer then
-      const declarations = unit.answer.declarations
-      for i = 1, #declarations do
-        const decl = declarations[i]
-        if decl.layout and unqualified(decl.ty):same(unqualified(ty)) then return decl.layout end
-      end
+      const layout? = cmodel.find_layout(unit.answer.declarations, ty)
+      if layout then return layout end
     end
     if strings.sub(name, 1, 1) ~= "@" then
       const type_decl? = self:question(cmodel.Query.type_name(name, at))
