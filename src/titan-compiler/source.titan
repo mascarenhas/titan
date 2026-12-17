@@ -54,3 +54,13 @@ end
 function Span:text(): string
   return strings.sub(self.file.bytes, self.first, self.limit - 1)
 end
+
+--- Locale-independent unsigned byte ordering for protocol and catalog names.
+function byte_less(a: string, b: string): boolean
+  const count = #a < #b and #a or #b
+  for i = 1, count do
+    const ba, bb = strings.byte(a, i), strings.byte(b, i)
+    if ba ~= bb then return ba < bb end
+  end
+  return #a < #b
+end

@@ -1,4 +1,4 @@
--- Version 5 of the local service protocol. This transient format does not
+-- Version 6 of the local service protocol. This transient format does not
 -- describe provider metadata. All lengths and indexes are little-endian u32.
 local record Reader
   const data: string
@@ -236,7 +236,7 @@ local function Reader:layout(): cmodel.CRecordLayout?
   const blocked: {cmodel.BlockedField} = {}
   for i = 1, self:count() do
     const name, expansion = self:text(), self:text()
-    if name == "" or alias_names[name] or (i > 1 and not (blocked[i - 1].name < name)) then
+    if name == "" or alias_names[name] or (i > 1 and not source.byte_less(blocked[i - 1].name, name)) then
       raise Failure("ClangProtocol", "invalid blocked C field")
     end
     blocked[i] = cmodel.BlockedField(name, expansion, self:blocked_kind())

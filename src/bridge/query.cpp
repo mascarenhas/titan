@@ -4,6 +4,7 @@
 #include <clang/AST/Expr.h>
 #include <clang/AST/RecordLayout.h>
 #include <clang/AST/TypeLoc.h>
+#include <clang/Basic/Builtins.h>
 #include <clang/Basic/FileManager.h>
 #include <clang/Basic/SourceManager.h>
 #include <clang/Frontend/CompilerInstance.h>
@@ -936,6 +937,26 @@ class Facts {
         return false;
     }
 
+    static bool isFloatingConstantBuiltin(unsigned id) {
+        switch (id) {
+        case Builtin::BI__builtin_inf:
+        case Builtin::BI__builtin_inff:
+        case Builtin::BI__builtin_infl:
+        case Builtin::BI__builtin_huge_val:
+        case Builtin::BI__builtin_huge_valf:
+        case Builtin::BI__builtin_huge_vall:
+        case Builtin::BI__builtin_nan:
+        case Builtin::BI__builtin_nanf:
+        case Builtin::BI__builtin_nanl:
+        case Builtin::BI__builtin_nans:
+        case Builtin::BI__builtin_nansf:
+        case Builtin::BI__builtin_nansl:
+            return true;
+        default:
+            return false;
+        }
+    }
+
     static bool isUnsupportedCallOrAddressMacro(const Expr *expr) {
         expr = expr->IgnoreParens();
         if (auto *u = llvm::dyn_cast<UnaryOperator>(expr)) {
@@ -943,12 +964,12 @@ class Facts {
             if (u->getOpcode() == UO_Deref) {
                 const Expr *sub = u->getSubExpr()->IgnoreParens();
                 if (auto *call = llvm::dyn_cast<CallExpr>(sub))
-                    return call->getNumArgs() > 0 && call->getBuiltinCallee() == 0;
+                    return call->getNumArgs() > 0 && !isFloatingConstantBuiltin(call->getBuiltinCallee());
                 return false;
             }
         }
         if (auto *call = llvm::dyn_cast<CallExpr>(expr))
-            return call->getNumArgs() > 0 && call->getBuiltinCallee() == 0;
+            return call->getNumArgs() > 0 && !isFloatingConstantBuiltin(call->getBuiltinCallee());
         if (auto *sub = llvm::dyn_cast<ArraySubscriptExpr>(expr)) {
             if (llvm::isa<CallExpr>(sub->getBase()->IgnoreParenImpCasts())) return true;
         }

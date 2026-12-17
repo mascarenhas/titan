@@ -104,7 +104,7 @@ local function resolve_fail(client: c.Queries, p: target.TargetPack, env: c.Envi
                             questions: const {c.Query}, needle: string)
   test.assert(#needle > 0, "resolve_fail requires a discriminating substring")
   case client:resolve(p.spec, env, questions, running)
-  when ok(_) then raise "expected TCQ5 failure containing '" .. needle .. "', but succeeded"
+  when ok(_) then raise "expected TCQ6 failure containing '" .. needle .. "', but succeeded"
   when cancelled() then raise "unexpected cancellation"
   when failed(issues) then
     const msg = issue_msg(issues[1])
@@ -910,8 +910,10 @@ typedef struct ffi_unsupported_record {
   int self_id;
   union { int prom_blk; };
   int bomb_blk;
+  int Zoo;
+  int apple;
 } ffi_unsupported_record;
-static ffi_unsupported_record ffi_unsupported_value = { 1, 2, 3, 4, 5, 6, 7, { 8 }, 9 };
+static ffi_unsupported_record ffi_unsupported_value = { 1, 2, 3, 4, 5, 6, 7, { 8 }, 9, 10, 11 };
 static ffi_projection_bad ffi_projection_bad_value = { 17 };
 #define projected nested.leaf
 #define val_42 42
@@ -924,6 +926,8 @@ static ffi_projection_bad ffi_projection_bad_value = { 17 };
 #define function_like(v) v
 #define self_id self_id
 #define prom_blk (1 + 2)
+#define Zoo 101
+#define apple 102
 ]])
   blk_src:write("#define BLK_E0\n")
   for k = 1, 20 do blk_src:write("#define BLK_E" .. k .. " BLK_E" .. (k - 1) .. " BLK_E" .. (k - 1) .. "\n") end
@@ -971,6 +975,8 @@ static ffi_projection_bad ffi_projection_bad_value = { 17 };
     {"ptr_arrow", "a->b"},
     {"prom_blk", "(1 + 2)"},
     {"bomb_blk", "<macro expansion failed>"},
+    {"Zoo", "101"},
+    {"apple", "102"},
   }
   for i = 1, #expect_unsup do
     const fname, fexp = expect_unsup[i][1], expect_unsup[i][2]
@@ -1011,6 +1017,8 @@ end
   fs.write_file(path.join(work, "item49_crt.h"), [[
 #include <errno.h>
 #include <math.h>
+#include <stdlib.h>
+#include <string.h>
 typedef struct ffi_crt_stream { int marker; } ffi_crt_stream;
 static ffi_crt_stream ffi_crt_streams[3] = { { 0 }, { 17 }, { 29 } };
 static ffi_crt_stream *ffi_crt_iob_func(unsigned index) { return &ffi_crt_streams[index]; }
@@ -1021,17 +1029,20 @@ static int crt_scalar = 9;
 #define ffi_crt_indexed (&ffi_crt_iob()[1])
 #define ffi_crt_deref_arg (*ffi_crt_iob_func(1))
 #define ffi_crt_subscript (ffi_crt_iob()[1])
+#define ffi_crt_malloc (malloc(64))
+#define ffi_crt_memcmp (memcmp("a", "b", 1))
 #define ffi_crt_base (ffi_crt_iob())
 #define ffi_crt_cast_ptr ((int *)&crt_scalar)
 ]])
   const crt_env = header_env(work, "item49_crt", "item49_crt.h")
   const crt_ok = ok(client:resolve(p.spec, crt_env, {
     q_val("ffi_crt_iob_func"), q_val("ffi_crt_iob"), q_val("ffi_crt_base"),
-    q_val("errno"), q_val("NAN"), q_val("INFINITY"), q_val("ffi_crt_cast_ptr"),
+    q_val("errno"), q_val("NAN"), q_val("INFINITY"), q_val("HUGE_VAL"), q_val("ffi_crt_cast_ptr"),
   }, running)).declarations
-  test.assert(#crt_ok == 7)
+  test.assert(#crt_ok == 8)
   const crt_rej: const {string} = {
     "ffi_crt_stdout", "ffi_crt_stderr", "ffi_crt_indexed", "ffi_crt_deref_arg", "ffi_crt_subscript",
+    "ffi_crt_malloc", "ffi_crt_memcmp",
   }
   for i = 1, #crt_rej do
     resolve_fail(client, p, crt_env, {q_val(crt_rej[i])},
