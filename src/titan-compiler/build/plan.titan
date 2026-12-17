@@ -69,6 +69,11 @@ local function format_main_type(ty: types.Type): string
     when callable() then return "(" .. format_main_type(inner) .. ")?"
     when foreign() then return "(" .. format_main_type(inner) .. ")?"
     when owned() then return "(" .. format_main_type(inner) .. ")?"
+    when array(qualifier) then
+      case qualifier
+      when mutable() then return format_main_type(inner) .. "?"
+      else return "(" .. format_main_type(inner) .. ")?"
+      end
     else return format_main_type(inner) .. "?"
     end
   when array(qualifier, element) then
@@ -81,7 +86,7 @@ local function format_main_type(ty: types.Type): string
   when map(key, element) then
     return "{" .. format_main_type(key) .. ": " .. format_main_type(element) .. "}"
   when callable(sig) then
-    return "function" .. format_main_sig(sig, nil)
+    return "function " .. format_main_sig(sig, nil)
   when nominal(owner, args) then
     const base = owner.module .. "." .. owner.name
     if #args == 0 then return base end
@@ -96,6 +101,140 @@ local function format_main_type(ty: types.Type): string
     return out:drain()
   else return ty:display()
   end
+end
+
+local function format_syntax_c_type(ty: syntax.TypeSyntax): string
+  case ty.kind
+  when c_name(id) then return id.text
+  when c_pointer(base, immutable) then
+    return (immutable and "const *" or "*") .. format_syntax_c_type(base)
+  when c_array(element, immutable) then
+    return (immutable and "const " or "") .. format_syntax_c_type(element) .. "[]"
+  when c_function(inputs, result, variadic) then
+    const out = strings.writer()
+    defer out:close()
+    out:write("function (")
+    for i = 1, #inputs do
+      if i > 1 then out:write(", ") end
+      out:write(format_syntax_c_type(inputs[i]))
+    end
+    if variadic then
+      if #inputs > 0 then out:write(", ") end
+      out:write("...")
+    end
+    out:write("): " .. format_syntax_c_type(result))
+    return out:drain()
+  when grouped(inner) then return "(" .. format_syntax_c_type(inner) .. ")"
+  else return format_syntax_type(ty)
+  end
+end
+
+local function format_syntax_type_list(list: syntax.TypeList, parens: boolean): string
+  const out = strings.writer()
+  defer out:close()
+  const single = not parens and #list.fixed == 1 and not list.tail
+  if not single then out:write("(") end
+  for i = 1, #list.fixed do
+    if i > 1 then out:write(", ") end
+    out:write(format_syntax_type(list.fixed[i]))
+  end
+  const tail? = list.tail
+  if tail then
+    if #list.fixed > 0 then out:write(", ") end
+    out:write("...: " .. format_syntax_type(tail.annotation))
+  end
+  if not single then out:write(")") end
+  return out:drain()
+end
+
+local function format_syntax_type(ty: syntax.TypeSyntax): string
+  case ty.kind
+  when nil_type() then return "nil"
+  when boolean() then return "boolean"
+  when integer() then return "integer"
+  when float() then return "float"
+  when string() then return "string"
+  when value() then return "value"
+  when named(id) then return id.text
+  when qualified(mod, id) then return mod.text .. "." .. id.text
+  when applied(base, arguments) then
+    const out = strings.writer()
+    defer out:close()
+    out:write(format_syntax_type(base) .. "<|")
+    for i = 1, #arguments.items do
+      if i > 1 then out:write(", ") end
+      out:write(format_syntax_type(arguments.items[i]))
+    end
+    out:write("|>")
+    return out:drain()
+  when grouped(inner) then return "(" .. format_syntax_type(inner) .. ")"
+  when callable(inputs, results) then
+    const ret = results and format_syntax_type_list(results, false) or "()"
+    return "function " .. format_syntax_type_list(inputs, true) .. ": " .. ret
+  when array(element) then return "{" .. format_syntax_type(element) .. "}"
+  when qualified_array(element, is_view) then
+    return (is_view and "const? " or "const ") .. "{" .. format_syntax_type(element) .. "}"
+  when map(key, element) then
+    return "{" .. format_syntax_type(key) .. ": " .. format_syntax_type(element) .. "}"
+  when option(inner) then
+    case inner.kind
+    when callable() then return "(" .. format_syntax_type(inner) .. ")?"
+    when qualified_array() then return "(" .. format_syntax_type(inner) .. ")?"
+    when c_name() then return "(" .. format_syntax_type(inner) .. ")?"
+    when c_pointer() then return "(" .. format_syntax_type(inner) .. ")?"
+    when c_array() then return "(" .. format_syntax_type(inner) .. ")?"
+    when c_function() then return "(" .. format_syntax_type(inner) .. ")?"
+    when owned() then return "(" .. format_syntax_type(inner) .. ")?"
+    else return format_syntax_type(inner) .. "?"
+    end
+  when c_name() then return "foreign " .. format_syntax_c_type(ty)
+  when c_pointer() then return "foreign " .. format_syntax_c_type(ty)
+  when c_array() then return "foreign " .. format_syntax_c_type(ty)
+  when c_function() then return "foreign " .. format_syntax_c_type(ty)
+  when owned(storage) then return "owned " .. format_syntax_c_type(storage)
+  end
+end
+
+local function format_syntax_func_sig(type_params: const {syntax.TypeParameter}, params: const {syntax.Parameter},
+                                      results: const {syntax.TypeSyntax}, vararg: syntax.Tail?,
+                                      flex: syntax.Tail?): string
+  const out = strings.writer()
+  defer out:close()
+  if #type_params > 0 then
+    out:write("<|")
+    for i = 1, #type_params do
+      if i > 1 then out:write(", ") end
+      out:write(type_params[i].name.text)
+    end
+    out:write("|>")
+  end
+  out:write("(")
+  for i = 1, #params do
+    if i > 1 then out:write(", ") end
+    out:write(format_syntax_type(params[i].annotation))
+  end
+  if vararg then
+    if #params > 0 then out:write(", ") end
+    out:write("...: " .. format_syntax_type(vararg.annotation))
+  end
+  out:write("): ")
+  if #results == 0 and not flex then
+    out:write("()")
+  elseif #results == 1 and not flex then
+    out:write(format_syntax_type(results[1]))
+  else
+    out:write("(")
+    for i = 1, #results do
+      if i > 1 then out:write(", ") end
+      out:write(format_syntax_type(results[i]))
+    end
+    if flex then
+      if #results > 0 then out:write(", ") end
+      out:write("...: " .. format_syntax_type(flex.annotation))
+    end
+    out:write(")")
+  end
+  return out:drain()
 end
 
 local function format_main_sig(sig: types.Signature, scheme: types.Scheme?): string
@@ -181,9 +320,34 @@ local function describe_main_entry(modname: string, entries: const {types.Export
   return nil
 end
 
+local function describe_syntax_func(name: string, decls: const {syntax.Decl}, want_local: boolean): string?
+  for i = 1, #decls do
+    const d = decls[i]
+    if d.is_local == want_local then
+      case d.kind
+      when func(id, params, results, _, type_params, vararg, flex) then
+        if id.text == "main" then
+          const sig = format_syntax_func_sig(type_params, params, results, vararg, flex)
+          if want_local then
+            return "module '" .. name .. "' defines 'main' as a local function with signature '" ..
+                   sig .. "', expected an exported function with signature '({string}): integer'"
+          end
+          return "module '" .. name .. "' defines 'main' with signature '" ..
+                 sig .. "', expected '({string}): integer'"
+        end
+      end
+    end
+  end
+  return nil
+end
+
 local function describe_main_root(name: string, item: resolver.SourceModule): string?
+  const pub_fn? = describe_syntax_func(name, item.tree.declarations, false)
+  if pub_fn then return pub_fn end
   const pub_msg? = describe_main_entry(name, item.checked:declared_interface().exports, false)
   if pub_msg then return pub_msg end
+  const priv_fn? = describe_syntax_func(name, item.tree.declarations, true)
+  if priv_fn then return priv_fn end
   case item.checked:source_view()
   when source(_, priv) then
     const priv_msg? = describe_main_entry(name, priv, true)
@@ -191,6 +355,10 @@ local function describe_main_root(name: string, item: resolver.SourceModule): st
   end
   for i = 1, #item.tree.declarations do
     case item.tree.declarations[i].kind
+    when raw_func(id) then
+      if id.text == "main" then
+        return "module '" .. name .. "' defines 'main' as a foreign function, expected a function with signature '({string}): integer'"
+      end
     when import_module(id) then
       if id.text == "main" then
         return "module '" .. name .. "' defines 'main' as an import, expected a function with signature '({string}): integer'"

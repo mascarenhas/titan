@@ -72,6 +72,20 @@ function test_c_prototype_identity(_: test.Context)
   test.assert(not a:same(callback("first", true, c.CallConv.c(), {"regparm(1)"})))
   test.assert(not a:same(callback("first", false, c.CallConv.stdcall(), {"regparm(1)"})))
   test.assert(not a:same(callback("first", false, c.CallConv.c(), {"regparm(2)"})))
+
+  -- C11 6.2.7 CType:compatible preserves calling convention & ABI attributes while
+  -- ignoring top-level parameter qualifiers and matching unknown/known array extents.
+  const cint = c.CType.integer(3, 32, true)
+  const qcint = c.CType.qualified(cint, true, false)
+  const fn_c = c.CType.pointer(c.CType.function_type(c.Prototype({cint}, {"x"}, cint, false, c.CallConv.c(), {})))
+  const fn_cq = c.CType.pointer(c.CType.function_type(c.Prototype({qcint}, {"y"}, cint, false, c.CallConv.c(), {})))
+  const fn_win = c.CType.pointer(c.CType.function_type(c.Prototype({cint}, {"x"}, cint, false, c.CallConv.win64(), {})))
+  const fn_r1 = c.CType.pointer(c.CType.function_type(c.Prototype({cint}, {"x"}, cint, false, c.CallConv.c(), {"regparm(1)"})))
+  const fn_r2 = c.CType.pointer(c.CType.function_type(c.Prototype({cint}, {"x"}, cint, false, c.CallConv.c(), {"regparm(2)"})))
+  test.assert(fn_c:compatible(fn_cq) and fn_cq:compatible(fn_c))
+  test.assert(not fn_c:compatible(fn_win) and not fn_win:compatible(fn_c))
+  test.assert(not fn_r1:compatible(fn_r2) and not fn_r2:compatible(fn_r1))
+  test.assert(not fn_c:compatible(fn_r1))
 end
 
 function test_unit_origin_role_keys(_: test.Context)

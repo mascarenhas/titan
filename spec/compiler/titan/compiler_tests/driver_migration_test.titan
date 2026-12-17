@@ -896,6 +896,11 @@ function main(args: ct.Args): integer return #args end
     {"const main: integer = 1\n", "defines 'main' as a variable of type 'integer', expected a function with signature '({string}): integer'"},
     {"record main x: integer end\n", "defines 'main' as a record, expected a function with signature '({string}): integer'"},
     {"type main = integer\n", "defines 'main' as a type alias, expected a function with signature '({string}): integer'"},
+    {"function main(x: (const {string})?): integer return x and #x or 0 end\n", "defines 'main' with signature '((const {string})?): integer', expected '({string}): integer'"},
+    {"function main(x: {string: integer?}): integer return x[\"a\"] or 0 end\n", "defines 'main' with signature '({string: integer?}): integer', expected '({string}): integer'"},
+    {"type X = integer\nfunction main(a: X): integer return a end\n", "defines 'main' with signature '(X): integer', expected '({string}): integer'"},
+    {"function main(f: function (integer): integer): integer return f(1) end\n", "defines 'main' with signature '(function (integer): integer): integer', expected '({string}): integer'"},
+    {"local foreign function main(x: int): int return x end\n", "module 'bad' defines 'main' as a foreign function, expected a function with signature '({string}): integer'"},
   }
   for i = 1, #bad_mains do
     const f = resolver.memory({["src/bad.titan"] = bad_mains[i][1]})

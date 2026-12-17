@@ -308,14 +308,35 @@ function test_c_pointer_comparison_matrix(_: test.Context)
   rejected(c_cast_graph(p_cint, p_int), "Conversion")
   rejected(c_cast_graph(p_cvoid, p_int), "Conversion")
 
-  -- Item 65b (`cffi_counted_128`): c_bytes accepts both Titan integer and C integral counts (e.g. uint64_t/size_t).
-  const c_bytes_graph = function(count_ty: types.Type): diagnostic.Result<|tir.TirModule|>
+  -- B1: distinct calling conventions (`CallConv.c` vs `win64`) and ABI attributes (`regparm(1)` vs `regparm(2)`)
+  -- MUST remain rejected on both function-pointer comparisons and conversions!
+  const fn_win = cmodel.CType.pointer(cmodel.CType.function_type(
+      cmodel.Prototype({cint}, {"x"}, cint, false, cmodel.CallConv.win64(), {})))
+  const fn_r1 = cmodel.CType.pointer(cmodel.CType.function_type(
+      cmodel.Prototype({cint}, {"x"}, cint, false, cmodel.CallConv.c(), {"regparm(1)"})))
+  const fn_r2 = cmodel.CType.pointer(cmodel.CType.function_type(
+      cmodel.Prototype({cint}, {"x"}, cint, false, cmodel.CallConv.c(), {"regparm(2)"})))
+  rejected(c_compare_graph(fn_a, fn_win, tir.Predicate.eq()), "CComparison")
+  rejected(c_compare_graph(fn_r1, fn_r2, tir.Predicate.eq()), "CComparison")
+  rejected(c_cast_graph(fn_a, fn_win), "Conversion")
+  rejected(c_cast_graph(fn_r1, fn_r2), "Conversion")
+
+  -- Item 65b (`cffi_counted_128`) & B2: c_bytes accepts Titan integer, C plain_char, and <=64-bit C integers
+  -- on both `as` (`test_only=false`) and `is` (`test_only=true`), rejecting >64-bit integers (uint128),
+  -- enums with carrier, c_bool, floats, and options.
+  const c_bytes_graph = function(count_ty: types.Type, test_only: boolean): diagnostic.Result<|tir.TirModule|>
     const span = location()
     const p_char = types.Type.foreign(cmodel.CType.pointer(cmodel.CType.qualified(cmodel.CType.plain_char(), true, false)))
     const ptr = tir.Def(p_char, nil, span)
     const cnt = tir.Def(count_ty, nil, span)
+    const op = tir.Op.c_bytes(ptr, cnt, test_only)
+    if test_only then
+      const out = tir.Def(bool, nil, span)
+      const entry = tir.Block(span)
+      entry:seal(tir.Body({ptr, cnt}, {tir.Inst({out}, op, span)}, tir.Term.ret({out})))
+      return semantic(scalar_symbol({p_char, count_ty}, {bool}), {entry})
+    end
     const out = tir.Def(string_type, nil, span)
-    const op = tir.Op.c_bytes(ptr, cnt, false)
     const entry, done, failed = tir.Block(span), tir.Block(span), tir.Block(span)
     const err, trace = tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)
     const normal = result_edge(done, {out})
@@ -326,11 +347,22 @@ function test_c_pointer_comparison_matrix(_: test.Context)
     failed:seal(tir.Body({err, trace}, {}, tir.Term.propagate(err, trace)))
     return semantic(scalar_symbol({p_char, count_ty}, {string_type}), {entry, done, failed})
   end
-  ok(c_bytes_graph(int))
-  ok(c_bytes_graph(types.Type.foreign(cmodel.CType.integer(4, 64, false))))
-  ok(c_bytes_graph(types.Type.foreign(cint)))
-  ok(c_bytes_graph(types.Type.foreign(cmodel.CType.plain_char())))
-  rejected(c_bytes_graph(types.Type.foreign(cdbl)), "CType")
-  rejected(c_bytes_graph(types.Type.float()), "CType")
-  rejected(c_bytes_graph(int:optional()), "CType")
+  const u128_ty = types.Type.foreign(cmodel.CType.integer(6, 128, false))
+  const enum_ty = types.Type.foreign(cmodel.CType.tag(
+      cmodel.Origin("r", "a.h", cmodel.Namespace.tag(), "file", "E"),
+      cmodel.TagKind.c_enum(), true, nil, cmodel.CInteger(3, 32, false)))
+  const cbool_ty = types.Type.foreign(cmodel.CType.c_bool())
+  for i = 1, 2 do
+    const mode = i == 2
+    ok(c_bytes_graph(int, mode))
+    ok(c_bytes_graph(types.Type.foreign(cmodel.CType.integer(4, 64, false)), mode))
+    ok(c_bytes_graph(types.Type.foreign(cint), mode))
+    ok(c_bytes_graph(types.Type.foreign(cmodel.CType.plain_char()), mode))
+    rejected(c_bytes_graph(u128_ty, mode), "CType")
+    rejected(c_bytes_graph(enum_ty, mode), "CType")
+    rejected(c_bytes_graph(cbool_ty, mode), "CType")
+    rejected(c_bytes_graph(types.Type.foreign(cdbl), mode), "CType")
+    rejected(c_bytes_graph(types.Type.float(), mode), "CType")
+    rejected(c_bytes_graph(int:optional(), mode), "CType")
+  end
 end

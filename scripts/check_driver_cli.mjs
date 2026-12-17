@@ -634,6 +634,11 @@ await runCases(logPath, [
     write(`${src}/var_main.titan`, 'const main: integer = 1\n');
     write(`${src}/local_main.titan`, 'local function main(args: {string}): integer return #args end\n');
     write(`${src}/method_only.titan`, 'record R x: integer end\nfunction R:main() end\n');
+    write(`${src}/local_foreign.titan`, 'local foreign function main(x: int): int return x end\n');
+    write(`${src}/constopt.titan`, 'function main(x: (const {string})?): integer return x and #x or 0 end\n');
+    write(`${src}/optmap.titan`, 'function main(x: {string: integer?}): integer return x["a"] or 0 end\n');
+    write(`${src}/aliasarg.titan`, 'type X = integer\nfunction main(a: X): integer return a end\n');
+    write(`${src}/ftype.titan`, 'function main(f: function (integer): integer): integer return f(1) end\n');
     write(`${src}/no_main.titan`, 'function helper(): integer return 1 end\n');
     write(`${src}/good_main.titan`, 'function main(_: {string}): integer return 0 end\n');
     const exe = join(root, 'exe-diag-out/app');
@@ -649,6 +654,21 @@ await runCases(logPath, [
 
     const methOnly = runRaw(['--target-pack', resolve(linuxPack), '-t', src, '-o', 'exe-o-meth', '--exe', exe, 'method_only'], 1, cleanEnv());
     assert.ok(methOnly.stderr.includes("module 'method_only' does not define 'main'"), methOnly.stderr);
+
+    const locRaw = runRaw(['--target-pack', resolve(linuxPack), '-t', src, '-o', 'exe-o-lraw', '--exe', exe, 'local_foreign'], 1, cleanEnv());
+    assert.ok(locRaw.stderr.includes("module 'local_foreign' defines 'main' as a foreign function, expected a function with signature '({string}): integer'"), locRaw.stderr);
+
+    const constOpt = runRaw(['--target-pack', resolve(linuxPack), '-t', src, '-o', 'exe-o-copt', '--exe', exe, 'constopt'], 1, cleanEnv());
+    assert.ok(constOpt.stderr.includes("defines 'main' with signature '((const {string})?): integer', expected '({string}): integer'"), constOpt.stderr);
+
+    const optMap = runRaw(['--target-pack', resolve(linuxPack), '-t', src, '-o', 'exe-o-omap', '--exe', exe, 'optmap'], 1, cleanEnv());
+    assert.ok(optMap.stderr.includes("defines 'main' with signature '({string: integer?}): integer', expected '({string}): integer'"), optMap.stderr);
+
+    const aliasArg = runRaw(['--target-pack', resolve(linuxPack), '-t', src, '-o', 'exe-o-alias', '--exe', exe, 'aliasarg'], 1, cleanEnv());
+    assert.ok(aliasArg.stderr.includes("defines 'main' with signature '(X): integer', expected '({string}): integer'"), aliasArg.stderr);
+
+    const ftypeArg = runRaw(['--target-pack', resolve(linuxPack), '-t', src, '-o', 'exe-o-ftype', '--exe', exe, 'ftype'], 1, cleanEnv());
+    assert.ok(ftypeArg.stderr.includes("defines 'main' with signature '(function (integer): integer): integer', expected '({string}): integer'"), ftypeArg.stderr);
 
     // Cached incremental objects: bad_sig and var_main still report exact reasons!
     runRaw(['--target-pack', resolve(linuxPack), '-t', src, '-o', 'exe-o2', '-c', '--incremental', 'bad_sig'], 0, cleanEnv());

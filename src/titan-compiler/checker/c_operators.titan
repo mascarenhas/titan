@@ -200,28 +200,6 @@ local function pointer_item(ty: cmodel.CType?): cmodel.CType?
   return nil
 end
 
--- C compatibility (C11 6.2.7) of the types a function pointer reaches: each
--- parameter is compared without its own qualifiers, and an array of unknown
--- extent is compatible with one of known extent.
-local function c_compatible(a: cmodel.CType, b: cmodel.CType): boolean
-  if a:same(b) then return true end
-  const x, x_const, x_volatile = cmodel.normalized(a)
-  const y, y_const, y_volatile = cmodel.normalized(b)
-  if x_const ~= y_const or x_volatile ~= y_volatile then return false end
-  case x
-  when pointer(p) then case y when pointer(q) then return c_compatible(p, q) end
-  when array(p, n) then case y when array(q, m) then return (n == nil or m == nil or n == m) and c_compatible(p, q) end
-  when function_type(f) then
-    case y when function_type(g) then
-      if #f.inputs ~= #g.inputs or f.variadic ~= g.variadic or not c_compatible(f.result, g.result) then return false end
-      for i = 1, #f.inputs do
-        if not c_compatible(unqualified(f.inputs[i]), unqualified(g.inputs[i])) then return false end
-      end
-      return true
-    end
-  else return x:same(y) end
-  return false
-end
 
 -- The qualifier converting a pointer to `a` into one to `b` would discard,
 -- at the pointee or through the pointees of nested pointers.
@@ -239,7 +217,7 @@ local function pointer_conversion(from: cmodel.CType, to: cmodel.CType, written:
   const a?, b? = pointer_item(from), pointer_item(to)
   if not a or not b then return false end
   if function_pointer(a) or function_pointer(b) then
-    return c_compatible(a, b) or (written and (c_void(a) or c_void(b)))
+    return a:compatible(b) or (written and (c_void(a) or c_void(b)))
   end
   const source_type = cmodel.normalized(a)
   const target = cmodel.normalized(b)
@@ -281,7 +259,7 @@ end
 local function pointer_pair(p: cmodel.CType?, q: cmodel.CType?, mode: string): string?
   if not p or not q then return nil end
   if function_pointer(p) or function_pointer(q) then
-    if mode == "equality" and c_compatible(p, q) then return nil end
+    if mode == "equality" and p:compatible(q) then return nil end
     return "only matching function pointers support equality"
   end
   if mode == "equality" then return nil end
