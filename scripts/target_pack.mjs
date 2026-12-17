@@ -1,7 +1,7 @@
 // From the source root: node scripts/target_pack.mjs OUTPUT_DIR linux|browser [validation|production]
 // Probe with the host Clang libraries; never execute an object of the destination.
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { accessSync, closeSync, constants, copyFileSync, cpSync, existsSync, fstatSync, mkdirSync, mkdtempSync,
   openSync, readFileSync, readdirSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
@@ -111,17 +111,23 @@ function executable(tool) {
   throw new Error(`executable not found: ${tool}`);
 }
 
-function toolBanner(tool) {
-  try {
-    return execFileSync(tool, ['--version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).split(/\r?\n/)[0];
-  } catch (error) {
-    // Apple ld reports its version with -v on stderr instead of --version.
-    if (process.platform === 'darwin') {
-      const out = execFileSync(tool, ['-v'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
-      return out.split(/\r?\n/)[0];
-    }
-    throw error;
+export function toolBanner(tool, platform = process.platform) {
+  const firstLine = (primary, secondary) =>
+    `${primary || ''}\n${secondary || ''}`.split(/\r?\n/).find(line => line.trim().length > 0);
+  const first = spawnSync(tool, ['--version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  if (first.error) throw first.error;
+  if (first.status === 0) {
+    const line = firstLine(first.stdout, first.stderr);
+    if (line) return line;
   }
+  // Apple ld reports its version with -v on stderr instead of --version.
+  if (platform === 'darwin') {
+    const alt = spawnSync(tool, ['-v'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    if (alt.error) throw alt.error;
+    const line = firstLine(alt.stderr, alt.stdout);
+    if (line) return line;
+  }
+  throw new Error(`cannot read version banner from tool: ${tool}`);
 }
 
 // Preserve argv[0] for multicall binaries like lld; only byte hashing is
@@ -326,8 +332,9 @@ export function createTargetPack(root, label, profile, probe, runtimeDir = resol
     }
   }
   const linker = wasm ? join(wasi, `bin/wasm-ld${exe}`)
-    : darwin ? (process.env.LD_LLD || execFileSync('xcrun', ['-f', 'ld'], { encoding: 'utf8' }).trim())
-    : (process.env.LD_LLD || `ld.lld${exe}`);
+    : darwin ? execFileSync('xcrun', ['-f', 'ld'], { encoding: 'utf8' }).trim()
+    : windows ? (process.env.LD_LLD || join(bin, 'ld.lld.exe'))
+    : (process.env.LD_LLD || 'ld.lld');
   const tools = [driver, cc, ar, linker,
     wasm ? (process.env.WASM_OPT || `wasm-opt${exe}`) : join(bin, `llvm-objcopy${exe}`)];
   const identity = toolIdentity(tools);

@@ -292,6 +292,30 @@ export class Destination {
       assert.match(text(process.env.WASM_OPT, ['--version']), /\bversion 133\b/);
       for (const name of browserAssets) copy(join('titan-runtime/browser', name), join(this.sdk, name));
       copy(join(base, 'lib/titan-browser/0.7/titan-sqlite3-service.wasm'), join(this.sdk, 'titan-sqlite3-service.wasm'));
+      if (process.platform === 'win32') {
+        const nativePrefix = process.env.TITAN_NATIVE_PREFIX || process.env.PREFIX;
+        assert(nativePrefix && existsSync(join(nativePrefix, 'bin/titanc.exe')),
+          'Windows browser SDK requires an installed native titanc.exe (set PREFIX or TITAN_NATIVE_PREFIX)');
+        const jobOut = dir(join(root, 'windows-job'));
+        const jobExe = join(jobOut, 'bin/titan-browser-job.exe');
+        const mingwInc = join(process.env.MINGW_PREFIX || 'C:/msys64/clang64', 'include');
+        const jobEnv = {
+          PATH: `${join(nativePrefix, 'bin')};${dirname(clang)}`,
+          TITAN_ROOT: nativePrefix,
+          TITAN_PATH_0_7: join(nativePrefix, 'lib/titan/0.7'),
+          TITAN_CLANG: clang, TITAN_AR: ar, TITAN_LLD: process.env.LD_LLD || join(dirname(clang), 'ld.lld.exe'),
+          TITAN_CLANG_RESOURCES: this.tools.resources,
+          TITAN_SYSTEM_INCLUDES: existsSync(mingwInc) ? mingwInc : '',
+          ...(process.env.SystemRoot ? {SystemRoot: process.env.SystemRoot} : {}),
+        };
+        runNative(join(nativePrefix, 'bin/titanc.exe'), [
+          '-q', '--target', 'windows', '--no-uv-bootstrap', '-t', resolve('titan-runtime/browser'),
+          '-o', jobOut, '--exe', jobExe, '_titan_browser.windows_job',
+        ], {cwd: root, env: jobEnv});
+        copy(jobExe, join(this.prefix, 'bin/titan-browser-job.exe'));
+        copy(join(jobOut, '_titan_browser/windows_job.dll'), join(this.prefix, 'lib/titan/0.7/_titan_browser/windows_job.dll'));
+        this.windowsNativePrefix = nativePrefix;
+      }
       this.tools.sdk = this.sdk;
     } else {
       const support = `lib/lua/5.5/titan.${windows ? 'dll' : 'so'}`;
@@ -516,28 +540,43 @@ end\n`;
     const inputs = new Map([[join(app, 'main.titan'), source]]);
     mounts(stage.providers, inputs);
     const output = await runner({pack: sdk, sdk, inputs, ...stage.tools, cwd: app, onTransfer: stage.onTransfer,
-      args: ['-t', '.', '--binary-root', stage.providers, '--exe', '/out/run.mjs', 'main']});
+      args: ['-t', '.', '--binary-root', toGuestPath(stage.providers), '--exe', '/out/run.mjs', 'main']});
     for (const [file, bytes] of output) if (file.startsWith('/out/run.')) put(join(app, basename(file)), bytes);
     await runBrowser(join(app, 'run.mjs'), 37);
+    // Exercise the installed browser runner end-to-end (including bin/titan-browser-job.exe on Windows).
+    const runnerEnv = process.platform === 'win32'
+      ? {PATH: `${join(prefix, 'bin')};${join(stage.windowsNativePrefix, 'bin')}`,
+         ...(process.env.SystemRoot ? {SystemRoot: process.env.SystemRoot} : {})}
+      : {PATH: dir(join(root, 'runner-empty')), HOME: process.env.HOME, TMPDIR: process.env.TMPDIR};
+    runNative(process.execPath, [join(sdk, 'titan-browser-run.mjs'), '--engine', 'node', '--timeout', '60000',
+      '--grace', '0', '--root', app, join(app, 'run.mjs')], {cwd: app, env: runnerEnv}, 37);
   } else {
     checkLua(stage);
     const exeExt = stage.windows ? '.exe' : '';
     const tool = join(prefix, `bin/titanc${exeExt}`);
     const linker = stage.linux
       ? (process.env.LD_LLD || process.env.PATH.split(':').map(dir => join(dir, 'ld.lld')).find(existsSync))
-      : (process.env.LD_LLD || '');
+      : stage.windows ? (process.env.LD_LLD || join(dirname(stage.tools.clang), 'ld.lld.exe'))
+      : '';
     if (stage.linux) assert(linker, 'native Linux destination requires LLD');
     const emptyPath = dir(join(root, 'empty'));
-    const runPath = stage.windows ? `${join(prefix, 'bin')};${join(stage.base.base, 'bin')}` : emptyPath;
-    const env = {PATH: runPath, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR,
+    // Compiler helpers on Windows link CLANG64 LLVM/Clang DLLs; keep toolchain bin
+    // on PATH only for the compiler invocation, never for the compiled program.
+    const runtimePath = stage.windows ? `${join(prefix, 'bin')};${join(stage.base.base, 'bin')}` : emptyPath;
+    const toolPath = stage.windows ? `${runtimePath};${dirname(stage.tools.clang)}` : emptyPath;
+    const darwinSsl = stage.darwin && stage.tools.extraLinkFlags?.length
+      ? {OPENSSL_PREFIX: dirname(stage.tools.extraLinkFlags[0].slice(2))}
+      : {};
+    const env = {PATH: toolPath, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR,
       TITAN_CLANG: stage.tools.clang, TITAN_CLANG_RESOURCES: stage.tools.resources,
       TITAN_SYSTEM_INCLUDES: stage.tools.systemIncludes.join(';'), TITAN_LLD: linker,
-      TITAN_AR: stage.tools.ar,
+      TITAN_AR: stage.tools.ar, ...darwinSsl,
+      ...(stage.darwin && process.env.OPENSSL_PKG_CONFIG ? {OPENSSL_PKG_CONFIG: process.env.OPENSSL_PKG_CONFIG} : {}),
       ...(stage.windows && process.env.SystemRoot ? {SystemRoot: process.env.SystemRoot} : {})};
     for (const mode of stage.windows ? ['dynamic'] : ['static', 'dynamic']) {
       const exe = join(app, mode, `run${exeExt}`);
       runNative(tool, ['-t', '.', '-o', mode, ...(mode === 'static' ? ['--static'] : []), '--exe', exe, 'main'], {env, cwd: app});
-      const execution = {cwd: app, env: {PATH: runPath, TITAN_PATH_0_7: sdk,
+      const execution = {cwd: app, env: {PATH: runtimePath, TITAN_PATH_0_7: sdk,
         ...(stage.windows && process.env.SystemRoot ? {SystemRoot: process.env.SystemRoot} : {})}};
       runNative(exe, [], execution, 37);
       const strict = runNative(exe, ['--bad-tag'], execution, 1).stderr;

@@ -77,14 +77,16 @@ const optimize = ['--debuginfo', '--stack-check', '--enable-exception-handling',
 
 const coffDefPattern = /^EXPORTS\n(?:  [A-Za-z0-9_.]+\n)+$/;
 
-export function compilerLink(dir, { clang = 'clang', ar = 'llvm-ar', wasi = process.env.WASI_SDK_PATH,
-  optimizer = process.env.WASM_OPT || 'wasm-opt', extraLinkFlags = [], onArchive } = {}) {
+export function compilerLink(dir, { clang = 'clang', ar = 'llvm-ar', linker = process.env.LD_LLD || '',
+  wasi = process.env.WASI_SDK_PATH, optimizer = process.env.WASM_OPT || 'wasm-opt',
+  extraLinkFlags = [], onArchive } = {}) {
   const pack = readPack(dir);
   const browser = pack.label === 'browser';
   const linux = pack.label === 'linux';
   const darwin = pack.label === 'darwin';
   const windows = pack.label === 'windows';
   const exe = process.platform === 'win32' ? '.exe' : '';
+  const ldFlag = darwin ? [] : linker ? [`--ld-path=${linker}`] : (linux || windows) ? ['-fuse-ld=lld'] : [];
   let lease, archive;
   return bytes => {
     expect(bytes instanceof Uint8Array && bytes.length <= limit + (1 << 20), 'invalid request extent');
@@ -149,31 +151,35 @@ export function compilerLink(dir, { clang = 'clang', ar = 'llvm-ar', wasi = proc
         else extra.push(`-l${name}`);
       }
       job.end();
-      const output = join(stage, browser && op === 3 ? 'image.wasm.in' : 'result');
+      const outputName = browser && op === 3 ? 'image.wasm.in'
+        : windows && op === 2 ? 'result.dll'
+        : windows && op === 3 ? 'result.exe'
+        : 'result';
+      const output = join(stage, outputName);
       const run = (program, args) => execFileSync(program, args, { stdio: ['ignore', 'ignore', 'inherit'] });
       if (op === 1) run(ar, ['rcsD', output, ...inputs]);
       if (op === 2) {
         expect(!browser, 'Wasm shared provider');
         if (linux) {
-          run(clang, ['-target', 'x86_64-unknown-linux-gnu', '-shared', '-o', output, '-fuse-ld=lld', ...inputs,
+          run(clang, ['-target', 'x86_64-unknown-linux-gnu', '-shared', '-o', output, ...ldFlag, ...inputs,
             '-Wl,--exclude-libs,ALL', ...pack.runtime, ...extra, ...extraLinkFlags, ...pack.libs]);
         } else if (darwin) {
-          run(clang, ['-target', 'arm64-apple-macosx14.0.0', '-shared', '-o', output, ...inputs,
+          run(clang, ['-target', 'arm64-apple-macosx14.0.0', '-shared', '-o', output, ...ldFlag, ...inputs,
             '-Wl,-undefined,dynamic_lookup', ...pack.runtime, ...extra, ...extraLinkFlags, ...pack.libs]);
         } else {
           expect(windows, `unsupported shared provider target: ${pack.label}`);
           expect(inputs.some(file => basename(file) === 'provider.def'), 'Windows shared provider requires provider.def');
-          run(clang, ['-target', 'x86_64-w64-windows-gnu', '-shared', '-o', output,
+          run(clang, ['-target', 'x86_64-w64-windows-gnu', '-shared', '-o', output, ...ldFlag,
             '-Wl,--exclude-all-symbols,--no-insert-timestamp', ...inputs,
             ...pack.runtime, ...extra, ...extraLinkFlags, ...pack.libs]);
         }
       }
       if (op === 3) {
         const target = browser ? ['-target', 'wasm32-unknown-wasip1', `--sysroot=${pack.sysroot}`, ...wasmFlags]
-          : linux ? ['-target', 'x86_64-unknown-linux-gnu', '-fuse-ld=lld', '-Wl,--gc-sections',
+          : linux ? ['-target', 'x86_64-unknown-linux-gnu', ...ldFlag, '-Wl,--gc-sections',
             '-Wl,--export-dynamic-symbol=lua_*', '-Wl,--export-dynamic-symbol=luaL_*']
-          : darwin ? ['-target', 'arm64-apple-macosx14.0.0', '-Wl,-dead_strip']
-          : ['-target', 'x86_64-w64-windows-gnu', '-Wl,--gc-sections'];
+          : darwin ? ['-target', 'arm64-apple-macosx14.0.0', ...ldFlag, '-Wl,-dead_strip']
+          : ['-target', 'x86_64-w64-windows-gnu', ...ldFlag, '-Wl,--gc-sections'];
         const isProvider = file => file.endsWith('.a') && !basename(file).startsWith('0-');
         const archives = linux ? inputs.filter(isProvider) : [];
         const payload = archives.length ? [...inputs.filter(file => !isProvider(file)),

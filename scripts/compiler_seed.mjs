@@ -52,6 +52,45 @@ export function rewriteWinTcq6(frameBytes) {
   return Buffer.concat([word(body.length), body]);
 }
 
+// Translate the optional Clang adapter unit appended to TLE\x02 frames
+// (src/bridge/llvm_main.c:45-124), preserving identity, target metadata,
+// opaque LLVM command bytes, and adapter signatures verbatim.
+export function rewriteWinTle2(frameBytes) {
+  const bytes = Buffer.from(frameBytes.buffer, frameBytes.byteOffset, frameBytes.byteLength);
+  if (bytes.length < 44 || bytes.toString('latin1', 4, 8) !== 'TLE\x02') return bytes;
+  const declared = bytes.readUInt32LE(0);
+  if (declared + 4 !== bytes.length) return bytes;
+  let at = 44; // 4-byte outer length + 40-byte IDENTITY_SIZE (TLE\x02 + u32 reqId + 32-byte packKey)
+  const take = n => {
+    if (n > bytes.length - at) throw new Error('truncated TLE2 frame');
+    const s = bytes.subarray(at, at + n);
+    at += n;
+    return s;
+  };
+  const u32 = () => take(4).readUInt32LE();
+  const str = () => take(u32()).toString('utf8');
+  for (let i = 0; i < 4; i++) take(u32()); // triple, cpu, features, data_layout
+  take(2);                                 // optimized, emit_ir
+  take(u32());                             // opaque LLVM commands
+  const prefixEnd = at;
+  const unitBytes = u32();
+  if (unitBytes === 0) return bytes;
+  const unitEnd = at + unitBytes;
+  if (unitEnd !== bytes.length) throw new Error('invalid TLE2 adapter unit extent');
+  const unitParts = [];
+  const putStr = s => { const b = Buffer.from(s, 'utf8'); unitParts.push(word(b.length), b); };
+  putStr(fromGuestPath(str())); // driver
+  putStr(fromGuestPath(str())); // filename
+  putStr(fromGuestPath(str())); // source (#include paths)
+  const argCount = u32();
+  unitParts.push(word(argCount));
+  for (let i = 0; i < argCount; i++) putStr(fromGuestPath(str()));
+  unitParts.push(bytes.subarray(at, unitEnd)); // adapter_count + adapters
+  const newUnit = Buffer.concat(unitParts);
+  const body = Buffer.concat([bytes.subarray(4, prefixEnd), word(newUnit.length), newUnit]);
+  return Buffer.concat([word(body.length), body]);
+}
+
 // Inspect only known successful upstream outputs. Framing and hashes are
 // independently checked here; the guest still performs all container checks.
 export function providerManifest(bytes) {
@@ -126,7 +165,7 @@ export async function openCompiler(bundleDir, manifestPath, expectedDigest, work
 
 async function runner({ default: create, compile }, worker, legacy) {
   const bundle = await compile();
-  async function invoke({ pack, inputs, approved = [], args, sdk, query, clang, ar, extraLinkFlags, resources, systemIncludes = [], cwd, onTransfer }, inspect, onArchive) {
+  async function invoke({ pack, inputs, approved = [], args, sdk, query, clang, ar, linker, extraLinkFlags, resources, systemIncludes = [], cwd, onTransfer }, inspect, onArchive) {
     if (!legacy && approved.length) throw new Error('legacy approvals require the private S1 compiler');
     // Clang jobs share the host's approved header roots. The guest sees
     // authored files and a manifest, not a filesystem bridge to those roots.
@@ -157,8 +196,12 @@ async function runner({ default: create, compile }, worker, legacy) {
     const linkOptions = { onArchive };
     if (clang) linkOptions.clang = clang;
     if (ar) linkOptions.ar = ar;
+    if (linker) linkOptions.linker = linker;
     if (extraLinkFlags) linkOptions.extraLinkFlags = extraLinkFlags;
-    const bindings = inspect ? {} : { 'compiler.llvm': binding(worker), 'compiler.link': compilerLink(pack, linkOptions) };
+    const llvmBinding = process.platform === 'win32'
+      ? bytes => execFileSync(worker, [], { input: rewriteWinTle2(bytes), maxBuffer: limit })
+      : binding(worker);
+    const bindings = inspect ? {} : { 'compiler.llvm': llvmBinding, 'compiler.link': compilerLink(pack, linkOptions) };
     if (query) {
       bindings['compiler.clang'] = process.platform === 'win32'
         ? bytes => execFileSync(query, [], { input: rewriteWinTcq6(bytes), maxBuffer: limit })

@@ -119,13 +119,15 @@ local record Host
   const tools: target.Toolchain
   const optimizer: string
   const browser_sdk: string
+  const host_lib_dirs: const {string}
   closed: boolean
 end
 
 --- Native tools are resolved by the host. For a compiler image, no tool
 -- path crosses the host boundary; the installed binding pins its own tools.
-function tools(pack: target.TargetPack, chain: target.Toolchain, optimizer: string, browser_sdk: string): Tools
-  return Host(pack, chain, optimizer, browser_sdk, false)
+function tools(pack: target.TargetPack, chain: target.Toolchain, optimizer: string, browser_sdk: string,
+               host_lib_dirs: (const {string})?): Tools
+  return Host(pack, chain, optimizer, browser_sdk, host_lib_dirs or {}, false)
 end
 
 function Host:close()
@@ -326,6 +328,17 @@ local function check_linked_file(files: resolver.Files, item: LinkedFile)
   else fail("ChangedInput", "linked input disappeared during build: " .. item.path) end
 end
 
+-- MinGW Clang appends `.exe` to extensionless `-o` paths even with `-shared`.
+-- Preserve `.dll` / `.exe` suffixes on physical staged outputs so COFF links
+-- write the exact path the transaction expects to rename.
+local function staged_name(leaf: string): string
+  if #leaf >= 4 then
+    const tail = strings.lower(strings.sub(leaf, -4))
+    if tail == ".dll" or tail == ".exe" then return "new" .. tail end
+  end
+  return "new"
+end
+
 local function Transaction:plan_target(final: string): (string, string)
   const raw = absolute(final)
   const parent_raw = raw_parent(raw)
@@ -346,7 +359,7 @@ end
 
 local function Transaction:reserve(final: string): string
   const dir, destination = self:plan_target(final)
-  const staged = path.join(dir, "new")
+  const staged = path.join(dir, staged_name(path.basename(destination)))
   self.pending[#self.pending + 1] = Pending(staged, destination, path.join(dir, "old"), false, false)
   self.outputs[#self.outputs + 1] = destination
   return staged

@@ -646,7 +646,8 @@ local function service(config: Options, pack: target.TargetPack, files: resolver
   const queries = clang.open(pack, job.chain)
   const binaryen? = variable("BINARYEN_ROOT")
   const optimizer = variable("WASM_OPT") or (binaryen and path.join(binaryen, "bin", "wasm-opt" .. exe_ext)) or "wasm-opt"
-  const tools = build.tools(pack, job.chain, optimizer, job.browser_root)
+  const host_libs = installation.default_library_dirs(files, label(pack.spec))
+  const tools = build.tools(pack, job.chain, optimizer, job.browser_root, host_libs)
   local transferred = false
   defer do if not transferred then queries:close(); emitter:close(); tools:close() end end
   const services = build.Services(pack, emitter, tools)

@@ -308,11 +308,11 @@ function spawnEngine(executable, args, stdio) {
     // Scope the helper's provider lookup to its own installation without
     // replacing the engine's Titan path (the Node worker can launch Titan).
     const env = { ...process.env };
-    const pathVariable = "TITAN_PATH_0_6";
+    const pathVariable = "TITAN_PATH_0_7";
     const inheritedKey = Object.keys(env).find(key => key.toUpperCase() === pathVariable);
     env.TITAN_BROWSER_JOB_SAVED_PATH = inheritedKey === undefined ? "0" : `1${env[inheritedKey]}`;
     if (inheritedKey !== undefined) delete env[inheritedKey];
-    env[pathVariable] = resolve(assets, "../../titan/0.6");
+    env[pathVariable] = resolve(assets, "../../titan/0.7");
     const child = spawn(jobHelper, [executable, ...args], {
         detached: true, windowsHide: true, stdio: [...stdio, "pipe", "pipe"], env,
     });

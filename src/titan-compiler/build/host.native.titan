@@ -461,6 +461,9 @@ local function Transaction:execute(command: Command, inputs: const {string}, out
     self:program_inputs(inputs, providers, args)
     link_flags(args, exported)
     native_link_flags(args, extra)
+    if not is_wasm_format(pack.spec.object_format) then
+      for i = 1, #host.host_lib_dirs do args[#args + 1] = "-L" .. host.host_lib_dirs[i] end
+    end
     append_args(args, pack.link_inputs)
     execute(host.tools.clang, args, cancel, is_wasm_format(pack.spec.object_format), progress)
 
@@ -480,6 +483,7 @@ local function Transaction:execute(command: Command, inputs: const {string}, out
     self:pack_assets(args, pack.runtime)
     link_flags(args, exported)
     native_link_flags(args, extra)
+    for i = 1, #host.host_lib_dirs do args[#args + 1] = "-L" .. host.host_lib_dirs[i] end
     append_args(args, pack.link_inputs)
     execute(host.tools.clang, args, cancel, false, progress)
     if audit then self:audit_library(output, nil, archive) end

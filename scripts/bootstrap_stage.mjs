@@ -159,7 +159,6 @@ function privateSeed(root, prefix, sourceHash, selected) {
 const order = ['s0', 's1', 'w2', 'w3', 's2', 's3', 'regen'];
 const json = file => JSON.parse(readFileSync(file));
 const receipt = path => join(path, 'receipt.json');
-const nativeTarget = process.platform === 'darwin' ? 'darwin' : process.platform === 'win32' ? 'windows' : 'linux';
 
 export async function verifyProof(root, expected) {
   const {verifySeed} = await import('./seed_integrity.mjs');
@@ -169,9 +168,7 @@ export async function verifyProof(root, expected) {
   const proof = JSON.parse(bytes);
   assert(proof.format === 1 && proof.compiler === '0.7.0' && proof.abi === 3 &&
     proof.transport === 'TS1' && ['validation', 'production'].includes(proof.profile), 'incorrect bootstrap proof');
-  const nativeKeys = Object.keys(proof.targets).filter(key => ['linux', 'darwin', 'windows'].includes(key));
-  assert.equal(nativeKeys.length, 1, 'expected exactly one native target in bootstrap proof');
-  for (const key of [nativeKeys[0], 'browser']) assert.match(proof.targets[key], /^[a-f0-9]{64}$/);
+  for (const key of ['linux', 'browser']) assert.match(proof.targets[key], /^[a-f0-9]{64}$/);
   assert.deepEqual(Object.keys(proof.receipts), order, 'incomplete bootstrap stage ledger');
   for (const hash of Object.values(proof.receipts)) assert.match(hash, /^[a-f0-9]{64}$/);
   assert.equal(proof.source, sourceDigest(), 'compiler source or recipe differs from verified bootstrap');
@@ -264,8 +261,8 @@ async function prove(work, distfiles, image, sourceHash) {
   const w2 = next('w2', 'browser', {image});
   const w3 = next('w3', 'browser', seed(w2));
   equal(w2, w3, true);
-  const s2 = next('s2', nativeTarget, {...seed(w3), ir: true});
-  const s3 = next('s3', nativeTarget, {native: s2.sdk, reference: s2.root, ir: true});
+  const s2 = next('s2', 'linux', {...seed(w3), ir: true});
+  const s3 = next('s3', 'linux', {native: s2.sdk, reference: s2.root, ir: true});
   equal(s2, s3, false);
   const regenerated = next('regen', 'browser', {native: s3.sdk, reference: w3.root});
   equal(w3, regenerated, true);
@@ -274,7 +271,7 @@ async function prove(work, distfiles, image, sourceHash) {
   cpSync(join(w3.root, 'bundle'), join(candidate, 'bundle'), {recursive: true});
   copyFileSync(join(w3.root, 'manifest.json'), join(candidate, 'manifest.json'));
   const proof = {format: 1, compiler: '0.7.0', abi: 3, profile, source: sourceHash, manifest: w3.result.manifest,
-    receipts: admissions, targets: {browser: w3.result.installedKey, [nativeTarget]: s3.result.installedKey},
+    receipts: admissions, targets: {browser: w3.result.installedKey, linux: s3.result.installedKey},
     transport: 'TS1', host: {node: process.version, arch: process.arch, platform: process.platform}};
   record(join(candidate, 'proof.json'), proof);
   const proofHash = digest(readFileSync(join(candidate, 'proof.json')));
@@ -294,6 +291,8 @@ export function external(path) {
 }
 
 async function main([command, workspace, inputs, candidate, lock, rocks, ...extra]) {
+  assert(process.platform === 'linux' && process.arch === 'x64',
+    'historical seven-stage bootstrap requires linux x64 (install released source rocks on macOS/Windows)');
   assert(workspace && inputs && !extra.length, 'usage: bootstrap_stage.mjs prepare|s0|s1|full|check NEW_WORKSPACE DISTFILES [VERIFIED PROOF_SHA256 ROCKS]');
   const output = external(workspace);
   if (command === 'update') {

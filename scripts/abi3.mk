@@ -29,7 +29,7 @@ all: private label := $(ABI3_NATIVE_LABEL)
 browser-sdk: private label := browser
 all browser-sdk:
 	@test -n "$(SEED_SHA256)" || { echo 'Missing seed lock: use a verified source rock or make bootstrap-full' >&2; exit 1; }
-	LUA="$(ROCK_LUA)" "$(TITAN_NODE)" "$(ABI3_BUILDER)" build "$(label)" "$(ABI3_OUTPUT)/$(label)" "$(SEED_SHA256)"
+	PREFIX="$(PREFIX)" LUA="$(ROCK_LUA)" "$(TITAN_NODE)" "$(ABI3_BUILDER)" build "$(label)" "$(ABI3_OUTPUT)/$(label)" "$(SEED_SHA256)"
 
 install: private label := $(ABI3_NATIVE_LABEL)
 install-browser-sdk: private label := browser

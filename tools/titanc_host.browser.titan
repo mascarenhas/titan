@@ -34,6 +34,10 @@ function default_system_includes(_: resolver.Files, _: string): (const {string})
   return nil
 end
 
+function default_library_dirs(_: resolver.Files, _: string): const {string}
+  return {}
+end
+
 function clang_resources(_: string, _: boolean?): string
   return ""
 end

@@ -233,6 +233,30 @@ function default_system_includes(files: resolver.Files, target_label: string): (
   return nil
 end
 
+-- Host-local native link search directories (e.g. keg-only Homebrew OpenSSL on
+-- macOS arm64) without embedding machine paths in portable metadata or packs.
+function default_library_dirs(files: resolver.Files, target_label: string): const {string}
+  if target_label ~= "darwin" then return {} end
+  const found: {string} = {}
+  const seen: {string: boolean} = {}
+  const add = function(dir: string)
+    if #dir == 0 or not path.is_absolute(dir) or seen[dir] then return end
+    if is_directory(files, dir) then
+      seen[dir] = true
+      found[#found + 1] = dir
+    end
+  end
+  const prefix? = os.getenv("OPENSSL_PREFIX")
+  if prefix and #prefix > 0 then add(path.join(prefix, "lib")) end
+  const pkg = os.getenv("OPENSSL_PKG_CONFIG") or "pkg-config"
+  add(probe_stdout_path(pkg, {"--variable=libdir", "openssl"}, false))
+  const brew = probe_stdout_path("brew", {"--prefix", "openssl@3"}, false)
+  if #brew > 0 then add(path.join(brew, "lib")) end
+  add("/opt/homebrew/opt/openssl@3/lib")
+  add("/usr/local/opt/openssl@3/lib")
+  return found as const {string}
+end
+
 function clang_resources(cc: string, browser: boolean?): string
   const first = probe_stdout_path(cc, {"-print-resource-dir"}, browser)
   if #first > 0 then return first end
