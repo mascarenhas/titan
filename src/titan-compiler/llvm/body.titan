@@ -476,7 +476,13 @@ local function Flow:operation(inst: tir.Inst): integer
     when forward(symbol, _, proto) then return self:c_call(symbol, proto, args, callee, inst.span, false)
     else raise located(inst.span, "cannot call a reverse C adapter") end
   when raw_call(raw, args) then
-    const symbol = cmodel.raw_body(raw.module, raw.name, image.name)
+    local symbol = cmodel.raw_body(raw.module, raw.name, image.name)
+    if not image.declarations[symbol] then
+      symbol = cmodel.raw_body(raw.module, raw.name, raw.module) .. "_cov"
+      if not image.declarations[symbol] then
+        image:native(symbol, abi.raw_signature(raw.prototype), imported)
+      end
+    end
     return self:c_call(symbol, raw.prototype, args, nil, inst.span, true)
   when result_address(_, ty) then return image:result_slot(ty)
   when load(home) then return self:read_home(home)

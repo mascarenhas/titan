@@ -1,13 +1,14 @@
 -- Dual-host unit tests for M6 Native Source Coverage:
 -- TIR executable-line attribution (coverage_attribution_spec.lua),
--- verifier CoverageSite invariants, selection/glob/.coverage/ path routing
--- (coverage_backend_spec.lua), and pure-Titan gcov/LCOV/Cobertura/HTML
--- report formatters with escaping edge cases (coverage_runtime_spec.lua).
+-- copied local-foreign owner attribution in coverage builds, verifier
+-- CoverageSite invariants, selection/glob/.coverage/ path routing
+-- (coverage_backend_spec.lua), and preflight target/product/output collisions.
 local strings = import "string"
 local test = import "test"
 local backend = import "titan-compiler.backend"
 local build = import "titan-compiler.build"
 local checker = import "titan-compiler.checker"
+local cmodel = import "titan-compiler.cmodel"
 local diagnostic = import "titan-compiler.diagnostic"
 local lower = import "titan-compiler.lower"
 local parser = import "titan-compiler.parser"
@@ -314,44 +315,51 @@ function test_coverage_selection_globs_and_object_stems(_: test.Context)
   test.assert(build.coverage_object_stem("calc/calc") == "calc/.coverage/calc")
 end
 
-function test_pure_titan_report_formatters_and_escaping(_: test.Context)
-  const root = "/work/repo"
-  const tricky = "/work/repo/quoted\"\\source\t<1>&2.titan"
-  const files: const {build.CoverageFile} = {
-    build.CoverageFile(tricky, {build.CoverageLine(2, 7), build.CoverageLine(5, 0)}),
-  }
-  const sources: {string: string} = {
-    [tricky] = "-- header\nreturn a < b and c > d\n-- mid\n-- pad\nreturn 0\n",
-  }
-  const covered, total, summary = build.coverage_summary(files)
-  test.assert(covered == 1 and total == 2)
-  test.assert(summary == "Titan executable lines: 1/2 (50.0%)")
+function test_copied_local_foreign_stays_at_owner_in_coverage_build(_: test.Context)
+  const spec = linux_spec()
+  const owner_src = "local foreign function helper(x: int): int\n  return x + 1\nend\nfunction unused(): integer\n  return 0\nend\n"
+  const client_src = "local owner = import \"owner.titan\"\nfunction call_it(n: integer): integer\n  return owner.helper(n as foreign int) as integer\nend\n"
+  const parse_one = function(name: string, text: string): syntax.ModuleSyntax
+    const sf = source.SourceFile(name .. ".titan", name .. ".titan", text, 0)
+    const tree?, err? = parser.parse(sf)
+    test.assert(tree ~= nil and err == nil)
+    return expect_ok(checker.assemble(name, {tree as syntax.FileSyntax}), "assemble " .. name)
+  end
+  const owner_chk = expect_ok(checker.check(parse_one("owner", owner_src), {}, spec, nil, Never()), "check owner")
+  test.assert(owner_chk.checked ~= nil and #owner_chk.issues == 0)
+  const owner_mod = owner_chk.checked as checker.CheckedModule
+  const client_chk = expect_ok(checker.check(parse_one("client", client_src),
+      {owner_mod:source_view()}, spec, nil, Never()), "check client")
+  test.assert(client_chk.checked ~= nil and #client_chk.issues == 0)
+  const client_mod = client_chk.checked as checker.CheckedModule
 
-  const gcov = build.format_coverage_gcov(files, sources)
-  test.assert(strings.find(gcov, "        -:    0:Source:" .. tricky .. "\n") ~= nil)
-  test.assert(strings.find(gcov, "        7:    2:return a < b and c > d\n") ~= nil)
-  test.assert(strings.find(gcov, "    #####:    5:return 0\n") ~= nil)
-  test.assert(strings.find(gcov, "        -:    1:-- header\n") ~= nil)
+  -- Ordinary build keeps consumer local-foreign copy.
+  const ord_sem = expect_ok(lower.build(client_mod, Never(), nil, nil, false, false), "lower ordinary")
+  const ord_phys = expect_ok(physical.lower(ord_sem, Never()), "physical ordinary").ir
+  local has_copy = false
+  for i = 1, #ord_phys.functions do
+    if ord_phys.functions[i].symbol.name == cmodel.raw_body("owner", "helper", "client") then has_copy = true end
+  end
+  test.assert(has_copy, "ordinary build should retain copied local foreign body")
 
-  const lcov = build.format_coverage_lcov(files, root)
-  test.assert(lcov == "TN:\nSF:quoted\"\\source\t<1>&2.titan\nDA:2,7\nDA:5,0\nLF:2\nLH:1\nend_of_record\n")
-  test.assert(strings.find(lcov, "\nFN") == nil)
-  test.assert(strings.find(lcov, "\nBR") == nil)
-  test.assert(strings.find(lcov, ",None") == nil)
+  -- Coverage build (client unselected): no local copy, calls owner's defining body cleanly.
+  const cov_un_sem = expect_ok(lower.build(client_mod, Never(), nil, nil, false, true), "lower cov unselected")
+  const cov_un_phys = expect_ok(physical.lower(cov_un_sem, Never()), "physical cov unselected").ir
+  test.assert(#cov_un_phys.functions == 1 and #cov_un_phys.coverage == 0)
 
-  const xml = build.format_coverage_cobertura(files, root)
-  test.assert(strings.find(xml, "lines-covered=\"1\" lines-valid=\"2\"") ~= nil)
-  test.assert(strings.find(xml, "filename=\"quoted&quot;\\source\t&lt;1&gt;&amp;2.titan\"") ~= nil)
-  test.assert(strings.find(xml, "<line number=\"2\" hits=\"7\"/>") ~= nil)
-  test.assert(strings.find(xml, "<line number=\"5\" hits=\"0\"/>") ~= nil)
+  -- Coverage build (client selected): no local copy, zero owner.titan lines in client's sites.
+  const cov_sel_sem = expect_ok(lower.build(client_mod, Never(), nil, nil, true, true), "lower cov selected")
+  const cov_sel_phys = expect_ok(physical.lower(cov_sel_sem, Never()), "physical cov selected").ir
+  test.assert(#cov_sel_phys.functions == 1)
+  const clines = site_lines(cov_sel_phys, "client.titan")
+  const olines = site_lines(cov_sel_phys, "owner.titan")
+  test.assert(clines[3] == true and olines[2] == nil, "client coverage must not absorb owner.titan local foreign")
 
-  const html = build.format_coverage_html(files, sources, root)
-  test.assert(strings.find(html, "<title>Titan executable-line coverage</title>") ~= nil)
-  test.assert(strings.find(html, "<p>1 of 2 executable lines covered (50.0%).</p>") ~= nil)
-  test.assert(strings.find(html, "Executable lines") ~= nil)
-  test.assert(strings.find(html, "return a &lt; b and c &gt; d") ~= nil)
-  test.assert(strings.find(html, "class=\"listOfFunctions\"") == nil)
-  test.assert(strings.find(html, ">Branches<") == nil)
+  -- Coverage build (owner selected): defining owner retains helper body and attributes owner.titan:2.
+  const own_sem = expect_ok(lower.build(owner_mod, Never(), nil, nil, true, true), "lower owner cov")
+  const own_phys = expect_ok(physical.lower(own_sem, Never()), "physical owner cov").ir
+  const own_lines = site_lines(own_phys, "owner.titan")
+  test.assert(own_lines[2] == true and own_lines[5] == true)
 end
 
 local record DummyStage end
@@ -447,4 +455,87 @@ function test_build_preflight_rejects_library_empty_selection_and_browser_covera
     else test.assert(false, "expected CoverageTarget diagnostic") end
   else test.assert(false, "expected browser coverage refusal") end
   test.assert(be.emits == 0)
+
+  -- Coverage output collisions: refuse report files and directory-as-file conflicts, allow sibling executables.
+  -- Including minimal stdlib stubs also typechecks the real generated titan.coverage.runner source in unit tests.
+  const app_files = resolver.memory({
+    ["src/entry.titan"] = "function main(_args: {string}): integer\n  return 0\nend\n",
+    ["src/titan/async.titan"] = [[record Error end
+function Error:raise() raise "err" end
+record OperationError
+  code: integer
+  name: string
+  message: string
+  operation: string
+end
+union TaskStatus<|A, B|>
+  succeeded(value: A)
+  failed(err: Error)
+end
+record Task<|A, B|> end
+function Task:status(): TaskStatus<|A, B|> raise "stub" end
+function running(): Task<|value, value|> raise "none" end
+function run<|A, B|>(_fn: function(): A): Task<|A, B|> raise "stub" end
+function loop() end
+]],
+    ["src/titan/fs.titan"] = [[record Stat
+  kind: string
+end
+function stat(_p: string): Stat? return nil end
+function mkdir(_p: string) end
+function read_file(_p: string): string return "" end
+function write_file(_p: string, _d: string) end
+]],
+    ["src/titan/lua.titan"] = "function require(_name: string): value return {} end\n",
+    ["src/titan/os.titan"] = [[record Stream end
+function Stream:write(_s: string) end
+stdout: Stream = Stream()
+stderr: Stream = Stream()
+]],
+    ["src/titan/path.titan"] = [[function to_slash(p: string): string return p end
+function normalize(p: string): string return p end
+function dirname(p: string): string return "" end
+function join(a: string, b: string): string return a .. "/" .. b end
+]],
+    ["src/titan/string.titan"] = [[record StringWriter end
+function StringWriter:write(_s: string) end
+function StringWriter:drain(): string return "" end
+function StringWriter:close() end
+function writer(): StringWriter return StringWriter() end
+function byte(_s: string, _i: integer): integer return 0 end
+function sub(s: string, _a: integer, _b: integer?): string return s end
+function find(_s: string, _n: string, _i: integer?): integer? return nil end
+function format(fmt: string, ...: value): string return fmt end
+]],
+  })
+  const report_cov = build.CoverageConfig({"entry"}, "/repo", "rep/sub", {build.CoverageFormat.lcov()})
+  for i = 1, 3 do
+    const exe = i == 1 and "rep/sub/coverage.info" or (i == 2 and "rep/sub" or "rep")
+    const req = build.Request({"entry"}, "out", build.Product.program(exe, false), false, false, nil, nil,
+                              false, nil, 1, false, nil, nil, false, report_cov)
+    case build.run(app_files, {"src"}, {}, nil, services, req, Never(), nil)
+    when failed(issues) then
+      case issues[1].reason
+      when external(_, label) then test.assert(label == "OutputCollision", format_issues(exe, issues))
+      else test.assert(false, "expected OutputCollision for " .. exe .. ": " .. format_issues(exe, issues)) end
+    else test.assert(false, "expected collision refusal for " .. exe) end
+    test.assert(be.emits == 0)
+  end
+  -- Unrelated sibling executable inside the coverage report directory clears preflight (and typechecks all 3 formats)
+  -- and reaches backend emission (stopping only on DummyBackend's 3-byte mock object during objects.seal).
+  const sibling_cov = build.CoverageConfig({"entry"}, "/repo", ".",
+      {build.CoverageFormat.lcov(), build.CoverageFormat.cobertura(), build.CoverageFormat.html()})
+  const sibling_req = build.Request({"entry"}, "measured", build.Product.infer(false), false, false, nil, nil,
+                                    false, nil, 1, false, nil, nil, false, sibling_cov)
+  case build.run(app_files, {"src"}, {}, nil, services, sibling_req, Never(), nil)
+  when ok() then
+  when failed(issues) then
+    for i = 1, #issues do
+      case issues[i].reason
+      when external(_, label) then test.assert(label == "InvalidObject", format_issues("sibling exe", issues))
+      else test.assert(false, format_issues("sibling exe", issues)) end
+    end
+  when cancelled() then test.assert(false, "sibling exe cancelled")
+  end
+  test.assert(be.emits >= 1, "sibling exe must clear OutputCollision preflight and invoke backend emission")
 end

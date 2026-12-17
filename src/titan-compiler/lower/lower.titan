@@ -367,7 +367,7 @@ end
 
 function build(checked: checker.CheckedModule, cancel: diagnostic.Cancel,
                obligations: (const {string})?, link: types.LinkGroup?,
-               coverage: boolean?): diagnostic.Result<|tir.TirModule|>
+               coverage: boolean?, coverage_build: boolean?): diagnostic.Result<|tir.TirModule|>
   if cancel:cancelled() then return diagnostic.Result.cancelled() end
   const functions: {tir.Func} = {}
   const unit = Unit(checked.name, {}, {}, {}, 0, checked.requirements, checked:source_shapes(), checked, {}, {},
@@ -386,10 +386,14 @@ function build(checked: checker.CheckedModule, cancel: diagnostic.Cancel,
     if not fn then return diagnostic.Result.cancelled() end
     functions[#functions + 1] = fn
   end
+  const keep_local_raw_at_owner = coverage_build == true
   for i = 1, #checked.raw_functions do
-    const fn? = unit:raw_function(checked.raw_functions[i], cancel)
-    if not fn then return diagnostic.Result.cancelled() end
-    functions[#functions + 1] = fn
+    const raw_fn = checked.raw_functions[i]
+    if not keep_local_raw_at_owner or raw_fn.symbol.module == checked.name then
+      const fn? = unit:raw_function(raw_fn, cancel)
+      if not fn then return diagnostic.Result.cancelled() end
+      functions[#functions + 1] = fn
+    end
   end
   for i = 1, #unit.helpers do functions[#functions + 1] = unit.helpers[i] end
   -- Registration discovers nested literal bodies without adding a compiler
@@ -420,7 +424,7 @@ function build(checked: checker.CheckedModule, cancel: diagnostic.Cancel,
       declared, checked.requirements, functions as const {tir.Func}, environment,
       unit.adapters as const {cmodel.Adapter}, local_entries(checked), checked:imported_layouts(), {}, checked.c_declarations,
       unit.source_shapes, checked.witnesses, method_sites(checked), checked:local_surface(),
-      unit.coverage_enabled, unit.coverage_sites as const {tir.CoverageSite}))
+      unit.coverage_enabled, unit.coverage_sites as const {tir.CoverageSite}, keep_local_raw_at_owner))
 catch
   if error is diagnostic.Issue then return diagnostic.Result.failed({error as diagnostic.Issue}) end
   raise

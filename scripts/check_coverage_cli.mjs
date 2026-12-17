@@ -196,10 +196,40 @@ const cases = [
       assert.ok((lineCount(g, join(ws, 'calc.titan'), 2) ?? 0) > 0, g);
       assert.equal(lineCount(g, join(ws, 'calc.titan'), 8), 0, g);
 
-      // 3. Repeated glob union & empty selection refusal.
+      // 3. Repeated glob union (execute and check both inclusion and test_* exclusion) & empty selection refusal.
+      write(join(ws, 'extra.titan'), 'function bonus(n: integer): integer\n  return n + 3\nend\n');
+      write(join(ws, 'checks_union.titan'), `local test = import "test"
+local calc = import "calc"
+local extra = import "extra"
+local mixed = import "mixed"
+function test_union(_c: test.Context)
+  test.assert(calc.twice(21) == 42)
+  test.assert(extra.bonus(4) == 7)
+  test.assert(mixed.result() == 3)
+end
+`);
+      const globRep1 = join(ws, 'glob-rep-1');
       r = runCli(['-q', '--test', '--coverage', '--coverage-module', 'ca?c', '--coverage-module', 'mix*',
-        '--coverage-output', repDir, '-t', ws, 'checks'], { cwd: ws });
+        '--coverage-format', 'lcov', '--coverage-root', ws, '--coverage-output', globRep1, '-t', ws, 'checks_union'], { cwd: ws });
       assert.equal(r.status, 0, r.out);
+      run = runExe(join(ws, 'checks_union'), [], { cwd: ws });
+      assert.equal(run.status, 0, run.out);
+      const gl1 = readFileSync(join(globRep1, 'coverage.info'), 'utf8');
+      assert.ok(gl1.includes('SF:calc.titan\n'), gl1);
+      assert.ok(gl1.includes('DA:2,1\n'), gl1);
+      assert.ok(!gl1.includes('mixed.titan'), `test_* module mixed must stay excluded:\n${gl1}`);
+      assert.ok(!gl1.includes('extra.titan'), `unselected extra must stay excluded:\n${gl1}`);
+
+      const globRep2 = join(ws, 'glob-rep-2');
+      r = runCli(['-q', '--test', '--coverage', '--coverage-module', 'ca?c', '--coverage-module', 'ext*',
+        '--coverage-format', 'lcov', '--coverage-root', ws, '--coverage-output', globRep2, '-t', ws, 'checks_union'], { cwd: ws });
+      assert.equal(r.status, 0, r.out);
+      run = runExe(join(ws, 'checks_union'), [], { cwd: ws });
+      assert.equal(run.status, 0, run.out);
+      const gl2 = readFileSync(join(globRep2, 'coverage.info'), 'utf8');
+      assert.ok(gl2.includes('SF:calc.titan\n') && gl2.includes('SF:extra.titan\n'), gl2);
+      assert.ok(!gl2.includes('mixed.titan'), gl2);
+
       r = runCli(['-q', '--test', '--coverage', '--coverage-module', 'absent.*',
         '--coverage-output', repDir, '-t', ws, 'checks'], { cwd: ws });
       assert.notEqual(r.status, 0);
@@ -275,6 +305,56 @@ end
       } finally {
         chmodSync(roRep, 0o755);
       }
+
+      // 7. Rich-report write failure after basic report preserves coverage.gcov + diagnostics (coverage_runtime_spec:127).
+      const richFailRep = join(ws, 'rich-fail-rep');
+      mkdirSync(join(richFailRep, 'coverage.xml'), { recursive: true });
+      r = runCli(['-q', '--test', '--coverage', '--coverage-module', 'calc',
+        '--coverage-format', 'lcov', '--coverage-format', 'cobertura',
+        '--coverage-root', ws, '--coverage-output', richFailRep, '-t', ws, 'checks'], { cwd: ws });
+      assert.equal(r.status, 0, r.out);
+      run = runExe(join(ws, 'checks'), ['-f', 'test_twice'], { cwd: ws });
+      assert.notEqual(run.status, 0);
+      assert.match(run.stderr, /coverage:.*coverage\.xml/);
+      assert.ok(existsSync(join(richFailRep, 'coverage.gcov')), 'basic coverage.gcov must be retained on rich write failure');
+      assert.ok((lineCount(readFileSync(join(richFailRep, 'coverage.gcov'), 'utf8'), join(ws, 'calc.titan'), 2) ?? 0) > 0);
+      assert.ok(existsSync(join(richFailRep, 'coverage.info')), 'prior coverage.info must be retained');
+
+      // 8. Live single-implementation XML/HTML/LCOV/gcov escaping on special-char path + source + --no-uv-bootstrap!
+      const escWs = join(workRoot, 'esc-live');
+      const trickyRel = 'q"a<1>&2\'dir';
+      const trickyTree = join(escWs, trickyRel);
+      const trickyFile = join(trickyTree, 'esc_mod.titan');
+      write(trickyFile, `function cmp(a: integer, b: integer): boolean
+  -- keep <>&"' in source line below
+  return (a < b and b > 0) or ("a&b'c" == "x")
+end
+function cold(): integer
+  return 0
+end
+`);
+      write(join(trickyTree, 'esc_checks.titan'), `local test = import "test"
+local esc_mod = import "esc_mod"
+function test_esc(_c: test.Context)
+  test.assert(esc_mod.cmp(1, 2))
+end
+`);
+      const escRep = join(escWs, 'rep');
+      r = runCli(['-q', '--test', '--no-uv-bootstrap', '--coverage', '--coverage-module', 'esc_mod',
+        '--coverage-format', 'lcov', '--coverage-format', 'cobertura', '--coverage-format', 'html',
+        '--coverage-root', escWs, '--coverage-output', escRep, '-t', trickyTree, 'esc_checks'], { cwd: escWs });
+      assert.equal(r.status, 0, r.out);
+      run = runExe(join(escWs, 'esc_checks'), [], { cwd: escWs });
+      assert.equal(run.status, 0, run.out);
+      assert.match(run.stdout, /Titan executable lines: 1\/2 \(50\.0%\)/);
+      const escLcov = readFileSync(join(escRep, 'coverage.info'), 'utf8');
+      assert.equal(escLcov, `TN:\nSF:${trickyRel}/esc_mod.titan\nDA:3,1\nDA:6,0\nLF:2\nLH:1\nend_of_record\n`);
+      const escXml = readFileSync(join(escRep, 'coverage.xml'), 'utf8');
+      assert.ok(escXml.includes('filename="q&quot;a&lt;1&gt;&amp;2&apos;dir/esc_mod.titan"'), escXml);
+      assert.ok(escXml.includes('<line number="3" hits="1"/>') && escXml.includes('<line number="6" hits="0"/>'), escXml);
+      const escHtml = readFileSync(join(escRep, 'coverage.html'), 'utf8');
+      assert.ok(escHtml.includes('q&quot;a&lt;1&gt;&amp;2&apos;dir/esc_mod.titan'), escHtml);
+      assert.ok(escHtml.includes('(a &lt; b and b &gt; 0) or (&quot;a&amp;b&apos;c&quot; == &quot;x&quot;)'), escHtml);
     },
   ],
 
@@ -336,19 +416,7 @@ end
       const ibuild = join(iws, 'build');
       const irep = join(iws, 'rep');
 
-      const runInst = (extra) => {
-        const res = spawnSync(driver, [
-          '--target-pack', fakeLib, '--test', '--coverage', '-v', '-o', ibuild, '--incremental',
-          '--coverage-output', irep, '-t', iws, ...extra, 'checks',
-        ], {
-          cwd: iws,
-          env: cliEnv({ TITAN_ROOT: hostRoot, TITAN_PATH_0_7: fakeLib }),
-          encoding: 'utf8',
-          maxBuffer: 32 << 20,
-        });
-        return res;
-      };
-      // Use a custom root pointing at fakeSdk for installed source lookup by symlinking host lib/titan/0.6 + libexec.
+      // Stage an isolated SDK root copying host lib/titan/0.6 and the 0.7 validation pack for installed source lookup.
       const instRoot = join(iws, 'host-sdk');
       mkdirSync(join(instRoot, 'lib/titan'), { recursive: true });
       cpSync(join(hostRoot, 'lib/titan/0.6'), join(instRoot, 'lib/titan/0.6'), { recursive: true });
@@ -395,14 +463,19 @@ end
           'test.assert(calc.twice(21) == 42)\n  test.assert(helper.raw() == 11)'));
       const incRep = join(inc, 'rep');
 
-      // -c coverage object reused verbatim by executable build.
+      // -c coverage object reused verbatim (-v reused calc) by executable build and executed live before switching.
       r = runCli(['-q', '--coverage', '--incremental', '-c', '-t', inc, 'calc'], { cwd: inc });
       assert.equal(r.status, 0, r.out);
       const calcCovObj = readFileSync(join(inc, '.coverage/calc.o'));
-      r = runCli(['-q', '--test', '--coverage', '--incremental', '--coverage-module', 'calc',
+      r = runCli(['-v', '--test', '--coverage', '--incremental', '--coverage-module', 'calc',
         '--coverage-output', incRep, '-t', inc, 'checks'], { cwd: inc });
       assert.equal(r.status, 0, r.out);
+      assert.match(r.stderr, /reused calc/, `expected -v reused calc, got:\n${r.stderr}`);
       assert.ok(calcCovObj.equals(readFileSync(join(inc, '.coverage/calc.o'))), '-c coverage .o must be reused');
+      run = runExe(join(inc, 'checks'), ['-f', 'test_twice'], { cwd: inc });
+      assert.equal(run.status, 0, run.out);
+      assert.match(run.stdout, /Titan executable lines: 1\/3 \(33\.3%\)/);
+      assert.ok((lineCount(readFileSync(join(incRep, 'coverage.gcov'), 'utf8'), join(inc, 'calc.titan'), 2) ?? 0) > 0);
       const checksCovObj = readFileSync(join(inc, '.coverage/checks.o'));
       const helperUnmeasured = readFileSync(join(inc, '.coverage/helper.o'));
 
@@ -485,7 +558,7 @@ function main(_args: {string}): integer
   -- Verify in-process relaxed-atomic reset() zeroes prior hits cleanly.
   local warmup = hot.bump(5)
   if warmup ~= 5 then return 2 end
-  const readers: {integer: function(boolean?): value} = lua.require("__titan_coverage_native")
+  const readers: {integer: function(boolean?): value} = lua.require("titan:coverage/native")
   local ri = 1
   while true do
     const rd? = readers[ri]
@@ -571,6 +644,86 @@ end
       const subOnly = runCli(['--coverage-module', 'hot', 'hot'], { cwd: tws, usePack: false });
       assert.equal(subOnly.status, 1, subOnly.out);
       assert.match(subOnly.out, /coverage options require --coverage/);
+
+      // 4. B3: Copied local foreign helper called via explicit .titan source import attributes strictly to owner!
+      const lws = join(workRoot, 'cov-local');
+      write(join(lws, 'owner.titan'), `local foreign function helper(x: int): int
+  return x + 1
+end
+function untouched(): integer
+  return 0
+end
+`);
+      write(join(lws, 'client.titan'), `local owner = import "owner.titan"
+function run_client(n: integer): integer
+  return owner.helper(n as foreign int) as integer
+end
+`);
+      write(join(lws, 'entry.titan'), `local client = import "client"
+function main(_args: {string}): integer
+  return client.run_client(41) - 42
+end
+`);
+      write(join(lws, 'checks.titan'), `local test = import "test"
+local client = import "client"
+function test_local_foreign(_c: test.Context)
+  test.assert(client.run_client(41) == 42)
+end
+`);
+      for (const target of ['entry', 'checks']) {
+        const extraFlags = target === 'checks' ? ['--test'] : [];
+        for (const sel of ['owner', 'client', '*']) {
+          const lrep = join(lws, `rep-${target}-${sel === '*' ? 'all' : sel}`);
+          const lout = join(lws, 'out');
+          const lr = runCli(['-q', '--coverage', '--coverage-format', 'lcov', '--incremental',
+            '--coverage-module', sel, ...extraFlags, '--coverage-root', lws, '--coverage-output', lrep,
+            '-o', lout, '-t', lws, target], { cwd: lws });
+          assert.equal(lr.status, 0, `cov-local ${target}/${sel}: ${lr.out}`);
+          const lrun = runExe(join(lout, target), [], { cwd: lws });
+          assert.equal(lrun.status, 0, `cov-local run ${target}/${sel}: ${lrun.out}`);
+          const linfo = readFileSync(join(lrep, 'coverage.info'), 'utf8');
+          if (sel === 'owner') {
+            assert.ok(linfo.includes('SF:owner.titan\nDA:2,1\nDA:5,0\nLF:2\nLH:1\n'), `owner miss ${target}:\n${linfo}`);
+            assert.ok(!linfo.includes('SF:client.titan'), linfo);
+          } else if (sel === 'client') {
+            assert.ok(linfo.includes('SF:client.titan\nDA:3,1\nLF:1\nLH:1\n'), `client miss ${target}:\n${linfo}`);
+            assert.ok(!linfo.includes('SF:owner.titan'), `client must not absorb owner.titan:\n${linfo}`);
+          } else {
+            assert.ok(linfo.includes('SF:owner.titan\nDA:2,1\nDA:5,0\nLF:2\nLH:1\n'), `all owner miss ${target}:\n${linfo}`);
+            assert.ok(linfo.includes('SF:client.titan\nDA:3,1\nLF:1\nLH:1\n'), `all client miss ${target}:\n${linfo}`);
+          }
+        }
+      }
+
+      // 5. B4 + B5: User module named __titan_coverage_native + --coverage-output . -o measured sibling exe!
+      const cws = join(workRoot, 'cov-collision');
+      write(join(cws, '__titan_coverage_native.titan'), `function bump(n: integer): integer
+  return n + 1
+end
+`);
+      write(join(cws, 'entry.titan'), `local m = import "__titan_coverage_native"
+function main(_args: {string}): integer
+  return m.bump(41) - 42
+end
+`);
+      const cr = runCli(['-q', '--coverage', '--coverage-output', '.', '--coverage-format', 'lcov',
+        '--coverage-root', cws, '-o', 'measured', '-t', '.', 'entry'], { cwd: cws });
+      assert.equal(cr.status, 0, `cov-collision build: ${cr.out}`);
+      const crun = runExe(join(cws, 'measured/entry'), [], { cwd: cws });
+      assert.equal(crun.status, 0, `cov-collision run: ${crun.out}`);
+      const cinfo = readFileSync(join(cws, 'coverage.info'), 'utf8');
+      assert.ok(cinfo.includes('SF:__titan_coverage_native.titan\nDA:2,1\n'), cinfo);
+      assert.ok(cinfo.includes('SF:entry.titan\nDA:3,1\n'), cinfo);
+
+      // Direct report-file and directory-as-file collisions remain refused before compile.
+      const ov1 = runCli(['-q', '--coverage', '--coverage-output', 'overlap', '--coverage-format', 'lcov',
+        '--exe', 'overlap/coverage.info', '-t', '.', 'entry'], { cwd: cws });
+      assert.notEqual(ov1.status, 0);
+      assert.match(ov1.out, /overlaps coverage output/);
+      const ov2 = runCli(['-q', '--coverage', '--coverage-output', 'overlap/sub',
+        '--exe', 'overlap', '-t', '.', 'entry'], { cwd: cws });
+      assert.notEqual(ov2.status, 0);
+      assert.match(ov2.out, /overlaps coverage output/);
     },
   ],
 ];

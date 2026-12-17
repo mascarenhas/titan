@@ -2435,7 +2435,7 @@ local function planned(ir: tir.TirModule, functions: const {tir.Func}): tir.TirM
   return tir.TirModule(ir.name, ir.target, tir.Phase.physical(), view, ir.requirements, functions,
                        ir.environment, ir.adapters, ir.local_entries, imported as const {types.Layout},
                        private as const {types.Layout}, ir.c_declarations, ir.source_shapes, ir.witnesses,
-                       ir.method_sites, ir.local_surface, ir.coverage_enabled, ir.coverage)
+                       ir.method_sites, ir.local_surface, ir.coverage_enabled, ir.coverage, ir.coverage_build)
 end
 
 function lower(ir: tir.TirModule, cancel: diagnostic.Cancel): diagnostic.Result<|verifier.VerifiedModule|>

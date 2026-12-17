@@ -326,10 +326,31 @@ local function Job:plan()
       raw_join(out_root, ".coverage"),
     }
     const cov_cfg? = self.request.coverage
+    local cov_dir: string?
+    const cov_reports: {string} = {}
+    if cov_cfg then
+      const dir = canonical_output(cov_cfg.output)
+      cov_dir = dir
+      cov_reports[1] = raw_join(dir, "coverage.gcov")
+      for f = 1, #cov_cfg.formats do
+        case cov_cfg.formats[f]
+        when lcov() then cov_reports[#cov_reports + 1] = raw_join(dir, "coverage.info")
+        when cobertura() then cov_reports[#cov_reports + 1] = raw_join(dir, "coverage.xml")
+        when html() then cov_reports[#cov_reports + 1] = raw_join(dir, "coverage.html")
+        end
+      end
+    end
     for r = 1, #reserved do
       const dest = reserved[r]
-      if cov_cfg and paths_overlap(dest, canonical_output(cov_cfg.output)) then
-        fail("OutputCollision", output_kind .. " overlaps coverage output: " .. dest)
+      if cov_dir then
+        if dest == cov_dir or path_prefix(dest, cov_dir) then
+          fail("OutputCollision", output_kind .. " overlaps coverage output: " .. dest)
+        end
+        for f = 1, #cov_reports do
+          if paths_overlap(dest, cov_reports[f]) then
+            fail("OutputCollision", output_kind .. " overlaps coverage output: " .. dest)
+          end
+        end
       end
       const dest_parent = raw_parent(dest)
       if paths_overlap(dest, raw_join(dest_parent, ".titan-build.lock")) or

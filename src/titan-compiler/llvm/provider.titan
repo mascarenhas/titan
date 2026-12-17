@@ -501,6 +501,14 @@ local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagn
     when raw(raw) then
       const native = self.declarations[fn.symbol.name]
       if not self:body(fn, native, raw.module .. "." .. raw.name, cancel) then return false end
+      if ir.coverage_build and raw.module == ir.name then
+        const forward = self:declare(fn.symbol.name .. "_cov", public, native.result, native.params, hidden_symbol)
+        self:start(forward)
+        const fargs: {integer} = {}
+        for p = 1, #native.params do fargs[p] = self:parameter(forward, p - 1) end
+        const out = self:call(native, fargs as const {integer})
+        if native.result == void then self:ret() else self:ret(out) end
+      end
     when adopt() then
       if not self:body(fn, self.adopters[fn.symbol], ir.name .. "." .. fn.symbol.name, cancel) then return false end
     when initializer() then

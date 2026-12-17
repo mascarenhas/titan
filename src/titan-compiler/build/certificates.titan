@@ -235,7 +235,7 @@ local function Job:recipe(item: resolver.SourceModule): Recipe
   end
   layouts_key(hash, item.checked:imported_layouts())
   if self.request.coverage then
-    token(hash, self.coverage_selected[item.checked.name] and "titan.coverage.1" or "titan.coverage.0")
+    token(hash, self.coverage_selected[item.checked.name] and "titan.coverage.2.1" or "titan.coverage.2.0")
   end
   return Recipe(hash:finish(), sources as const {metadata.Input}, dependencies as const {metadata.Dependency})
 end

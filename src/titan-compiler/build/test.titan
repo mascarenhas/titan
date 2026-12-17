@@ -20,6 +20,7 @@ local function quote_titan(value: string): string
     elseif ch == "\"" then out:write("\\\"")
     elseif ch == "\n" then out:write("\\n")
     elseif ch == "\r" then out:write("\\r")
+    elseif ch == "\t" then out:write("\\t")
     else out:write(ch) end
   end
   out:write("\"")

@@ -86,7 +86,7 @@ local function Image:install(entry: string, modules: const {backend.Module}, no_
   const catalog = self:array(sorted as const {integer}, "titan_linked_entries")
   self:external("titan_entry_catalog", void, {ptr, ptr, self.size_type}, {state, catalog, self:size(#rows)})
   if cov_open then
-    const cov_name = "__titan_coverage_native"
+    const cov_name = "titan:coverage/native"
     self:external("titan_module_preload", void, {ptr, ptr, self.size_type, ptr, ptr},
                   {state, self:c_string(cov_name), self:size(#cov_name), self:address(cov_open), self:none()})
   end

@@ -232,7 +232,8 @@ local function Job:compile(item: resolver.SourceModule, recipe: Recipe?, cancel:
   end
   if progress then progress:module_phase(name, "lowering", nil) end
   const measure = self.coverage_selected[item.checked.name] == true
-  const ir = take(lower.build(item.checked, cancel, self.obligations:for_module(item.checked.name), self.exported, measure))
+  const ir = take(lower.build(item.checked, cancel, self.obligations:for_module(item.checked.name),
+                              self.exported, measure, self.request.coverage ~= nil))
   const verified = take(physical.lower(ir, cancel))
   if progress then progress:module_phase(name, "compiling", nil) end
   const emitted = take(self.services.emitter:emit(verified, cancel))

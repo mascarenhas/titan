@@ -44,6 +44,7 @@ record TirModule
   const local_surface: const {types.Export}
   const coverage_enabled: boolean
   const coverage: const {CoverageSite}
+  const coverage_build: boolean
 end
 
 function TirModule.new(name: string, target: target.TargetSpec, phase: Phase, declared: types.InterfaceSnapshot,
@@ -53,13 +54,13 @@ function TirModule.new(name: string, target: target.TargetSpec, phase: Phase, de
                        c_declarations: (const {cmodel.Declaration})?, source_shapes: (const {types.Export})?,
                        witnesses: (const {types.Witness})?, method_sites: (const {MethodSite})?,
                        local_surface: (const {types.Export})?, coverage_enabled: boolean?,
-                       coverage: (const {CoverageSite})?): TirModule
+                       coverage: (const {CoverageSite})?, coverage_build: boolean?): TirModule
   return { name = name, target = target, phase = phase, declared = declared, requirements = requirements,
            functions = functions, environment = environment, adapters = adapters, local_entries = local_entries,
            imported_layouts = imported_layouts, local_layouts = local_layouts, c_declarations = c_declarations or {},
            source_shapes = source_shapes or {}, witnesses = witnesses or {}, method_sites = method_sites or {},
            local_surface = local_surface or {}, coverage_enabled = coverage_enabled == true,
-           coverage = coverage or {} }
+           coverage = coverage or {}, coverage_build = coverage_build == true }
 end
 
 record CInit
