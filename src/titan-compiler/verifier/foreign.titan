@@ -109,32 +109,62 @@ local function Graph:address(home: tir.Home, output: tir.Def, span: source.Span)
   raise problem(span, "AddressType", "address does not preserve the complete C storage type")
 end
 
+local function namespace_tag(ns: cmodel.Namespace): string
+  case ns
+  when ordinary() then return "O"
+  when tag() then return "T"
+  when macro() then return "M"
+  end
+end
+
+local function origin_key(o: cmodel.Origin): string
+  return strings.pack("<s4s4s4s4s1", o.root, o.relative_path, o.scope, o.name, namespace_tag(o.namespace))
+end
+
+local function tag_kind_byte(kind: cmodel.TagKind): string
+  case kind
+  when c_struct() then return "S"
+  when c_union() then return "U"
+  when c_enum() then return "E"
+  end
+end
+
+local function Module:check_c_layouts()
+  const declarations = self.ir.c_declarations
+  const tag_sizes: {string: integer} = {}
+  const outer_aligns: {string: integer} = {}
+  for i = 1, #declarations do
+    const decl = declarations[i]
+    const candidate? = decl.layout
+    if candidate then
+      case cmodel.normalized(decl.ty)
+      when tag(torig, kind) then
+        const tkey = origin_key(torig) .. tag_kind_byte(kind)
+        const prev_size? = tag_sizes[tkey]
+        if prev_size and prev_size ~= candidate.size then
+          raise problem(nil, "InvalidLayout", "conflicting layouts for the same C aggregate")
+        end
+        tag_sizes[tkey] = candidate.size
+        local okey: string
+        case cmodel.strip_outer_qualifiers(decl.ty)
+        when typedef(aorig) then okey = "A" .. origin_key(aorig)
+        else okey = "G" .. tkey end
+        const prev_align? = outer_aligns[okey]
+        if prev_align and prev_align ~= candidate.alignment then
+          raise problem(nil, "InvalidLayout", "conflicting layouts for the same C aggregate")
+        end
+        outer_aligns[okey] = candidate.alignment
+      end
+    end
+  end
+end
+
 local function Module:c_layout(ty: types.Type, span: source.Span, writing: boolean): cmodel.CRecordLayout
   case ty
   when foreign(ct) then
-    const base, immutable = cmodel.normalized(ct)
+    const _, immutable = cmodel.normalized(ct)
     if writing and immutable then raise problem(span, "ConstCField", "write through a const C aggregate") end
-    const declarations = self.ir.c_declarations
-    local seen_size: integer? = nil
-    for i = 1, #declarations do
-      const decl = declarations[i]
-      const candidate? = decl.layout
-      if candidate and base:same(cmodel.normalized(decl.ty)) then
-        if seen_size and seen_size ~= candidate.size then
-          raise problem(span, "InvalidLayout", "conflicting layouts for the same C aggregate")
-        end
-        seen_size = candidate.size
-        for j = 1, i - 1 do
-          const prev = declarations[j]
-          const prev_layout? = prev.layout
-          if prev_layout and cmodel.same_outer_layout_type(prev.ty, decl.ty) and
-             prev_layout.alignment ~= candidate.alignment then
-            raise problem(span, "InvalidLayout", "conflicting layouts for the same C aggregate")
-          end
-        end
-      end
-    end
-    const found? = cmodel.find_layout(declarations, ct)
+    const found? = cmodel.find_layout(self.ir.c_declarations, ct)
     if found then return found end
   end
   raise problem(span, "MissingLayout", "C aggregate lacks a layout from its translation unit")

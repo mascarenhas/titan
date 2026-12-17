@@ -714,45 +714,38 @@ function strip_outer_qualifiers(ty: CType): CType
   end
 end
 
---- Whether two record declaration types denote the same outer typedef or both
--- denote the bare tag (never equating an over-aligned typedef with its tag).
-function same_outer_layout_type(left: CType, right: CType): boolean
-  const a, b = strip_outer_qualifiers(left), strip_outer_qualifiers(right)
-  case a
-  when typedef(ao) then
-    case b when typedef(bo) then return same_origin(ao, bo) end
-    return false
-  when tag() then
-    case b when tag() then return a:same(b) end
-    return false
+--- Look up a layout declared specifically for the C typedef `origin`.
+function find_typedef_layout(declarations: const {Declaration}, origin: Origin): CRecordLayout?
+  for i = 1, #declarations do
+    const decl = declarations[i]
+    const layout? = decl.layout
+    if layout then
+      case strip_outer_qualifiers(decl.ty)
+      when typedef(decl_origin) then
+        if same_origin(origin, decl_origin) then return layout end
+      end
+    end
   end
-  return false
+  return nil
 end
 
 --- Resolve the C record layout for `ty` from `declarations`, preserving
 -- typedef-level `__attribute__((aligned(N)))` overrides along the typedef chain
--- while keeping explicit `struct/union` tags isolated from over-aligned typedefs.
+-- while never letting a custom-aligned typedef substitute for a bare tag.
 function find_layout(declarations: const {Declaration}, ty: CType): CRecordLayout?
   const base = normalized(ty)
   local current = strip_outer_qualifiers(ty)
   while true do
     case current
     when typedef(origin, inner) then
-      for i = 1, #declarations do
-        const decl = declarations[i]
-        const layout? = decl.layout
-        if layout then
-          case strip_outer_qualifiers(decl.ty)
-          when typedef(decl_origin) then
-            if same_origin(origin, decl_origin) then return layout end
-          end
-        end
-      end
+      const found? = find_typedef_layout(declarations, origin)
+      if found then return found end
       current = strip_outer_qualifiers(inner)
     else break
     end
   end
   local fallback: CRecordLayout? = nil
+  local ambiguous = false
   for i = 1, #declarations do
     const decl = declarations[i]
     const layout? = decl.layout
@@ -760,9 +753,19 @@ function find_layout(declarations: const {Declaration}, ty: CType): CRecordLayou
       const decl_ty = strip_outer_qualifiers(decl.ty)
       case decl_ty
       when tag() then if base:same(decl_ty) then return layout end
-      else if not fallback and base:same(normalized(decl_ty)) then fallback = layout end
+      else
+        if base:same(normalized(decl_ty)) then
+          if layout.size % layout.alignment ~= 0 then
+            ambiguous = true
+          elseif not fallback then
+            fallback = layout
+          elseif fallback.alignment ~= layout.alignment then
+            ambiguous = true
+          end
+        end
       end
     end
   end
+  if ambiguous then return nil end
   return fallback
 end

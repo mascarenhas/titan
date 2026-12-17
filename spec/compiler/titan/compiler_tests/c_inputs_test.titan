@@ -232,6 +232,13 @@ function test_overaligned_typedef_record_layout_validation(_: test.Context)
                              c.CRecordLayout(4, 32, {val_field}), nil)})
   checked({}, {c.Declaration(origin("g_over", c.Namespace.ordinary()), c.CType.qualified(td_ty, true, false),
                              c.CRecordLayout(4, 32, {val_field}), nil, c.CValue.lvalue(true))})
+  -- Lowered typedef alignment (aligned(1)) is valid when field alignment is clamped <= layout alignment,
+  -- and rejected when any field claims stronger alignment than the enclosing storage guarantees.
+  const int = c.CType.integer(3, 32, true)
+  const f1 = c.CField("value", int, 0, nil, 1, false)
+  const f4 = c.CField("value", int, 0, nil, 4, false)
+  checked({}, {c.Declaration(td_orig, td_ty, c.CRecordLayout(4, 1, {f1}), nil)})
+  checked({}, {c.Declaration(td_orig, td_ty, c.CRecordLayout(4, 1, {f4}), nil)}, "invalid C field alignment")
   -- Bare tag still requires size % alignment == 0, and non-power-of-2 alignments stay rejected.
   checked({}, {c.Declaration(tag_orig, tag_ty, c.CRecordLayout(4, 32, {val_field}), nil)}, "invalid C record layout extent")
   checked({}, {c.Declaration(td_orig, td_ty, c.CRecordLayout(4, 6, {val_field}), nil)}, "invalid C record layout extent")

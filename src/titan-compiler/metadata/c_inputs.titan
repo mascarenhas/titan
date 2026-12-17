@@ -228,7 +228,8 @@ local function Evidence:layout(layout: cmodel.CRecordLayout, ty: cmodel.CType, r
       if width < 0 or width > bits - field.bit_offset or field.alignment ~= 0 or
          (capacity and width > capacity) or (width == 0 and #field.name > 0) then invalid("invalid C bit-field extent") end
     else
-      if not aligned(field.alignment) or field.bit_offset % (field.alignment * 8) ~= 0 then
+      if not aligned(field.alignment) or field.alignment > layout.alignment or
+         field.bit_offset % (field.alignment * 8) ~= 0 then
         invalid("invalid C field alignment")
       end
       const size? = scalar_bits(base, self.target)

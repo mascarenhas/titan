@@ -183,6 +183,7 @@ local function Module:collect()
   dense(ir.functions, nil)
   dense(ir.requirements, nil)
   self:adapters()
+  self:check_c_layouts()
   if not self.physical and #ir.local_layouts > 0 then
     raise problem(nil, "LayoutPhase", "semantic module retained a local physical layout")
   end

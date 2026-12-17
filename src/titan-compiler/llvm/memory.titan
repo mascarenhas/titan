@@ -75,17 +75,13 @@ local function Image:owned_spec(storage: cmodel.CType): Owned
   when pointer(item) then
     case cmodel.normalized(item)
     when tag() then
-      for i = 1, #self.c_declarations do
-        const decl = self.c_declarations[i]
-        const layout? = decl.layout
-        if layout and decl.ty:same(item) then
-          const tail? = layout.fields[layout:physical_count()]
-          if tail and tail.is_flexible then
-            case cmodel.normalized(tail.ty)
-            when array(element) then
-              minimum, prefix, stride = layout.size, tail.bit_offset // 8, self:c_object(element).size
-            end
-            break
+      const layout? = self:c_layout(item)
+      if layout then
+        const tail? = layout.fields[layout:physical_count()]
+        if tail and tail.is_flexible then
+          case cmodel.normalized(tail.ty)
+          when array(element) then
+            minimum, prefix, stride = layout.size, tail.bit_offset // 8, self:c_object(element).size
           end
         end
       end

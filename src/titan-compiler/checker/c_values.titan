@@ -7,19 +7,41 @@ local function tag_name(ty: cmodel.CType): string?
   end
 end
 
+local function outer_c_type(ty: cmodel.CType): cmodel.CType
+  local current = cmodel.strip_outer_qualifiers(ty)
+  while true do
+    case current
+    when typedef(origin, inner) then
+      if strings.sub(origin.root, 1, 7) == "module:" then
+        current = cmodel.strip_outer_qualifiers(inner)
+      else return current end
+    else return current end
+  end
+end
+
 local function State:c_layout(ty: cmodel.CType, at: source.Span): cmodel.CRecordLayout?
   case cmodel.normalized(ty)
   when tag(_, kind, complete) then
     case kind when c_enum() then return nil end
     if not complete then return nil end
-    const name? = tag_name(ty)
-    if not name or name == "" then return nil end
+    const c_ty = outer_c_type(ty)
     const unit? = self.c
     if unit and unit.answer then
+      case c_ty
+      when typedef(origin) then
+        const exact? = cmodel.find_typedef_layout(unit.answer.declarations, origin)
+        if exact then return exact end
+        if #unit.headers > 0 and self.foreign_config and not self.probe and
+           origin.name ~= "" and strings.sub(origin.name, 1, 1) ~= "@" then
+          const decl? = self:question(cmodel.Query.type_name(origin.name, at))
+          if decl and decl.layout and cmodel.find_typedef_layout({decl}, origin) then return decl.layout end
+        end
+      end
       const layout? = cmodel.find_layout(unit.answer.declarations, ty)
       if layout then return layout end
     end
-    if strings.sub(name, 1, 1) ~= "@" then
+    const name? = tag_name(c_ty)
+    if name and name ~= "" and strings.sub(name, 1, 1) ~= "@" then
       const type_decl? = self:question(cmodel.Query.type_name(name, at))
       if type_decl and type_decl.layout and unqualified(type_decl.ty):same(unqualified(ty)) then return type_decl.layout end
     end

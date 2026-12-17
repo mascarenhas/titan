@@ -1367,47 +1367,154 @@ end
   when cancelled() then raise "unexpected cancellation"
   end
 
-  -- Item 62 #3 (nominal_storage@639): over-aligned typedef preserves __attribute__((aligned(N)))
-  -- without clobbering the underlying tag's natural alignment, and abi.layout rejects over-aligned
-  -- nominal fields while accepting the underlying tag in the same declaration list.
-  fs.write_file(path.join(work, "over_aligned.h"), [==[
-typedef struct over_aligned { int value; } over_aligned __attribute__((aligned(32)));
-typedef over_aligned over_alias;
-typedef struct over_aligned plain_alias;
+  -- Item 62 #3 (nominal_storage@639) + R2 B1/B2: raised AND lowered typedef alignments,
+  -- clamped field alignments, authoritative canonical tag closure across query orders, and
+  -- fixed-array element closure without needing any other reference to the tag.
+  fs.write_file(path.join(work, "align_full.h"), [==[
+typedef struct Plain { int x; } Plain;
+typedef Plain Small __attribute__((aligned(1)));
+typedef Small Small2;
+typedef Plain Big __attribute__((aligned(32)));
+typedef Big Big2;
+typedef Big NormalAgain __attribute__((aligned(4)));
+typedef struct __attribute__((aligned(32))) WideTag { int x; } WideTag;
+typedef WideTag Slim __attribute__((aligned(4)));
+typedef Slim SlimPair[2];
+typedef union Uni { int x; double y; } Uni;
+typedef Uni UniSmall __attribute__((aligned(2)));
+typedef Uni UniBig __attribute__((aligned(32)));
+typedef struct { int x; } AnonymousBig __attribute__((aligned(32)));
+typedef struct { int x; } AnonymousNormal;
+
+typedef struct ProbeNode { int n; } ProbeNode;
+typedef struct ProbeNode Normal;
+typedef struct ProbeNode Over __attribute__((aligned(32)));
+typedef struct ProbeNode NodePair[2];
 ]==])
-  const over_env = header_env(work, "over_mod", "over_aligned.h")
-  const over_decls = ok(client:resolve(linux.spec, over_env, {
-    q_type("over_aligned"),
-    q_type("over_alias"),
-    q_tag("over_aligned"),
-    q_type("plain_alias"),
+  const align_env = header_env(work, "align_mod", "align_full.h")
+  const align_decls = ok(client:resolve(linux.spec, align_env, {
+    q_type("Plain"), q_type("Small"), q_type("Small2"),
+    q_type("Big"), q_type("Big2"), q_type("NormalAgain"),
+    q_type("WideTag"), q_type("Slim"),
+    q_type("Uni"), q_type("UniSmall"), q_type("UniBig"),
+    q_type("AnonymousBig"), q_type("AnonymousNormal"),
   }, running)).declarations
-  test.assert(over_decls[1].layout ~= nil and over_decls[1].layout.size == 4 and over_decls[1].layout.alignment == 32,
-    "over_aligned typedef must report size=4, alignment=32")
-  test.assert(over_decls[2].layout ~= nil and over_decls[2].layout.size == 4 and over_decls[2].layout.alignment == 32,
-    "chained over_alias typedef must report size=4, alignment=32")
-  test.assert(over_decls[3].layout ~= nil and over_decls[3].layout.size == 4 and over_decls[3].layout.alignment == 4,
-    "underlying struct over_aligned tag must keep size=4, alignment=4")
-  test.assert(over_decls[4].layout ~= nil and over_decls[4].layout.size == 4 and over_decls[4].layout.alignment == 4,
-    "plain_alias typedef must report size=4, alignment=4")
-  const owner_id = types.Owner("over_mod", "Owner", types.OwnerKind.record_type())
-  const ok_lay = abi.layout(owner_id, {types.Field("ok_obj", types.Type.foreign(over_decls[3].ty), true, 0)},
-                            linux.spec, nil, over_decls)
-  test.assert(ok_lay.size == 4 and ok_lay.alignment == 4, "struct over_aligned field must succeed with align 4")
-  local over_err: string? = nil
-  do
-    const _ = abi.layout(owner_id, {types.Field("bad_obj", types.Type.foreign(over_decls[1].ty), true, 0)},
-                         linux.spec, nil, over_decls)
-  catch
-    if error is abi.LayoutError then over_err = (error as abi.LayoutError).message else raise end
+  const expected_aligns: const {integer} = {4, 1, 1, 32, 32, 4, 32, 4, 8, 2, 32, 32, 4}
+  for i = 1, #expected_aligns do
+    const lay? = align_decls[i].layout
+    test.assert(lay ~= nil and lay.alignment == expected_aligns[i],
+      "decl #" .. i .. " expected align " .. expected_aligns[i] .. ", got " .. (lay and ("" .. lay.alignment) or "<nil>"))
   end
-  test.assert(over_err ~= nil and strings.find(over_err, "field exceeds Lua payload alignment: bad_obj") ~= nil,
-    "expected over-aligned typedef field rejection, got: " .. (over_err or "<nil>"))
-  -- Also verify checker alignof/sizeof distinguish over_aligned (32) vs plain_alias (4).
-  const _ = check_ok(linux.spec, client, cfg, "over_chk", path.join(work, "over_chk.titan"), [[
-foreign import "over_aligned.h"
-function check_aligns(): integer
-  return foreign over_aligned.alignof + foreign over_alias.alignof + foreign plain_alias.alignof
-end
+  -- Clamped field alignments on lowered-alignment typedefs: never stronger than enclosing storage.
+  test.assert(align_decls[2].layout.fields[1].alignment == 1, "Small.x field alignment must be clamped to 1")
+  test.assert(align_decls[10].layout.fields[1].alignment == 2 and align_decls[10].layout.fields[2].alignment == 2,
+    "UniSmall fields must be clamped to 2")
+  test.assert(align_decls[8].layout.fields[1].alignment == 4, "Slim.x field alignment must be 4")
+
+  -- Nominal layout: Slim (align 4) and Small (align 1) succeed; WideTag/Big/UniBig/AnonymousBig fail.
+  const owner_id = types.Owner("align_mod", "Owner", types.OwnerKind.record_type())
+  const slim_lay = abi.layout(owner_id, {types.Field("ok_slim", types.Type.foreign(align_decls[8].ty), true, 0)},
+                              linux.spec, nil, align_decls)
+  test.assert(slim_lay.size == 32 and slim_lay.alignment == 4, "Slim nominal member must succeed with align 4")
+  const small_lay = abi.layout(owner_id, {
+    types.Field("pad", types.Type.foreign(c.CType.plain_char(true)), true, 0),
+    types.Field("s", types.Type.foreign(align_decls[2].ty), true, 1),
+    types.Field("u", types.Type.foreign(align_decls[10].ty), true, 2),
+  }, linux.spec, nil, align_decls)
+  test.assert(small_lay.alignment == 2 and small_lay.size == 14,
+    "char + Small(1) + UniSmall(2) nominal payload layout drifted")
+  const bad_indices: const {integer} = {4, 7, 11, 12}
+  for j = 1, #bad_indices do
+    const bad_idx = bad_indices[j]
+    local err_msg: string? = nil
+    do
+      const _ = abi.layout(owner_id, {types.Field("bad_obj", types.Type.foreign(align_decls[bad_idx].ty), true, 0)},
+                           linux.spec, nil, align_decls)
+    catch
+      if error is abi.LayoutError then err_msg = (error as abi.LayoutError).message else raise end
+    end
+    test.assert(err_msg ~= nil and strings.find(err_msg, "field exceeds Lua payload alignment: bad_obj") ~= nil,
+      "expected over-aligned rejection for idx " .. bad_idx .. ", got: " .. (err_msg or "<nil>"))
+  end
+
+  -- B2 query-order independence: Over-first, Normal-first, Over+NodePair-only, and NodePair-only
+  -- must all resolve NodePair = struct ProbeNode[2] to size=8, align=4.
+  const orders: const {const {c.Query}} = {
+    {q_type("Over"), q_type("Normal"), q_type("NodePair")},
+    {q_type("Normal"), q_type("Over"), q_type("NodePair")},
+    {q_type("Over"), q_type("NodePair")},
+    {q_type("NodePair")},
+  }
+  for idx = 1, #orders do
+    const decls = ok(client:resolve(linux.spec, align_env, orders[idx], running)).declarations
+    const pair_ty = decls[#orders[idx]].ty
+    const sz, al = abi.c_storage(pair_ty, linux.spec, decls)
+    test.assert(sz == 8 and al == 4, "order #" .. idx .. " NodePair got (" .. sz .. "," .. al .. ")")
+    const lay = abi.layout(owner_id, {types.Field("pair", types.Type.foreign(pair_ty), true, 0)},
+                           linux.spec, nil, decls)
+    test.assert(lay.size == 8 and lay.alignment == 4, "order #" .. idx .. " nominal NodePair failed")
+  end
+
+  -- Discriminating numeric assertions on checker .alignof constants (never merely check_ok).
+  const return_const_int = function(mod: checker.CheckedModule, name: string): integer
+    for i = 1, #mod.functions do
+      const fn = mod.functions[i]
+      if fn.symbol.name == name then
+        case fn.body.statements[1].kind
+        when return_values(vals) then
+          case vals[1].kind
+          when constant(v) then
+            case v when integer(n) then return n end
+          end
+        end
+      end
+    end
+    raise "missing constant integer return for " .. name
+  end
+  const chk_mod = check_ok(linux.spec, client, cfg, "align_chk", path.join(work, "align_chk.titan"), [[
+foreign import "align_full.h"
+function a_small(): integer return foreign Small.alignof end
+function a_small2(): integer return foreign Small2.alignof end
+function a_unismall(): integer return foreign UniSmall.alignof end
+function a_big(): integer return foreign Big.alignof end
+function a_big2(): integer return foreign Big2.alignof end
+function a_normal_again(): integer return foreign NormalAgain.alignof end
+function a_widetag(): integer return foreign WideTag.alignof end
+function a_slim(): integer return foreign Slim.alignof end
+function a_plain(): integer return foreign Plain.alignof end
+function a_uni(): integer return foreign Uni.alignof end
+function a_anon_big(): integer return foreign AnonymousBig.alignof end
+function a_anon_norm(): integer return foreign AnonymousNormal.alignof end
+function a_over_first(): integer local _ = foreign Over.alignof + foreign Normal.alignof return foreign NodePair.alignof end
 ]], {})
+  test.assert(return_const_int(chk_mod, "a_small") == 1)
+  test.assert(return_const_int(chk_mod, "a_small2") == 1)
+  test.assert(return_const_int(chk_mod, "a_unismall") == 2)
+  test.assert(return_const_int(chk_mod, "a_big") == 32)
+  test.assert(return_const_int(chk_mod, "a_big2") == 32)
+  test.assert(return_const_int(chk_mod, "a_normal_again") == 4)
+  test.assert(return_const_int(chk_mod, "a_widetag") == 32)
+  test.assert(return_const_int(chk_mod, "a_slim") == 4)
+  test.assert(return_const_int(chk_mod, "a_plain") == 4)
+  test.assert(return_const_int(chk_mod, "a_uni") == 8)
+  test.assert(return_const_int(chk_mod, "a_anon_big") == 32)
+  test.assert(return_const_int(chk_mod, "a_anon_norm") == 4)
+  -- a_over_first has 2 statements (bind + return), check return_values directly:
+  local over_first_val: integer? = nil
+  for i = 1, #chk_mod.functions do
+    const fn = chk_mod.functions[i]
+    if fn.symbol.name == "a_over_first" then
+      case fn.body.statements[2].kind
+      when return_values(vals) then
+        case vals[1].kind when constant(v) then case v when integer(n) then over_first_val = n end end
+      end
+    end
+  end
+  test.assert(over_first_val == 4, "Over-first NodePair.alignof must be 4")
+  -- SlimPair (Slim[2]) without naming Slim directly must resolve Slim's lowered alignment (4).
+  const slim_pair_mod = check_ok(linux.spec, client, cfg, "slim_pair_chk", path.join(work, "slim_pair_chk.titan"), [[
+foreign import "align_full.h"
+function a_slim_pair(): integer return foreign SlimPair.alignof end
+]], {})
+  test.assert(return_const_int(slim_pair_mod, "a_slim_pair") == 4, "SlimPair.alignof must resolve Slim align 4")
 end

@@ -103,7 +103,7 @@ class Facts {
     std::string &data;
     std::string &error;
     std::vector<llvm::SmallString<128>> roots;
-    llvm::DenseSet<const RecordDecl *> emitted, queued;
+    llvm::DenseSet<const RecordDecl *> emittedTag, emittedNatural, customAligned, queued;
     std::vector<const RecordDecl *> pending;
     struct Dotted {
         const IdentifierInfo *id;
@@ -587,6 +587,28 @@ class Facts {
         }
     }
 
+    bool isBareTag(QualType q) const {
+        for (unsigned depth = 0; depth <= 48; ++depth) {
+            q = q.getLocalUnqualifiedType();
+            if (llvm::isa<TypedefType>(q.getTypePtr())) return false;
+            if (llvm::isa<TagType>(q.getTypePtr())) return true;
+            auto next = q.getSingleStepDesugaredType(ctx);
+            if (next == q) return false;
+            q = next;
+        }
+        return false;
+    }
+
+    void enqueueRecord(QualType q) {
+        if (auto *child = ctx.getBaseElementType(q)->getAsRecordDecl()) {
+            auto *definition = child->getDefinition();
+            if (definition && queued.insert(definition).second) {
+                if (pending.size() == 65535) { error = "too many nested C layouts"; return; }
+                pending.push_back(definition);
+            }
+        }
+    }
+
     void layout(QualType q) {
         auto *record = q->getAsRecordDecl();
         if (!record || !record->getDefinition()) { byte(0); return; }
@@ -595,13 +617,23 @@ class Facts {
         const auto &layout = ctx.getASTRecordLayout(record);
         const uint64_t recordAlign = layout.getAlignment().getQuantity();
         const uint64_t typeAlign = ctx.getTypeAlignInChars(q).getQuantity();
-        const uint64_t align = std::max(recordAlign, typeAlign);
-        if (align > UINT32_MAX) { error = "C type alignment is too large"; return; }
-        // Only suppress the tag closure entry when the layout has the tag's own
-        // alignment; an over-aligned typedef must not hide the underlying tag.
-        if (align == recordAlign) emitted.insert(record);
+        if (typeAlign == 0 || typeAlign > UINT32_MAX) { error = "C type alignment is too large"; return; }
+        // Preserve canonical tag evidence whenever any typedef diverges from
+        // the tag's own alignment (either raised or lowered).
+        if (isBareTag(q)) {
+            emittedTag.insert(record);
+            emittedNatural.insert(record);
+        } else if (typeAlign == recordAlign) {
+            emittedNatural.insert(record);
+        } else {
+            customAligned.insert(record);
+            if (queued.insert(record).second) {
+                if (pending.size() == 65535) { error = "too many nested C layouts"; return; }
+                pending.push_back(record);
+            }
+        }
         wide(layout.getSize().getQuantity());
-        number(static_cast<uint32_t>(align));
+        number(static_cast<uint32_t>(typeAlign));
         // Clang inserts IndirectFieldDecls immediately after their anonymous
         // container. Keep the promoted leaves in declaration order, with the
         // actual storage path rather than pretending they are extra fields.
@@ -673,17 +705,14 @@ class Facts {
                 if (!step->isBitField())
                     align = std::min<unsigned>(align, ctx.getDeclAlign(step, true).getQuantity());
             }
+            if (!field->isBitField())
+                align = std::min<unsigned>(align, static_cast<unsigned>(typeAlign));
             while (align > 1 && (offset % (uint64_t(align) * 8))) align >>= 1;
             // Materializing a record by value needs every reachable
             // by-value layout, even if the child tag has no C spelling.
             // getBaseElementType strips arrays but never follows a pointer.
-            if (auto *child = ctx.getBaseElementType(ty)->getAsRecordDecl()) {
-                auto *definition = child->getDefinition();
-                if (definition && !emitted.contains(definition) && queued.insert(definition).second) {
-                    if (pending.size() == 65535) { error = "too many nested C layouts"; return; }
-                    pending.push_back(definition);
-                }
-            }
+            enqueueRecord(ty);
+            if (!error.empty()) return;
             text(alias ? alias->name : field->getName());
             type(ty);
             wide(offset);
@@ -1029,6 +1058,7 @@ class Facts {
                 origin(info->getDefinitionLoc(), TITAN_CLANG_MACRO, question.name);
                 type(q, 0, nullptr);
                 layout(q);
+                if (error.empty() && q->isArrayType()) enqueueRecord(q);
                 byte(0);
                 byte(RValue);
                 macroDigest(info->tokens());
@@ -1045,6 +1075,7 @@ class Facts {
             if (fnRef) q = mergedType(fnRef);
             type(q, 0, fnRef);
             layout(q);
+            if (error.empty() && q->isArrayType()) enqueueRecord(q);
             Category kind = RValue;
             if (q->isFunctionType()) kind = FunctionName;
             else if (value->isLValue())
@@ -1103,6 +1134,7 @@ class Facts {
             origin(decl->getLocation(), space, question.name);
             type(q, 0, llvm::dyn_cast<FunctionDecl>(decl));
             layout(q);
+            if (error.empty() && q->isArrayType()) enqueueRecord(q);
             if (auto *enumerator = llvm::dyn_cast<EnumConstantDecl>(decl)) {
                 constant(enumerator->getInitVal());
                 byte(Constant);
@@ -1149,7 +1181,8 @@ public:
         uint32_t extra = 0;
         for (size_t i = 0; i < pending.size(); ++i) {
             auto *record = pending[i];
-            if (emitted.contains(record)) continue;
+            if (emittedTag.contains(record) ||
+                (emittedNatural.contains(record) && !customAligned.contains(record))) continue;
             if (batch.question_count + extra >= 65535) {
                 error = "too many C declarations";
                 return false;

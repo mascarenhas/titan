@@ -70,3 +70,40 @@ function test_public_raw_body_and_private_adapter_are_not_interchangeable(_: tes
   const absent = tir.TirModule(producer.name, producer.target, producer.phase, producer.declared, {}, {}, nil, {}, {}, {}, {})
   rejected(verifier.semantic(absent, After(nil)), "RawDeclaration")
 end
+
+function test_c_layout_consistency_across_typedef_alignments(_: test.Context)
+  const base = raw_source("lay", "function f(): integer return 1 end", {})
+  const orig = function(name: string, ns: cmodel.Namespace): cmodel.Origin
+    return cmodel.Origin(strings.rep("e", 32) .. "include:1", "align.h", ns, "file", name)
+  end
+  const cint = cmodel.CType.integer(3, 32, true)
+  const f4 = cmodel.CField("x", cint, 0, nil, 4, false)
+  const f1 = cmodel.CField("x", cint, 0, nil, 1, false)
+  const tag_o = orig("Probe", cmodel.Namespace.tag())
+  const tag_t = cmodel.CType.tag(tag_o, cmodel.TagKind.c_struct(), true)
+  const over_o = orig("Over", cmodel.Namespace.ordinary())
+  const over_t = cmodel.CType.typedef(over_o, tag_t)
+  const small_o = orig("Small", cmodel.Namespace.ordinary())
+  const small_t = cmodel.CType.typedef(small_o, tag_t)
+  const d_tag = cmodel.Declaration(tag_o, tag_t, cmodel.CRecordLayout(4, 4, {f4}), nil)
+  const d_over = cmodel.Declaration(over_o, over_t, cmodel.CRecordLayout(4, 32, {f4}), nil)
+  const d_small = cmodel.Declaration(small_o, small_t, cmodel.CRecordLayout(4, 1, {f1}), nil)
+  const with_decls = function(decls: const {cmodel.Declaration}): tir.TirModule
+    return tir.TirModule(base.name, base.target, base.phase, base.declared, base.requirements, base.functions,
+                         base.environment, base.adapters, base.local_entries, base.imported_layouts,
+                         base.local_layouts, decls)
+  end
+  -- Distinct typedef alignments on the same tag (32, 1, 4) with identical size (4) are accepted.
+  case verifier.semantic(with_decls({d_over, d_small, d_tag}), After(nil))
+  when ok() then else raise "rejected valid distinct typedef alignments" end
+  -- Conflicting size across typedefs of the same tag is rejected.
+  const bad_size = cmodel.Declaration(over_o, over_t, cmodel.CRecordLayout(8, 32, {f4}), nil)
+  rejected(verifier.semantic(with_decls({d_tag, bad_size}), After(nil)), "InvalidLayout")
+  -- Conflicting alignment for the same outer typedef is rejected.
+  const bad_over = cmodel.Declaration(over_o, cmodel.CType.qualified(over_t, true, false),
+                                      cmodel.CRecordLayout(4, 16, {f4}), nil)
+  rejected(verifier.semantic(with_decls({d_over, bad_over}), After(nil)), "InvalidLayout")
+  -- Conflicting alignment for the bare tag itself is rejected.
+  const bad_tag = cmodel.Declaration(tag_o, tag_t, cmodel.CRecordLayout(4, 8, {f4}), nil)
+  rejected(verifier.semantic(with_decls({d_tag, bad_tag}), After(nil)), "InvalidLayout")
+end

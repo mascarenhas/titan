@@ -211,3 +211,55 @@ function test_typeof_shielding_for_macro_shadowed_declarators(_: test.Context)
   test.assert(strings.find(src, "typedef cui_box T_ARR[2];") ~= nil, src)
   test.assert(strings.find(src, "typedef cui_box *(*T_BPTRCB)(struct stat *, cui_box );") ~= nil, src)
 end
+
+function test_find_layout_typedef_alignment_and_tag_isolation(_: test.Context)
+  const int = c.CType.integer(3, 32, true)
+  const f4 = c.CField("x", int, 0, nil, 4, false)
+  const f1 = c.CField("x", int, 0, nil, 1, false)
+  const orig = function(name: string, ns: c.Namespace, root: string?): c.Origin
+    return c.Origin(root or (strings.rep("e", 32) .. "include:1"), "align.h", ns, "file", name)
+  end
+  const tag_o = orig("ProbeNode", c.Namespace.tag())
+  const tag_t = c.CType.tag(tag_o, c.TagKind.c_struct(), true)
+  const norm_o = orig("Normal", c.Namespace.ordinary())
+  const norm_t = c.CType.typedef(norm_o, tag_t)
+  const over_o = orig("Over", c.Namespace.ordinary())
+  const over_t = c.CType.typedef(over_o, tag_t)
+  const small_o = orig("Small", c.Namespace.ordinary())
+  const small_t = c.CType.typedef(small_o, tag_t)
+  const small2_o = orig("Small2", c.Namespace.ordinary())
+  const small2_t = c.CType.typedef(small2_o, small_t)
+  const titan_o = orig("MySmall", c.Namespace.ordinary(), "module:app")
+  const titan_t = c.CType.typedef(titan_o, small_t)
+
+  const l_tag = c.CRecordLayout(4, 4, {f4})
+  const l_norm = c.CRecordLayout(4, 4, {f4})
+  const l_over = c.CRecordLayout(4, 32, {f4})
+  const l_small = c.CRecordLayout(4, 1, {f1})
+
+  const d_tag = c.Declaration(tag_o, tag_t, l_tag, nil)
+  const d_norm = c.Declaration(norm_o, norm_t, l_norm, nil)
+  const d_over = c.Declaration(over_o, over_t, l_over, nil)
+  const d_small = c.Declaration(small_o, small_t, l_small, nil)
+
+  -- Order-independent resolution when authoritative bare tag is present alongside custom aliases.
+  const orders: const {const {c.Declaration}} = {{d_over, d_norm, d_small, d_tag}, {d_small, d_norm, d_over, d_tag}}
+  for i = 1, #orders do
+    const list = orders[i]
+    test.assert(c.find_layout(list, tag_t) == l_tag)
+    test.assert(c.find_layout(list, norm_t) == l_norm)
+    test.assert(c.find_layout(list, over_t) == l_over)
+    test.assert(c.find_layout(list, small_t) == l_small)
+    test.assert(c.find_layout(list, small2_t) == l_small)
+    test.assert(c.find_layout(list, titan_t) == l_small)
+  end
+
+  -- Without a bare tag, never pick an over-aligned or disagreeing typedef by list order.
+  test.assert(c.find_layout({d_over, d_norm}, tag_t) == nil)
+  test.assert(c.find_layout({d_norm, d_over}, tag_t) == nil)
+  test.assert(c.find_layout({d_over}, tag_t) == nil)
+  test.assert(c.find_layout({d_small, d_norm}, tag_t) == nil)
+  test.assert(c.find_layout({d_norm, d_small}, tag_t) == nil)
+  -- Unambiguous natural typedef alone still serves as fallback (e.g. anonymous typedefs).
+  test.assert(c.find_layout({d_norm}, tag_t) == l_norm)
+end
