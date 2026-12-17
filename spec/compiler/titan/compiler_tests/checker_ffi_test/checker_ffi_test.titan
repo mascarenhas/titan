@@ -633,6 +633,51 @@ local function use()
 end]]), {}), "CAllocationExtent")
 end
 
+-- A C value converts to its own type under different top-level qualifiers
+-- (C11 6.5.16.1), whatever typedef spells it; distinct C types still need a
+-- written cast.
+function test_qualified_value_identity(_: test.Context)
+  const module = checked(inspect(parse("app", [[foreign import "qualified_values.h"
+local record Holder
+  const point: foreign qv_view
+  value: foreign qv_const_int
+end
+local function take_b(b: foreign qv_b): integer return b as integer end
+local function take_view(p: foreign qv_view): integer return p.x as integer end
+local function take_point(p: foreign qv_point): integer return p.y as integer end
+local foreign function copied(value: qv_const_int): qv_const_int
+  local copy = value
+  return copy
+end
+local foreign function point_of(value: qv_view): qv_point
+  local copy = value
+  return copy
+end
+function use(): integer
+  local a: foreign qv_b = ffi.qv_a_value
+  local c: foreign qv_const_int = ffi.qv_a_value
+  local p: foreign qv_view = ffi.qv_point_value
+  local holder = Holder.new(ffi.qv_view_value, ffi.qv_const_value)
+  return take_b(c) + take_view(p) + take_point(point_of(ffi.qv_view_value)) + copied(a) as integer +
+    holder.point.x as integer
+end]]), {}))
+  const stats = module.functions[#module.functions].body.statements
+  const targets = {"foreign qv_const_int", "foreign qv_view"}
+  for i = 1, #targets do
+    const value = initializer(stats[i + 1])
+    case value.kind
+    when convert(_, plan) then
+      case plan when foreign() then test.assert(value.ty:display() == targets[i])
+      else raise "a qualified C value took a non-C conversion" end
+    else raise "a qualified C value lost its conversion" end
+  end
+  const distinct = {"local b: foreign long = ffi.qv_a_value", "local o: foreign qv_other = ffi.qv_point_value"}
+  for i = 1, #distinct do
+    rejection(inspect(parse("distinct", 'foreign import "qualified_values.h"\nfunction use()\n  ' .. distinct[i] ..
+      "\nend"), {}), "TypeMismatch")
+  end
+end
+
 local function check_state_scopes()
   const lib = checked(inspect(parse("lib", [[local foreign function use(token:titan_scope_token, input:int):int
   local result:int=0

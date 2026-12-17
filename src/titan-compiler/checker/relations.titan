@@ -120,6 +120,8 @@ local function conversion(from: types.Type, to: types.Type): types.Conversion?
     if udata_pointer(raw) and (to:same(value_type) or userdata_type(to)) then return types.Conversion.from_udata(to) end
     case to
     when foreign(target) then
+      -- Top-level qualifiers do not change a C value (C11 6.5.16.1).
+      if cmodel.normalized(raw):same(cmodel.normalized(target)) then return types.Conversion.foreign(target) end
       if pointer_conversion(raw, target, false) then return types.Conversion.foreign(target) end
     end
     if to:same(value_type) and (guardable(from) or pointer_item(raw)) then return types.Conversion.wrap(to) end

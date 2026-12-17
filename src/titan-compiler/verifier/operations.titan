@@ -143,7 +143,8 @@ local function Graph:operation(op: tir.Op, outputs: const {tir.Def}, span: sourc
     when raw() then
       case input.ty
       when foreign(from) then
-        if (numeric(from) and numeric(target)) or pointer_conversion(from, target) then
+        if (numeric(from) and numeric(target)) or cmodel.normalized(from):same(cmodel.normalized(target)) or
+           pointer_conversion(from, target) then
           if self.module.physical then ordinary_carrier(input) end
           self:result(outputs, types.Type.foreign(target), span)
           return

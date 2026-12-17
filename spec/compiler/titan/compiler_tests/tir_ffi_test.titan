@@ -1100,6 +1100,21 @@ end]])
     case producer(fn, args[1]) when load(home) then test.assert(update == home)
     else raise "named aggregate argument lost its snapshot" end
   else raise "missing aggregate call" end
+  -- Top-level qualifiers do not change a C aggregate value.
+  verified(graph([[foreign import "qualified_values.h"
+local record Holder
+  const point: foreign qv_view
+end
+local function take_point(p: foreign qv_point): integer return p.y as integer end
+local foreign function point_of(value: qv_view): qv_point
+  local copy = value
+  return copy
+end
+function use(): integer
+  local p: foreign qv_alias = ffi.qv_view_value
+  local holder = Holder.new(p)
+  return take_point(point_of(ffi.qv_view_value)) + holder.point.x as integer
+end]]).ordered[1])
 end
 
 function test_variadic_witness(_: test.Context)

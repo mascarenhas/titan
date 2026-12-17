@@ -171,6 +171,7 @@ At typed sinks (annotated locals, assignments, arguments, returns), Titan insert
 | C integer ↔ Titan `integer` | Direct or `as` | Range-checked against target profile / `lua_Integer`; `_Bool` accepts only `0` or `1` |
 | C float ↔ Titan `float` | Direct or `as` | Range-checked when narrowing; preserves finite values, NaNs, and infinities on widening |
 | Proven C integer constant → C integer | Direct | Fallback when ordinary rules do not apply; implicit if fitting target range, enum carrier, or bit-field width (see below) |
+| C value ↔ the same C type with other top-level qualifiers | Direct or `as` | Copies the value; a `const` typedef such as `typedef const struct point point_view` reads as `point` and initializes a `point_view` sink |
 | C integer ↔ C integer | Written `as` | Preserves C signed/unsigned conversion semantics |
 | C pointer (object or fn) → `boolean` | Direct or `as` | `NULL` is `false`, non-`NULL` is `true` |
 | `nil` → C pointer | Direct or `as` | Typed `NULL` pointer |

@@ -24,6 +24,7 @@ local function to_c(from: types.Type, to: cmodel.CType): boolean
   case from
   when foreign(input) then
     if numeric(input) and numeric(to) then return true end
+    if cmodel.normalized(input):same(cmodel.normalized(to)) then return true end
     return pointer_conversion(input, to)
   end
   case cmodel.normalized(to)

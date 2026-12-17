@@ -481,8 +481,10 @@ The adjustment ladder is:
 
 1. existing Titan/FFI boundaries (`value`, `TValue`, `Udata`, owned storage,
    string pointers, nil/boolean/numeric coercions);
-2. exact C equality, typedef resolution, qualification-compatible pointers,
-   array decay, and object-pointer/`void *`;
+2. exact C equality, typedef resolution, values of one type under different
+   top-level qualifiers (`Conversion.foreign`, which the verifier and the LLVM
+   lowering pass through unchanged), qualification-compatible pointers, array
+   decay, and object-pointer/`void *`;
 3. exact local/formal address conversion;
 4. host-validated unsafe object-pointer conversion;
 5. a directional error.
