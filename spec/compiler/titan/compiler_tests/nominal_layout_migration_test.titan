@@ -319,10 +319,12 @@ function test_nominal_public_prefix_and_layout_metadata_validation(_: test.Conte
   const chk = ok(an:checked("priv"))
   const pub_ex = chk:declared_interface().exports
   for i = 1, #pub_ex do test.assert(pub_ex[i]:name() ~= "Hidden", "local record leaked into public exports") end
-  const priv_enum = cmodel.CType.tag(cmodel.Origin("local:1", "priv.h", cmodel.Namespace.tag(), "file", "PrivE"), cmodel.TagKind.c_enum(), true)
+  const priv_enum = cmodel.CType.tag(cmodel.Origin("local:1", "priv.h", cmodel.Namespace.tag(), "file", "PrivE"),
+                                     cmodel.TagKind.c_enum(), true, nil, cmodel.CInteger(3, 32, true))
   const bad_rec = types.Export.record_type(owner, {types.Field("e", types.Type.foreign(priv_enum), false, 0)}, false, nil)
   case metadata.encode_public(types.InterfaceSnapshot("pkg.mod", spec.abi_key, {bad_rec}, {}, {}, {}, {}), spec)
-  when failed(issues) then test.assert(#issues > 0)
+  when failed(issues) then
+    test.assert(strings.find(dump_issues(issues), "private C enum in public type", 1, true) ~= nil, dump_issues(issues))
   else raise "accepted nonportable private C enum in public record" end
 
   -- L248: distinct ABI owner keys for underscore, dot, and dash module/owner spellings
@@ -347,17 +349,24 @@ function test_nominal_public_prefix_and_layout_metadata_validation(_: test.Conte
   when failed(issues) then test.assert(strings.find(dump_issues(issues), "duplicate layout", 1, true) ~= nil)
   else raise "accepted duplicate owner layout" end
 
-  -- L267: rejects malformed layout metadata (overlapping native extents, bad alignment, missing owner, wrong field count)
-  const bad_overlap = types.Layout(box_owner, 1, 8, 8, {types.Storage.native(0, 8, 8), types.Storage.native(4, 4, 4)})
-  case metadata.encode_public(types.InterfaceSnapshot("pkg.mod", spec.abi_key, {
-    types.Export.record_type(box_owner, box_fields, true, box_ctor),
-  }, {}, {bad_overlap}, {}, {}), spec)
-  when failed(issues) then test.assert(strings.find(dump_issues(issues), "native field extent", 1, true) ~= nil)
-  else raise "accepted overlapping native layout" end
-  const orphan = types.Layout(types.Owner("pkg.mod", "Ghost", types.OwnerKind.record_type()), 0, 0, 1, {})
-  case metadata.encode_public(types.InterfaceSnapshot("pkg.mod", spec.abi_key, {ex_a}, {}, {orphan}, {}, {}), spec)
-  when failed(issues) then test.assert(strings.find(dump_issues(issues), "layout without a declaration", 1, true) ~= nil)
-  else raise "accepted orphan layout" end
+  -- L267: rejects malformed layout metadata (overlapping native extents, bad alignment, wrong size multiple,
+  -- wrong field count, out-of-range traced UV slot, missing owner, foreign module owner)
+  const box_rec = types.Export.record_type(box_owner, box_fields, true, box_ctor)
+  const reject_layout = function(exports: const {types.Export}, layout: types.Layout, needle: string)
+    case metadata.encode_public(types.InterfaceSnapshot("pkg.mod", spec.abi_key, exports, {}, {layout}, {}, {}), spec)
+    when failed(issues) then
+      test.assert(strings.find(dump_issues(issues), needle, 1, true) ~= nil,
+        "expected '" .. needle .. "', got: " .. dump_issues(issues))
+    else raise "accepted invalid layout, expected: " .. needle end
+  end
+  reject_layout({box_rec}, types.Layout(box_owner, 1, 8, 8, {types.Storage.native(0, 8, 8), types.Storage.native(4, 4, 4)}), "native field extent")
+  reject_layout({box_rec}, types.Layout(box_owner, 1, 8, 0, {types.Storage.native(0, 4, 4), types.Storage.traced(0)}), "invalid metadata layout extent")
+  reject_layout({box_rec}, types.Layout(box_owner, 1, 9, 3, {types.Storage.native(0, 4, 4), types.Storage.traced(0)}), "invalid metadata layout extent")
+  reject_layout({box_rec}, types.Layout(box_owner, 1, 6, 4, {types.Storage.native(0, 4, 4), types.Storage.traced(0)}), "invalid metadata layout extent")
+  reject_layout({box_rec}, types.Layout(box_owner, 1, 4, 4, {types.Storage.native(0, 4, 4)}), "invalid metadata layout extent")
+  reject_layout({box_rec}, types.Layout(box_owner, 1, 4, 4, {types.Storage.native(0, 4, 4), types.Storage.traced(1)}), "invalid traced field slot")
+  reject_layout({ex_a}, types.Layout(types.Owner("pkg.mod", "Ghost", types.OwnerKind.record_type()), 0, 0, 1, {}), "layout without a declaration")
+  reject_layout({ex_a}, types.Layout(types.Owner("other.mod", "A", types.OwnerKind.record_type()), 0, 8, 8, {types.Storage.native(0, 8, 8)}), "layout")
 end
 
 local record FieldQueries

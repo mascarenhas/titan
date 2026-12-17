@@ -230,12 +230,26 @@ const cases = [
         ].join('\n'),
         'iso_a.h': 'void use_a(struct IsoLocal *p);\n',
         'iso_b.h': 'void use_b(struct IsoLocal *p);\n',
-        'iso_later.h': 'struct IsoLocal { int x; };\n',
+        'iso_later.h': 'struct IsoLocal { int x; };\ntypedef void (*cb_file_t)(struct IsoLocal *);\nvoid use_file(struct IsoLocal *p);\n',
         'proto_iso.titan': [
           'foreign import "iso_a.h"',
           'foreign import "iso_b.h"',
           'foreign import "iso_later.h"',
           'function f(p: foreign *IsoLocal): integer return p.x as integer end',
+          'function ok_cb(): foreign cb_file_t return ffi.use_file end',
+          '',
+        ].join('\n'),
+        'proto_iso_bad_a.titan': [
+          'foreign import "iso_a.h"',
+          'foreign import "iso_later.h"',
+          'function bad(): foreign cb_file_t return ffi.use_a end',
+          '',
+        ].join('\n'),
+        'proto_iso_bad_b.titan': [
+          'foreign import "iso_a.h"',
+          'foreign import "iso_b.h"',
+          'foreign import "iso_later.h"',
+          'function bad(): foreign cb_file_t return ffi.use_b end',
           '',
         ].join('\n'),
       });
@@ -243,95 +257,153 @@ const cases = [
         const res = runTitanc(['--target-pack', sdkPackDir, '-I', stSrc, '-t', stSrc, '--lint', mod]);
         assert.equal(res.status, 0, `${mod} failed:\n${res.stderr}`);
       }
-      // Verify front actually evaluates final hoisted macro value 29 (29 + 29 = 58) or frontier value on live ABI 3!
+      // L244: prototype-local struct IsoLocal in iso_a.h and iso_b.h stays distinct from file-scope cb_file_t/use_file (which accepts ffi.use_file above)!
+      for (const badMod of ['proto_iso_bad_a', 'proto_iso_bad_b']) {
+        const badRes = runTitanc(['--target-pack', sdkPackDir, '-I', stSrc, '-t', stSrc, '--lint', badMod]);
+        assert.notEqual(badRes.status, 0, `${badMod} must reject prototype-local IsoLocal against file-scope cb_file_t`);
+        assert.match(badRes.stderr, /cannot be used as a first-class value|do not match|incompatible/i);
+      }
+
+      // L65: require exact final hoisted macro view 29 + 29 == 58 on live ABI 3!
       const stOut = join(root, 'st-out');
       const bFront = runTitanc(['--target-pack', sdkPackDir, '--binary-root', sdkPackDir, '-I', stSrc, '-t', stSrc, '-o', stOut, 'front']);
       assert.equal(bFront.status, 0, bFront.stderr);
-      const rFront = runLua('local v = require("front").get(); assert(v == 58 or v == 40, tostring(v))', `${stOut};${sdkPackDir}`);
+      const rFront = runLua('local v = require("front").get(); assert(v == 58, "expected 58, got " .. tostring(v))', `${stOut};${sdkPackDir}`);
       assert.equal(rFront.status, 0, `${rFront.stderr}\n${rFront.stdout}`);
 
+      // L193 & L226: demand exact wrong-kind tag mismatch reason (never bare tag name)
       const clash = runTitanc(['--target-pack', sdkPackDir, '-I', stSrc, '-t', stSrc, '--lint', 'tag_clash']);
       assert.notEqual(clash.status, 0, 'cross-import struct/enum TagClash must fail');
-      assert.match(clash.stderr, /TagClash|conflict|redefinition/i);
+      assert.match(clash.stderr, /tag type that does not match previous declaration/i);
       const wrongProto = runTitanc(['--target-pack', sdkPackDir, '-I', stSrc, '-t', stSrc, '--lint', 'proto_wrong']);
       assert.notEqual(wrongProto.status, 0, 'wrong-kind prototype union PriorTag must fail');
-      assert.match(wrongProto.stderr, /PriorTag|conflict|tag|wrong/i);
+      assert.match(wrongProto.stderr, /tag type that does not match previous declaration/i);
     },
   },
   {
     name: 'cli.batch8b.test_nominal_layout_privacy_cli_incremental_and_source_import',
     run() {
-      // nominal_layout_spec L494, L507, L517, L541, L571, L589
+      // nominal_layout_spec L494, L507, L517, L541, L571, L589:
+      // Real S0 pkg.{a,b,c,d,e,app} + opaque.h topology (header-backed private my_handle / priv_state,
+      // public/hidden union variants, direct source import pkg.c -> pkg.a.titan, and transitive
+      // pkg.d -> pkg.c / pkg.e -> pkg.c.titan).
       const nlSrc = join(root, 'nl-src');
       writeFiles(nlSrc, {
+        'opaque.h': 'typedef struct my_handle my_handle;\ntypedef struct priv_state { int x; } priv_state;\n',
         'pkg/a.titan': [
+          'foreign import "opaque.h"',
           'record Handle',
-          '  local secret_num: integer',
-          '  label: string',
-          '  local secret_text: string',
-          '  code: integer',
+          '  const width: integer',
+          '  local const raw: foreign *my_handle',
+          '  local const state: foreign priv_state',
+          '  local const tag: string',
+          '  const label: string',
           'end',
-          'function make(label: string, code: integer): Handle',
-          '  return Handle(99, label, "private-payload", code)',
+          'record Point const x: integer const y: integer end',
+          'union Shape',
+          '  circle(integer)',
+          '  local opaque(foreign priv_state)',
           'end',
-          'function check_private(h: Handle): integer',
-          '  return h.secret_num + #h.secret_text + h.code',
+          'function make(width: integer): Handle',
+          '  local state = foreign priv_state.new()',
+          '  state.x = 3',
+          '  return Handle(width, nil, state, "private", "public")',
+          'end',
+          'function hidden_shape(): Shape',
+          '  return Shape.opaque(foreign priv_state.new())',
           'end',
           '',
         ].join('\n'),
         'pkg/b.titan': [
           'local a = import "pkg.a"',
-          'function read(h: a.Handle): integer',
-          '  return #h.label + h.code',
+          'function width_of(h: a.Handle): integer return h.width end',
+          'function seven(): integer return width_of(a.make(7)) end',
+          'function label_of(h: a.Handle): string return h.label end',
+          'function point_sum(): integer const pt = a.Point(1, 2); return pt.x + pt.y end',
+          'function radius(shape: a.Shape): integer',
+          '  case shape when circle(r) then return r else return -1 end',
           'end',
           '',
         ].join('\n'),
+        'pkg/c.titan': [
+          'local a = import "pkg.a.titan"',
+          'function pass_handle(): a.Handle return a.make(9) end',
+          'function state_of(h: a.Handle): integer return h.state.x as integer end',
+          '',
+        ].join('\n'),
         'pkg/d.titan': [
-          'local a = import "pkg.a"',
-          'function forward(): a.Handle return a.make("ok", 7) end',
+          'local c = import "pkg.c"',
+          'function width(): integer return c.pass_handle().width end',
+          '',
+        ].join('\n'),
+        'pkg/e.titan': [
+          'local c = import "pkg.c.titan"',
+          'function width(): integer return c.pass_handle().width end',
+          '',
+        ].join('\n'),
+        'pkg/e_bad.titan': [
+          'local c = import "pkg.c.titan"',
+          'function leak(): integer return c.pass_handle().state.x as integer end',
           '',
         ].join('\n'),
         'pkg/app.titan': [
           'local a = import "pkg.a"',
           'local b = import "pkg.b"',
+          'local c = import "pkg.c"',
           'local d = import "pkg.d"',
+          'local e = import "pkg.e"',
           'function main(_: {string}): integer',
-          '  const h = d.forward()',
-          '  if b.read(h) ~= 9 then return 1 end',
-          '  if a.check_private(h) ~= 121 then return 2 end',
+          '  if b.seven() + d.width() + e.width() ~= 25 then return 1 end',
+          '  if c.state_of(c.pass_handle()) ~= 3 or b.label_of(a.make(1)) ~= "public" then return 2 end',
+          '  if b.point_sum() ~= 3 then return 3 end',
+          '  if b.radius(a.Shape.circle(5)) ~= 5 or b.radius(a.hidden_shape()) ~= -1 then return 4 end',
           '  return 0',
           'end',
           '',
         ].join('\n'),
       });
-      // L494: library & compile-only objects keep importer layouts public
+      // L494 & L571: library & compile-only objects keep private C types inside owner a.o only;
+      // b.o, d.o, e.o, app.o contain neither my_handle nor priv_state; c.o links pkg_a_source_owner.
       const libOut = join(root, 'nl-lib');
       const objOut = join(root, 'nl-obj');
-      assert.equal(runTitanc(['--target-pack', sdkPackDir, '--binary-root', sdkPackDir, '-t', nlSrc, '-o', libOut, 'pkg.b', 'pkg.d']).status, 0);
-      assert.equal(runTitanc(['--target-pack', sdkPackDir, '--binary-root', sdkPackDir, '-t', nlSrc, '-c', '-o', objOut, 'pkg.b', 'pkg.d']).status, 0);
+      assert.equal(runTitanc(['--target-pack', sdkPackDir, '--binary-root', sdkPackDir, '-I', nlSrc, '-t', nlSrc, '-o', libOut, 'pkg.b', 'pkg.d']).status, 0);
+      assert.equal(runTitanc(['--target-pack', sdkPackDir, '--binary-root', sdkPackDir, '-I', nlSrc, '-t', nlSrc, '-c', '-o', objOut, 'pkg.b', 'pkg.c', 'pkg.d', 'pkg.e']).status, 0);
       assert.equal(runTitanc(['--target-pack', sdkPackDir, '--check-provider', join(libOut, 'pkg.so')]).status, 0);
-      const bObjBytes = readFileSync(join(objOut, 'pkg/b.o'));
-      assert(!bObjBytes.includes(Buffer.from('secret_num', 'utf8')), 'importer pkg/b.o leaked private field secret_num');
-      assert(!bObjBytes.includes(Buffer.from('secret_text', 'utf8')), 'importer pkg/b.o leaked private field secret_text');
+      const aObj = readFileSync(join(objOut, 'pkg/a.o'));
+      assert(aObj.includes(Buffer.from('my_handle', 'utf8')) && aObj.includes(Buffer.from('priv_state', 'utf8')), 'owner pkg/a.o must carry private C types');
+      for (const pubMod of ['pkg/b.o', 'pkg/d.o', 'pkg/e.o']) {
+        const bytes = readFileSync(join(objOut, pubMod));
+        assert(!bytes.includes(Buffer.from('my_handle', 'utf8')), `${pubMod} leaked private C type my_handle`);
+        assert(!bytes.includes(Buffer.from('priv_state', 'utf8')), `${pubMod} leaked private C type priv_state`);
+      }
+      assert(readFileSync(join(objOut, 'pkg/c.o')).includes(Buffer.from('pkg_a_source_owner', 'utf8')), 'explicit source importer pkg/c.o must reference pkg_a_source_owner');
+      // Negative transitive private-field access: pkg.e -> pkg.c.titan does NOT grant access to pkg.a's local field state
+      const transBad = runTitanc(['--target-pack', sdkPackDir, '-I', nlSrc, '-t', nlSrc, '--lint', 'pkg.e_bad']);
+      assert.notEqual(transBad.status, 0, 'transitive source import pkg.e -> pkg.c.titan must not expose pkg.a private field state');
+      assert.match(transBad.stderr, /field 'state' not found in record 'pkg\.a\.Handle'/);
 
-      // L507: CLI executable runs cleanly with public importer layouts
+      // L507 & L541: CLI executable pkg.app runs cleanly (exit 0) and keeps app.o free of private C spellings
       const exeOut = join(root, 'nl-exe');
       const appExe = join(exeOut, 'app');
-      const bExe = runTitanc(['--target-pack', sdkPackDir, '--binary-root', sdkPackDir, '-t', nlSrc, '-o', exeOut, '--exe', appExe, 'pkg.app']);
+      const bExe = runTitanc(['--target-pack', sdkPackDir, '--binary-root', sdkPackDir, '-I', nlSrc, '-t', nlSrc, '-o', exeOut, '--exe', appExe, 'pkg.app']);
       assert.equal(bExe.status, 0, bExe.stderr);
+      const appObj = readFileSync(join(exeOut, 'pkg/app.o'));
+      assert(!appObj.includes(Buffer.from('my_handle', 'utf8')) && !appObj.includes(Buffer.from('priv_state', 'utf8')), 'pkg/app.o leaked private C spellings');
       const rExe = runExe(appExe, sdkPackDir);
       assert.equal(rExe.status, 0, `${rExe.stderr}\n${rExe.stdout}`);
 
-      // L517: cold vs warm incremental builds preserve public importer layout and hit unchanged pkg.a
+      // L517: cold vs warm incremental builds hit unchanged pkg.a ("reused pkg.a") and recompile pkg.b ("compiled pkg.b")
       const incOut = join(root, 'nl-inc');
-      const c1 = runTitanc(['--target-pack', sdkPackDir, '--binary-root', sdkPackDir, '-t', nlSrc, '-c', '--incremental', '-o', incOut, 'pkg.b', 'pkg.d']);
+      const c1 = runTitanc(['--target-pack', sdkPackDir, '--binary-root', sdkPackDir, '-I', nlSrc, '-t', nlSrc, '-c', '--incremental', '-o', incOut, 'pkg.b', 'pkg.d']);
       assert.equal(c1.status, 0, c1.stderr);
       const aCold = readFileSync(join(incOut, 'pkg/a.o'));
       writeFileSync(join(nlSrc, 'pkg/b.titan'), readFileSync(join(nlSrc, 'pkg/b.titan'), 'utf8') + '\nfunction eight(): integer return 8 end\n');
-      const c2 = runTitanc(['--target-pack', sdkPackDir, '--binary-root', sdkPackDir, '-t', nlSrc, '-v', '-c', '--incremental', '-o', incOut, 'pkg.b', 'pkg.d']);
+      const c2 = runTitanc(['--target-pack', sdkPackDir, '--binary-root', sdkPackDir, '-I', nlSrc, '-t', nlSrc, '-v', '-c', '--incremental', '-o', incOut, 'pkg.b', 'pkg.d']);
       assert.equal(c2.status, 0, c2.stderr);
+      assert.match(c2.stderr, /^reused pkg\.a$/m, `expected 'reused pkg.a' in -v log:\n${c2.stderr}`);
+      assert.match(c2.stderr, /^compiled pkg\.b$/m, `expected 'compiled pkg.b' in -v log:\n${c2.stderr}`);
       assert.deepEqual(readFileSync(join(incOut, 'pkg/a.o')), aCold, 'unchanged pkg.a object must be preserved on warm hit');
-      assert(!readFileSync(join(incOut, 'pkg/b.o')).includes(Buffer.from('secret_num', 'utf8')));
+      assert(!readFileSync(join(incOut, 'pkg/b.o')).includes(Buffer.from('priv_state', 'utf8')));
 
       // L589: source-imported owner complete beside compiled facade provider
       const ownerSrc = 'record Box\n  local const hidden: integer\n  const shown: integer\nend\nfunction make(): Box return Box(40, 2) end\n';
@@ -510,6 +582,9 @@ const cases = [
           'function expect_alpha(v: value): Alpha return v as Alpha end',
           'function zero_fn(): integer return 19 end',
           'function two_opt(a: integer?, b: integer?): integer return (a or 10) + (b or 20) end',
+          'function make_source_lambda(offset: integer): function(integer): integer',
+          '  return function(x: integer): integer return x + offset end',
+          'end',
           'function make_adapted_lambda(offset: integer): function(value): value',
           '  local f: function(integer): integer = function(x: integer): integer return x + offset end',
           '  local a: function(value): value = f',
@@ -533,8 +608,12 @@ const cases = [
         'local bare = m.make_empty(); debug.setmetatable(bare, nil)',
         'ok, err = pcall(m.expect_alpha, bare)',
         'assert(not ok and err:find("expected carrier_mod.Alpha but found userdata", 1, true), err)',
-        'local ad = m.make_adapted_lambda(8); assert(ad(9) == 17)',
+        'local src = m.make_source_lambda(3); local ad = m.make_adapted_lambda(8)',
+        'assert(src(7) == 10 and ad(9) == 17)',
         'ok, err = pcall(ad, "bad"); assert(not ok and err:find("expected integer", 1, true), err)',
+        'local function last_upvalue(fn) local idx = 1; while true do local name = debug.getupvalue(fn, idx); if name == nil then break end; idx = idx + 1 end; local _, val = debug.getupvalue(fn, idx - 1); return val end',
+        'local other = m.zero_fn',
+        'for _, pair in ipairs({{src, 10, ad}, {ad, 15, src}}) do local fn, want, wrong_fn = pair[1], pair[2], pair[3]; local strict = last_upvalue(fn); assert(type(strict) == "function", "missing strict/relay upvalue"); local sok, res = pcall(strict, fn, 7); assert(sok and res == want, "strict call failed: " .. tostring(res)); assert(not pcall(strict), "empty carrier must fail"); assert(not pcall(strict, 123), "non-closure carrier must fail"); assert(not pcall(strict, other, 12), "wrong carrier zero_fn must fail"); assert(not pcall(strict, wrong_fn, 12), "wrong sibling closure carrier must fail") end',
       ].join('; '), `${carOut};${sdkPackDir}`);
       assert.equal(rCar.status, 0, `${rCar.stderr}\n${rCar.stdout}`);
 
