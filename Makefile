@@ -390,6 +390,7 @@ compiler-browser-lint: | check-titan-test-sdk ## Strict -T browser lint of the c
 compiler-test-inventory: ## Verify every compiler test module belongs to exactly one disjoint partition (zero dropped)
 	@$(call make_shell_quote,$(TEST_LUA)) -E scripts/check_compiler_tests.lua inventory \
 	  spec/compiler/titan/compiler_tests \
+	  --native-only $(TITAN_COMPILER_TEST_PORTABLE_NATIVE_ONLY_ROOTS) \
 	  --ffi $(TITAN_COMPILER_TEST_FFI_HARNESS_ROOTS) \
 	  --posix-host $(TITAN_COMPILER_TEST_POSIX_HOST_ROOTS) \
 	  --linux-host $(TITAN_COMPILER_TEST_LINUX_HOST_ROOTS) \
@@ -539,7 +540,8 @@ compiler-browser-test: compiler-test-inventory | check-titan-test-sdk ## Build a
 	native_ids=$(call make_shell_quote,$(abspath $(TITAN_COMPILER_TEST_BUILD_DIR)/native.ids)); \
 	if test -z "$$filter" && test -f "$$native_ids"; then \
 	  $(call make_shell_quote,$(TEST_LUA)) -E scripts/check_compiler_tests.lua compare-ids \
-	    "$$native_ids" "$$build_dir/browser.ids"; \
+	    "$$native_ids" "$$build_dir/browser.ids" \
+	    --native-only $(TITAN_COMPILER_TEST_PORTABLE_NATIVE_ONLY_ROOTS); \
 	fi
 
 runtime-check: | check-titan-test-sdk ## Run ABI 3 C runtime, reflection, target-pack, and Clang bridge verifiers against sealed SDK
@@ -773,18 +775,25 @@ titan-native-coverage-run: ## Run native coverage tests and emit built-in ABI 3 
 titan-native-coverage: titan-native-coverage-build ## Compile and run ABI 3 native coverage tests
 	+$(MAKE) --no-print-directory titan-native-coverage-run
 
-rock-test: ## Run the full local ABI 3 lint, compiler, native stdlib, and (when installed) browser suites
+rock-test: ## Run the full local ABI 3 lint, compiler partitions, native stdlib, and (when installed) browser suites
 	+@$(RECURSIVE_WRAPPER_GUARD) set -e; \
 	$(MAKE) --no-print-directory compiler-lint; \
 	$(MAKE) --no-print-directory compiler-test; \
 	$(MAKE) --no-print-directory compiler-posix-test; \
+	if test $(call make_shell_quote,$(HOST_OS)) = Linux; then \
+	  $(MAKE) --no-print-directory compiler-host-test; \
+	fi; \
 	$(MAKE) --no-print-directory titan-stdlib-lint; \
 	$(MAKE) --no-print-directory titan-stdlib-test; \
 	if test -f $(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)/lib/titan-browser/$(TITAN_LIBRARY_VERSION)/titan.a); then \
 	  $(MAKE) --no-print-directory compiler-browser-lint; \
 	  $(MAKE) --no-print-directory compiler-browser-test; \
+	  $(MAKE) --no-print-directory compiler-ffi-test; \
 	  $(MAKE) --no-print-directory titan-stdlib-browser-lint; \
 	  $(MAKE) --no-print-directory titan-stdlib-browser-test; \
+	  if test $(call make_shell_quote,$(HOST_OS)) = Linux && test -n "$${TITAN_CHROME:-}" && test -x "$${TITAN_CHROME:-}"; then \
+	    $(MAKE) --no-print-directory compiler-browser-gates-test; \
+	  fi; \
 	fi
 
 test: ## Run the full local ABI 3 verification suite against the prepared SDK

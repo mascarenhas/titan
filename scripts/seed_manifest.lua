@@ -1,8 +1,10 @@
 -- Produce or check the ABI 3 seed before a compiler or its Lua support DSO
 -- exists. LuaFileSystem supplies directory and link information only.
 -- lua scripts/seed_manifest.lua create|verify BUNDLE MANIFEST [EXPECTED_SHA256]
-local lfs = require "lfs"
 local M = {}
+local function need_lfs()
+    return require "lfs"
+end
 
 -- FIPS 180-4 SHA-256, streaming over 64 KiB reads. Keep the input outside
 -- the old compiler's module path and allocate no second copy of the image.
@@ -73,6 +75,7 @@ end
 M.sha256 = sha256
 
 local function directory(path)
+    local lfs = need_lfs()
     local old = assert(lfs.currentdir())
     assert(lfs.chdir(path))
     local absolute = assert(lfs.currentdir())
@@ -81,6 +84,7 @@ local function directory(path)
 end
 
 local function outside(bundle, filename)
+    local lfs = need_lfs()
     assert(lfs.symlinkattributes(bundle, "mode") == "directory", "seed bundle is not a directory")
     local root = directory(bundle) .. "/"
     local parent = directory(filename:match("^(.*[/\\])[^/\\]+$") or ".") .. "/"
@@ -101,6 +105,7 @@ end
 -- A narrow portable path alphabet also gives the JSON writer one spelling per
 -- input: there are no alternate escapes, host separators or locale ordering.
 local function manifest(bundle)
+    local lfs = need_lfs()
     local files, seen = {}, {}
     local function visit(prefix)
         local count = 0

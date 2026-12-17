@@ -104,31 +104,57 @@ if action == "inventory" then
     end
     local discovered = discover_test_modules(tree)
     if not discovered then return end
-    local groups = { ffi = {}, ["posix-host"] = {}, ["linux-host"] = {}, ["browser-gate"] = {} }
-    local assigned, mode = {}, nil
+    local groups = { ffi = {}, ["posix-host"] = {}, ["linux-host"] = {}, ["browser-gate"] = {}, ["native-only"] = {} }
+    local assigned, declared_native_only, mode, saw_native_only = {}, {}, nil, false
     for i = 3, #arg do
         local tok = arg[i]
         if tok == "--ffi" or tok == "--posix-host" or tok == "--linux-host" or tok == "--browser-gate" then
             mode = tok:sub(3)
+        elseif tok == "--native-only" then
+            mode = "native-only"
+            saw_native_only = true
         else
             if not mode then return fail("expected partition flag before module: " .. tok) end
             if not discovered[tok] then
                 return fail("partition '" .. mode .. "' names nonexistent compiler test module: " .. tok)
             end
-            if assigned[tok] then
-                return fail("compiler test module '" .. tok .. "' listed in multiple partitions: " ..
-                    assigned[tok] .. " and " .. mode)
+            if mode == "native-only" then
+                if assigned[tok] then
+                    return fail("native-only module '" .. tok .. "' is also excluded by partition: " .. assigned[tok])
+                end
+                if declared_native_only[tok] then
+                    return fail("duplicate native-only module: " .. tok)
+                end
+                if discovered[tok].portable or not discovered[tok].native then
+                    return fail("native-only module must be a cross-OS .native.titan module without portable target: " .. tok)
+                end
+                declared_native_only[tok] = true
+                groups["native-only"][#groups["native-only"] + 1] = tok
+            else
+                if assigned[tok] then
+                    return fail("compiler test module '" .. tok .. "' listed in multiple partitions: " ..
+                        assigned[tok] .. " and " .. mode)
+                end
+                if declared_native_only[tok] then
+                    return fail("native-only module '" .. tok .. "' is also excluded by partition: " .. mode)
+                end
+                assigned[tok] = mode
+                groups[mode][#groups[mode] + 1] = tok
             end
-            assigned[tok] = mode
-            groups[mode][#groups[mode] + 1] = tok
         end
     end
     local total, portable_count, native_portable = 0, 0, 0
     for mod, info in pairs(discovered) do
         total = total + 1
         if not assigned[mod] then
-            if info.portable then portable_count = portable_count + 1
-            else native_portable = native_portable + 1 end
+            if info.portable then
+                portable_count = portable_count + 1
+            else
+                native_portable = native_portable + 1
+                if saw_native_only and not declared_native_only[mod] then
+                    return fail("cross-OS portable .native.titan module missing from --native-only manifest: " .. mod)
+                end
+            end
         end
     end
     if total == 0 or portable_count == 0 then
@@ -197,7 +223,20 @@ elseif action == "output" then
 elseif action == "compare-ids" then
     local native_path, browser_path = arg[2], arg[3]
     if not native_path or not browser_path then
-        fail("usage: check_compiler_tests.lua compare-ids NATIVE_IDS BROWSER_IDS")
+        fail("usage: check_compiler_tests.lua compare-ids NATIVE_IDS BROWSER_IDS [--native-only MOD ...]")
+    end
+    local native_only = {}
+    local in_native_only = false
+    for i = 4, #arg do
+        local token = arg[i]
+        if token == "--native-only" then
+            in_native_only = true
+        elseif token:sub(1, 2) == "--" then
+            fail("unknown compare-ids option: " .. token)
+        else
+            if not in_native_only then fail("unexpected argument before --native-only: " .. token) end
+            native_only[token] = true
+        end
     end
     local native_ids = read_lines(native_path)
     local browser_ids = read_lines(browser_path)
@@ -207,23 +246,27 @@ elseif action == "compare-ids" then
     local native_set, browser_set = {}, {}
     for _, id in ipairs(native_ids) do native_set[id] = true end
     for _, id in ipairs(browser_ids) do browser_set[id] = true end
-    local missing_in_native = {}
+    local missing_in_native, unexpected_in_browser = {}, {}
     for _, id in ipairs(browser_ids) do
         if not native_set[id] then missing_in_native[#missing_in_native + 1] = id end
+        local owner = id:match("^(.-)%.test_")
+        if owner and native_only[owner] then
+            unexpected_in_browser[#unexpected_in_browser + 1] = id
+        end
     end
     if #missing_in_native > 0 then
         fail("browser test IDs missing from native run:\n  " .. table.concat(missing_in_native, "\n  "))
     end
-    -- Every browser test ID must come from a portable module; also ensure every
-    -- native test ID whose module appears in browser passed on browser too.
-    local browser_owners, missing_in_browser = {}, {}
-    for _, id in ipairs(browser_ids) do
-        local owner = id:match("^(.-)%.test_")
-        if owner then browser_owners[owner] = true end
+    if #unexpected_in_browser > 0 then
+        fail("native-only test IDs unexpectedly appeared in browser run:\n  " ..
+            table.concat(unexpected_in_browser, "\n  "))
     end
+    -- Exempt ONLY owners explicitly declared in --native-only; never exempt an
+    -- arbitrary portable owner merely because all of its browser IDs dropped out.
+    local missing_in_browser = {}
     for _, id in ipairs(native_ids) do
         local owner = id:match("^(.-)%.test_")
-        if owner and browser_owners[owner] and not browser_set[id] then
+        if not (owner and native_only[owner]) and not browser_set[id] then
             missing_in_browser[#missing_in_browser + 1] = id
         end
     end

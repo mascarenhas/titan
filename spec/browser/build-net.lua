@@ -59,11 +59,18 @@ end
 local function compile(arguments, browser)
     local argv = {prefix .. "/bin/titanc" .. suffix, "-q", "--incremental"}
     for _, argument in ipairs(arguments) do argv[#argv + 1] = argument end
-    run_argv(argv, {
+    local env = {
         TITAN_ROOT = prefix,
         TITAN_TARGET = false,
-        TITAN_PATH_0_7 = browser and false or nil,
-    })
+        TITAN_PATH = false,
+    }
+    if browser then
+        env.TITAN_BROWSER_SDK = prefix .. "/lib/titan-browser/0.7"
+        env.TITAN_PATH_0_7 = prefix .. "/lib/titan-browser/0.7"
+    else
+        env.TITAN_PATH_0_7 = prefix .. "/lib/titan/0.7"
+    end
+    run_argv(argv, env)
 end
 
 mkdir(output)

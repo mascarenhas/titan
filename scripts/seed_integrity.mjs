@@ -84,3 +84,12 @@ export async function importSeed(bundleDir, manifestPath, expectedDigest) {
   url.searchParams.set('seed', expectedDigest);
   return import(url.href);
 }
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  const [command, bundleDir, manifestPath, expectedDigest, ...extra] = process.argv.slice(2);
+  if (command !== 'verify' || !bundleDir || !manifestPath || !expectedDigest || extra.length) {
+    console.error('usage: node scripts/seed_integrity.mjs verify BUNDLE_DIR MANIFEST_PATH EXPECTED_SHA256');
+    process.exit(2);
+  }
+  verifySeed(bundleDir, manifestPath, expectedDigest);
+}

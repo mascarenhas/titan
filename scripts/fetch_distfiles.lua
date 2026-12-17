@@ -1,10 +1,15 @@
 #!/usr/bin/env lua
 -- Fetch and SHA-256-verify pinned distfiles from canonical repository TSVs.
 -- Usage: lua -E scripts/fetch_distfiles.lua [sdk|bootstrap|all] [DISTFILES_DIR]
--- Zero Python; authenticates every archive against vendor/*/dependencies.tsv
--- and scripts/bootstrap_inputs.tsv before publishing into DISTFILES_DIR.
-local here = arg[0]:match("^(.*[/\\])") or ""
+-- Zero Python, zero LuaFileSystem dependency; portable across POSIX sh and
+-- native Windows lua.exe (CRT system/cmd.exe). In bootstrap/all mode, also
+-- creates and verifies the pinned historical libbacktrace.bundle git bundle.
+local script_path = (debug.getinfo(1, "S").source or ""):gsub("^@", "")
+local here = script_path:match("^(.*[/\\])") or (arg[0] and arg[0]:match("^(.*[/\\])")) or ""
 local sha256 = assert(loadfile(here .. "seed_manifest.lua"))("seed_manifest").sha256
+local is_win = package.config:sub(1, 1) == "\\"
+local libbacktrace_ref = "0b9b49cf4a2c9229fc052d6716e1528b2f23e91a"
+local libbacktrace_repo = os.getenv("LIBBACKTRACE_GIT_URL") or "https://github.com/ianlancetaylor/libbacktrace.git"
 
 local mode = arg[1] or "sdk"
 local dest = arg[2] or "distfiles"
@@ -13,8 +18,47 @@ if mode ~= "sdk" and mode ~= "bootstrap" and mode ~= "all" then
     os.exit(2)
 end
 
-local function shell_quote(s)
-    return "'" .. tostring(s):gsub("'", "'\\''") .. "'"
+local function quote_arg(s)
+    local str = tostring(s)
+    if is_win then
+        assert(not str:find('["&|<>^%%!\r\n]'), "unsafe Windows shell argument: " .. str)
+        return '"' .. str .. '"'
+    end
+    return "'" .. str:gsub("'", "'\\''") .. "'"
+end
+
+local function join_path(a, b)
+    if is_win then
+        return (a:gsub("[/\\]+$", "") .. "\\" .. b)
+    end
+    return a:gsub("/+$", "") .. "/" .. b
+end
+
+local function ensure_dir(dir)
+    if is_win then
+        local win_dir = dir:gsub("/", "\\")
+        assert(os.execute('if not exist ' .. quote_arg(win_dir) .. ' mkdir ' .. quote_arg(win_dir)),
+            "failed to create distfiles dir: " .. dir)
+    else
+        assert(os.execute("mkdir -p " .. quote_arg(dir)), "failed to create distfiles dir: " .. dir)
+    end
+end
+
+local function remove_tree(dir)
+    if is_win then
+        local win_dir = dir:gsub("/", "\\")
+        os.execute('if exist ' .. quote_arg(win_dir) .. ' rmdir /s /q ' .. quote_arg(win_dir))
+    else
+        os.execute("rm -rf " .. quote_arg(dir))
+    end
+end
+
+local function capture_cmd(cmd)
+    local p = io.popen(cmd, "r")
+    if not p then return nil, false end
+    local out = p:read("a") or ""
+    local ok = p:close()
+    return out, ok == true
 end
 
 local function read_file(path)
@@ -32,6 +76,51 @@ local function file_sha256(path)
     f:close()
     if not ok then return nil end
     return digest
+end
+
+local function verify_libbacktrace_bundle(bundle_path)
+    local f = io.open(bundle_path, "rb")
+    if not f then return false end
+    f:close()
+    local git_bin = is_win and "git.exe" or "git"
+    local out, ok = capture_cmd(git_bin .. " bundle list-heads " .. quote_arg(bundle_path))
+    if not ok then return false end
+    local saw_head, count = false, 0
+    for line in (out .. "\n"):gmatch("([^\r\n]+)\n") do
+        count = count + 1
+        if line:sub(1, #libbacktrace_ref + 1) ~= libbacktrace_ref .. " " then return false end
+        if line == libbacktrace_ref .. " HEAD" then saw_head = true end
+    end
+    return count > 0 and saw_head
+end
+
+local function fetch_libbacktrace_bundle(bundle_path)
+    local git_bin = is_win and "git.exe" or "git"
+    local tmp_dir = join_path(dest, ".libbacktrace-git." .. tostring(os.time()))
+    local tmp_bundle = bundle_path .. ".tmp." .. tostring(os.time())
+    remove_tree(tmp_dir)
+    os.remove(tmp_bundle)
+    io.stdout:write("==> Creating libbacktrace.bundle at ", libbacktrace_ref, "\n")
+    io.stdout:flush()
+    local ok = os.execute(git_bin .. " clone --quiet --no-checkout " ..
+        quote_arg(libbacktrace_repo) .. " " .. quote_arg(tmp_dir))
+    if ok then
+        ok = os.execute(git_bin .. " -C " .. quote_arg(tmp_dir) .. " checkout --quiet --detach " ..
+            quote_arg(libbacktrace_ref))
+    end
+    if ok then
+        ok = os.execute(git_bin .. " -C " .. quote_arg(tmp_dir) .. " bundle create " ..
+            quote_arg(tmp_bundle) .. " HEAD")
+    end
+    remove_tree(tmp_dir)
+    if not ok or not verify_libbacktrace_bundle(tmp_bundle) then
+        os.remove(tmp_bundle)
+        io.stderr:write("fetch_distfiles: failed to produce verified libbacktrace.bundle for ",
+            libbacktrace_ref, "\n")
+        os.exit(1)
+    end
+    os.remove(bundle_path)
+    assert(os.rename(tmp_bundle, bundle_path), "failed to publish " .. bundle_path)
 end
 
 local entries, seen = {}, {}
@@ -71,19 +160,20 @@ if mode == "bootstrap" or mode == "all" then
 end
 
 table.sort(entries, function(a, b) return a.file < b.file end)
-assert(os.execute("mkdir -p " .. shell_quote(dest)), "failed to create distfiles dir: " .. dest)
 
-local cached, fetched = 0, 0
+local cached, fetched, ensured = 0, 0, false
+local curl_bin = is_win and "curl.exe" or "curl"
 for _, item in ipairs(entries) do
-    local target = dest .. "/" .. item.file
+    local target = join_path(dest, item.file)
     local existing = file_sha256(target)
     if existing == item.sha256 then
         cached = cached + 1
     else
+        if not ensured then ensure_dir(dest); ensured = true end
         local tmp = target .. ".tmp." .. tostring(os.time())
         os.remove(tmp)
-        local cmd = "curl -fsSL --retry 3 --retry-delay 2 -o " ..
-            shell_quote(tmp) .. " " .. shell_quote(item.url)
+        local cmd = curl_bin .. " -fsSL --retry 3 --retry-delay 2 -o " ..
+            quote_arg(tmp) .. " " .. quote_arg(item.url)
         io.stdout:write("==> Fetching ", item.file, "\n")
         io.stdout:flush()
         local ok = os.execute(cmd)
@@ -100,10 +190,24 @@ for _, item in ipairs(entries) do
                 item.file, item.sha256, tostring(got)))
             os.exit(1)
         end
+        os.remove(target)
         assert(os.rename(tmp, target), "failed to publish " .. target)
         fetched = fetched + 1
     end
 end
 
-print(string.format("Verified %d distfile(s) in %s (%d cached, %d fetched).",
-    #entries, dest, cached, fetched))
+local bundle_note = ""
+if mode == "bootstrap" or mode == "all" then
+    local bundle_path = join_path(dest, "libbacktrace.bundle")
+    if verify_libbacktrace_bundle(bundle_path) then
+        cached = cached + 1
+    else
+        if not ensured then ensure_dir(dest); ensured = true end
+        fetch_libbacktrace_bundle(bundle_path)
+        fetched = fetched + 1
+    end
+    bundle_note = " (including libbacktrace.bundle)"
+end
+
+print(string.format("Verified %d distfile(s)%s in %s (%d cached, %d fetched).",
+    cached + fetched, bundle_note, dest, cached, fetched))

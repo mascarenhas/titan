@@ -17,7 +17,7 @@ on:
         required: true
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: titan-macos-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -78,7 +78,7 @@ jobs:
             ${{ env.BINARYEN_ROOT }}
           key: macos-15-${{ runner.arch }}-wasi-${{ env.TITAN_WASI_SDK_SHA256 }}-bin-${{ env.TITAN_BINARYEN_SHA256 }}
 
-      - name: Install verified wasi-sdk 34 and Binaryen 133 (macOS arm64)
+      - name: Install verified wasi-sdk 34 and Binaryen 133 (keep host clang first on PATH)
         run: |
           set -euo pipefail
           if [ ! -x "$WASI_SDK_PATH/bin/clang" ]; then
@@ -99,7 +99,6 @@ jobs:
               "binaryen-version_${TITAN_BINARYEN_VERSION}/bin/wasm-opt"
           fi
           echo "WASM_OPT=$BINARYEN_ROOT/bin/wasm-opt" >> "$GITHUB_ENV"
-          echo "$WASI_SDK_PATH/bin" >> "$GITHUB_PATH"
           echo "$BINARYEN_ROOT/bin" >> "$GITHUB_PATH"
 
       - name: Prepare Lua 5.5.1, pinned external rocks, and verified distfiles

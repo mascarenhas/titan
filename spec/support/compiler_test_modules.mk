@@ -14,6 +14,16 @@
 #   5. Browser-SDK / WASI / Binaryen / Chrome native compiler gates
 #      (`make compiler-browser-gates-test`), requiring Browser SDK + Chrome.
 
+# Cross-OS portable `.native.titan` modules that run in `make compiler-test`
+# on Linux, macOS, and Windows but do not have browser targets. Listed
+# explicitly so `scripts/check_compiler_tests.lua compare-ids` never exempts
+# missing portable browser owners by survivor filtering.
+TITAN_COMPILER_TEST_PORTABLE_NATIVE_ONLY_ROOTS := \
+	compiler_tests.depfile_test \
+	compiler_tests.driver_stdlib_test \
+	compiler_tests.execution.closures_ffi_file_test \
+	compiler_tests.path_surface_test
+
 TITAN_COMPILER_TEST_FFI_HARNESS_ROOTS := \
 	compiler_tests.checker_ffi_test \
 	compiler_tests.tir_ffi_test \

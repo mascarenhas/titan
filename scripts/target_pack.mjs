@@ -219,9 +219,13 @@ export function createTargetPack(root, label, profile, probe, runtimeDir = resol
   const cc = wasm ? join(wasi, `bin/clang${exe}`) : driver;
   const ar = wasm ? join(wasi, `bin/llvm-ar${exe}`) : join(bin, `llvm-ar${exe}`);
   const sealedNative = !wasm && basePrefix === undefined &&
-    !existsSync(join(sdk, 'src/lua-5.5.1/lua.h')) && existsSync(join(sdk, 'lib/titan/0.7/include/lua/lua.h'));
+    existsSync(join(sdk, 'lib/titan/0.7/include/lua/lua.h')) &&
+    existsSync(join(sdk, 'lib/titan/0.7/lib', windows ? 'liblua55.a' : 'liblua.a')) &&
+    existsSync(join(sdk, 'lib/titan/0.7/lib/libbacktrace.a')) &&
+    existsSync(join(sdk, 'lib/titan/0.7/include/deps/backtrace.h'));
   const sealedBrowser = wasm && basePrefix === undefined &&
-    !existsSync(join(sdk, 'lib/browser/liblua-config.txt')) && existsSync(join(sdk, 'lib/titan-browser/0.7/lib/liblua.a'));
+    existsSync(join(sdk, 'lib/titan-browser/0.7/include/lua/lua.h')) &&
+    existsSync(join(sdk, 'lib/titan-browser/0.7/lib/liblua.a'));
   const source = wasm
     ? (sealedBrowser ? join(sdk, 'lib/titan-browser/0.7/include/lua') : join(sdk, 'lib/browser/include'))
     : (sealedNative ? join(sdk, 'lib/titan/0.7/include/lua') : join(sdk, 'src/lua-5.5.1'));

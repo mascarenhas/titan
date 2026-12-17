@@ -363,6 +363,7 @@ compiler-lint:
 compiler-test-inventory:
 	@$(call quote,$(ROCK_LUA)) -E scripts/check_compiler_tests.lua inventory \
 	  spec/compiler/titan/compiler_tests \
+	  --native-only $(TITAN_COMPILER_TEST_PORTABLE_NATIVE_ONLY_ROOTS) \
 	  --ffi $(TITAN_COMPILER_TEST_FFI_HARNESS_ROOTS) \
 	  --posix-host $(TITAN_COMPILER_TEST_POSIX_HOST_ROOTS) \
 	  --linux-host $(TITAN_COMPILER_TEST_LINUX_HOST_ROOTS) \

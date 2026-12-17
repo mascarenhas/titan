@@ -161,7 +161,9 @@ for _, target in ipairs({{name="runtime", owner="trace_cases", testing=true},
   run_argv(argv, {
     TITAN_ROOT = prefix,
     TITAN_TARGET = false,
-    TITAN_PATH_0_7 = false,
+    TITAN_PATH = false,
+    TITAN_BROWSER_SDK = prefix .. "/lib/titan-browser/0.7",
+    TITAN_PATH_0_7 = prefix .. "/lib/titan-browser/0.7",
     CCACHE_DISABLE = "1",
   })
   assert(lfs.attributes(image, "mode") == "file", "missing built image " .. image)

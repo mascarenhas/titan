@@ -52,7 +52,8 @@ local function compile(name, extra_args)
         "-j" .. jobs,
     }
     for _, item in ipairs(extra_args) do argv[#argv + 1] = item end
-    local cmd = { "unset TITAN_TARGET;", "TITAN_ROOT=" .. q(prefix), "TITAN_PATH_0_7=" .. q(sdk) }
+    local cmd = { "unset TITAN_TARGET TITAN_PATH;", "TITAN_ROOT=" .. q(prefix),
+        "TITAN_BROWSER_SDK=" .. q(sdk), "TITAN_PATH_0_7=" .. q(sdk) }
     for _, a in ipairs(argv) do cmd[#cmd + 1] = q(a) end
     local ok, _, code = os.execute(table.concat(cmd, " "))
     if not ok then
