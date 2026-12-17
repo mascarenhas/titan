@@ -99,7 +99,7 @@ class Facts {
     ASTContext &ctx;
     const titan_clang_request &request;
     const std::unordered_map<size_t, titan_bridge::IncompleteProbe> &incompleteProbes;
-    const std::unordered_map<size_t, bool> &probeCompoundLiterals;
+    const std::unordered_map<size_t, unsigned> &probeCompoundLiterals;
     std::string &data;
     std::string &error;
     std::vector<llvm::SmallString<128>> roots;
@@ -990,8 +990,9 @@ class Facts {
             auto *alias = findQueryProbe(index);
             const bool probeHasExpr = alias && llvm::isa<TypeOfExprType>(alias->getUnderlyingType().getTypePtr());
             auto clIt = probeCompoundLiterals.find(index);
-            const bool isCompound = clIt != probeCompoundLiterals.end() && clIt->second;
-            if (!probeHasExpr && inc->second.count == 1 && inc->second.is_record && isCompound) {
+            const bool isOuterCompound = clIt != probeCompoundLiterals.end() && clIt->second != 0 &&
+                                         clIt->second == inc->second.location_raw;
+            if (!probeHasExpr && inc->second.count == 1 && inc->second.is_record && isOuterCompound) {
                 error = std::string("C macro '") + question.name +
                         "' is a compound literal that Titan does not import: incomplete type";
             } else {
@@ -1115,7 +1116,7 @@ class Facts {
 public:
     Facts(CompilerInstance &ci, const titan_clang_request &request,
           const std::unordered_map<size_t, titan_bridge::IncompleteProbe> &incompleteProbes,
-          const std::unordered_map<size_t, bool> &probeCompoundLiterals,
+          const std::unordered_map<size_t, unsigned> &probeCompoundLiterals,
           std::string &data, std::string &error)
         : ci(ci), ctx(ci.getASTContext()), request(request),
           incompleteProbes(incompleteProbes), probeCompoundLiterals(probeCompoundLiterals),
@@ -1176,35 +1177,40 @@ llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> QueryState::watch(
 }
 
 namespace {
-bool isExpandedCompoundLiteral(llvm::ArrayRef<tok::TokenKind> toks) {
+struct ProbeToken {
+    tok::TokenKind kind;
+    unsigned location_raw;
+};
+
+unsigned outerCompoundLiteralLParen(llvm::ArrayRef<ProbeToken> toks) {
     size_t lo = 0, hi = toks.size();
     auto matchingClose = [&](size_t openIdx, tok::TokenKind openKind, tok::TokenKind closeKind) -> size_t {
         unsigned depth = 0;
         for (size_t i = openIdx; i < hi; ++i) {
-            if (toks[i] == openKind) ++depth;
-            else if (toks[i] == closeKind) {
+            if (toks[i].kind == openKind) ++depth;
+            else if (toks[i].kind == closeKind) {
                 if (--depth == 0) return i;
             }
         }
         return hi;
     };
-    while (lo + 1 < hi && toks[lo] == tok::l_paren &&
+    while (lo + 1 < hi && toks[lo].kind == tok::l_paren &&
            matchingClose(lo, tok::l_paren, tok::r_paren) == hi - 1) {
         ++lo;
         --hi;
     }
-    if (lo >= hi || toks[lo] != tok::l_paren) return false;
+    if (lo >= hi || toks[lo].kind != tok::l_paren) return 0;
     size_t rparen = matchingClose(lo, tok::l_paren, tok::r_paren);
-    if (rparen <= lo + 1 || rparen + 1 >= hi) return false;
+    if (rparen <= lo + 1 || rparen + 1 >= hi) return 0;
     for (size_t i = lo + 1; i < rparen; ++i) {
-        if (toks[i] == tok::l_brace || toks[i] == tok::semi) return false;
+        if (toks[i].kind == tok::l_brace || toks[i].kind == tok::semi) return 0;
     }
-    if (toks[rparen + 1] != tok::l_brace) return false;
-    if (matchingClose(rparen + 1, tok::l_brace, tok::r_brace) != hi - 1) return false;
+    if (toks[rparen + 1].kind != tok::l_brace) return 0;
+    if (matchingClose(rparen + 1, tok::l_brace, tok::r_brace) != hi - 1) return 0;
     for (size_t i = rparen + 1; i + 1 < hi; ++i) {
-        if (toks[i] == tok::l_paren && toks[i + 1] == tok::l_brace) return false;
+        if (toks[i].kind == tok::l_paren && toks[i + 1].kind == tok::l_brace) return 0;
     }
-    return true;
+    return toks[lo].location_raw;
 }
 } // namespace
 
@@ -1215,12 +1221,12 @@ void QueryState::enter(CompilerInstance &ci) {
     enum class State { Outside, SawProbeName, InBody, SawTypedef, SawTypeof, InExpr, AfterExpr };
     struct ProbeWatcher {
         const SourceManager &sm;
-        std::unordered_map<size_t, bool> &results;
+        std::unordered_map<size_t, unsigned> &results;
         State state = State::Outside;
         unsigned parenDepth = 0;
-        std::vector<tok::TokenKind> kinds;
+        std::vector<ProbeToken> tokens;
         bool overflowed = false;
-        ProbeWatcher(const SourceManager &sm, std::unordered_map<size_t, bool> &results)
+        ProbeWatcher(const SourceManager &sm, std::unordered_map<size_t, unsigned> &results)
             : sm(sm), results(results) {}
 
         void operator()(const Token &tok) {
@@ -1250,7 +1256,7 @@ void QueryState::enter(CompilerInstance &ci) {
                 if (mainFile && tok.is(tok::l_paren)) {
                     state = State::InExpr;
                     parenDepth = 1;
-                    kinds.clear();
+                    tokens.clear();
                     overflowed = false;
                 } else {
                     state = State::InBody;
@@ -1263,7 +1269,7 @@ void QueryState::enter(CompilerInstance &ci) {
                     break;
                 }
                 if (!overflowed) {
-                    if (kinds.size() < 65536) kinds.push_back(tok.getKind());
+                    if (tokens.size() < 65536) tokens.push_back({tok.getKind(), tok.getLocation().getRawEncoding()});
                     else overflowed = true;
                 }
                 break;
@@ -1272,10 +1278,10 @@ void QueryState::enter(CompilerInstance &ci) {
                     llvm::StringRef name = tok.getIdentifierInfo()->getName();
                     size_t idx = 0;
                     if (name.consume_front("__titan_query_") && !name.getAsInteger(10, idx) && idx > 0) {
-                        results[idx] = !overflowed && isExpandedCompoundLiteral(kinds);
+                        results[idx] = overflowed ? 0u : outerCompoundLiteralLParen(tokens);
                     }
                 }
-                kinds.clear();
+                tokens.clear();
                 state = State::InBody;
                 break;
             }

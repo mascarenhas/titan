@@ -534,8 +534,10 @@ public:
                     auto &entry = storage.queries.incomplete_probes[matched];
                     if (entry.count == 0) {
                         entry.diagnostic = inc.diagnostic;
+                        entry.location_raw = inc.location.getRawEncoding();
                         entry.is_record = inc.is_record;
                     } else {
+                        entry.location_raw = 0;
                         entry.is_record = false;
                     }
                     entry.count += 1;

@@ -21,6 +21,7 @@ struct Observation {
 
 struct IncompleteProbe {
     std::string diagnostic;
+    unsigned location_raw = 0;
     bool is_record = false;
     unsigned count = 0;
 };
@@ -29,7 +30,7 @@ struct QueryState {
     static constexpr size_t limit = 16 * 1024 * 1024;
     std::vector<Observation> observations;
     std::unordered_map<size_t, IncompleteProbe> incomplete_probes;
-    std::unordered_map<size_t, bool> probe_compound_literals;
+    std::unordered_map<size_t, unsigned> probe_compound_literals;
     std::string bytes;
 
     llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> watch(
