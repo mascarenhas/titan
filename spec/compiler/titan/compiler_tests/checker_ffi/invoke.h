@@ -40,6 +40,8 @@ Choice make_choice(void);
 void consume_bytes(const unsigned char *src);
 static int mutable_cell;
 #define CURRENT_CELL (mutable_cell)
+static Choice current_choice;
+#define CURRENT_CHOICE (current_choice)
 #define MASK ((unsigned int)0x80000000)
 #define FIELD_LIMIT 7u
 #define TOO_LARGE 8u

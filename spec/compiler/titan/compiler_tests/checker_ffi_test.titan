@@ -298,7 +298,7 @@ local function check_promoted_fields()
   const entry = checked(inspect(parse("app", header .. [[function make()
     local x = foreign Choice {right=3, before=1, left=2}
     x.left = x.right
-    ffi.CURRENT_CELL = x.before
+    ffi.CURRENT_CHOICE.before = x.before
     local mask = ffi.MASK
   end]]), {}))
   const body = entry.functions[1].body
@@ -309,10 +309,14 @@ local function check_promoted_fields()
     test.assert(right.path[2].ordinal == left.path[2].ordinal and right.path[3].ordinal ~= left.path[3].ordinal)
   else raise "lost promoted anonymous paths" end
   case body.statements[3].kind when assign(places) then
-    case places[1] when c_value(decl) then
-      test.assert(decl.macro.origin.name == "CURRENT_CELL" and #decl.macro.digest == 32)
-      case decl.category when lvalue(readonly) then test.assert(not readonly) else raise "not an lvalue" end
-    else raise "lost macro lvalue" end
+    case places[1] when c_field(receiver) then
+      case receiver.kind when read(place) then
+        case place when c_value(decl) then
+          test.assert(decl.macro.origin.name == "CURRENT_CHOICE" and #decl.macro.digest == 32)
+          case decl.category when lvalue(readonly) then test.assert(not readonly) else raise "not an lvalue" end
+        else raise "lost macro lvalue" end
+      else raise "lost macro receiver" end
+    else raise "lost macro field store" end
   else raise "missing macro store" end
   case initializer(body.statements[4]).kind when read(place) then
     case place when c_value(decl) then test.assert(decl.origin.name == "MASK" and decl.constant_bits ~= nil)
@@ -320,7 +324,7 @@ local function check_promoted_fields()
   else raise "lost typed C constant" end
   const errors = {"UnionFields", "DuplicateCField", "ArrayCField", "ReadonlyCValue", "TemporaryCField"}
   const invalid = {"local x=foreign Choice{right=1,alternative=3.0}", "local x=foreign Choice{left=2,left=3}",
-                   "local x=foreign Choice{bytes=0}", "ffi.MASK=2", "ffi.make_choice().left=1"}
+                   "local x=foreign Choice{bytes=0}", "ffi.CURRENT_CELL=2", "ffi.make_choice().left=1"}
   for i = 1, #errors do
     rejection(inspect(parse("app", header .. "function f() " .. invalid[i] .. " end"), {}), errors[i])
   end
@@ -1246,15 +1250,27 @@ local record Provider
 end
 
 -- Every diagnostic of a module over its source-visible providers, one line each.
+-- The issues of a check, including a C query rejected before checking.
+local function outcome(tree: syntax.ModuleSyntax, imports: const {checker.Imported}): const {diagnostic.Issue}
+  const service = client()
+  defer service:close()
+  case checker.check(tree, imports, destination().spec, service, running, config())
+  when ok(result) then
+    test.assert(result.checked == nil or #result.issues == 0)
+    return result.issues
+  when failed(issues) then return issues
+  when cancelled() then raise "unexpected cancellation"
+  end
+end
+
 local function Mismatches:module(text: string, wanted: string, providers: (const {Provider})?)
   const imports: {checker.Imported} = {}
   if providers then
     for i = 1, #providers do imports[i] = checked(inspect(parse(providers[i].name, providers[i].text), {})):source_view() end
   end
-  const result = inspect(parse("test", text), imports as const {checker.Imported})
-  test.assert(result.checked == nil or #result.issues == 0)
+  const issues = outcome(parse("test", text), imports as const {checker.Imported})
   local got = ""
-  for i = 1, #result.issues do got = got .. message(result.issues[i]) .. "\n" end
+  for i = 1, #issues do got = got .. message(issues[i]) .. "\n" end
   self:same(text, got, wanted)
 end
 
@@ -2321,6 +2337,196 @@ local bad: integer = ({1, 2})[seed]
 local bad = own()
 ]],
              [[test.titan:11:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  if out.text ~= "" then raise out.text end
+end
+
+-- Header-backed checker cases from 0.6: preprocessing, C pointer and enum
+-- values, foreign variables and unsupported C types.
+function test_checker_c_cases(_: test.Context)
+  const out = Mismatches("")
+  -- S0 checker_spec.lua@1576
+  out:module([[foreign import "checker_cases.h"
+local function compare(
+    left: foreign *ffi_file,
+    right: foreign *ffi_file
+): boolean
+    return left == right
+        and left ~= right
+        and left == nil
+        and left ~= nil
+        and nil == right
+        and nil ~= right
+end
+]],
+             [[]], nil)
+  -- S0 checker_spec.lua@1600
+  out:module([[foreign import "stdio.h"
+function fn(): boolean
+    local f1 = ffi.fopen("a.txt", "w")
+    local f2 = ffi.fopen("a.txt", "w")
+    return f1 < f2
+end
+]],
+             [[]], nil)
+  -- S0 checker_spec.lua@1600
+  out:module([[foreign import "stdio.h"
+function fn(): boolean
+    local f1 = ffi.fopen("a.txt", "w")
+    local f2 = ffi.fopen("a.txt", "w")
+    return f1 > f2
+end
+]],
+             [[]], nil)
+  -- S0 checker_spec.lua@1600
+  out:module([[foreign import "stdio.h"
+function fn(): boolean
+    local f1 = ffi.fopen("a.txt", "w")
+    local f2 = ffi.fopen("a.txt", "w")
+    return f1 <= f2
+end
+]],
+             [[]], nil)
+  -- S0 checker_spec.lua@1600
+  out:module([[foreign import "stdio.h"
+function fn(): boolean
+    local f1 = ffi.fopen("a.txt", "w")
+    local f2 = ffi.fopen("a.txt", "w")
+    return f1 >= f2
+end
+]],
+             [[]], nil)
+  -- S0 checker_spec.lua@2068
+  out:module([[foreign import "does_not_exist.h"
+foreign import "not_a_header_file"
+]],
+             [[test.ffi.h:4:10: 'does_not_exist.h' file not found
+]], nil)
+  -- S0 checker_spec.lua@2079
+  out:module([[foreign import "pragma_only.h"
+]],
+             [[]], nil)
+  -- S0 checker_spec.lua@2079
+  out:module([[foreign import "bare_define.h"
+]],
+             setting("FIXTURES") .. "/bare_define.h:2:8: macro name missing\n", nil)
+  -- S0 checker_spec.lua@2122
+  out:module([[foreign import "stdio.h"
+]],
+             [[]], nil)
+  -- S0 checker_spec.lua@2138
+  out:module([[foreign import "checker_cases.h"
+local function use(
+    left: foreign *ffi_left,
+    right: foreign *ffi_right
+)
+    ffi.ffi_consume(left)
+    ffi.ffi_consume(right)
+end
+]],
+             [[]], nil)
+  -- S0 checker_spec.lua@2159
+  out:module([[foreign import "checker_cases.h"
+function f()
+    local mem = ffi.ffi_allocate()
+    local s = ffi.ffi_copy(mem, "Hello")
+end
+]],
+             [[test.titan:4:28: type error: types in argument 1 of call to function 'ffi.ffi_copy' do not match, expected foreign *char but found foreign *void
+]], nil)
+  -- S0 checker_spec.lua@2176
+  out:module([[foreign import "checker_cases.h"
+function f()
+    local mem = ffi.ffi_allocate()
+    local s = ffi.ffi_compare(mem as string, "Hello")
+end
+]],
+             [[]], nil)
+  -- S0 checker_spec.lua@2192
+  out:module([[foreign import "checker_cases.h"
+function accepted(): integer
+    return ffi.ffi_count
+end
+function rejected(): string
+    return ffi.ffi_count
+end
+]],
+             [[test.titan:6:12: type error: types in return do not match, expected string but found foreign int
+]], nil)
+  -- S0 checker_spec.lua@2208
+  out:module([[foreign import "checker_cases.h"
+function fun(): integer
+    return ffi.GREEN
+end
+]],
+             [[]], nil)
+  -- S0 checker_spec.lua@2208
+  out:module([[foreign import "checker_cases.h"
+function fun(): string
+    return ffi.GREEN
+end
+]],
+             [[test.titan:3:12: type error: types in return do not match, expected string but found foreign int
+]], nil)
+  -- S0 checker_spec.lua@2236
+  out:module([[foreign import "checker_cases.h"
+function f(x: integer): integer return ffi.dbl(x) end
+]],
+             [[]], nil)
+  -- S0 checker_spec.lua@2236
+  out:module([[foreign import "checker_cases.h"
+function f(x: integer): integer return ffi.frob(x) end
+]],
+             [[test.titan:2:44: unsupported C type: _Complex float
+]], nil)
+  -- S0 checker_spec.lua@246
+  out:module([[foreign import "titan/ffi.h"
+record R
+end
+
+function fn_l(): boolean
+    return L
+end
+
+function fn_m(): boolean
+    return M as foreign *Udata
+end
+
+function R:method(): boolean
+    return M as foreign *Udata
+end
+
+function lambda(): boolean
+    local f = function(): boolean
+        return M as foreign *Udata
+    end
+    return f()
+end
+]],
+             [[]], nil)
+  -- S0 checker_spec.lua@582
+  out:module([[foreign import "checker_cases.h"
+function f() ffi.test_errno = 0 end
+]],
+             [[test.titan:2:18: type error: cannot assign to foreign variable 'test_errno'
+]], nil)
+  -- Any two object pointers compare for equality; ordering needs compatible
+  -- objects and function pointers only match their own type.
+  out:module([[foreign import "checker_cases.h"
+function f(): boolean
+    return ffi.cmp_int_ptr == ffi.cmp_double_ptr and ffi.cmp_left_ptr ~= ffi.cmp_right_ptr
+end
+function g(): boolean
+    return ffi.cmp_int_ptr < ffi.cmp_double_ptr
+end
+function h(): boolean
+    return ffi.cmp_u == ffi.cmp_b or ffi.cmp_u < ffi.cmp_u or ffi.cmp_u == ffi.cmp_int_ptr
+end
+]],
+             [[test.titan:6:12: type error: C binary operator '<' pointer ordering requires qualification-compatible object types (found 'foreign *int' and 'foreign *double')
+test.titan:9:12: type error: C binary operator '==' only matching function pointers support equality (found 'foreign cmp_unary' and 'foreign cmp_binary')
+test.titan:9:38: type error: C binary operator '<' only matching function pointers support equality (found 'foreign cmp_unary' and 'foreign cmp_unary')
+test.titan:9:63: type error: C binary operator '==' only matching function pointers support equality (found 'foreign cmp_unary' and 'foreign *int')
 ]], nil)
   if out.text ~= "" then raise out.text end
 end

@@ -327,7 +327,6 @@ function Box.new(number: integer): Box
 end
 local bad = Box(1)
 ]], [[test.titan:6:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
-test.titan:6:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
 ]], nil)
   diagnoses([[record Box number: integer end
 type Alias = Box
@@ -335,8 +334,7 @@ function Box.new(number: integer): Box
     return {number = number}
 end
 local bad = Box.new(1)
-]], [[test.titan:6:17: type error: module variable initializer cannot reference this module's variables, functions, or methods
-test.titan:6:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], [[test.titan:6:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
 ]], nil)
   diagnoses([[record Box number: integer end
 type Alias = Box
@@ -345,7 +343,6 @@ function Box.new(number: integer): Box
 end
 local bad = Alias(1)
 ]], [[test.titan:6:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
-test.titan:6:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
 ]], nil)
   diagnoses([[record Box number: integer end
 type Alias = Box
@@ -353,8 +350,7 @@ function Box.new(number: integer): Box
     return {number = number}
 end
 local bad = Alias.new {number = 1}
-]], [[test.titan:6:19: type error: module variable initializer cannot reference this module's variables, functions, or methods
-test.titan:6:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], [[test.titan:6:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
 ]], nil)
 end
 

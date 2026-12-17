@@ -6,6 +6,9 @@ local function Frame:concat_operand(written: syntax.Expr): Expression?
   when string() then
   when integer() then
   when float() then
+  when value() then
+    self.state:problem(expr.span, "ConcatType", "cannot concatenate with value of type 'value'")
+    return nil
   else
     self.state:problem(expr.span, "ConcatType", "cannot concatenate with " .. ty:display() .. " value")
     return nil

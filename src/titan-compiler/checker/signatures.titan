@@ -129,9 +129,10 @@ local function State:declare_member(decl: syntax.Decl, order: integer, class: sy
     elseif not method and previous.receiver then
       self:problem(decl.span, "MemberConflict", "cannot declare " .. kind .. " function " .. static_name .. " as method " ..
                    method_name .. " exists in " .. kind .. " '" .. owner.name .. "'")
+    elseif method then
+      self:problem(decl.span, "DuplicateMember", "redeclaration of method " .. method_name)
     else
-      self:problem(decl.span, "DuplicateMember", "redeclaration of " .. kind ..
-                   (method and " method " or " function ") .. static_name)
+      self:problem(decl.span, "DuplicateMember", "redeclaration of " .. kind .. " function " .. static_name)
     end
     return
   end

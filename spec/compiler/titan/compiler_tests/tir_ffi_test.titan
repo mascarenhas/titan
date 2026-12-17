@@ -115,7 +115,7 @@ function test_promoted_storage(_: test.Context)
 function make()
   local x = foreign Choice {right=3, before=1, left=2}
   x.left = x.right
-  ffi.CURRENT_CELL = x.before
+  ffi.CURRENT_CHOICE.before = x.before
   local mask = ffi.MASK
 end]]).ordered[1])
   local global, read, address, store = false, false, false, false
@@ -129,9 +129,9 @@ end]]).ordered[1])
           read = #field.path == 3 and field.path[2].owner_union and not field.path[3].owner_union
         end
       when c_global_address(decl) then
-        address = #decl.macro.digest == 32 and decl.origin.name == "CURRENT_CELL"
+        address = #decl.macro.digest == 32 and decl.origin.name == "CURRENT_CHOICE"
         fixed = code[j].outputs[1]
-      when c_store(ptr, path) then store = fixed ~= nil and fixed == ptr and #path == 0
+      when c_store(ptr, path) then store = fixed ~= nil and fixed == ptr and #path == 1 and path[1].name == "before"
       when c_global(decl) then global = decl.origin.name == "MASK" and decl.constant_bits ~= nil
       end
     end

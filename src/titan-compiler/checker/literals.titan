@@ -69,8 +69,9 @@ local function Frame:record_literal(span: source.Span, written: const {syntax.In
       valid = false
     end
   end
+  -- A written field that failed was reported; only an absent one is omitted.
   for i = 1, #fields do
-    if not slots[i] then
+    if not slots[i] and not final[fields[i].name] then
       const field = fields[i]
       const want = closed(field.ty, use) or settle(field.ty, use, nil_type)
       const plan? = conversion(nil_type, want)
@@ -102,6 +103,8 @@ end
 -- same finite prefix and dynamic run as argument lists and returns.
 local function Frame:positional_item(item: syntax.Expr, expected: types.Type?, index: integer, count: integer,
                                     map: boolean, use: Selection?): (Expression?, types.Type?)
+  -- A written element type checks each item in place; inferred elements are
+  -- reconciled afterwards and name the item's position.
   const role = map and "positional map initializer" or "array initializer"
   const want? = closed(expected, use)
   if index == count and (call_syntax(item) or is_run(item)) then
@@ -118,7 +121,8 @@ local function Frame:positional_item(item: syntax.Expr, expected: types.Type?, i
     const first? = dynamic or values.types[1]
     const element = want or settle(expected, use, (first and first:required()) or integer_type)
     for i = 1, #values.types do
-      self.state:adjust_slot(values, i, element, role .. " at position " .. (index + i - 1))
+      const label = (want and not use) and role or role .. " at position " .. (index + i - 1)
+      self.state:adjust_slot(values, i, element, label)
     end
     if not values:finish(self.state, element, nil, true, map and "positional map" or "array") then return nil, nil end
     return values.expressions[1], element
@@ -130,10 +134,7 @@ local function Frame:positional_item(item: syntax.Expr, expected: types.Type?, i
   const input? = self:component(item, want, expected, use)
   if not input then return nil, nil end
   const element = want or settle(expected, use, input.ty:required())
-  -- A written element type checks the item in place; inferred elements are
-  -- reconciled afterwards and name the item's position.
-  const label = (want and not use) and role or role .. " at position " .. index
-  return self.state:adjust(input, element, label), element
+  return self.state:adjust(input, element, (want and not use) and role or role .. " at position " .. index), element
 end
 
 -- A computed key selects before its value, and every field before the next.

@@ -1,0 +1,4360 @@
+-- S0 checker_spec.lua@30: discards return values in a () function
+function test_discards_return_values_in_a_function(_: test.Context)
+  diagnoses([[function f(): ()
+    return nil
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@42: rejects a ()-call used as a value (annotated)
+function test_rejects_a_call_used_as_a_value_annotated(_: test.Context)
+  diagnoses([[local function vd(): ()
+end
+function g(): integer
+    local x: integer = vd()
+    return x
+end
+]], [[test.titan:4:26: type error: a function returning no values cannot be used as a value
+test.titan:4:24: type error: left-hand side expects 1 value(s) but the expression list produces 0
+]], nil)
+end
+
+-- S0 checker_spec.lua@55: rejects a ()-call used as a value (inferred local — no silent Void)
+function test_rejects_a_call_used_as_a_value_inferred_local_no_silent(_: test.Context)
+  diagnoses([[local function vd(): ()
+end
+function g()
+    local x = vd()
+end
+]], [[test.titan:4:17: type error: a function returning no values cannot be used as a value
+test.titan:4:15: type error: left-hand side expects 1 value(s) but the expression list produces 0
+]], nil)
+end
+
+-- S0 checker_spec.lua@67: rejects a ()-call as an operand
+function test_rejects_a_call_as_an_operand(_: test.Context)
+  diagnoses([[local function vd(): ()
+end
+function g(): integer
+    return 1 + vd()
+end
+]], [[test.titan:4:18: type error: a function returning no values cannot be used as a value
+]], nil)
+end
+
+-- S0 checker_spec.lua@80: checks a module initializer as a zero-return function
+function test_checks_a_module_initializer_as_a_zero_return_function(_: test.Context)
+  diagnoses([[local function seed(): integer
+    return 41
+end
+answer: integer = 0
+do
+    answer = seed() + 1
+    return
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@93: discards values returned by a module initializer
+function test_discards_values_returned_by_a_module_initializer(_: test.Context)
+  diagnoses([[answer: integer = 0
+do
+    return answer
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@105: lets a module initializer use imports
+function test_lets_a_module_initializer_use_imports(_: test.Context)
+  diagnoses([[local foo = import "foo"
+answer: integer = 0
+do
+    answer = foo.seed()
+end
+]], [[]], {Module("foo", [[function seed(): integer
+    return 42
+end
+]])})
+end
+
+-- S0 checker_spec.lua@124: for loop iteration variables don't shadow var limit and step
+function test_for_loop_iteration_variables_don_t_shadow_var_limit_and(_: test.Context)
+  diagnoses([[function fn(x: integer): integer
+    local i: string = "asdfg"
+    for i = 1, #i do
+        x = x + i
+    end
+    return x
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@138: detects invalid types
+function test_detects_invalid_types(_: test.Context)
+  diagnoses([[function fn(): foo
+end
+]], [[test.titan:1:16: type error: invalid type 'test.foo' in type declaration
+]], nil)
+end
+
+-- S0 checker_spec.lua@148: coerces to integer
+function test_coerces_to_integer(_: test.Context)
+  diagnoses([[function fn(): integer
+    local f: float = 1.0
+    local i: integer = f
+    return 1
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@162: coerces to float
+function test_coerces_to_float(_: test.Context)
+  diagnoses([[function fn(): integer
+    local i: integer = 12
+    local f: float = i
+    return 1
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@176: catches duplicate function declarations
+function test_catches_duplicate_function_declarations(_: test.Context)
+  diagnoses([[function fn(): integer
+    return 1
+end
+function fn(): integer
+    return 1
+end
+]], [[test.titan:4:1: type error: duplicate declaration for fn, previous one at test.titan:1:1
+]], nil)
+end
+
+-- S0 checker_spec.lua@190: catches duplicate variable declarations
+function test_catches_duplicate_variable_declarations(_: test.Context)
+  diagnoses([[local x = 1
+x = 2
+]], [[test.titan:2:1: type error: duplicate declaration for x, previous one at test.titan:1:1
+]], nil)
+  diagnoses([[local x: integer = 1
+x = 2
+]], [[test.titan:2:1: type error: duplicate declaration for x, previous one at test.titan:1:1
+]], nil)
+end
+
+-- S0 checker_spec.lua@208: allows constant variable initialization
+function test_allows_constant_variable_initialization(_: test.Context)
+  diagnoses([[x1 = nil
+]], [[]], nil)
+  diagnoses([[x2 = false
+]], [[]], nil)
+  diagnoses([[x3 = 11
+]], [[]], nil)
+  diagnoses([[x4 = 1.1
+]], [[]], nil)
+  diagnoses([[x5 = "11"
+]], [[]], nil)
+  diagnoses([[x6 = {}
+]], [[]], nil)
+  diagnoses([[x7 = {1, 2}
+]], [[]], nil)
+  diagnoses([[x8 = "a" .. 10
+]], [[]], nil)
+  diagnoses([[x9 = 1 + 2
+]], [[]], nil)
+  diagnoses([[x10 = not false
+]], [[]], nil)
+  diagnoses([[x11: integer = 10.1
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@222: rejects own-module dependencies in top-level initializers
+function test_rejects_own_module_dependencies_in_top_level_initializers(_: test.Context)
+  diagnoses([[x = ({1})[2]
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@234: catches variable not declared
+function test_catches_variable_not_declared(_: test.Context)
+  diagnoses([[function fn()
+    local x:integer = 1
+    y = 2
+end
+]], [[test.titan:3:5: type error: variable 'y' not declared
+]], nil)
+end
+
+-- S0 checker_spec.lua@246: provides built-in locals L and M and rejects shadowing or assigning them
+function test_provides_built_in_locals_l_and_m_and_rejects_shadowing_or(_: test.Context)
+  diagnoses([[function fn(L: integer)
+end
+]], [[test.titan:1:13: type error: cannot declare parameter 'L' because it shadows a built-in local
+]], nil)
+  diagnoses([[function fn(M: integer)
+end
+]], [[test.titan:1:13: type error: cannot declare parameter 'M' because it shadows a built-in local
+]], nil)
+  diagnoses([[function fn()
+    local L = nil
+end
+]], [[test.titan:2:11: type error: cannot declare local 'L' because it shadows a built-in local
+]], nil)
+  diagnoses([[function fn()
+    local M = nil
+end
+]], [[test.titan:2:11: type error: cannot declare local 'M' because it shadows a built-in local
+]], nil)
+  diagnoses([[function fn()
+    L = nil
+end
+]], [[test.titan:2:5: type error: cannot assign to built-in local 'L'
+]], nil)
+  diagnoses([[function fn()
+    M = nil
+end
+]], [[test.titan:2:5: type error: trying to assign to a module
+]], nil)
+end
+
+-- S0 checker_spec.lua@301: reads from array
+function test_reads_from_array(_: test.Context)
+  diagnoses([[function fn(): integer
+    local arr: {integer} = {}
+    local x = arr[1]
+    local y? = arr[1]
+    local z: integer = arr[1]
+    local w: float = arr[1]
+    return x + y
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@314: catches expression in indexing is not an indexable value
+function test_catches_expression_in_indexing_is_not_an_indexable_value(_: test.Context)
+  diagnoses([[function fn(x: integer)
+    x[1] = 2
+end
+]], [[test.titan:2:5: type error: expression in indexing is not an array, map, C pointer, C array, or owned C array but integer
+]], nil)
+end
+
+-- S0 checker_spec.lua@325: accepts correct use of length operator
+function test_accepts_correct_use_of_length_operator(_: test.Context)
+  diagnoses([[function fn(x: {integer}): integer
+    return #x
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@335: catches wrong use of length operator
+function test_catches_wrong_use_of_length_operator(_: test.Context)
+  diagnoses([[function fn(x: integer): integer
+    return #x
+end
+]], [[test.titan:2:12: type error: trying to take the length of a integer instead of an array, integer-keyed map, string, C array, or counted owned C array
+]], nil)
+end
+
+-- S0 checker_spec.lua@346: accepts the length operator on integer-keyed maps
+function test_accepts_the_length_operator_on_integer_keyed_maps(_: test.Context)
+  diagnoses([[function fn(x: {integer: integer}): integer
+    return #x
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@356: catches wrong use of unary minus
+function test_catches_wrong_use_of_unary_minus(_: test.Context)
+  diagnoses([[function fn(x: boolean): boolean
+    return -x
+end
+]], [[test.titan:2:12: type error: trying to negate a boolean instead of a number
+]], nil)
+end
+
+-- S0 checker_spec.lua@367: catches wrong use of bitwise not
+function test_catches_wrong_use_of_bitwise_not(_: test.Context)
+  diagnoses([[function fn(x: boolean): boolean
+    return ~x
+end
+]], [[test.titan:2:12: type error: trying to bitwise negate a boolean instead of an integer
+]], nil)
+end
+
+-- S0 checker_spec.lua@378: catches mismatching types in locals
+function test_catches_mismatching_types_in_locals(_: test.Context)
+  diagnoses([[function fn()
+    local i: integer = 1
+    local s: string = "foo"
+    s = i
+end
+]], [[test.titan:4:9: type error: types in assignment do not match, expected string but found integer
+]], nil)
+end
+
+-- S0 checker_spec.lua@391: function can call another function
+function test_function_can_call_another_function(_: test.Context)
+  diagnoses([[function fn1()
+  fn2()
+end
+
+function fn2()
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@404: catches mismatching types in arguments
+function test_catches_mismatching_types_in_arguments(_: test.Context)
+  diagnoses([[function fn(i: integer, s: string): integer
+    s = i
+end
+]], [[test.titan:2:9: type error: types in assignment do not match, expected string but found integer
+test.titan:1:1: type error: function can return nil but return type is not nil
+]], nil)
+end
+
+-- S0 checker_spec.lua@415: allows setting element of array as nil
+function test_allows_setting_element_of_array_as_nil(_: test.Context)
+  diagnoses([[function fn()
+    local arr: {integer} = { 10, 20, 30 }
+    arr[1] = nil
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@426: allows setting element of map as nil
+function test_allows_setting_element_of_map_as_nil(_: test.Context)
+  diagnoses([[function fn()
+    local m: {string: integer} = { ["a"] = 10, ["b"] = 20, ["c"] = 30 }
+    m["a"] = nil
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@437: coerces map key
+function test_coerces_map_key(_: test.Context)
+  diagnoses([[function fn()
+    local a: { float: string } = {}
+    local s = a[1]
+    a[1] = s
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@447: coerces option in index
+function test_coerces_option_in_index(_: test.Context)
+  diagnoses([[function fn()
+    local a: { {string} } = { { 'foo' } }
+    local s = a[1][1]
+    a[1][1] = s
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@457: typechecks multiple return values in array initialization
+function test_typechecks_multiple_return_values_in_array_initialization(_: test.Context)
+  diagnoses([[function f(): (integer, integer)
+    return 10, 20
+end
+function g(): (integer, string)
+    return 20, "foo"
+end
+function fn()
+    local arr: {integer} = { 10, g(), 30, f() }
+    local arr: {integer} = { 10, g(), 30, (g()) }
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@474: typechecks multiple return values in map initialization
+function test_typechecks_multiple_return_values_in_map_initialization(_: test.Context)
+  diagnoses([[function f(): (integer, integer)
+    return 10, 20
+end
+function g(): (integer, string)
+    return 20, "foo"
+end
+function fn()
+    local m1: {string: integer} = { ["a"] = 10, ["b"] = g(), ["c"] = 30, ["d"] = f() }
+    local m2: {string: integer} = { ["a"] = 10, ["b"] = g(), ["c"] = 30, ["d"] = (g()) }
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@491: catches wrong type in multiple return values for array initialization
+function test_catches_wrong_type_in_multiple_return_values_for_array(_: test.Context)
+  diagnoses([[function g(): (integer, string)
+    return 20, "foo"
+end
+function fn()
+    local arr: {integer} = { 10, g() }
+end
+]], [[test.titan:5:34: type error: types in array initializer do not match, expected integer but found string
+]], nil)
+end
+
+-- S0 checker_spec.lua@505: drops extra values in multiple return values for map initialization
+function test_drops_extra_values_in_multiple_return_values_for_map(_: test.Context)
+  diagnoses([[function g(): (integer, string)
+    return 20, "foo"
+end
+function fn()
+    local m: {string: integer} = { ["a"] = 10, ["b"] = g() }
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@518: catches wrong type in multiple return values for multiple assignment
+function test_catches_wrong_type_in_multiple_return_values_for_multiple(_: test.Context)
+  diagnoses([[function f(x: integer): (integer, string)
+    return x * 2, "foo"
+end
+
+function g(): string
+    local x, y = 0, ""
+    x, y = f(2)
+    return x
+end
+]], [[test.titan:8:12: type error: types in return do not match, expected string but found integer
+]], nil)
+end
+
+-- S0 checker_spec.lua@535: reports a clean error for an adjusted call in a multi-declaration
+function test_reports_a_clean_error_for_an_adjusted_call_in_a_multi(_: test.Context)
+  diagnoses([[function f(): (integer, integer)
+    return 10, 20
+end
+function g(): integer
+    local a, b = (f())
+    return a + b
+end
+]], [[test.titan:5:18: type error: left-hand side expects 2 value(s) but the expression list produces 1
+test.titan:6:12: type error: variable 'a' not declared
+test.titan:6:16: type error: variable 'b' not declared
+]], nil)
+end
+
+-- S0 checker_spec.lua@550: expands only the demanded prefix of a trailing multi-return argument
+function test_expands_only_the_demanded_prefix_of_a_trailing_multi(_: test.Context)
+  diagnoses([[function dm(a: integer, b: integer): (integer, integer)
+    return a // b, a % b
+end
+function add2(a: integer, b: integer): integer return a + b end
+function f(): integer return add2(10, dm(7, 2)) end
+]], [[]], nil)
+  diagnoses([[function dm(a: integer, b: integer): (integer, integer)
+    return a // b, a % b
+end
+function add3(a: integer, b: integer, c: integer): integer return a + b + c end
+function f(): integer return add3(dm(7, 2), 10) end
+]], [[test.titan:5:34: type error: types in argument 3 of call to function 'add3' do not match, expected integer but found nil
+]], nil)
+end
+
+-- S0 checker_spec.lua@575: accepts a written function-type annotation
+function test_accepts_a_written_function_type_annotation(_: test.Context)
+  diagnoses([[function f(g: function (integer): integer): integer return 0 end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@593: rejects assignment to the for control variable
+function test_rejects_assignment_to_the_for_control_variable(_: test.Context)
+  diagnoses([[function f(): integer
+    local s: integer = 0
+    for i = 1, 3 do i = 10 s = s + 1 end
+    return s
+end
+]], [[test.titan:3:21: type error: cannot assign to 'for' control variable 'i'
+]], nil)
+end
+
+-- S0 checker_spec.lua@605: accepts a cross-base option conversion (t1? -> t2?)
+function test_accepts_a_cross_base_option_conversion_t1_t2(_: test.Context)
+  diagnoses([[function f(x: integer?): float? return x end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@612: wraps nil for boolean? directly, without coercing through the base
+function test_wraps_nil_for_boolean_directly_without_coercing_through(_: test.Context)
+  diagnoses([[function f(): boolean?
+    local b: boolean? = nil
+    return b
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@633: coerces value to an option return with one nil-preserving cast
+function test_coerces_value_to_an_option_return_with_one_nil_preserving(_: test.Context)
+  diagnoses([[function f(v: value): string?
+    return v
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@648: rejects coercing an option to a non-coercible base
+function test_rejects_coercing_an_option_to_a_non_coercible_base(_: test.Context)
+  diagnoses([[function f(b: boolean?): integer return b end
+]], [[test.titan:1:41: type error: types in return do not match, expected integer but found boolean?
+]], nil)
+end
+
+-- S0 checker_spec.lua@656: keeps explicit module options and local multi-return inference markers
+function test_keeps_explicit_module_options_and_local_multi_return(_: test.Context)
+  diagnoses([[y: integer? = 18
+function setnil() y = nil end
+function two(): (integer, integer) return 1, 2 end
+function md(): integer?
+    local a, b? = two()
+    b = nil
+    return b
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@670: catches named init list assigned to an array
+function test_catches_named_init_list_assigned_to_an_array(_: test.Context)
+  diagnoses([[function fn(x: integer)
+    local arr: {integer} = { x = 10 }
+end
+]], [[test.titan:2:30: type error: initializing field 'x' when expecting array
+]], nil)
+end
+
+-- S0 checker_spec.lua@681: catches named init list assigned to a map
+function test_catches_named_init_list_assigned_to_a_map(_: test.Context)
+  diagnoses([[function fn(x: integer)
+    local m: {integer: string} = { x = 10 }
+end
+]], [[test.titan:2:36: type error: initializing field 'x' when expecting map
+]], nil)
+end
+
+-- S0 checker_spec.lua@693: catches named init list assigned to a string-keyed map
+function test_catches_named_init_list_assigned_to_a_string_keyed_map(_: test.Context)
+  diagnoses([[function fn(x: integer)
+    local m: {string: integer} = { x = 10 }
+end
+]], [[test.titan:2:36: type error: initializing field 'x' when expecting map
+]], nil)
+end
+
+-- S0 checker_spec.lua@704: type-checks numeric 'for' (integer, implicit step)
+function test_type_checks_numeric_for_integer_implicit_step(_: test.Context)
+  diagnoses([[function fn(x: integer): integer
+    for i:integer = 1, 10 do
+        x = x + 1
+    end
+    return x
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@717: type-checks numeric 'for' (integer, explicit step)
+function test_type_checks_numeric_for_integer_explicit_step(_: test.Context)
+  diagnoses([[function fn(x: integer): integer
+    for i:integer = 1, 10, 2 do
+        x = x + i
+    end
+    return x
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@730: type-checks numeric 'for' (float, implicit step)
+function test_type_checks_numeric_for_float_implicit_step(_: test.Context)
+  diagnoses([[function fn(x: float): float
+    for i:float = 1.0, 10.0 do
+        x = x + i
+    end
+    return x
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@743: type-checks numeric 'for' (float, explicit step)
+function test_type_checks_numeric_for_float_explicit_step(_: test.Context)
+  diagnoses([[function fn(x: float): float
+    for i:float = 1.0, 10.0, 2.0 do
+        x = x + i
+    end
+    return x
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@756: type-checks 'while'
+function test_type_checks_while(_: test.Context)
+  diagnoses([[function fn(x: integer): integer
+    local i: integer = 15
+    while x < 100 do
+        x = x + i
+    end
+    return x
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@770: type-checks 'if'
+function test_type_checks_if(_: test.Context)
+  diagnoses([[function fn(x: integer): integer
+    local i: integer = 15
+    if x < 100 then
+        x = x + i
+    elseif x > 100 then
+        x = x - i
+    else
+        x = 100
+    end
+    return x
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@788: checks code inside the 'while' black
+function test_checks_code_inside_the_while_black(_: test.Context)
+  diagnoses([[function fn(x: integer): integer
+    local i: integer = 15
+    while i do
+        local s: string = i
+    end
+    return x
+end
+]], [[test.titan:4:27: type error: types in declaration of local variable s do not match, expected string but found integer
+]], nil)
+end
+
+-- S0 checker_spec.lua@803: ensures numeric 'for' variable has number type (with annotation)
+function test_ensures_numeric_for_variable_has_number_type_with(_: test.Context)
+  diagnoses([[function fn(x: integer, s: string): integer
+    for i: string = 1, 10, 2 do
+        x = x + i
+    end
+    return x
+end
+]], [[test.titan:2:9: type error: type of for control variable i must be integer or float
+]], nil)
+end
+
+-- S0 checker_spec.lua@817: ensures numeric 'for' variable has number type (without annotation)
+function test_ensures_numeric_for_variable_has_number_type_without(_: test.Context)
+  diagnoses([[function fn(x: integer, s: string): integer
+    for i = s, 10, 2 do
+        x = x + i
+    end
+    return x
+end
+]], [[test.titan:2:9: type error: type of for control variable i must be integer or float
+]], nil)
+end
+
+-- S0 checker_spec.lua@832: catches 'for' errors in the start expression
+function test_catches_for_errors_in_the_start_expression(_: test.Context)
+  diagnoses([[function fn(x: integer, s: string): integer
+    for i:integer = s, 10, 2 do
+        x = x + i
+    end
+    return x
+end
+]], [[test.titan:2:21: type error: types in 'for' start expression do not match, expected integer but found string
+]], nil)
+end
+
+-- S0 checker_spec.lua@847: catches 'for' errors in the finish expression
+function test_catches_for_errors_in_the_finish_expression(_: test.Context)
+  diagnoses([[function fn(x: integer, s: string): integer
+    for i = 1, s, 2 do
+        x = x + i
+    end
+    return x
+end
+]], [[test.titan:2:16: type error: types in 'for' finish expression do not match, expected integer but found string
+]], nil)
+end
+
+-- S0 checker_spec.lua@861: catches 'for' errors in the step expression
+function test_catches_for_errors_in_the_step_expression(_: test.Context)
+  diagnoses([[function fn(x: integer, s: string): integer
+    for i = 1, 10, s do
+        x = x + i
+    end
+    return x
+end
+]], [[test.titan:2:20: type error: types in 'for' step expression do not match, expected integer but found string
+]], nil)
+end
+
+-- S0 checker_spec.lua@875: detects nil returns on non-nil functions
+function test_detects_nil_returns_on_non_nil_functions(_: test.Context)
+  diagnoses([[function fn(): integer
+end
+]], [[test.titan:1:1: type error: function can return nil but return type is not nil
+]], nil)
+  diagnoses([[function getval(a:integer): integer
+    if a == 1 then
+        return 10
+    elseif a == 2 then
+    else
+        return 30
+    end
+end
+]], [[test.titan:1:1: type error: function can return nil but return type is not nil
+]], nil)
+  diagnoses([[function getval(a:integer): integer
+    if a == 1 then
+        return 10
+    elseif a == 2 then
+        return 20
+    else
+        if a < 5 then
+            if a == 3 then
+                return 30
+            end
+        else
+            return 50
+        end
+    end
+end
+]], [[test.titan:1:1: type error: function can return nil but return type is not nil
+]], nil)
+end
+
+-- S0 checker_spec.lua@915: synthesizes a missing result only for one fixed nil
+function test_synthesizes_a_missing_result_only_for_one_fixed_nil(_: test.Context)
+  diagnoses([[function fallthrough(): nil
+end
+
+function bare(): nil
+    return
+end
+
+function nil_and_flexible(): (nil, ...: integer)
+    return
+end
+]], [[]], nil)
+  diagnoses([[function missing_pair(): (nil, integer)
+end
+]], [[test.titan:1:1: type error: function can fall through but return type requires 2 fixed values
+]], nil)
+  diagnoses([[function bare_pair(): (nil, integer)
+    return
+end
+]], [[test.titan:2:5: type error: returned 0 value(s) but function expected 2
+]], nil)
+end
+
+-- S0 checker_spec.lua@955: treats an unbreakable literal-true while as non-fallthrough
+function test_treats_an_unbreakable_literal_true_while_as_non(_: test.Context)
+  diagnoses([[function spin(): integer
+    while true do
+    end
+end
+
+function nested_break(): integer
+    while true do
+        while true do
+            break
+        end
+    end
+end
+
+function dead_break(): integer
+    while true do
+        raise "done"
+        break
+    end
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@983: keeps breakable and non-literal-true while loops fallthrough
+function test_keeps_breakable_and_non_literal_true_while_loops(_: test.Context)
+  diagnoses([[function breakable(stop: boolean): integer
+    while true do
+        if stop then
+            break
+        end
+    end
+end
+]], [[test.titan:1:1: type error: function can return nil but return type is not nil
+]], nil)
+  diagnoses([[function never_runs(): integer
+    while false do
+    end
+end
+]], [[test.titan:1:1: type error: function can return nil but return type is not nil
+]], nil)
+  diagnoses([[function conditioned(run: boolean): integer
+    while run do
+    end
+end
+]], [[test.titan:1:1: type error: function can return nil but return type is not nil
+]], nil)
+end
+
+-- S0 checker_spec.lua@1014: composes literal-true while flow with enclosing catches
+function test_composes_literal_true_while_flow_with_enclosing_catches(_: test.Context)
+  diagnoses([[function caught_do(): integer
+    do
+        while true do
+            raise "stop"
+        end
+    catch
+        nop(1)
+    end
+end
+]], [[test.titan:7:9: type error: variable 'nop' not declared
+test.titan:1:1: type error: function can return nil but return type is not nil
+]], nil)
+  diagnoses([[function caught_function(): integer
+    while true do
+        raise "stop"
+    end
+catch
+    nop(1)
+end
+]], [[test.titan:6:5: type error: variable 'nop' not declared
+test.titan:1:1: type error: function can return nil but return type is not nil
+]], nil)
+  diagnoses([[function terminating_do_catch(): integer
+    do
+        while true do
+            raise "stop"
+        end
+    catch
+        return 1
+    end
+end
+
+function terminating_function_catch(): integer
+    while true do
+        raise "stop"
+    end
+catch
+    return 2
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@1064: checks return type against declared type for one return value
+function test_checks_return_type_against_declared_type_for_one_return(_: test.Context)
+  diagnoses([[function fn(): integer
+    return "foo"
+end
+]], [[test.titan:2:12: type error: types in return do not match, expected integer but found string
+]], nil)
+end
+
+-- S0 checker_spec.lua@1075: checks returning less values than function expects
+function test_checks_returning_less_values_than_function_expects(_: test.Context)
+  diagnoses([[function fn(): (integer, string)
+    return 20
+end
+]], [[test.titan:2:12: type error: returned 1 value(s) but function expected 2
+]], nil)
+end
+
+-- S0 checker_spec.lua@1086: discards values beyond a fixed return signature
+function test_discards_values_beyond_a_fixed_return_signature(_: test.Context)
+  diagnoses([[function fn(): (integer, string)
+    return 20, "foo", true
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@1099: checks that returned values correctly match signature
+function test_checks_that_returned_values_correctly_match_signature(_: test.Context)
+  diagnoses([[function fn(): (integer, string, boolean)
+    return 20, "foo", true
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@1109: checks that returned values incorrectly match signature
+function test_checks_that_returned_values_incorrectly_match_signature(_: test.Context)
+  diagnoses([[function fn(): (integer, string, string)
+    return "foo", true, 20
+end
+]], [[test.titan:2:12: type error: types in return do not match, expected integer but found string
+test.titan:2:19: type error: types in return do not match, expected string but found boolean
+test.titan:2:25: type error: types in return do not match, expected string but found integer
+]], nil)
+end
+
+-- S0 checker_spec.lua@1122: detects attempts to call non-functions
+function test_detects_attempts_to_call_non_functions(_: test.Context)
+  diagnoses([[function fn(): integer
+    local i: integer = 0
+    i()
+end
+]], [[test.titan:3:5: type error: 'i' is not a function but integer
+test.titan:1:1: type error: function can return nil but return type is not nil
+]], nil)
+end
+
+-- S0 checker_spec.lua@1135: compares == across integer/float without promotion
+function test_compares_across_integer_float_without_promotion(_: test.Context)
+  diagnoses([[function fn()
+    local i: integer = 1
+    local f: float = 1.5
+    local i_f = i == f
+    local f_i = f == i
+    local f_f = f == f
+    local i_i = i == i
+end
+]], [[]], nil)
+  diagnoses([[function fn()
+    local i: integer = 1
+    local f: float = 1.5
+    local i_f = i ~= f
+    local f_i = f ~= i
+    local f_f = f ~= f
+    local i_i = i ~= i
+end
+]], [[]], nil)
+  diagnoses([[function fn()
+    local i: integer = 1
+    local f: float = 1.5
+    local i_f = i < f
+    local f_i = f < i
+    local f_f = f < f
+    local i_i = i < i
+end
+]], [[]], nil)
+  diagnoses([[function fn()
+    local i: integer = 1
+    local f: float = 1.5
+    local i_f = i > f
+    local f_i = f > i
+    local f_f = f > f
+    local i_i = i > i
+end
+]], [[]], nil)
+  diagnoses([[function fn()
+    local i: integer = 1
+    local f: float = 1.5
+    local i_f = i <= f
+    local f_i = f <= i
+    local f_f = f <= f
+    local i_i = i <= i
+end
+]], [[]], nil)
+  diagnoses([[function fn()
+    local i: integer = 1
+    local f: float = 1.5
+    local i_f = i >= f
+    local f_i = f >= i
+    local f_f = f >= f
+    local i_i = i >= i
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@1172: coerces + to float if any side is a float
+function test_coerces_to_float_if_any_side_is_a_float(_: test.Context)
+  diagnoses([[function fn()
+    local i: integer = 1
+    local f: float = 1.5
+    local i_f = i + f
+    local f_i = f + i
+    local f_f = f + f
+    local i_i = i + i
+end
+]], [[]], nil)
+  diagnoses([[function fn()
+    local i: integer = 1
+    local f: float = 1.5
+    local i_f = i - f
+    local f_i = f - i
+    local f_f = f - f
+    local i_i = i - i
+end
+]], [[]], nil)
+  diagnoses([[function fn()
+    local i: integer = 1
+    local f: float = 1.5
+    local i_f = i * f
+    local f_i = f * i
+    local f_f = f * f
+    local i_i = i * i
+end
+]], [[]], nil)
+  diagnoses([[function fn()
+    local i: integer = 1
+    local f: float = 1.5
+    local i_f = i % f
+    local f_i = f % i
+    local f_f = f % f
+    local i_i = i % i
+end
+]], [[]], nil)
+  diagnoses([[function fn()
+    local i: integer = 1
+    local f: float = 1.5
+    local i_f = i // f
+    local f_i = f // i
+    local f_f = f // f
+    local i_i = i // i
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@1204: typechecks and
+function test_typechecks_and(_: test.Context)
+  diagnoses([[function fn()
+    local i: integer = 1
+    local f: float = 1.5
+    local b: boolean = true
+    local i_f = i and f
+    local f_i = f and i
+    local f_f = f and f
+    local i_i = i and i
+    local b_f = b and f
+    local f_b = f and b
+    local n = nil and f
+    local of: float? = 2.0
+    local b_of = b and of
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@1234: typechecks or
+function test_typechecks_or(_: test.Context)
+  diagnoses([[function fn()
+    local i: integer = 1
+    local f: float = 1.5
+    local b: boolean = true
+    local f_i = f or i
+    local i_f = i or f
+    local f_f = f or f
+    local i_i = i or i
+    local b_f: boolean = b or f
+    local f_b: boolean = f or b
+    local n = nil or f
+    local of: float? = 2.0
+    local of_f = of or f
+    local v: value = 1
+    local of_v = of or v
+    local v_f = v or f
+    local inferred_boolean = b or f
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@1271: types 'and' over two booleans and the all-boolean 'or' chain
+function test_types_and_over_two_booleans_and_the_all_boolean_or_chain(_: test.Context)
+  diagnoses([[function fn(a: boolean, b: boolean, c: boolean)
+    local both = a and b
+    local chain = a and b and a
+    local keep = (a and b) or (a and c)
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@1291: keeps 'and' optional when the right operand is not boolean
+function test_keeps_and_optional_when_the_right_operand_is_not_boolean(_: test.Context)
+  diagnoses([[function fn(b: boolean, f: float, of: float?, bf: boolean?)
+    local b_f = b and f
+    local b_of = b and of
+    local b_bf = b and bf
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@1309: types 'or' over two operands of one option type as that option
+function test_types_or_over_two_operands_of_one_option_type_as_that(_: test.Context)
+  diagnoses([[function fn(b1: boolean?, b2: boolean?, i1: integer?, i2: integer?,
+            s1: string?, s2: string?)
+    local bo: boolean? = b1 or b2
+    local io: integer? = i1 or i2
+    local so: string? = s1 or s2
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@1332: keeps a boolean beside a dynamic value in 'or' as a value
+function test_keeps_a_boolean_beside_a_dynamic_value_in_or_as_a_value(_: test.Context)
+  diagnoses([[function fn(b: boolean, v: value, x: integer)
+    local bv = b or v
+    local vb = v or b
+    local chain = (b and b) or v
+    local other = b or x
+    local sink_bv: boolean = b or v
+    local sink_vb: boolean = v or b
+end
+function cond(v: value, b: boolean): boolean
+    if v or b then return true end
+    return false
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@1369: still rejects 'or' over operands of unrelated option types
+function test_still_rejects_or_over_operands_of_unrelated_option_types(_: test.Context)
+  diagnoses([[function fn(i: integer?, s: string?): string?
+    return i or s
+end
+]], [[test.titan:2:12: type error: left hand side of 'or' is a integer? but right hand side is a string?
+]], nil)
+end
+
+-- S0 checker_spec.lua@1383: coerces | to integer if other side is a float
+function test_coerces_to_integer_if_other_side_is_a_float(_: test.Context)
+  diagnoses([[function fn()
+    local i: integer = 1
+    local f: float = 1.5
+    local i_f = i | f
+    local f_i = f | i
+    local f_f = f | f
+    local i_i = i | i
+end
+]], [[]], nil)
+  diagnoses([[function fn()
+    local i: integer = 1
+    local f: float = 1.5
+    local i_f = i & f
+    local f_i = f & i
+    local f_f = f & f
+    local i_i = i & i
+end
+]], [[]], nil)
+  diagnoses([[function fn()
+    local i: integer = 1
+    local f: float = 1.5
+    local i_f = i << f
+    local f_i = f << i
+    local f_f = f << f
+    local i_i = i << i
+end
+]], [[]], nil)
+  diagnoses([[function fn()
+    local i: integer = 1
+    local f: float = 1.5
+    local i_f = i >> f
+    local f_i = f >> i
+    local f_f = f >> f
+    local i_i = i >> i
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@1416: always coerces / to float
+function test_always_coerces_to_float(_: test.Context)
+  diagnoses([[function fn()
+    local i: integer = 1
+    local f: float = 1.5
+    local i_f = i / f
+    local f_i = f / i
+    local f_f = f / f
+    local i_i = i / i
+end
+]], [[]], nil)
+  diagnoses([[function fn()
+    local i: integer = 1
+    local f: float = 1.5
+    local i_f = i ^ f
+    local f_i = f ^ i
+    local f_f = f ^ f
+    local i_i = i ^ i
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@1449: fails if one side of expression is value
+function test_fails_if_one_side_of_expression_is_value(_: test.Context)
+  diagnoses([[function fn(): integer
+    local i: value = 1
+    local f: float = 1.5
+    local i_f = i + f
+    local f_i = f + i
+end
+]], [[test.titan:4:17: type error: left hand side of arithmetic expression is a value instead of a number
+test.titan:5:17: type error: right hand side of arithmetic expression is a value instead of a number
+test.titan:1:1: type error: function can return nil but return type is not nil
+]], nil)
+  diagnoses([[function fn(): integer
+    local i: value = 1
+    local f: float = 1.5
+    local i_f = i - f
+    local f_i = f - i
+end
+]], [[test.titan:4:17: type error: left hand side of arithmetic expression is a value instead of a number
+test.titan:5:17: type error: right hand side of arithmetic expression is a value instead of a number
+test.titan:1:1: type error: function can return nil but return type is not nil
+]], nil)
+  diagnoses([[function fn(): integer
+    local i: value = 1
+    local f: float = 1.5
+    local i_f = i * f
+    local f_i = f * i
+end
+]], [[test.titan:4:17: type error: left hand side of arithmetic expression is a value instead of a number
+test.titan:5:17: type error: right hand side of arithmetic expression is a value instead of a number
+test.titan:1:1: type error: function can return nil but return type is not nil
+]], nil)
+  diagnoses([[function fn(): integer
+    local i: value = 1
+    local f: float = 1.5
+    local i_f = i % f
+    local f_i = f % i
+end
+]], [[test.titan:4:17: type error: left hand side of arithmetic expression is a value instead of a number
+test.titan:5:17: type error: right hand side of arithmetic expression is a value instead of a number
+test.titan:1:1: type error: function can return nil but return type is not nil
+]], nil)
+  diagnoses([[function fn(): integer
+    local i: value = 1
+    local f: float = 1.5
+    local i_f = i // f
+    local f_i = f // i
+end
+]], [[test.titan:4:17: type error: left hand side of arithmetic expression is a value instead of a number
+test.titan:5:17: type error: right hand side of arithmetic expression is a value instead of a number
+test.titan:1:1: type error: function can return nil but return type is not nil
+]], nil)
+  diagnoses([[function fn(): integer
+    local i: value = 1
+    local f: float = 1.5
+    local i_f = i / f
+    local f_i = f / i
+end
+]], [[test.titan:4:17: type error: left hand side of arithmetic expression is a value instead of a number
+test.titan:5:17: type error: right hand side of arithmetic expression is a value instead of a number
+test.titan:1:1: type error: function can return nil but return type is not nil
+]], nil)
+  diagnoses([[function fn(): integer
+    local i: value = 1
+    local f: float = 1.5
+    local i_f = i ^ f
+    local f_i = f ^ i
+end
+]], [[test.titan:4:17: type error: left hand side of arithmetic expression is a value instead of a number
+test.titan:5:17: type error: right hand side of arithmetic expression is a value instead of a number
+test.titan:1:1: type error: function can return nil but return type is not nil
+]], nil)
+end
+
+-- S0 checker_spec.lua@1464: cannot concatenate with boolean
+function test_cannot_concatenate_with_boolean(_: test.Context)
+  diagnoses([[function fn()
+    local s = "foo" .. true
+end
+]], [[test.titan:2:24: type error: cannot concatenate with boolean value
+]], nil)
+end
+
+-- S0 checker_spec.lua@1475: cannot concatenate with nil
+function test_cannot_concatenate_with_nil(_: test.Context)
+  diagnoses([[function fn()
+    local s = "foo" .. nil
+end
+]], [[test.titan:2:24: type error: cannot concatenate with nil value
+]], nil)
+end
+
+-- S0 checker_spec.lua@1486: cannot concatenate with array
+function test_cannot_concatenate_with_array(_: test.Context)
+  diagnoses([[function fn()
+    local s = "foo" .. {}
+end
+]], [[test.titan:2:24: type error: cannot concatenate with { integer } value
+]], nil)
+end
+
+-- S0 checker_spec.lua@1497: cannot concatenate with map
+function test_cannot_concatenate_with_map(_: test.Context)
+  diagnoses([[function fn()
+    local s = "foo" .. { [false] = 2 }
+end
+]], [[test.titan:2:24: type error: cannot concatenate with { boolean : integer } value
+]], nil)
+end
+
+-- S0 checker_spec.lua@1508: cannot concatenate with type value
+function test_cannot_concatenate_with_type_value(_: test.Context)
+  diagnoses([[function fn()
+    local v: value = "bar"
+    local s = "foo" .. v
+end
+]], [[test.titan:3:24: type error: cannot concatenate with value of type 'value'
+]], nil)
+end
+
+-- S0 checker_spec.lua@1520: can concatenate with integer and float
+function test_can_concatenate_with_integer_and_float(_: test.Context)
+  diagnoses([[function fn()
+    local s = 1 .. 2.5
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@1531: can compare arrays of same type using ==
+function test_can_compare_arrays_of_same_type_using(_: test.Context)
+  diagnoses([[function fn(a1: {integer}, a2: {integer}): boolean
+    return a1 == a2
+end
+]], [[]], nil)
+  diagnoses([[function fn(a1: {integer}, a2: {integer}): boolean
+    return a1 ~= a2
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@1541: can compare maps of same type using ==
+function test_can_compare_maps_of_same_type_using(_: test.Context)
+  diagnoses([[function fn(a1: {string: integer}, a2: {string: integer}): boolean
+    return a1 == a2
+end
+]], [[]], nil)
+  diagnoses([[function fn(a1: {string: integer}, a2: {string: integer}): boolean
+    return a1 ~= a2
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@1553: can compare booleans using ==
+function test_can_compare_booleans_using(_: test.Context)
+  diagnoses([[function fn(b1: string, b2: string): boolean
+    return b1 == b2
+end
+]], [[]], nil)
+  diagnoses([[function fn(b1: string, b2: string): boolean
+    return b1 ~= b2
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@1565: can compare option and non-option variants using ==
+function test_can_compare_option_and_non_option_variants_using(_: test.Context)
+  diagnoses([[function fn(s1: string?, s2: string): boolean
+    return s1 == s2
+end
+]], [[]], nil)
+  diagnoses([[function fn(s1: string?, s2: string): boolean
+    return s1 ~= s2
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@1615: can compare floats using ==
+function test_can_compare_floats_using(_: test.Context)
+  diagnoses([[function fn(f1: string, f2: string): boolean
+    return f1 == f2
+end
+]], [[]], nil)
+  diagnoses([[function fn(f1: string, f2: string): boolean
+    return f1 ~= f2
+end
+]], [[]], nil)
+  diagnoses([[function fn(f1: string, f2: string): boolean
+    return f1 < f2
+end
+]], [[]], nil)
+  diagnoses([[function fn(f1: string, f2: string): boolean
+    return f1 > f2
+end
+]], [[]], nil)
+  diagnoses([[function fn(f1: string, f2: string): boolean
+    return f1 <= f2
+end
+]], [[]], nil)
+  diagnoses([[function fn(f1: string, f2: string): boolean
+    return f1 >= f2
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@1627: can compare integers using ==
+function test_can_compare_integers_using(_: test.Context)
+  diagnoses([[function fn(i1: string, i2: string): boolean
+    return i1 == i2
+end
+]], [[]], nil)
+  diagnoses([[function fn(i1: string, i2: string): boolean
+    return i1 ~= i2
+end
+]], [[]], nil)
+  diagnoses([[function fn(i1: string, i2: string): boolean
+    return i1 < i2
+end
+]], [[]], nil)
+  diagnoses([[function fn(i1: string, i2: string): boolean
+    return i1 > i2
+end
+]], [[]], nil)
+  diagnoses([[function fn(i1: string, i2: string): boolean
+    return i1 <= i2
+end
+]], [[]], nil)
+  diagnoses([[function fn(i1: string, i2: string): boolean
+    return i1 >= i2
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@1639: can compare integers and floats using ==
+function test_can_compare_integers_and_floats_using(_: test.Context)
+  diagnoses([[function fn(i: integer, f: float): boolean
+    return i == f
+end
+]], [[]], nil)
+  diagnoses([[function fn(i: integer, f: float): boolean
+    return i ~= f
+end
+]], [[]], nil)
+  diagnoses([[function fn(i: integer, f: float): boolean
+    return i < f
+end
+]], [[]], nil)
+  diagnoses([[function fn(i: integer, f: float): boolean
+    return i > f
+end
+]], [[]], nil)
+  diagnoses([[function fn(i: integer, f: float): boolean
+    return i <= f
+end
+]], [[]], nil)
+  diagnoses([[function fn(i: integer, f: float): boolean
+    return i >= f
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@1651: can compare strings using ==
+function test_can_compare_strings_using(_: test.Context)
+  diagnoses([[function fn(s1: string, s2: string): boolean
+    return s1 == s2
+end
+]], [[]], nil)
+  diagnoses([[function fn(s1: string, s2: string): boolean
+    return s1 ~= s2
+end
+]], [[]], nil)
+  diagnoses([[function fn(s1: string, s2: string): boolean
+    return s1 < s2
+end
+]], [[]], nil)
+  diagnoses([[function fn(s1: string, s2: string): boolean
+    return s1 > s2
+end
+]], [[]], nil)
+  diagnoses([[function fn(s1: string, s2: string): boolean
+    return s1 <= s2
+end
+]], [[]], nil)
+  diagnoses([[function fn(s1: string, s2: string): boolean
+    return s1 >= s2
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@1663: cannot compare arrays of different types using ==
+function test_cannot_compare_arrays_of_different_types_using(_: test.Context)
+  diagnoses([[function fn(a1: {integer}, a2: {float}): boolean
+    return a1 == a2
+end
+]], [[test.titan:2:12: type error: trying to compare values of incomparable types: { integer } and { float }
+]], nil)
+  diagnoses([[function fn(a1: {integer}, a2: {float}): boolean
+    return a1 ~= a2
+end
+]], [[test.titan:2:12: type error: trying to compare values of incomparable types: { integer } and { float }
+]], nil)
+end
+
+-- S0 checker_spec.lua@1674: cannot compare maps of different value types using ==
+function test_cannot_compare_maps_of_different_value_types_using(_: test.Context)
+  diagnoses([[function fn(a1: {string: integer}, a2: {string: float}): boolean
+    return a1 == a2
+end
+]], [[test.titan:2:12: type error: trying to compare values of incomparable types: { string : integer } and { string : float }
+]], nil)
+  diagnoses([[function fn(a1: {string: integer}, a2: {string: float}): boolean
+    return a1 ~= a2
+end
+]], [[test.titan:2:12: type error: trying to compare values of incomparable types: { string : integer } and { string : float }
+]], nil)
+end
+
+-- S0 checker_spec.lua@1685: cannot compare maps of different key types using ==
+function test_cannot_compare_maps_of_different_key_types_using(_: test.Context)
+  diagnoses([[function fn(a1: {integer: string}, a2: {float: string}): boolean
+    return a1 == a2
+end
+]], [[test.titan:2:12: type error: trying to compare values of incomparable types: { integer : string } and { float : string }
+]], nil)
+  diagnoses([[function fn(a1: {integer: string}, a2: {float: string}): boolean
+    return a1 ~= a2
+end
+]], [[test.titan:2:12: type error: trying to compare values of incomparable types: { integer : string } and { float : string }
+]], nil)
+end
+
+-- S0 checker_spec.lua@1701: cannot compare {integer} and boolean using ==
+function test_cannot_compare_integer_and_boolean_using(_: test.Context)
+  diagnoses([[function fn(a: {integer}, b: boolean): boolean
+    return a == b
+end
+]], [[test.titan:2:12: type error: trying to compare values of incomparable types: { integer } and boolean
+]], nil)
+  diagnoses([[function fn(a: {integer}, b: float): boolean
+    return a == b
+end
+]], [[test.titan:2:12: type error: trying to compare values of incomparable types: { integer } and float
+]], nil)
+  diagnoses([[function fn(a: {integer}, b: string): boolean
+    return a == b
+end
+]], [[test.titan:2:12: type error: trying to compare values of incomparable types: { integer } and string
+]], nil)
+  diagnoses([[function fn(a: boolean, b: {integer}): boolean
+    return a == b
+end
+]], [[test.titan:2:12: type error: trying to compare values of incomparable types: boolean and { integer }
+]], nil)
+  diagnoses([[function fn(a: boolean, b: float): boolean
+    return a == b
+end
+]], [[test.titan:2:12: type error: trying to compare values of incomparable types: boolean and float
+]], nil)
+  diagnoses([[function fn(a: boolean, b: string): boolean
+    return a == b
+end
+]], [[test.titan:2:12: type error: trying to compare values of incomparable types: boolean and string
+]], nil)
+  diagnoses([[function fn(a: float, b: {integer}): boolean
+    return a == b
+end
+]], [[test.titan:2:12: type error: trying to compare values of incomparable types: float and { integer }
+]], nil)
+  diagnoses([[function fn(a: float, b: boolean): boolean
+    return a == b
+end
+]], [[test.titan:2:12: type error: trying to compare values of incomparable types: float and boolean
+]], nil)
+  diagnoses([[function fn(a: float, b: string): boolean
+    return a == b
+end
+]], [[test.titan:2:12: type error: trying to compare values of incomparable types: float and string
+]], nil)
+  diagnoses([[function fn(a: string, b: {integer}): boolean
+    return a == b
+end
+]], [[test.titan:2:12: type error: trying to compare values of incomparable types: string and { integer }
+]], nil)
+  diagnoses([[function fn(a: string, b: boolean): boolean
+    return a == b
+end
+]], [[test.titan:2:12: type error: trying to compare values of incomparable types: string and boolean
+]], nil)
+  diagnoses([[function fn(a: string, b: float): boolean
+    return a == b
+end
+]], [[test.titan:2:12: type error: trying to compare values of incomparable types: string and float
+]], nil)
+  diagnoses([[function fn(a: {integer}, b: boolean): boolean
+    return a ~= b
+end
+]], [[test.titan:2:12: type error: trying to compare values of incomparable types: { integer } and boolean
+]], nil)
+  diagnoses([[function fn(a: {integer}, b: float): boolean
+    return a ~= b
+end
+]], [[test.titan:2:12: type error: trying to compare values of incomparable types: { integer } and float
+]], nil)
+  diagnoses([[function fn(a: {integer}, b: string): boolean
+    return a ~= b
+end
+]], [[test.titan:2:12: type error: trying to compare values of incomparable types: { integer } and string
+]], nil)
+  diagnoses([[function fn(a: boolean, b: {integer}): boolean
+    return a ~= b
+end
+]], [[test.titan:2:12: type error: trying to compare values of incomparable types: boolean and { integer }
+]], nil)
+  diagnoses([[function fn(a: boolean, b: float): boolean
+    return a ~= b
+end
+]], [[test.titan:2:12: type error: trying to compare values of incomparable types: boolean and float
+]], nil)
+  diagnoses([[function fn(a: boolean, b: string): boolean
+    return a ~= b
+end
+]], [[test.titan:2:12: type error: trying to compare values of incomparable types: boolean and string
+]], nil)
+  diagnoses([[function fn(a: float, b: {integer}): boolean
+    return a ~= b
+end
+]], [[test.titan:2:12: type error: trying to compare values of incomparable types: float and { integer }
+]], nil)
+  diagnoses([[function fn(a: float, b: boolean): boolean
+    return a ~= b
+end
+]], [[test.titan:2:12: type error: trying to compare values of incomparable types: float and boolean
+]], nil)
+  diagnoses([[function fn(a: float, b: string): boolean
+    return a ~= b
+end
+]], [[test.titan:2:12: type error: trying to compare values of incomparable types: float and string
+]], nil)
+  diagnoses([[function fn(a: string, b: {integer}): boolean
+    return a ~= b
+end
+]], [[test.titan:2:12: type error: trying to compare values of incomparable types: string and { integer }
+]], nil)
+  diagnoses([[function fn(a: string, b: boolean): boolean
+    return a ~= b
+end
+]], [[test.titan:2:12: type error: trying to compare values of incomparable types: string and boolean
+]], nil)
+  diagnoses([[function fn(a: string, b: float): boolean
+    return a ~= b
+end
+]], [[test.titan:2:12: type error: trying to compare values of incomparable types: string and float
+]], nil)
+end
+
+-- S0 checker_spec.lua@1718: cannot compare {integer} and float using <
+function test_cannot_compare_integer_and_float_using(_: test.Context)
+  diagnoses([[function fn(a: {integer}, b: float): boolean
+    return a < b
+end
+]], [[test.titan:2:12: type error: left hand side of relational expression is a { integer } instead of a number
+]], nil)
+  diagnoses([[function fn(a: boolean, b: float): boolean
+    return a < b
+end
+]], [[test.titan:2:12: type error: left hand side of relational expression is a boolean instead of a number
+]], nil)
+  diagnoses([[function fn(a: string, b: float): boolean
+    return a < b
+end
+]], [[test.titan:2:12: type error: left hand side of relational expression is a string instead of a number
+]], nil)
+  diagnoses([[function fn(a: {integer}, b: float): boolean
+    return a > b
+end
+]], [[test.titan:2:12: type error: left hand side of relational expression is a { integer } instead of a number
+]], nil)
+  diagnoses([[function fn(a: boolean, b: float): boolean
+    return a > b
+end
+]], [[test.titan:2:12: type error: left hand side of relational expression is a boolean instead of a number
+]], nil)
+  diagnoses([[function fn(a: string, b: float): boolean
+    return a > b
+end
+]], [[test.titan:2:12: type error: left hand side of relational expression is a string instead of a number
+]], nil)
+  diagnoses([[function fn(a: {integer}, b: float): boolean
+    return a <= b
+end
+]], [[test.titan:2:12: type error: left hand side of relational expression is a { integer } instead of a number
+]], nil)
+  diagnoses([[function fn(a: boolean, b: float): boolean
+    return a <= b
+end
+]], [[test.titan:2:12: type error: left hand side of relational expression is a boolean instead of a number
+]], nil)
+  diagnoses([[function fn(a: string, b: float): boolean
+    return a <= b
+end
+]], [[test.titan:2:12: type error: left hand side of relational expression is a string instead of a number
+]], nil)
+  diagnoses([[function fn(a: {integer}, b: float): boolean
+    return a >= b
+end
+]], [[test.titan:2:12: type error: left hand side of relational expression is a { integer } instead of a number
+]], nil)
+  diagnoses([[function fn(a: boolean, b: float): boolean
+    return a >= b
+end
+]], [[test.titan:2:12: type error: left hand side of relational expression is a boolean instead of a number
+]], nil)
+  diagnoses([[function fn(a: string, b: float): boolean
+    return a >= b
+end
+]], [[test.titan:2:12: type error: left hand side of relational expression is a string instead of a number
+]], nil)
+end
+
+-- S0 checker_spec.lua@1733: cannot compare float and {integer} using <
+function test_cannot_compare_float_and_integer_using(_: test.Context)
+  diagnoses([[function fn(a: float, b: {integer}): boolean
+    return a < b
+end
+]], [[test.titan:2:12: type error: right hand side of relational expression is a { integer } instead of a number
+]], nil)
+  diagnoses([[function fn(a: float, b: boolean): boolean
+    return a < b
+end
+]], [[test.titan:2:12: type error: right hand side of relational expression is a boolean instead of a number
+]], nil)
+  diagnoses([[function fn(a: float, b: string): boolean
+    return a < b
+end
+]], [[test.titan:2:12: type error: right hand side of relational expression is a string instead of a number
+]], nil)
+  diagnoses([[function fn(a: float, b: {integer}): boolean
+    return a > b
+end
+]], [[test.titan:2:12: type error: right hand side of relational expression is a { integer } instead of a number
+]], nil)
+  diagnoses([[function fn(a: float, b: boolean): boolean
+    return a > b
+end
+]], [[test.titan:2:12: type error: right hand side of relational expression is a boolean instead of a number
+]], nil)
+  diagnoses([[function fn(a: float, b: string): boolean
+    return a > b
+end
+]], [[test.titan:2:12: type error: right hand side of relational expression is a string instead of a number
+]], nil)
+  diagnoses([[function fn(a: float, b: {integer}): boolean
+    return a <= b
+end
+]], [[test.titan:2:12: type error: right hand side of relational expression is a { integer } instead of a number
+]], nil)
+  diagnoses([[function fn(a: float, b: boolean): boolean
+    return a <= b
+end
+]], [[test.titan:2:12: type error: right hand side of relational expression is a boolean instead of a number
+]], nil)
+  diagnoses([[function fn(a: float, b: string): boolean
+    return a <= b
+end
+]], [[test.titan:2:12: type error: right hand side of relational expression is a string instead of a number
+]], nil)
+  diagnoses([[function fn(a: float, b: {integer}): boolean
+    return a >= b
+end
+]], [[test.titan:2:12: type error: right hand side of relational expression is a { integer } instead of a number
+]], nil)
+  diagnoses([[function fn(a: float, b: boolean): boolean
+    return a >= b
+end
+]], [[test.titan:2:12: type error: right hand side of relational expression is a boolean instead of a number
+]], nil)
+  diagnoses([[function fn(a: float, b: string): boolean
+    return a >= b
+end
+]], [[test.titan:2:12: type error: right hand side of relational expression is a string instead of a number
+]], nil)
+end
+
+-- S0 checker_spec.lua@1748: cannot compare {integer} and integer using <
+function test_cannot_compare_integer_and_integer_using(_: test.Context)
+  diagnoses([[function fn(a: {integer}, b: integer): boolean
+    return a < b
+end
+]], [[test.titan:2:12: type error: left hand side of relational expression is a { integer } instead of a number
+]], nil)
+  diagnoses([[function fn(a: boolean, b: integer): boolean
+    return a < b
+end
+]], [[test.titan:2:12: type error: left hand side of relational expression is a boolean instead of a number
+]], nil)
+  diagnoses([[function fn(a: string, b: integer): boolean
+    return a < b
+end
+]], [[test.titan:2:12: type error: left hand side of relational expression is a string instead of a number
+]], nil)
+  diagnoses([[function fn(a: {integer}, b: integer): boolean
+    return a > b
+end
+]], [[test.titan:2:12: type error: left hand side of relational expression is a { integer } instead of a number
+]], nil)
+  diagnoses([[function fn(a: boolean, b: integer): boolean
+    return a > b
+end
+]], [[test.titan:2:12: type error: left hand side of relational expression is a boolean instead of a number
+]], nil)
+  diagnoses([[function fn(a: string, b: integer): boolean
+    return a > b
+end
+]], [[test.titan:2:12: type error: left hand side of relational expression is a string instead of a number
+]], nil)
+  diagnoses([[function fn(a: {integer}, b: integer): boolean
+    return a <= b
+end
+]], [[test.titan:2:12: type error: left hand side of relational expression is a { integer } instead of a number
+]], nil)
+  diagnoses([[function fn(a: boolean, b: integer): boolean
+    return a <= b
+end
+]], [[test.titan:2:12: type error: left hand side of relational expression is a boolean instead of a number
+]], nil)
+  diagnoses([[function fn(a: string, b: integer): boolean
+    return a <= b
+end
+]], [[test.titan:2:12: type error: left hand side of relational expression is a string instead of a number
+]], nil)
+  diagnoses([[function fn(a: {integer}, b: integer): boolean
+    return a >= b
+end
+]], [[test.titan:2:12: type error: left hand side of relational expression is a { integer } instead of a number
+]], nil)
+  diagnoses([[function fn(a: boolean, b: integer): boolean
+    return a >= b
+end
+]], [[test.titan:2:12: type error: left hand side of relational expression is a boolean instead of a number
+]], nil)
+  diagnoses([[function fn(a: string, b: integer): boolean
+    return a >= b
+end
+]], [[test.titan:2:12: type error: left hand side of relational expression is a string instead of a number
+]], nil)
+end
+
+-- S0 checker_spec.lua@1763: cannot compare integer and {integer} using <
+function test_cannot_compare_integer_and_integer_using_1763(_: test.Context)
+  diagnoses([[function fn(a: integer, b: {integer}): boolean
+    return a < b
+end
+]], [[test.titan:2:12: type error: right hand side of relational expression is a { integer } instead of a number
+]], nil)
+  diagnoses([[function fn(a: integer, b: boolean): boolean
+    return a < b
+end
+]], [[test.titan:2:12: type error: right hand side of relational expression is a boolean instead of a number
+]], nil)
+  diagnoses([[function fn(a: integer, b: string): boolean
+    return a < b
+end
+]], [[test.titan:2:12: type error: right hand side of relational expression is a string instead of a number
+]], nil)
+  diagnoses([[function fn(a: integer, b: {integer}): boolean
+    return a > b
+end
+]], [[test.titan:2:12: type error: right hand side of relational expression is a { integer } instead of a number
+]], nil)
+  diagnoses([[function fn(a: integer, b: boolean): boolean
+    return a > b
+end
+]], [[test.titan:2:12: type error: right hand side of relational expression is a boolean instead of a number
+]], nil)
+  diagnoses([[function fn(a: integer, b: string): boolean
+    return a > b
+end
+]], [[test.titan:2:12: type error: right hand side of relational expression is a string instead of a number
+]], nil)
+  diagnoses([[function fn(a: integer, b: {integer}): boolean
+    return a <= b
+end
+]], [[test.titan:2:12: type error: right hand side of relational expression is a { integer } instead of a number
+]], nil)
+  diagnoses([[function fn(a: integer, b: boolean): boolean
+    return a <= b
+end
+]], [[test.titan:2:12: type error: right hand side of relational expression is a boolean instead of a number
+]], nil)
+  diagnoses([[function fn(a: integer, b: string): boolean
+    return a <= b
+end
+]], [[test.titan:2:12: type error: right hand side of relational expression is a string instead of a number
+]], nil)
+  diagnoses([[function fn(a: integer, b: {integer}): boolean
+    return a >= b
+end
+]], [[test.titan:2:12: type error: right hand side of relational expression is a { integer } instead of a number
+]], nil)
+  diagnoses([[function fn(a: integer, b: boolean): boolean
+    return a >= b
+end
+]], [[test.titan:2:12: type error: right hand side of relational expression is a boolean instead of a number
+]], nil)
+  diagnoses([[function fn(a: integer, b: string): boolean
+    return a >= b
+end
+]], [[test.titan:2:12: type error: right hand side of relational expression is a string instead of a number
+]], nil)
+end
+
+-- S0 checker_spec.lua@1778: cannot compare {integer} and string using <
+function test_cannot_compare_integer_and_string_using(_: test.Context)
+  diagnoses([[function fn(a: {integer}, b: string): boolean
+    return a < b
+end
+]], [[test.titan:2:12: type error: left hand side of relational expression is a { integer } instead of a string
+]], nil)
+  diagnoses([[function fn(a: boolean, b: string): boolean
+    return a < b
+end
+]], [[test.titan:2:12: type error: left hand side of relational expression is a boolean instead of a string
+]], nil)
+  diagnoses([[function fn(a: {integer}, b: string): boolean
+    return a > b
+end
+]], [[test.titan:2:12: type error: left hand side of relational expression is a { integer } instead of a string
+]], nil)
+  diagnoses([[function fn(a: boolean, b: string): boolean
+    return a > b
+end
+]], [[test.titan:2:12: type error: left hand side of relational expression is a boolean instead of a string
+]], nil)
+  diagnoses([[function fn(a: {integer}, b: string): boolean
+    return a <= b
+end
+]], [[test.titan:2:12: type error: left hand side of relational expression is a { integer } instead of a string
+]], nil)
+  diagnoses([[function fn(a: boolean, b: string): boolean
+    return a <= b
+end
+]], [[test.titan:2:12: type error: left hand side of relational expression is a boolean instead of a string
+]], nil)
+  diagnoses([[function fn(a: {integer}, b: string): boolean
+    return a >= b
+end
+]], [[test.titan:2:12: type error: left hand side of relational expression is a { integer } instead of a string
+]], nil)
+  diagnoses([[function fn(a: boolean, b: string): boolean
+    return a >= b
+end
+]], [[test.titan:2:12: type error: left hand side of relational expression is a boolean instead of a string
+]], nil)
+end
+
+-- S0 checker_spec.lua@1793: cannot compare string and {integer} using <
+function test_cannot_compare_string_and_integer_using(_: test.Context)
+  diagnoses([[function fn(a: string, b: {integer}): boolean
+    return a < b
+end
+]], [[test.titan:2:12: type error: right hand side of relational expression is a { integer } instead of a string
+]], nil)
+  diagnoses([[function fn(a: string, b: boolean): boolean
+    return a < b
+end
+]], [[test.titan:2:12: type error: right hand side of relational expression is a boolean instead of a string
+]], nil)
+  diagnoses([[function fn(a: string, b: {integer}): boolean
+    return a > b
+end
+]], [[test.titan:2:12: type error: right hand side of relational expression is a { integer } instead of a string
+]], nil)
+  diagnoses([[function fn(a: string, b: boolean): boolean
+    return a > b
+end
+]], [[test.titan:2:12: type error: right hand side of relational expression is a boolean instead of a string
+]], nil)
+  diagnoses([[function fn(a: string, b: {integer}): boolean
+    return a <= b
+end
+]], [[test.titan:2:12: type error: right hand side of relational expression is a { integer } instead of a string
+]], nil)
+  diagnoses([[function fn(a: string, b: boolean): boolean
+    return a <= b
+end
+]], [[test.titan:2:12: type error: right hand side of relational expression is a boolean instead of a string
+]], nil)
+  diagnoses([[function fn(a: string, b: {integer}): boolean
+    return a >= b
+end
+]], [[test.titan:2:12: type error: right hand side of relational expression is a { integer } instead of a string
+]], nil)
+  diagnoses([[function fn(a: string, b: boolean): boolean
+    return a >= b
+end
+]], [[test.titan:2:12: type error: right hand side of relational expression is a boolean instead of a string
+]], nil)
+end
+
+-- S0 checker_spec.lua@1809: cannot compare {integer} and {integer} using <
+function test_cannot_compare_integer_and_integer_using_1809(_: test.Context)
+  diagnoses([[function fn(a: {integer}, b: {integer}): boolean
+    return a < b
+end
+]], [[test.titan:2:12: type error: trying to use relational expression with two { integer } values
+]], nil)
+  diagnoses([[function fn(a: {integer}, b: boolean): boolean
+    return a < b
+end
+]], [[test.titan:2:12: type error: trying to use relational expression with { integer } and boolean
+]], nil)
+  diagnoses([[function fn(a: boolean, b: {integer}): boolean
+    return a < b
+end
+]], [[test.titan:2:12: type error: trying to use relational expression with boolean and { integer }
+]], nil)
+  diagnoses([[function fn(a: boolean, b: boolean): boolean
+    return a < b
+end
+]], [[test.titan:2:12: type error: trying to use relational expression with two boolean values
+]], nil)
+  diagnoses([[function fn(a: {integer}, b: {integer}): boolean
+    return a > b
+end
+]], [[test.titan:2:12: type error: trying to use relational expression with two { integer } values
+]], nil)
+  diagnoses([[function fn(a: {integer}, b: boolean): boolean
+    return a > b
+end
+]], [[test.titan:2:12: type error: trying to use relational expression with { integer } and boolean
+]], nil)
+  diagnoses([[function fn(a: boolean, b: {integer}): boolean
+    return a > b
+end
+]], [[test.titan:2:12: type error: trying to use relational expression with boolean and { integer }
+]], nil)
+  diagnoses([[function fn(a: boolean, b: boolean): boolean
+    return a > b
+end
+]], [[test.titan:2:12: type error: trying to use relational expression with two boolean values
+]], nil)
+  diagnoses([[function fn(a: {integer}, b: {integer}): boolean
+    return a <= b
+end
+]], [[test.titan:2:12: type error: trying to use relational expression with two { integer } values
+]], nil)
+  diagnoses([[function fn(a: {integer}, b: boolean): boolean
+    return a <= b
+end
+]], [[test.titan:2:12: type error: trying to use relational expression with { integer } and boolean
+]], nil)
+  diagnoses([[function fn(a: boolean, b: {integer}): boolean
+    return a <= b
+end
+]], [[test.titan:2:12: type error: trying to use relational expression with boolean and { integer }
+]], nil)
+  diagnoses([[function fn(a: boolean, b: boolean): boolean
+    return a <= b
+end
+]], [[test.titan:2:12: type error: trying to use relational expression with two boolean values
+]], nil)
+  diagnoses([[function fn(a: {integer}, b: {integer}): boolean
+    return a >= b
+end
+]], [[test.titan:2:12: type error: trying to use relational expression with two { integer } values
+]], nil)
+  diagnoses([[function fn(a: {integer}, b: boolean): boolean
+    return a >= b
+end
+]], [[test.titan:2:12: type error: trying to use relational expression with { integer } and boolean
+]], nil)
+  diagnoses([[function fn(a: boolean, b: {integer}): boolean
+    return a >= b
+end
+]], [[test.titan:2:12: type error: trying to use relational expression with boolean and { integer }
+]], nil)
+  diagnoses([[function fn(a: boolean, b: boolean): boolean
+    return a >= b
+end
+]], [[test.titan:2:12: type error: trying to use relational expression with two boolean values
+]], nil)
+end
+
+-- S0 checker_spec.lua@1830: cannot evaluate {integer} and integer using 'or'
+function test_cannot_evaluate_integer_and_integer_using_or(_: test.Context)
+  diagnoses([[function fn(a: {integer}?, b: integer): integer                            return a or b
+end
+]], [[test.titan:1:83: type error: left hand side of 'or' is a { integer }? but right hand side is a integer
+]], nil)
+  diagnoses([[function fn(a: {integer}?, b: integer): integer                            return a or b
+end
+]], [[test.titan:1:83: type error: left hand side of 'or' is a { integer }? but right hand side is a integer
+]], nil)
+  diagnoses([[function fn(a: {integer}?, b: string): string                            return a or b
+end
+]], [[test.titan:1:81: type error: left hand side of 'or' is a { integer }? but right hand side is a string
+]], nil)
+  diagnoses([[function fn(a: integer?, b: string): string                            return a or b
+end
+]], [[test.titan:1:79: type error: left hand side of 'or' is a integer? but right hand side is a string
+]], nil)
+  diagnoses([[function fn(a: string?, b: integer): integer                            return a or b
+end
+]], [[test.titan:1:80: type error: left hand side of 'or' is a string? but right hand side is a integer
+]], nil)
+  diagnoses([[function fn(a: string?, b: integer): integer                            return a or b
+end
+]], [[test.titan:1:80: type error: left hand side of 'or' is a string? but right hand side is a integer
+]], nil)
+end
+
+-- S0 checker_spec.lua@1847: typechecks {integer} and integer using 'or' in boolean context
+function test_typechecks_integer_and_integer_using_or_in_boolean_context(_: test.Context)
+  diagnoses([[function fn(a: {integer}, b: integer): boolean
+    return a or b
+end
+]], [[]], nil)
+  diagnoses([[function fn(a: {integer}, b: integer): boolean
+    return a or b
+end
+]], [[]], nil)
+  diagnoses([[function fn(a: {integer}, b: string): boolean
+    return a or b
+end
+]], [[]], nil)
+  diagnoses([[function fn(a: integer, b: string): boolean
+    return a or b
+end
+]], [[]], nil)
+  diagnoses([[function fn(a: string, b: integer): boolean
+    return a or b
+end
+]], [[]], nil)
+  diagnoses([[function fn(a: string, b: integer): boolean
+    return a or b
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@1863: typechecks {integer} and integer using 'and'
+function test_typechecks_integer_and_integer_using_and(_: test.Context)
+  diagnoses([[function fn(a: {integer}, b: integer): boolean
+    return a and b
+end
+]], [[]], nil)
+  diagnoses([[function fn(a: {integer}, b: integer): boolean
+    return a and b
+end
+]], [[]], nil)
+  diagnoses([[function fn(a: {integer}, b: string): boolean
+    return a and b
+end
+]], [[]], nil)
+  diagnoses([[function fn(a: integer, b: string): boolean
+    return a and b
+end
+]], [[]], nil)
+  diagnoses([[function fn(a: string, b: integer): boolean
+    return a and b
+end
+]], [[]], nil)
+  diagnoses([[function fn(a: string, b: integer): boolean
+    return a and b
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@1877: can use bitwise operators with integers using |
+function test_can_use_bitwise_operators_with_integers_using(_: test.Context)
+  diagnoses([[function fn(i1: integer, i2: integer): integer
+    return i1 | i2
+end
+]], [[]], nil)
+  diagnoses([[function fn(i1: integer, i2: integer): integer
+    return i1 & i2
+end
+]], [[]], nil)
+  diagnoses([[function fn(i1: integer, i2: integer): integer
+    return i1 << i2
+end
+]], [[]], nil)
+  diagnoses([[function fn(i1: integer, i2: integer): integer
+    return i1 >> i2
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@1890: cannot use bitwise operator | when left hand side is not integer
+function test_cannot_use_bitwise_operator_when_left_hand_side_is_not(_: test.Context)
+  diagnoses([[function fn(a: {integer}, b: integer): boolean
+    return a | b
+end
+]], [[test.titan:2:12: type error: left hand side of arithmetic expression is a { integer } instead of a number
+]], nil)
+  diagnoses([[function fn(a: boolean, b: integer): boolean
+    return a | b
+end
+]], [[test.titan:2:12: type error: left hand side of arithmetic expression is a boolean instead of a number
+]], nil)
+  diagnoses([[function fn(a: string, b: integer): boolean
+    return a | b
+end
+]], [[test.titan:2:12: type error: left hand side of arithmetic expression is a string instead of a number
+]], nil)
+  diagnoses([[function fn(a: {integer}, b: integer): boolean
+    return a & b
+end
+]], [[test.titan:2:12: type error: left hand side of arithmetic expression is a { integer } instead of a number
+]], nil)
+  diagnoses([[function fn(a: boolean, b: integer): boolean
+    return a & b
+end
+]], [[test.titan:2:12: type error: left hand side of arithmetic expression is a boolean instead of a number
+]], nil)
+  diagnoses([[function fn(a: string, b: integer): boolean
+    return a & b
+end
+]], [[test.titan:2:12: type error: left hand side of arithmetic expression is a string instead of a number
+]], nil)
+  diagnoses([[function fn(a: {integer}, b: integer): boolean
+    return a << b
+end
+]], [[test.titan:2:12: type error: left hand side of arithmetic expression is a { integer } instead of a number
+]], nil)
+  diagnoses([[function fn(a: boolean, b: integer): boolean
+    return a << b
+end
+]], [[test.titan:2:12: type error: left hand side of arithmetic expression is a boolean instead of a number
+]], nil)
+  diagnoses([[function fn(a: string, b: integer): boolean
+    return a << b
+end
+]], [[test.titan:2:12: type error: left hand side of arithmetic expression is a string instead of a number
+]], nil)
+  diagnoses([[function fn(a: {integer}, b: integer): boolean
+    return a >> b
+end
+]], [[test.titan:2:12: type error: left hand side of arithmetic expression is a { integer } instead of a number
+]], nil)
+  diagnoses([[function fn(a: boolean, b: integer): boolean
+    return a >> b
+end
+]], [[test.titan:2:12: type error: left hand side of arithmetic expression is a boolean instead of a number
+]], nil)
+  diagnoses([[function fn(a: string, b: integer): boolean
+    return a >> b
+end
+]], [[test.titan:2:12: type error: left hand side of arithmetic expression is a string instead of a number
+]], nil)
+end
+
+-- S0 checker_spec.lua@1905: cannot use bitwise operator | when right hand side is not integer
+function test_cannot_use_bitwise_operator_when_right_hand_side_is_not(_: test.Context)
+  diagnoses([[function fn(a: integer, b: {integer}): boolean
+    return a | b
+end
+]], [[test.titan:2:12: type error: right hand side of arithmetic expression is a { integer } instead of a number
+]], nil)
+  diagnoses([[function fn(a: integer, b: boolean): boolean
+    return a | b
+end
+]], [[test.titan:2:12: type error: right hand side of arithmetic expression is a boolean instead of a number
+]], nil)
+  diagnoses([[function fn(a: integer, b: string): boolean
+    return a | b
+end
+]], [[test.titan:2:12: type error: right hand side of arithmetic expression is a string instead of a number
+]], nil)
+  diagnoses([[function fn(a: integer, b: {integer}): boolean
+    return a & b
+end
+]], [[test.titan:2:12: type error: right hand side of arithmetic expression is a { integer } instead of a number
+]], nil)
+  diagnoses([[function fn(a: integer, b: boolean): boolean
+    return a & b
+end
+]], [[test.titan:2:12: type error: right hand side of arithmetic expression is a boolean instead of a number
+]], nil)
+  diagnoses([[function fn(a: integer, b: string): boolean
+    return a & b
+end
+]], [[test.titan:2:12: type error: right hand side of arithmetic expression is a string instead of a number
+]], nil)
+  diagnoses([[function fn(a: integer, b: {integer}): boolean
+    return a << b
+end
+]], [[test.titan:2:12: type error: right hand side of arithmetic expression is a { integer } instead of a number
+]], nil)
+  diagnoses([[function fn(a: integer, b: boolean): boolean
+    return a << b
+end
+]], [[test.titan:2:12: type error: right hand side of arithmetic expression is a boolean instead of a number
+]], nil)
+  diagnoses([[function fn(a: integer, b: string): boolean
+    return a << b
+end
+]], [[test.titan:2:12: type error: right hand side of arithmetic expression is a string instead of a number
+]], nil)
+  diagnoses([[function fn(a: integer, b: {integer}): boolean
+    return a >> b
+end
+]], [[test.titan:2:12: type error: right hand side of arithmetic expression is a { integer } instead of a number
+]], nil)
+  diagnoses([[function fn(a: integer, b: boolean): boolean
+    return a >> b
+end
+]], [[test.titan:2:12: type error: right hand side of arithmetic expression is a boolean instead of a number
+]], nil)
+  diagnoses([[function fn(a: integer, b: string): boolean
+    return a >> b
+end
+]], [[test.titan:2:12: type error: right hand side of arithmetic expression is a string instead of a number
+]], nil)
+end
+
+-- S0 checker_spec.lua@1919: can implicitly cast from value to {integer}
+function test_can_implicitly_cast_from_value_to_integer(_: test.Context)
+  diagnoses([[record Record end
+function fn(a: value): {integer}                    return a
+end
+]], [[]], nil)
+  diagnoses([[record Record end
+function fn(a: value): boolean                    return a
+end
+]], [[]], nil)
+  diagnoses([[record Record end
+function fn(a: value): float                    return a
+end
+]], [[]], nil)
+  diagnoses([[record Record end
+function fn(a: value): integer                    return a
+end
+]], [[]], nil)
+  diagnoses([[record Record end
+function fn(a: value): nil                    return a
+end
+]], [[]], nil)
+  diagnoses([[record Record end
+function fn(a: value): string                    return a
+end
+]], [[]], nil)
+  diagnoses([[record Record end
+function fn(a: value): Record                    return a
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@1930: can explicitly cast from value to {integer}
+function test_can_explicitly_cast_from_value_to_integer(_: test.Context)
+  diagnoses([[record Record end
+function fn(a: value): {integer}                    return a as {integer}                end
+]], [[]], nil)
+  diagnoses([[record Record end
+function fn(a: value): boolean                    return a as boolean                end
+]], [[]], nil)
+  diagnoses([[record Record end
+function fn(a: value): float                    return a as float                end
+]], [[]], nil)
+  diagnoses([[record Record end
+function fn(a: value): integer                    return a as integer                end
+]], [[]], nil)
+  diagnoses([[record Record end
+function fn(a: value): nil                    return a as nil                end
+]], [[]], nil)
+  diagnoses([[record Record end
+function fn(a: value): string                    return a as string                end
+]], [[]], nil)
+  diagnoses([[record Record end
+function fn(a: value): Record                    return a as Record                end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@1941: can explicitly cast from {integer}to value
+function test_can_explicitly_cast_from_integer_to_value(_: test.Context)
+  diagnoses([[record Record end
+function fn(a: {integer}): value
+    return a as value
+end
+]], [[]], nil)
+  diagnoses([[record Record end
+function fn(a: boolean): value
+    return a as value
+end
+]], [[]], nil)
+  diagnoses([[record Record end
+function fn(a: float): value
+    return a as value
+end
+]], [[]], nil)
+  diagnoses([[record Record end
+function fn(a: integer): value
+    return a as value
+end
+]], [[]], nil)
+  diagnoses([[record Record end
+function fn(a: nil): value
+    return a as value
+end
+]], [[]], nil)
+  diagnoses([[record Record end
+function fn(a: string): value
+    return a as value
+end
+]], [[]], nil)
+  diagnoses([[record Record end
+function fn(a: Record): value
+    return a as value
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@1952: can implicitly cast from {integer}to value
+function test_can_implicitly_cast_from_integer_to_value(_: test.Context)
+  diagnoses([[record Record end
+function fn(a: {integer}): value
+    return a
+end
+]], [[]], nil)
+  diagnoses([[record Record end
+function fn(a: boolean): value
+    return a
+end
+]], [[]], nil)
+  diagnoses([[record Record end
+function fn(a: float): value
+    return a
+end
+]], [[]], nil)
+  diagnoses([[record Record end
+function fn(a: integer): value
+    return a
+end
+]], [[]], nil)
+  diagnoses([[record Record end
+function fn(a: nil): value
+    return a
+end
+]], [[]], nil)
+  diagnoses([[record Record end
+function fn(a: string): value
+    return a
+end
+]], [[]], nil)
+  diagnoses([[record Record end
+function fn(a: Record): value
+    return a
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@1963: cannot explicitly cast from boolean to {integer}
+function test_cannot_explicitly_cast_from_boolean_to_integer(_: test.Context)
+  diagnoses([[record Record end
+function fn(a: boolean): {integer}
+    return a as {integer}
+end
+]], [[test.titan:3:12: type error: cannot cast 'boolean' to '{ integer }'
+]], nil)
+  diagnoses([[record Record end
+function fn(a: float): {integer}
+    return a as {integer}
+end
+]], [[test.titan:3:12: type error: cannot cast 'float' to '{ integer }'
+]], nil)
+  diagnoses([[record Record end
+function fn(a: integer): {integer}
+    return a as {integer}
+end
+]], [[test.titan:3:12: type error: cannot cast 'integer' to '{ integer }'
+]], nil)
+  diagnoses([[record Record end
+function fn(a: nil): {integer}
+    return a as {integer}
+end
+]], [[test.titan:3:12: type error: cannot cast 'nil' to '{ integer }'
+]], nil)
+  diagnoses([[record Record end
+function fn(a: string): {integer}
+    return a as {integer}
+end
+]], [[test.titan:3:12: type error: cannot cast 'string' to '{ integer }'
+]], nil)
+  diagnoses([[record Record end
+function fn(a: Record): {integer}
+    return a as {integer}
+end
+]], [[test.titan:3:12: type error: cannot cast 'test.Record' to '{ integer }'
+]], nil)
+end
+
+-- S0 checker_spec.lua@1973: can explicitly cast between the scalar numeric types
+function test_can_explicitly_cast_between_the_scalar_numeric_types(_: test.Context)
+  diagnoses([[function widen(a: integer): float
+    return a as float
+end
+
+function narrow(a: float): integer
+    return a as integer
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@1986: cannot explicitly cast from {integer} to float
+function test_cannot_explicitly_cast_from_integer_to_float(_: test.Context)
+  diagnoses([[record Record end
+function fn(a: {integer}): float
+    return a as float
+end
+]], [[test.titan:3:12: type error: cannot cast '{ integer }' to 'float'
+]], nil)
+  diagnoses([[record Record end
+function fn(a: boolean): float
+    return a as float
+end
+]], [[test.titan:3:12: type error: cannot cast 'boolean' to 'float'
+]], nil)
+  diagnoses([[record Record end
+function fn(a: nil): float
+    return a as float
+end
+]], [[test.titan:3:12: type error: cannot cast 'nil' to 'float'
+]], nil)
+  diagnoses([[record Record end
+function fn(a: string): float
+    return a as float
+end
+]], [[test.titan:3:12: type error: cannot cast 'string' to 'float'
+]], nil)
+  diagnoses([[record Record end
+function fn(a: Record): float
+    return a as float
+end
+]], [[test.titan:3:12: type error: cannot cast 'test.Record' to 'float'
+]], nil)
+end
+
+-- S0 checker_spec.lua@1997: cannot explicitly cast from {integer} to integer
+function test_cannot_explicitly_cast_from_integer_to_integer(_: test.Context)
+  diagnoses([[record Record end
+function fn(a: {integer}): integer
+    return a as integer
+end
+]], [[test.titan:3:12: type error: cannot cast '{ integer }' to 'integer'
+]], nil)
+  diagnoses([[record Record end
+function fn(a: boolean): integer
+    return a as integer
+end
+]], [[test.titan:3:12: type error: cannot cast 'boolean' to 'integer'
+]], nil)
+  diagnoses([[record Record end
+function fn(a: nil): integer
+    return a as integer
+end
+]], [[test.titan:3:12: type error: cannot cast 'nil' to 'integer'
+]], nil)
+  diagnoses([[record Record end
+function fn(a: string): integer
+    return a as integer
+end
+]], [[test.titan:3:12: type error: cannot cast 'string' to 'integer'
+]], nil)
+  diagnoses([[record Record end
+function fn(a: Record): integer
+    return a as integer
+end
+]], [[test.titan:3:12: type error: cannot cast 'test.Record' to 'integer'
+]], nil)
+end
+
+-- S0 checker_spec.lua@2008: cannot explicitly cast from {integer} to nil
+function test_cannot_explicitly_cast_from_integer_to_nil(_: test.Context)
+  diagnoses([[record Record end
+function fn(a: {integer}): nil
+    return a as nil
+end
+]], [[test.titan:3:12: type error: cannot cast '{ integer }' to 'nil'
+]], nil)
+  diagnoses([[record Record end
+function fn(a: boolean): nil
+    return a as nil
+end
+]], [[test.titan:3:12: type error: cannot cast 'boolean' to 'nil'
+]], nil)
+  diagnoses([[record Record end
+function fn(a: float): nil
+    return a as nil
+end
+]], [[test.titan:3:12: type error: cannot cast 'float' to 'nil'
+]], nil)
+  diagnoses([[record Record end
+function fn(a: integer): nil
+    return a as nil
+end
+]], [[test.titan:3:12: type error: cannot cast 'integer' to 'nil'
+]], nil)
+  diagnoses([[record Record end
+function fn(a: string): nil
+    return a as nil
+end
+]], [[test.titan:3:12: type error: cannot cast 'string' to 'nil'
+]], nil)
+  diagnoses([[record Record end
+function fn(a: Record): nil
+    return a as nil
+end
+]], [[test.titan:3:12: type error: cannot cast 'test.Record' to 'nil'
+]], nil)
+end
+
+-- S0 checker_spec.lua@2019: cannot explicitly cast from {integer} to string
+function test_cannot_explicitly_cast_from_integer_to_string(_: test.Context)
+  diagnoses([[record Record end
+function fn(a: {integer}): string
+    return a as string
+end
+]], [[test.titan:3:12: type error: cannot cast '{ integer }' to 'string'
+]], nil)
+  diagnoses([[record Record end
+function fn(a: boolean): string
+    return a as string
+end
+]], [[test.titan:3:12: type error: cannot cast 'boolean' to 'string'
+]], nil)
+  diagnoses([[record Record end
+function fn(a: nil): string
+    return a as string
+end
+]], [[test.titan:3:12: type error: cannot cast 'nil' to 'string'
+]], nil)
+  diagnoses([[record Record end
+function fn(a: Record): string
+    return a as string
+end
+]], [[test.titan:3:12: type error: cannot cast 'test.Record' to 'string'
+]], nil)
+end
+
+-- S0 checker_spec.lua@2029: returns the type of the module with exported members
+function test_returns_the_type_of_the_module_with_exported_members(_: test.Context)
+  diagnoses([[a: integer = 1
+local b: float = 2
+function geta(): integer
+    return a
+end
+local function foo() end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@2057: fails to load modules that do not exist
+function test_fails_to_load_modules_that_do_not_exist(_: test.Context)
+  diagnoses([[local foo = import "foo"
+local bar = import "bar.baz"
+]], [[test.titan:1:20: type error: module 'foo' not found
+test.titan:2:20: type error: module 'bar.baz' not found
+]], nil)
+end
+
+-- S0 checker_spec.lua@2094: correctly imports modules that do exist
+function test_correctly_imports_modules_that_do_exist(_: test.Context)
+  diagnoses([[local foo = import "foo"
+]], [[]], {Module("foo", [[a: integer = 1
+function foo() end
+]])})
+end
+
+-- S0 checker_spec.lua@2318: correctly uses module variable
+function test_correctly_uses_module_variable(_: test.Context)
+  diagnoses([[local foo = import "foo"
+function bar(): integer
+    foo.a = 5
+    return foo.a
+end
+]], [[]], {Module("foo", [[a: integer = 1
+]])})
+end
+
+-- S0 checker_spec.lua@2335: uses module variable with wrong type
+function test_uses_module_variable_with_wrong_type(_: test.Context)
+  diagnoses([[local foo = import "foo"
+function bar(): string
+    foo.a = "foo"
+    return foo.a
+end
+]], [[test.titan:3:13: type error: types in assignment do not match, expected integer but found string
+test.titan:4:12: type error: types in return do not match, expected string but found integer
+]], {Module("foo", [[a: integer = 1
+]])})
+end
+
+-- S0 checker_spec.lua@2354: catches module variable initialization with wrong type
+function test_catches_module_variable_initialization_with_wrong_type(_: test.Context)
+  diagnoses([[local x: integer = nil
+]], [[test.titan:1:20: type error: types in declaration of module variable x do not match, expected integer but found nil
+]], nil)
+  diagnoses([[x: integer = nil
+]], [[test.titan:1:14: type error: types in declaration of module variable x do not match, expected integer but found nil
+]], nil)
+end
+
+-- S0 checker_spec.lua@2369: allows use of a function as a first-class value
+function test_allows_use_of_a_function_as_a_first_class_value(_: test.Context)
+  diagnoses([[function foo(): integer
+    return 0
+end
+function get(): function (): integer
+    return foo
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@2382: catches assignment to function
+function test_catches_assignment_to_function(_: test.Context)
+  diagnoses([[function foo(): integer
+    foo = 2
+end
+]], [[test.titan:2:5: type error: trying to assign to a function
+test.titan:1:1: type error: function can return nil but return type is not nil
+]], nil)
+end
+
+-- S0 checker_spec.lua@2393: allows use of an external function as a first-class value
+function test_allows_use_of_an_external_function_as_a_first_class_value(_: test.Context)
+  diagnoses([[local foo = import "foo"
+function bar(): function (): integer
+    return foo.foo
+end
+]], [[]], {Module("foo", [[a: integer = 1
+function foo(): integer
+    return 0
+end
+]])})
+end
+
+-- S0 checker_spec.lua@2412: catches assignment to external function
+function test_catches_assignment_to_external_function(_: test.Context)
+  diagnoses([[local foo = import "foo"
+function bar(): integer
+    foo.foo = 2
+end
+]], [[test.titan:3:9: type error: trying to assign to a function
+test.titan:2:1: type error: function can return nil but return type is not nil
+]], {Module("foo", [[a: integer = 1
+function foo()
+end
+]])})
+end
+
+-- S0 checker_spec.lua@2431: catches use of module as first-class value
+function test_catches_use_of_module_as_first_class_value(_: test.Context)
+  diagnoses([[local foo = import "foo"
+function bar(): integer
+    return foo
+end
+]], [[test.titan:3:12: type error: trying to access module 'foo' as a first-class value
+]], {Module("foo", [[a: integer = 1
+]])})
+end
+
+-- S0 checker_spec.lua@2448: catches assignment to module
+function test_catches_assignment_to_module(_: test.Context)
+  diagnoses([[local foo = import "foo"
+function bar(): integer
+    foo = 2
+end
+]], [[test.titan:3:5: type error: trying to assign to a module
+test.titan:2:1: type error: function can return nil but return type is not nil
+]], {Module("foo", [[a: integer = 1
+]])})
+end
+
+-- S0 checker_spec.lua@2465: catches call of external non-function
+function test_catches_call_of_external_non_function(_: test.Context)
+  diagnoses([[local foo = import "foo"
+function bar(): integer
+    return foo.a()
+end
+]], [[test.titan:3:12: type error: 'foo.a' is not a function but integer
+]], {Module("foo", [[a: integer = 1
+]])})
+end
+
+-- S0 checker_spec.lua@2482: catches call of undeclared external function
+function test_catches_call_of_undeclared_external_function(_: test.Context)
+  diagnoses([[local foo = import "foo"
+function bar(): integer
+    return foo.b()
+end
+]], [[test.titan:3:16: type error: member 'b' not found inside module 'foo'
+]], {Module("foo", [[a: integer = 1
+]])})
+end
+
+-- S0 checker_spec.lua@2499: catches call of non-function function
+function test_catches_call_of_non_function_function(_: test.Context)
+  diagnoses([[local a = 2
+function foo(): integer
+    return a()
+end
+]], [[test.titan:3:12: type error: 'a' is not a function but integer
+]], nil)
+end
+
+-- S0 checker_spec.lua@2511: correctly uses module function
+function test_correctly_uses_module_function(_: test.Context)
+  diagnoses([[local foo = import "foo"
+function bar(): integer
+    return foo.a()
+end
+]], [[]], {Module("foo", [[function a(): integer
+    return 42
+end
+]])})
+end
+
+-- S0 checker_spec.lua@2529: functions cannot have two parameters with the same name
+function test_functions_cannot_have_two_parameters_with_the_same_name(_: test.Context)
+  diagnoses([[function f(a: integer, a: integer)
+end
+]], [[test.titan:1:1: type error: duplicate parameter 'a' in declaration of function 'f'
+]], nil)
+end
+
+-- S0 checker_spec.lua@2539: catches local variable initialization with wrong type
+function test_catches_local_variable_initialization_with_wrong_type(_: test.Context)
+  diagnoses([[function f()
+    local x: integer = "foo"
+end
+]], [[test.titan:2:24: type error: types in declaration of local variable x do not match, expected integer but found string
+]], nil)
+  diagnoses([[function f()
+    local x: integer, y: integer = 20, "foo"
+end
+]], [[test.titan:2:40: type error: types in declaration of local variable y do not match, expected integer but found string
+]], nil)
+end
+
+-- S0 checker_spec.lua@2556: retains extra right-hand-side values for effects
+function test_retains_extra_right_hand_side_values_for_effects(_: test.Context)
+  diagnoses([[function f()
+    local x: float = 10, 20, "foo"
+    x = 10, 20, "foo"
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@2568: checks multiple declarations and assignment
+function test_checks_multiple_declarations_and_assignment(_: test.Context)
+  diagnoses([[function g(): (integer, string)
+    return 20, "foo"
+end
+function f()
+    local x: float, y: integer, z: string = 10, g()
+    x, y, z = 10, g()
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@2580: truncates expanded right-hand-side results to the lhs demand
+function test_truncates_expanded_right_hand_side_results_to_the_lhs(_: test.Context)
+  diagnoses([[function g(): (integer, string)
+    return 20, "foo"
+end
+function f()
+    local x: float, y: integer = 10, g()
+    x, y = 10, g()
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@2595: typechecks adjustment of argument lists
+function test_typechecks_adjustment_of_argument_lists(_: test.Context)
+  diagnoses([[function g(): (integer, string)
+    return 20, "foo"
+end
+function f(x: string, y: integer, z: string)
+end
+function h()
+    f("bar", g())
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@2608: catches too few values on right hand side
+function test_catches_too_few_values_on_right_hand_side(_: test.Context)
+  diagnoses([[function f()
+    local x: integer, y: string, z: integer = 20, "foo"
+end
+]], [[test.titan:2:51: type error: left-hand side expects 3 value(s) but the expression list produces 2
+]], nil)
+  diagnoses([[function g(): (integer, string)
+    return 20, "foo"
+end
+function f()
+    local x: integer, y: string, z: integer = g()
+end
+]], [[test.titan:5:47: type error: left-hand side expects 3 value(s) but the expression list produces 2
+]], nil)
+  diagnoses([[function f()
+    local x: integer = 0
+    local y: string = ""
+    local z: integer = 0
+    x, y, z = 20, "foo"
+end
+]], [[test.titan:5:19: type error: left-hand side expects 3 value(s) but the expression list produces 2
+]], nil)
+  diagnoses([[function g(): (integer, string)
+    return 20, "foo"
+end
+function f()
+    local x: integer = 0
+    local y: string = ""
+    local z: integer = 0
+    x, y, z = g()
+end
+]], [[test.titan:8:15: type error: left-hand side expects 3 value(s) but the expression list produces 2
+]], nil)
+end
+
+-- S0 checker_spec.lua@2645: catches functions called with wrong argument counts
+function test_catches_functions_called_with_wrong_argument_counts(_: test.Context)
+  diagnoses([[function g(): (integer, integer)
+    return 20, 30
+end
+function f(x: integer, y: integer, z: integer)
+end
+function h()
+    f(g())
+end
+]], [[test.titan:7:6: type error: types in argument 3 of call to function 'f' do not match, expected integer but found nil
+]], nil)
+  diagnoses([[function g(): (integer, integer)
+    return 20, 30
+end
+function f(x: integer, y: integer, z: integer)
+end
+function h()
+    f(20, 30, g())
+end
+]], [[]], nil)
+  diagnoses([[function g(): (integer, integer)
+    return 20, 30
+end
+function f(x: integer, y: integer, z: integer)
+end
+function h()
+    f(20, (g()))
+end
+]], [[test.titan:7:6: type error: types in argument 3 of call to function 'f' do not match, expected integer but found nil
+]], nil)
+end
+
+-- S0 checker_spec.lua@2687: typechecks record declarations
+function test_typechecks_record_declarations(_: test.Context)
+  diagnoses([[record Point
+    x: float
+    y: float
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@2696: detects type errors inside record declarations
+function test_detects_type_errors_inside_record_declarations(_: test.Context)
+  diagnoses([[record Point
+    x: notfound
+end
+]], [[test.titan:2:8: type error: invalid type 'test.notfound' in type declaration
+]], nil)
+end
+
+-- S0 checker_spec.lua@2704: typechecks recursive record declarations
+function test_typechecks_recursive_record_declarations(_: test.Context)
+  diagnoses([[record List
+    l: List
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@2712: typechecks mutually recursive record declarations
+function test_typechecks_mutually_recursive_record_declarations(_: test.Context)
+  diagnoses([[record A
+    l: B
+end
+record B
+    l: A
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@2723: typechecks record as argument/return
+function test_typechecks_record_as_argument_return(_: test.Context)
+  diagnoses([[record Point x: float; y:float end
+
+function f(p: Point): Point
+    return p
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@2733: typechecks record constructors
+function test_typechecks_record_constructors(_: test.Context)
+  diagnoses([[record Point x: float; y:float end
+
+p = Point.new(1, 2)
+]], [[]], nil)
+  diagnoses([[p = { foo = 2 }
+]], [[test.titan:1:5: type error: no context to provide type for record constructor
+]], nil)
+end
+
+-- S0 checker_spec.lua@2744: calls record namespaces through their generated constructors
+function test_calls_record_namespaces_through_their_generated(_: test.Context)
+  diagnoses([[record Point x: float; y: float end
+record Label text: string end
+local record Private text: string end
+type Alias = Point
+p = Point(1, 2)
+function use(Point: integer): float
+    local named = M.Point { y = 4, x = 3 }
+    local aliased = Alias(5, 6)
+    local text = Label "label"
+    local private = Private "private"
+    return named.x + aliased.y + #text.text + #private.text + Point
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@2761: replaces generated record constructors regardless of declaration order
+function test_replaces_generated_record_constructors_regardless_of(_: test.Context)
+  diagnoses([[function Before.new(text: string): (Before, integer)
+    return { number = #text }, #text
+end
+record Before number: integer end
+record After local number: integer end
+function After.new(text: string): After
+    return { number = #text }
+end
+function use(): integer
+    local before, size = Before "hello"
+    local after = After { text = "world" }
+    return before.number + after.number + size
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@2779: permits arbitrary result types and ordinary generic and variadic constructors
+function test_permits_arbitrary_result_types_and_ordinary_generic_and(_: test.Context)
+  diagnoses([[record Identity ignored: integer end
+function Identity.new<|T|>(item: T): T return item end
+record Relay ignored: integer end
+function Relay.new(...: integer): (...: integer) return ... end
+record Sink ignored: integer end
+function Sink.new(item: string) end
+function use(): integer
+    Sink "discarded"
+    local result = Identity(42)
+    local first, second = Relay(1, 2)
+    return result + first + second
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@2796: keeps custom constructor parameters independent of record fields
+function test_keeps_custom_constructor_parameters_independent_of_record(_: test.Context)
+  diagnoses([[record Box item: integer end
+function Box.new(item: integer): Box return { item = item + 1 } end
+function use(): Box return Box { item = 2 } end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@2815: rejects an own same-signature custom constructor in an initializer
+function test_rejects_an_own_same_signature_custom_constructor_in_an(_: test.Context)
+  diagnoses([[record Box item: integer end
+function Box.new(item: integer): Box return { item = item + 1 } end
+local box = Box(1)
+]], [[test.titan:3:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+end
+
+-- S0 checker_spec.lua@2823: still rejects duplicate explicit constructors and unrelated namespace calls
+function test_still_rejects_duplicate_explicit_constructors_and(_: test.Context)
+  diagnoses([[record Box item: integer end
+function Box.new(item: integer): Box return { item = item } end
+function Box.new(item: integer): Box return { item = item } end
+]], [[test.titan:3:1: type error: redeclaration of record function 'Box.new'
+]], nil)
+  diagnoses([[union Choice yes(integer) end
+function use(): Choice return Choice(1) end
+]], [[test.titan:2:31: type error: 'Choice' is not a function but test.Choice
+]], nil)
+end
+
+-- S0 checker_spec.lua@2835: honors custom constructor visibility through public and explicit source imports
+function test_honors_custom_constructor_visibility_through_public_and(_: test.Context)
+  diagnoses([[local p = import "provider"
+function use(): p.Public return p.Public(1) end
+]], [[]], {Module("provider", [[record Public local item: integer end
+function Public.new(item: integer): Public return { item = item } end
+record Private item: integer end
+local function Private.new(item: integer): Private return { item = item } end
+]])})
+  diagnoses([[local p = import "provider"
+function use(): p.Private return p.Private(1) end
+]], [[test.titan:2:36: type error: trying to access invalid record function 'new'
+]], {Module("provider", [[record Public local item: integer end
+function Public.new(item: integer): Public return { item = item } end
+record Private item: integer end
+local function Private.new(item: integer): Private return { item = item } end
+]])})
+  diagnoses([[local p = import "provider"
+function use(): p.Public return p.Public(1) end
+]], [[]], {Module("provider", [[record Public local item: integer end
+function Public.new(item: integer): Public return { item = item } end
+record Private item: integer end
+local function Private.new(item: integer): Private return { item = item } end
+]])})
+  diagnoses([[local p = import "provider"
+function use(): p.Private return p.Private(1) end
+]], [[test.titan:2:36: type error: trying to access invalid record function 'new'
+]], {Module("provider", [[record Public local item: integer end
+function Public.new(item: integer): Public return { item = item } end
+record Private item: integer end
+local function Private.new(item: integer): Private return { item = item } end
+]])})
+  diagnoses([[local p = import "provider.titan"
+function use(): p.Private return p.Private(1) end
+]], [[]], {Module("provider", [[record Public local item: integer end
+function Public.new(item: integer): Public return { item = item } end
+record Private item: integer end
+local function Private.new(item: integer): Private return { item = item } end
+]])})
+end
+
+-- S0 checker_spec.lua@2871: restricts overridden record literals to their defining module
+function test_restricts_overridden_record_literals_to_their_defining(_: test.Context)
+  diagnoses([[local p = import "provider"
+function use(): p.Box return { item = 1 } end
+]], [[test.titan:2:30: type error: cannot construct record type 'provider.Box' outside module 'provider' because it has a custom constructor
+]], {Module("provider", [[record Box item: integer end
+function Box.new(item: integer): Box
+    return { item = item + 1 }
+end
+]])})
+  diagnoses([[local p = import "provider.titan"
+function use(): p.Box return { item = 1 } end
+]], [[test.titan:2:30: type error: cannot construct record type 'provider.Box' outside module 'provider' because it has a custom constructor
+]], {Module("provider", [[record Box item: integer end
+function Box.new(item: integer): Box
+    return { item = item + 1 }
+end
+]])})
+  diagnoses([[local p = import "provider"
+function use(): p.Box return { item = 1 } end
+]], [[test.titan:2:30: type error: cannot construct record type 'provider.Box' outside module 'provider' because it has a custom constructor
+]], {Module("provider", [[record Box item: integer end
+function Box.new(item: integer): Box
+    return { item = item + 1 }
+end
+]])})
+  diagnoses([[local p = import "provider.titan"
+function use(): p.Box return { item = 1 } end
+]], [[test.titan:2:30: type error: cannot construct record type 'provider.Box' outside module 'provider' because it has a custom constructor
+]], {Module("provider", [[record Box item: integer end
+function Box.new(item: integer): Box
+    return { item = item + 1 }
+end
+]])})
+end
+
+-- S0 checker_spec.lua@2892: doesn't typecheck invalid dot operation in record
+function test_doesn_t_typecheck_invalid_dot_operation_in_record(_: test.Context)
+  diagnoses([[record Point x: float; y:float end
+
+p = Point.nope(1, 2)
+]], [[test.titan:3:11: type error: trying to access invalid record function 'nope'
+]], nil)
+end
+
+-- S0 checker_spec.lua@2910: doesn't typecheck constructor calls with wrong arguments
+function test_doesn_t_typecheck_constructor_calls_with_wrong_arguments(_: test.Context)
+  diagnoses([[record Point x: float; y:float end
+
+function f(p: Point): float
+     p = Point.new("a", "b")             end
+]], [[test.titan:4:20: type error: types in argument 1 of call to function 'Point.new' do not match, expected float but found string
+test.titan:4:25: type error: types in argument 2 of call to function 'Point.new' do not match, expected float but found string
+test.titan:3:1: type error: function can return nil but return type is not nil
+]], nil)
+  diagnoses([[record Point x: float; y:float end
+
+function f(p: Point): float
+     p = Point.new(1)             end
+]], [[test.titan:4:19: type error: types in argument 2 of call to function 'Point.new' do not match, expected float but found nil
+test.titan:3:1: type error: function can return nil but return type is not nil
+]], nil)
+  diagnoses([[record Point x: float; y:float end
+
+function f(p: Point): float
+     p = Point.new(1, 2, 3); return 0             end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@2918: typechecks record read/write
+function test_typechecks_record_read_write(_: test.Context)
+  diagnoses([[record Point x: float; y:float end
+
+function f(p: Point): float
+                local x: float = 10
+p.x = x
+return p.y
+        end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@2926: doesn't typecheck read/write to non existent fields
+function test_doesn_t_typecheck_read_write_to_non_existent_fields(_: test.Context)
+  diagnoses([[record Point x: float; y:float end
+
+function f(p: Point): float
+     p.nope = 10             end
+]], [[test.titan:4:8: type error: field 'nope' not found in record 'test.Point'
+test.titan:3:1: type error: function can return nil but return type is not nil
+]], nil)
+  diagnoses([[record Point x: float; y:float end
+
+function f(p: Point): float
+     return p.nope             end
+]], [[test.titan:4:15: type error: field 'nope' not found in record 'test.Point'
+]], nil)
+end
+
+-- S0 checker_spec.lua@2935: doesn't typecheck duplicated field
+function test_doesn_t_typecheck_duplicated_field(_: test.Context)
+  diagnoses([[record Foo
+  foo: integer
+  foo: string
+end
+]], [[test.titan:3:3: type error: redeclaration of field 'foo' in record 'Foo'
+]], nil)
+end
+
+-- S0 checker_spec.lua@2945: doesn't typecheck method with same name as field
+function test_doesn_t_typecheck_method_with_same_name_as_field(_: test.Context)
+  diagnoses([[record Foo
+  foo: integer
+end
+
+function Foo:foo()
+end
+]], [[test.titan:5:1: type error: cannot declare method 'Foo:foo' as field 'foo' exists in record 'Foo'
+]], nil)
+end
+
+-- S0 checker_spec.lua@2957: doesn't typecheck read/write with invalid types
+function test_doesn_t_typecheck_read_write_with_invalid_types(_: test.Context)
+  diagnoses([[record Point x: float; y:float end
+
+function f(p: Point): float
+     p.x = p             end
+]], [[test.titan:4:12: type error: types in assignment do not match, expected float but found test.Point
+test.titan:3:1: type error: function can return nil but return type is not nil
+]], nil)
+  diagnoses([[record Point x: float; y:float end
+
+function f(p: Point): float
+     local p: Point = p.x             end
+]], [[test.titan:4:23: type error: types in declaration of local variable p do not match, expected test.Point but found float
+test.titan:3:1: type error: function can return nil but return type is not nil
+]], nil)
+end
+
+-- S0 checker_spec.lua@2964: doesn't typecheck method that does not reference a record
+function test_doesn_t_typecheck_method_that_does_not_reference_a_record(_: test.Context)
+  diagnoses([[function Point:foo()
+end
+]], [[test.titan:1:1: type error: record referenced by method declaration 'Point:foo' does not exist
+]], nil)
+  diagnoses([[Point = 20
+function Point:foo()
+end
+]], [[test.titan:2:1: type error: member referenced by method declaration 'Point:foo' is not a record
+]], nil)
+end
+
+-- S0 checker_spec.lua@2978: typechecks body of method declaration
+function test_typechecks_body_of_method_declaration(_: test.Context)
+  diagnoses([[record Foo end
+function Foo:foo(): string
+    return 1
+end
+]], [[test.titan:3:12: type error: types in return do not match, expected string but found integer
+]], nil)
+end
+
+-- S0 checker_spec.lua@2987: binds self in method declaration
+function test_binds_self_in_method_declaration(_: test.Context)
+  diagnoses([[record Point
+    x: integer
+    y: integer
+end
+function Point:move(dx: integer, dy: integer)
+    self.x = self.x + dx
+    self.y = self.y + dy
+end
+]], [[]], nil)
+  diagnoses([[record Point
+    x: integer
+    y: integer
+end
+function Point:foo(): string
+    return self
+end
+]], [[test.titan:6:12: type error: types in return do not match, expected string but found test.Point
+]], nil)
+end
+
+-- S0 checker_spec.lua@3009: doesn't typecheck duplicate method declaration
+function test_doesn_t_typecheck_duplicate_method_declaration(_: test.Context)
+  diagnoses([[record Point end
+function Point:foo()
+end
+function Point:foo()
+end
+]], [[test.titan:4:1: type error: redeclaration of method 'Point:foo'
+]], nil)
+end
+
+-- S0 checker_spec.lua@3020: uses external record type wrongly
+function test_uses_external_record_type_wrongly(_: test.Context)
+  diagnoses([[local f = import "foo"
+function bar(p: f.Point): string
+    return p.x
+end
+]], [[test.titan:3:12: type error: types in return do not match, expected string but found float
+]], {Module("foo", [[record Point
+  x: float
+  y: float
+end
+]])})
+end
+
+-- S0 checker_spec.lua@3040: uses external record type correctly
+function test_uses_external_record_type_correctly(_: test.Context)
+  diagnoses([[local f = import "foo"
+function bar(p: f.Point): float
+    return p.x
+end
+]], [[]], {Module("foo", [[record Point
+  x: float
+  y: float
+end
+]])})
+end
+
+-- S0 checker_spec.lua@3059: does not export module-local records
+function test_does_not_export_module_local_records(_: test.Context)
+  diagnoses([[local record Secret
+    x: integer
+end
+
+local function make(): Secret
+    return Secret.new(7)
+end
+
+function answer(): integer
+    return make().x
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@3078: rejects exported functions that mention module-local records
+function test_rejects_exported_functions_that_mention_module_local(_: test.Context)
+  diagnoses([[local record Secret
+    x: integer
+end
+
+function make(): Secret
+    return Secret.new(7)
+end
+]], [[test.titan:5:1: type error: cannot export local record type 'test.Secret' from Titan module 'test'
+]], nil)
+end
+
+-- S0 checker_spec.lua@3090: rejects other exported surfaces that mention module-local records
+function test_rejects_other_exported_surfaces_that_mention_module_local(_: test.Context)
+  diagnoses([[local record Secret
+    x: integer
+end
+
+current: Secret = Secret.new(1)
+]], [[test.titan:5:1: type error: cannot export local record type 'test.Secret' from Titan module 'test'
+]], nil)
+  diagnoses([[local record Secret
+    x: integer
+end
+
+record Public
+    secret: Secret
+end
+]], [[test.titan:6:5: type error: cannot export local record type 'test.Secret' from Titan module 'test'
+]], nil)
+  diagnoses([[local record Secret
+    x: integer
+end
+record Public
+end
+
+function Public:take(secret: Secret): nil
+end
+]], [[test.titan:7:1: type error: cannot export local record type 'test.Secret' from Titan module 'test'
+]], nil)
+end
+
+-- S0 checker_spec.lua@3119: hides local record types from importing modules
+function test_hides_local_record_types_from_importing_modules(_: test.Context)
+  diagnoses([[local f = import "foo"
+
+function bad(s: f.Secret): integer
+    return f.answer()
+end
+]], [[test.titan:3:17: type error: type 'Secret' not found inside module 'foo'
+]], {Module("foo", [[local record Secret
+    x: integer
+end
+
+function answer(): integer
+    return Secret.new(7).x
+end
+]])})
+end
+
+-- S0 checker_spec.lua@3143: allows local fields inside their module and hides them outside
+function test_allows_local_fields_inside_their_module_and_hides_them(_: test.Context)
+  diagnoses([[local f = import "foo"
+
+function bad(b: f.Box): integer
+    return b.hidden
+end
+]], [[test.titan:4:14: type error: field 'hidden' not found in record 'foo.Box'
+]], {Module("foo", [[record Box
+    local hidden: integer
+    shown: integer
+end
+
+function reveal(b: Box): integer
+    return b.hidden + b.shown
+end
+]])})
+end
+
+-- S0 checker_spec.lua@3168: rejects external record literals for records with local fields
+function test_rejects_external_record_literals_for_records_with_local(_: test.Context)
+  diagnoses([[local f = import "foo"
+
+function bad(): f.Box
+    return { shown = 1 }
+end
+]], [[test.titan:4:12: type error: cannot construct record type 'foo.Box' outside module 'foo' because it has local fields
+]], {Module("foo", [[record Box
+    shown: integer
+    local hidden: integer
+end
+
+function make(): Box
+    return Box.new(1, 2)
+end
+]])})
+end
+
+-- S0 checker_spec.lua@3193: allows local methods inside their module and hides them outside
+function test_allows_local_methods_inside_their_module_and_hides_them(_: test.Context)
+  diagnoses([[local f = import "foo"
+
+function bad(b: f.Box): integer
+    return b:secret()
+end
+]], [[test.titan:4:12: type error: method 'foo.Box:secret' is local to module 'foo'
+]], {Module("foo", [[record Box
+    x: integer
+end
+
+local function Box:secret(): integer
+    return self.x
+end
+
+function reveal(b: Box): integer
+    return b:secret()
+end
+]])})
+end
+
+-- S0 checker_spec.lua@3222: allows record functions to construct records with local fields
+function test_allows_record_functions_to_construct_records_with_local(_: test.Context)
+  diagnoses([[local f = import "foo"
+
+function ok(): integer
+    local b = f.Box.make(23)
+    return b.shown + f.reveal(b)
+end
+]], [[]], {Module("foo", [[record Box
+    local hidden: integer
+    shown: integer
+end
+
+function Box.make(shown: integer): Box
+    return Box.new(100, shown)
+end
+
+function reveal(b: Box): integer
+    return b.hidden + b.shown
+end
+]])})
+end
+
+-- S0 checker_spec.lua@3251: allows local record functions inside their module and hides them outside
+function test_allows_local_record_functions_inside_their_module_and(_: test.Context)
+  diagnoses([[local f = import "foo"
+
+function bad(): integer
+    return f.Box.secret(1).x
+end
+]], [[test.titan:4:18: type error: trying to access invalid record function 'secret'
+]], {Module("foo", [[record Box
+    x: integer
+end
+
+local function Box.secret(x: integer): Box
+    return Box.new(x)
+end
+
+function reveal(): integer
+    local make = Box.secret
+    return make(17).x
+end
+]])})
+end
+
+-- S0 checker_spec.lua@3280: rejects exported record functions that mention module-local records
+function test_rejects_exported_record_functions_that_mention_module(_: test.Context)
+  diagnoses([[local record Secret
+    x: integer
+end
+record Public
+end
+
+function Public.wrap(secret: Secret): Public
+    return Public.new()
+end
+]], [[test.titan:7:1: type error: cannot export local record type 'test.Secret' from Titan module 'test'
+]], nil)
+end
+
+-- S0 checker_spec.lua@3294: uses transitive external record type wrongly
+function test_uses_transitive_external_record_type_wrongly(_: test.Context)
+  diagnoses([[local b = import "baz"
+function bar(): string
+    local p = b.baz()
+    return p.x
+end
+]], [[test.titan:4:12: type error: types in return do not match, expected string but found float
+]], {Module("baz", [[local f = import "foo"
+function baz(): f.Point
+  return f.Point.new(1,2)
+end
+]]), Module("foo", [[record Point
+  x: float
+  y: float
+end
+]])})
+end
+
+-- S0 checker_spec.lua@3321: uses transitive external record type correctly
+function test_uses_transitive_external_record_type_correctly(_: test.Context)
+  diagnoses([[local b = import "baz"
+function bar(): float
+    local p = b.baz()
+    return p.x
+end
+]], [[]], {Module("baz", [[local f = import "foo"
+function baz(): f.Point
+  return f.Point.new(1,2)
+end
+]]), Module("foo", [[record Point
+  x: float
+  y: float
+end
+]])})
+end
+
+-- S0 checker_spec.lua@3347: method can call another method of same record
+function test_method_can_call_another_method_of_same_record(_: test.Context)
+  diagnoses([[record Rec
+end
+
+function Rec:fn1()
+  self:fn2()
+end
+
+function Rec:fn2()
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@3361: detects attempts to call non-methods
+function test_detects_attempts_to_call_non_methods(_: test.Context)
+  diagnoses([[function fn()
+    local i: integer = 0
+    i:m()
+end
+]], [[test.titan:3:5: type error: expected record in receiver of method call but found 'integer'
+]], nil)
+  diagnoses([[record R end
+function fn(r: R)
+    r:m()
+end
+]], [[test.titan:3:7: type error: method 'm' not found in record 'test.R'
+]], nil)
+  diagnoses([[function fn(r: R)
+    r:m()
+end
+]], [[test.titan:1:16: type error: invalid type 'test.R' in type declaration
+]], nil)
+end
+
+-- S0 checker_spec.lua@3381: catches call of external non-method
+function test_catches_call_of_external_non_method(_: test.Context)
+  diagnoses([[local f = import "foo"
+function bar(r: f.R, p: f.P)
+    r:m()
+    p:m()
+    f.a:m()
+end
+]], [[test.titan:2:25: type error: type 'P' not found inside module 'foo'
+]], {Module("foo", [[a: integer = 1
+record R end
+]])})
+  -- A body is checked once its signature resolves.
+  diagnoses([[local f = import "foo"
+function bar(r: f.R)
+    r:m()
+    f.a:m()
+end
+]], [[test.titan:3:7: type error: method 'm' not found in record 'foo.R'
+test.titan:4:5: type error: expected record in receiver of method call but found 'integer'
+]], {Module("foo", [[a: integer = 1
+record R end
+]])})
+end
+
+-- S0 checker_spec.lua@3403: correctly uses external method
+function test_correctly_uses_external_method(_: test.Context)
+  diagnoses([[local f = import "foo"
+function bar(r: f.R): integer
+    return r:a()
+end
+]], [[]], {Module("foo", [[record R end
+function R:a(): integer
+    return 42
+end
+]])})
+end
+
+-- S0 checker_spec.lua@3422: correctly uses transitive external method
+function test_correctly_uses_transitive_external_method(_: test.Context)
+  diagnoses([[local f = import "foo"
+function bar(): integer
+    local r = f.f()
+    return r:a()
+end
+]], [[]], {Module("baz", [[record R end
+function R:a(): integer
+    return 42
+end
+]]), Module("foo", [[local b = import "baz"
+function f(): b.R
+    return b.R.new()
+end
+]])})
+end
+
+-- S0 checker_spec.lua@3448: methods cannot have two parameters with the same name
+function test_methods_cannot_have_two_parameters_with_the_same_name(_: test.Context)
+  diagnoses([[record R end
+function R:f(a: integer, a: integer)
+end
+]], [[test.titan:2:1: type error: duplicate parameter 'a' in declaration of function 'f'
+]], nil)
+end
+
+-- S0 checker_spec.lua@3456: typechecks adjustment of argument lists in methods
+function test_typechecks_adjustment_of_argument_lists_in_methods(_: test.Context)
+  diagnoses([[record R end
+function R:g(): (integer, string)
+    return 20, "foo"
+end
+function R:f(x: string, y: integer, z: string)
+end
+function R:h()
+    self:f("bar", self:g())
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@3470: catches methods called with wrong argument counts
+function test_catches_methods_called_with_wrong_argument_counts(_: test.Context)
+  diagnoses([[record R end
+function R:g(): (integer, integer)
+    return 20, 30
+end
+function R:f(x: integer, y: integer, z: integer)
+end
+function R:h()
+    self:f(self:g())
+end
+]], [[test.titan:8:11: type error: types in argument 3 of call to method 'test.R:f' do not match, expected integer but found nil
+]], nil)
+  diagnoses([[record R end
+function R:g(): (integer, integer)
+    return 20, 30
+end
+function R:f(x: integer, y: integer, z: integer)
+end
+function R:h()
+    self:f(20, 30, self:g())
+end
+]], [[]], nil)
+  diagnoses([[record R end
+function R:g(): (integer, integer)
+    return 20, 30
+end
+function R:f(x: integer, y: integer, z: integer)
+end
+function R:h()
+    self:f(20, (self:g()))
+end
+]], [[test.titan:8:11: type error: types in argument 3 of call to method 'test.R:f' do not match, expected integer but found nil
+]], nil)
+end
+
+-- S0 checker_spec.lua@3513: typechecks initializer list in record context
+function test_typechecks_initializer_list_in_record_context(_: test.Context)
+  diagnoses([[record Point
+    x: float
+    y: float
+end
+function f()
+    local p: Point = { x = 1, y = 2 }
+end
+]], [[]], nil)
+  diagnoses([[record Point
+    x: float
+    y: float
+end
+function f()
+    local p: Point = { x = 1, y = 2, z = 3 }
+end
+]], [[test.titan:6:38: type error: field 'z' not found in record type 'test.Point'
+]], nil)
+  diagnoses([[record Point
+    x: float
+    y: float
+end
+function f()
+    local p: Point = { x = 1 }
+end
+]], [[test.titan:6:22: type error: field 'y' of record 'test.Point' cannot be omitted because its type float does not accept nil
+]], nil)
+  diagnoses([[record Point
+    x: float
+    y: float
+end
+function f()
+    local p: Point = { x = 1, 2 }
+end
+]], [[test.titan:6:22: type error: cannot mix named, positional fields in a constructor
+]], nil)
+  diagnoses([[record Point
+    x: float
+    y: float
+end
+function f()
+    local p: Point = { x = 1, y = "foo" }
+end
+]], [[test.titan:6:31: type error: types in field y do not match, expected float but found string
+]], nil)
+end
+
+-- S0 checker_spec.lua@3563: allows break inside loops
+function test_allows_break_inside_loops(_: test.Context)
+  diagnoses([[function f(): integer
+    local s = 0
+    for i = 1, 10 do
+        s = s + i
+        if s > 20 then break end
+    end
+    while s > 0 do
+        s = s - 1
+        break
+    end
+    repeat break until true
+    return s
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@3581: rejects break outside a loop
+function test_rejects_break_outside_a_loop(_: test.Context)
+  diagnoses([[function f()
+    break
+end
+]], [[test.titan:2:5: type error: 'break' outside a loop
+]], nil)
+end
+
+-- S0 checker_spec.lua@3589: rejects break in a conditional that is not inside a loop
+function test_rejects_break_in_a_conditional_that_is_not_inside_a_loop(_: test.Context)
+  diagnoses([[function f(c: boolean)
+    if c then
+        break
+    end
+end
+]], [[test.titan:3:9: type error: 'break' outside a loop
+]], nil)
+end
+
+-- S0 checker_spec.lua@3599: auto-unwraps an option receiver in a method call
+function test_auto_unwraps_an_option_receiver_in_a_method_call(_: test.Context)
+  diagnoses([[record Point
+    x: integer
+end
+function Point:get(): integer
+    return self.x
+end
+function f(p: Point?): integer
+    return p:get()
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@3613: allows an explicit 'as' cast unwrapping an option
+function test_allows_an_explicit_as_cast_unwrapping_an_option(_: test.Context)
+  diagnoses([[function f(xs: {integer}): integer
+    local v: integer? = xs[1]
+    return v as integer
+end
+]], [[]], nil)
+end
+
+-- S0 checker_spec.lua@3622: rejects an 'as' cast from an option to an unrelated base
+function test_rejects_an_as_cast_from_an_option_to_an_unrelated_base(_: test.Context)
+  diagnoses([[function f(b: boolean?): integer
+    return b as integer
+end
+]], [[test.titan:2:12: type error: cannot cast 'boolean?' to 'integer'
+]], nil)
+end
+
+-- S0 checker_spec.lua@3630: discards surplus arguments to a multiple-return callee
+function test_discards_surplus_arguments_to_a_multiple_return_callee(_: test.Context)
+  diagnoses([[function pair(a: integer): (integer, integer)
+    return a, a + 1
+end
+function bad(): integer
+    local x = pair(1, 2, 3)
+    return x
+end
+]], [[]], nil)
+end
+
+-- Discarded, surplus and truncated result values (S0 checker_spec.lua @30, @93, @915, @1086, @2556, @2580).
+function test_result_value_plans(_: test.Context)
+  plans([[function f(): ()
+    return nil
+end
+]], [[function f
+  return nil : nil
+]])
+  plans([[answer: integer = 0
+do
+    return answer
+end
+]], [[initializer
+  assign 0 : integer
+  return test.answer : integer
+]])
+  plans([[function fallthrough(): nil
+end
+
+function bare(): nil
+    return
+end
+
+function nil_and_flexible(): (nil, ...: integer)
+    return
+end
+]], [[function fallthrough
+function bare
+  return return : nil
+function nil_and_flexible
+  return return : nil
+]])
+  plans([[function fn(): (integer, string)
+    return 20, "foo", true
+end
+]], [[function fn
+  return 20 : integer,"foo" : string,true : boolean
+]])
+  plans([[function f()
+    local x: float = 10, 20, "foo"
+    x = 10, 20, "foo"
+end
+]], [[function f
+  bind x:float = int_to_float(10) : float,20 : integer,"foo" : string
+  assign int_to_float(10) : float,20 : integer,"foo" : string
+]])
+  plans([[function g(): (integer, string)
+    return 20, "foo"
+end
+function f()
+    local x: float, y: integer = 10, g()
+    x, y = 10, g()
+end
+]], [[function g
+  return 20 : integer,"foo" : string
+function f
+  bind x:float,y:integer = int_to_float(10) : float,g() slots[] lua 1 : integer
+  assign int_to_float(10) : float,g() slots[] lua 1 : integer
+]])
+end
+
+-- Expanded, filled and surplus call arguments (S0 checker_spec.lua @550, @2796, @3630).
+function test_call_argument_plans(_: test.Context)
+  plans([[function dm(a: integer, b: integer): (integer, integer)
+    return a // b, a % b
+end
+function add2(a: integer, b: integer): integer return a + b end
+function f(): integer return add2(10, dm(7, 2)) end
+]], [[function dm
+  return (a // b) : integer,(a % b) : integer
+function add2
+  return (a + b) : integer
+function f
+  return add2(10,dm(7,2) slots[1.1,2.1] lua 1) slots[1.1,2.1] lua 1 : integer
+]])
+  plans([[record Box item: integer end
+function Box.new(item: integer): Box return { item = item + 1 } end
+function use(): Box return Box { item = 2 } end
+]], [[function Box.new
+  return <{ item = item + 1 }> : test.Box
+function use
+  return Box.new(2) slots[1.1] lua 1 : test.Box
+]])
+  plans([[function pair(a: integer): (integer, integer)
+    return a, a + 1
+end
+function bad(): integer
+    local x = pair(1, 2, 3)
+    return x
+end
+]], [[function pair
+  return a : integer,(a + 1) : integer
+function bad
+  bind x:integer = pair(1,2,3) slots[1.1] lua 1 : integer
+  return x : integer
+]])
+end
+
+-- Scalar and Option coercions at typed sinks (S0 checker_spec.lua @148, @162, @612, @633).
+function test_scalar_coercion_plans(_: test.Context)
+  plans([[function fn(): integer
+    local f: float = 1.0
+    local i: integer = f
+    return 1
+end
+]], [[function fn
+  bind f:float = 1.0 : float
+  bind i:integer = strict(integer)(f) : integer
+  return 1 : integer
+]])
+  plans([[function fn(): integer
+    local i: integer = 12
+    local f: float = i
+    return 1
+end
+]], [[function fn
+  bind i:integer = 12 : integer
+  bind f:float = int_to_float(i) : float
+  return 1 : integer
+]])
+  plans([[function f(): boolean?
+    local b: boolean? = nil
+    return b
+end
+]], [[function f
+  bind b:boolean? = wrap(boolean?)(nil) : boolean?
+  return b : boolean?
+]])
+  plans([[function f(v: value): string?
+    return v
+end
+]], [[function f
+  return strict(string?)(v) : string?
+]])
+end
+
+-- Comparison, arithmetic, bitwise and division operand conversions (S0 checker_spec.lua @1135, @1172, @1383, @1416).
+function test_arithmetic_plans(_: test.Context)
+  plans([[function fn()
+    local i: integer = 1
+    local f: float = 1.5
+    local i_f = i == f
+    local f_i = f == i
+    local f_f = f == f
+    local i_i = i == i
+end
+]], [[function fn
+  bind i:integer = 1 : integer
+  bind f:float = 1.5 : float
+  bind i_f:boolean = compare numeric(i, f) : boolean
+  bind f_i:boolean = compare numeric(f, i) : boolean
+  bind f_f:boolean = compare numeric(f, f) : boolean
+  bind i_i:boolean = compare numeric(i, i) : boolean
+]])
+  plans([[function fn()
+    local i: integer = 1
+    local f: float = 1.5
+    local i_f = i ~= f
+    local f_i = f ~= i
+    local f_f = f ~= f
+    local i_i = i ~= i
+end
+]], [[function fn
+  bind i:integer = 1 : integer
+  bind f:float = 1.5 : float
+  bind i_f:boolean = compare numeric(i, f) : boolean
+  bind f_i:boolean = compare numeric(f, i) : boolean
+  bind f_f:boolean = compare numeric(f, f) : boolean
+  bind i_i:boolean = compare numeric(i, i) : boolean
+]])
+  plans([[function fn()
+    local i: integer = 1
+    local f: float = 1.5
+    local i_f = i < f
+    local f_i = f < i
+    local f_f = f < f
+    local i_i = i < i
+end
+]], [[function fn
+  bind i:integer = 1 : integer
+  bind f:float = 1.5 : float
+  bind i_f:boolean = compare numeric(i, f) : boolean
+  bind f_i:boolean = compare numeric(f, i) : boolean
+  bind f_f:boolean = compare numeric(f, f) : boolean
+  bind i_i:boolean = (i < i) : boolean
+]])
+  plans([[function fn()
+    local i: integer = 1
+    local f: float = 1.5
+    local i_f = i > f
+    local f_i = f > i
+    local f_f = f > f
+    local i_i = i > i
+end
+]], [[function fn
+  bind i:integer = 1 : integer
+  bind f:float = 1.5 : float
+  bind i_f:boolean = compare numeric(i, f) : boolean
+  bind f_i:boolean = compare numeric(f, i) : boolean
+  bind f_f:boolean = compare numeric(f, f) : boolean
+  bind i_i:boolean = compare numeric(i, i) : boolean
+]])
+  plans([[function fn()
+    local i: integer = 1
+    local f: float = 1.5
+    local i_f = i <= f
+    local f_i = f <= i
+    local f_f = f <= f
+    local i_i = i <= i
+end
+]], [[function fn
+  bind i:integer = 1 : integer
+  bind f:float = 1.5 : float
+  bind i_f:boolean = compare numeric(i, f) : boolean
+  bind f_i:boolean = compare numeric(f, i) : boolean
+  bind f_f:boolean = compare numeric(f, f) : boolean
+  bind i_i:boolean = compare numeric(i, i) : boolean
+]])
+  plans([[function fn()
+    local i: integer = 1
+    local f: float = 1.5
+    local i_f = i >= f
+    local f_i = f >= i
+    local f_f = f >= f
+    local i_i = i >= i
+end
+]], [[function fn
+  bind i:integer = 1 : integer
+  bind f:float = 1.5 : float
+  bind i_f:boolean = compare numeric(i, f) : boolean
+  bind f_i:boolean = compare numeric(f, i) : boolean
+  bind f_f:boolean = compare numeric(f, f) : boolean
+  bind i_i:boolean = compare numeric(i, i) : boolean
+]])
+  plans([[function fn()
+    local i: integer = 1
+    local f: float = 1.5
+    local i_f = i + f
+    local f_i = f + i
+    local f_f = f + f
+    local i_i = i + i
+end
+]], [[function fn
+  bind i:integer = 1 : integer
+  bind f:float = 1.5 : float
+  bind i_f:float = (int_to_float(i) + f) : float
+  bind f_i:float = (f + int_to_float(i)) : float
+  bind f_f:float = (f + f) : float
+  bind i_i:integer = (i + i) : integer
+]])
+  plans([[function fn()
+    local i: integer = 1
+    local f: float = 1.5
+    local i_f = i - f
+    local f_i = f - i
+    local f_f = f - f
+    local i_i = i - i
+end
+]], [[function fn
+  bind i:integer = 1 : integer
+  bind f:float = 1.5 : float
+  bind i_f:float = (int_to_float(i) - f) : float
+  bind f_i:float = (f - int_to_float(i)) : float
+  bind f_f:float = (f - f) : float
+  bind i_i:integer = (i - i) : integer
+]])
+  plans([[function fn()
+    local i: integer = 1
+    local f: float = 1.5
+    local i_f = i * f
+    local f_i = f * i
+    local f_f = f * f
+    local i_i = i * i
+end
+]], [[function fn
+  bind i:integer = 1 : integer
+  bind f:float = 1.5 : float
+  bind i_f:float = (int_to_float(i) * f) : float
+  bind f_i:float = (f * int_to_float(i)) : float
+  bind f_f:float = (f * f) : float
+  bind i_i:integer = (i * i) : integer
+]])
+  plans([[function fn()
+    local i: integer = 1
+    local f: float = 1.5
+    local i_f = i % f
+    local f_i = f % i
+    local f_f = f % f
+    local i_i = i % i
+end
+]], [[function fn
+  bind i:integer = 1 : integer
+  bind f:float = 1.5 : float
+  bind i_f:float = (int_to_float(i) % f) : float
+  bind f_i:float = (f % int_to_float(i)) : float
+  bind f_f:float = (f % f) : float
+  bind i_i:integer = (i % i) : integer
+]])
+  plans([[function fn()
+    local i: integer = 1
+    local f: float = 1.5
+    local i_f = i // f
+    local f_i = f // i
+    local f_f = f // f
+    local i_i = i // i
+end
+]], [[function fn
+  bind i:integer = 1 : integer
+  bind f:float = 1.5 : float
+  bind i_f:float = (int_to_float(i) // f) : float
+  bind f_i:float = (f // int_to_float(i)) : float
+  bind f_f:float = (f // f) : float
+  bind i_i:integer = (i // i) : integer
+]])
+  plans([[function fn()
+    local i: integer = 1
+    local f: float = 1.5
+    local i_f = i | f
+    local f_i = f | i
+    local f_f = f | f
+    local i_i = i | i
+end
+]], [[function fn
+  bind i:integer = 1 : integer
+  bind f:float = 1.5 : float
+  bind i_f:integer = (i | strict(integer)(f)) : integer
+  bind f_i:integer = (strict(integer)(f) | i) : integer
+  bind f_f:integer = (strict(integer)(f) | strict(integer)(f)) : integer
+  bind i_i:integer = (i | i) : integer
+]])
+  plans([[function fn()
+    local i: integer = 1
+    local f: float = 1.5
+    local i_f = i & f
+    local f_i = f & i
+    local f_f = f & f
+    local i_i = i & i
+end
+]], [[function fn
+  bind i:integer = 1 : integer
+  bind f:float = 1.5 : float
+  bind i_f:integer = (i & strict(integer)(f)) : integer
+  bind f_i:integer = (strict(integer)(f) & i) : integer
+  bind f_f:integer = (strict(integer)(f) & strict(integer)(f)) : integer
+  bind i_i:integer = (i & i) : integer
+]])
+  plans([[function fn()
+    local i: integer = 1
+    local f: float = 1.5
+    local i_f = i << f
+    local f_i = f << i
+    local f_f = f << f
+    local i_i = i << i
+end
+]], [[function fn
+  bind i:integer = 1 : integer
+  bind f:float = 1.5 : float
+  bind i_f:integer = (i << strict(integer)(f)) : integer
+  bind f_i:integer = (strict(integer)(f) << i) : integer
+  bind f_f:integer = (strict(integer)(f) << strict(integer)(f)) : integer
+  bind i_i:integer = (i << i) : integer
+]])
+  plans([[function fn()
+    local i: integer = 1
+    local f: float = 1.5
+    local i_f = i >> f
+    local f_i = f >> i
+    local f_f = f >> f
+    local i_i = i >> i
+end
+]], [[function fn
+  bind i:integer = 1 : integer
+  bind f:float = 1.5 : float
+  bind i_f:integer = (i >> strict(integer)(f)) : integer
+  bind f_i:integer = (strict(integer)(f) >> i) : integer
+  bind f_f:integer = (strict(integer)(f) >> strict(integer)(f)) : integer
+  bind i_i:integer = (i >> i) : integer
+]])
+  plans([[function fn()
+    local i: integer = 1
+    local f: float = 1.5
+    local i_f = i / f
+    local f_i = f / i
+    local f_f = f / f
+    local i_i = i / i
+end
+]], [[function fn
+  bind i:integer = 1 : integer
+  bind f:float = 1.5 : float
+  bind i_f:float = (int_to_float(i) / f) : float
+  bind f_i:float = (f / int_to_float(i)) : float
+  bind f_f:float = (f / f) : float
+  bind i_i:float = (int_to_float(i) / int_to_float(i)) : float
+]])
+  plans([[function fn()
+    local i: integer = 1
+    local f: float = 1.5
+    local i_f = i ^ f
+    local f_i = f ^ i
+    local f_f = f ^ f
+    local i_i = i ^ i
+end
+]], [[function fn
+  bind i:integer = 1 : integer
+  bind f:float = 1.5 : float
+  bind i_f:float = (int_to_float(i) ^ f) : float
+  bind f_i:float = (f ^ int_to_float(i)) : float
+  bind f_f:float = (f ^ f) : float
+  bind i_i:float = (int_to_float(i) ^ int_to_float(i)) : float
+]])
+end
+
+-- Result types and operand tests of and/or (S0 checker_spec.lua @1204, @1234, @1271, @1291, @1309, @1332).
+function test_logical_plans(_: test.Context)
+  plans([[function fn()
+    local i: integer = 1
+    local f: float = 1.5
+    local b: boolean = true
+    local i_f = i and f
+    local f_i = f and i
+    local f_f = f and f
+    local i_i = i and i
+    local b_f = b and f
+    local f_b = f and b
+    local n = nil and f
+    local of: float? = 2.0
+    local b_of = b and of
+end
+]], [[function fn
+  bind i:integer = 1 : integer
+  bind f:float = 1.5 : float
+  bind b:boolean = true : boolean
+  bind i_f:float = (i and f) : float
+  bind f_i:integer = (f and i) : integer
+  bind f_f:float = (f and f) : float
+  bind i_i:integer = (i and i) : integer
+  bind b_f:float = present((b and wrap(float?)(f))) : float
+  bind f_b:boolean = (f and b) : boolean
+  bind n:nil = (nil and f) : nil
+  bind of:float? = wrap(float?)(2.0) : float?
+  bind b_of:float = present((b and of)) : float
+]])
+  plans([[function fn()
+    local i: integer = 1
+    local f: float = 1.5
+    local b: boolean = true
+    local f_i = f or i
+    local i_f = i or f
+    local f_f = f or f
+    local i_i = i or i
+    local b_f: boolean = b or f
+    local f_b: boolean = f or b
+    local n = nil or f
+    local of: float? = 2.0
+    local of_f = of or f
+    local v: value = 1
+    local of_v = of or v
+    local v_f = v or f
+    local inferred_boolean = b or f
+end
+]], [[function fn
+  bind i:integer = 1 : integer
+  bind f:float = 1.5 : float
+  bind b:boolean = true : boolean
+  bind f_i:float = (f or i) : float
+  bind i_f:integer = (i or f) : integer
+  bind f_f:float = (f or f) : float
+  bind i_i:integer = (i or i) : integer
+  bind b_f:boolean = (b or test(boolean)(f)) : boolean
+  bind f_b:boolean = (test(boolean)(f) or b) : boolean
+  bind n:float = (nil or f) : float
+  bind of:float? = wrap(float?)(2.0) : float?
+  bind of_f:float = (of or f) : float
+  bind v:value = wrap(value)(1) : value
+  bind of_v:value = (wrap(value)(of) or v) : value
+  bind v_f:value = (v or wrap(value)(f)) : value
+  bind inferred_boolean:boolean = (b or test(boolean)(f)) : boolean
+]])
+  plans([[function fn(a: boolean, b: boolean, c: boolean)
+    local both = a and b
+    local chain = a and b and a
+    local keep = (a and b) or (a and c)
+end
+]], [[function fn
+  bind both:boolean = (a and b) : boolean
+  bind chain:boolean = ((a and b) and a) : boolean
+  bind keep:boolean = ((a and b) or (a and c)) : boolean
+]])
+  plans([[function fn(b: boolean, f: float, of: float?, bf: boolean?)
+    local b_f = b and f
+    local b_of = b and of
+    local b_bf = b and bf
+end
+]], [[function fn
+  bind b_f:float = present((b and wrap(float?)(f))) : float
+  bind b_of:float = present((b and of)) : float
+  bind b_bf:boolean = test(boolean)((b and bf)) : boolean
+]])
+  plans([[function fn(b1: boolean?, b2: boolean?, i1: integer?, i2: integer?,
+            s1: string?, s2: string?)
+    local bo: boolean? = b1 or b2
+    local io: integer? = i1 or i2
+    local so: string? = s1 or s2
+end
+]], [[function fn
+  bind bo:boolean? = (b1 or b2) : boolean?
+  bind io:integer? = (i1 or i2) : integer?
+  bind so:string? = (s1 or s2) : string?
+]])
+  plans([[function fn(b: boolean, v: value, x: integer)
+    local bv = b or v
+    local vb = v or b
+    local chain = (b and b) or v
+    local other = b or x
+    local sink_bv: boolean = b or v
+    local sink_vb: boolean = v or b
+end
+function cond(v: value, b: boolean): boolean
+    if v or b then return true end
+    return false
+end
+]], [[function fn
+  bind bv:value = (wrap(value)(b) or v) : value
+  bind vb:value = (v or wrap(value)(b)) : value
+  bind chain:value = (wrap(value)((b and b)) or v) : value
+  bind other:boolean = (b or test(boolean)(x)) : boolean
+  bind sink_bv:boolean = (b or test(boolean)(v)) : boolean
+  bind sink_vb:boolean = (test(boolean)(v) or b) : boolean
+function cond
+  return false : boolean
+]])
+end

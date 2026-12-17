@@ -129,7 +129,7 @@ function used_after(): const { integer }
     return frozen
 end
 ]], [[function increment
-  return <input + 1> : integer
+  return (input + 1) : integer
 function observe
   return <#items> : integer
 function linear
@@ -144,7 +144,7 @@ function builder
 function unrelated_closure
   bind items:{ integer } = {1,2} : { integer }
   bind answer:function (): integer = lambda function (): integer : function (): integer
-  bind ignored:integer = call() : integer
+  bind ignored:integer = call() slots[] lua 1 : integer
   return adjust array_freeze(items) : const { integer }
     in place
 function escaped
@@ -154,7 +154,7 @@ function escaped
     copy
 function passed
   bind items:{ integer } = {1,2} : { integer }
-  bind length:integer = observe() : integer
+  bind length:integer = observe(items) slots[1.1] lua 1 : integer
   return adjust array_freeze(items) : const { integer }
     copy
 function captured
@@ -221,7 +221,7 @@ function call_consumer
   bind items:{ integer } = {} : { integer }
   bind frozen:const { integer } = adjust array_freeze(items) : const { integer }
     in place
-  return consume() : integer
+  return consume(frozen) slots[1.1] lua 1 : integer
 function value_return
   bind items:{ integer } = {1,2} : { integer }
   bind frozen:const { integer } = adjust array_freeze(items) : const { integer }
@@ -229,7 +229,7 @@ function value_return
   return wrap(value)(frozen) : value
 function nested_argument
   bind items:{ integer } = {1,2} : { integer }
-  return consume() : integer
+  return consume(adjust array_freeze(items)) slots[1.1] lua 1 : integer
 function converted_return
   bind items:{ integer } = {1,2} : { integer }
   return wrap(value)(adjust array_freeze(items)) : value
@@ -237,7 +237,7 @@ function build
   bind items:{ integer } = {} : { integer }
   return items : { integer }
 function linear_call
-  bind frozen:const { integer } = adjust array_freeze(build()) : const { integer }
+  bind frozen:const { integer } = adjust array_freeze(build(count) slots[1.1] lua 1) : const { integer }
     in place
   return frozen : const { integer }
 ]])
@@ -277,8 +277,8 @@ end
 ]], [[function pair
   return 2 : integer,3 : integer
 function use
-  bind a:{ integer } = {1,expand(pair();identity:integer,identity:integer)} : { integer }
-  bind m:{ integer : integer } = {[1]=1,[pair()]=expand(pair();identity:integer,identity:integer)} : { integer : integer }
+  bind a:{ integer } = {1,expand(pair() slots[] lua 2;identity:integer,identity:integer)} : { integer }
+  bind m:{ integer : integer } = {[1]=1,[pair()]=expand(pair() slots[] lua 2;identity:integer,identity:integer)} : { integer : integer }
   return nil : nil
 ]])
   plans([[function values(): (...: integer)
@@ -293,9 +293,9 @@ function contextual(f: value): {integer: integer}
 end
 ]], [[function values
 function flexible
-  return {[1]=1,[values()]=expand(values();;tail@1 identity:integer)} : { integer : integer }
+  return {[1]=1,[values()]=expand(values() slots[] lua -1;;tail@1 identity:integer)} : { integer : integer }
 function contextual
-  return {[1]=1,[f()]=expand(call();;tail@1 identity:integer)} : { integer : integer }
+  return {[1]=1,[f()]=expand(call() slots[] lua -1;;tail@1 identity:integer)} : { integer : integer }
 ]])
   plans([[function values(): (...: integer)
 end
@@ -305,7 +305,7 @@ function collect(): {integer: float}
 end
 ]], [[function values
 function collect
-  return {[1]=int_to_float(1),[values()]=expand(values();;tail@1 int_to_float:float)} : { integer : float }
+  return {[1]=int_to_float(1),[values()]=expand(values() slots[] lua -1;;tail@1 int_to_float:float)} : { integer : float }
 ]])
   plans([[function collect(...: string): {integer: string}
     return { "head", ... }
@@ -324,7 +324,7 @@ end
 ]], [[function pair
   return 1 : integer,2 : integer
 function use
-  bind m:{ integer : integer } = {[pair()]=pair(),[(pair())]=pair()} : { integer : integer }
+  bind m:{ integer : integer } = {[pair()]=pair() slots[] lua 1,[(pair())]=pair() slots[] lua 1} : { integer : integer }
   return nil : nil
 ]])
   plans([[function make_fresh(): {integer}
@@ -351,9 +351,9 @@ function make_builder
   assign wrap(integer?)(20) : integer?
   return a : { integer }
 function use
-  bind c1:const { integer } = adjust array_freeze(make_fresh()) : const { integer }
+  bind c1:const { integer } = adjust array_freeze(make_fresh() slots[] lua 1) : const { integer }
     in place
-  bind c2:const { integer } = adjust array_freeze(make_builder()) : const { integer }
+  bind c2:const { integer } = adjust array_freeze(make_builder() slots[] lua 1) : const { integer }
     in place
   return nil : nil
 ]])
@@ -372,7 +372,7 @@ end
   assign wrap({ integer }?)(a) : { integer }?
   return a : { integer }
 function use
-  bind c:const { integer } = adjust array_freeze(escape_via_alias()) : const { integer }
+  bind c:const { integer } = adjust array_freeze(escape_via_alias(sink) slots[1.1] lua 1) : const { integer }
     copy
   return nil : nil
 ]])
@@ -488,7 +488,7 @@ end
     return nil
 end
 ]], [[function run
-  iterate slots[value,value,value,value] sig function (value, value): (integer?, string?) bind[n:integer<-integer by identity,label:string?<-string? by identity] state identity initial identity close function (value): () optional values[call():value]
+  iterate slots[value,value,value,value] sig function (value, value): (integer?, string?) bind[n:integer<-integer by identity,label:string?<-string? by identity] state identity initial identity close function (value): () optional values[call(7,"ctx") slots[1.1,2.1] lua 4:value]
   return nil : nil
 ]])
   plans([[function run(nextv: value): nil
@@ -549,8 +549,11 @@ function read(): integer
 end
 ]], [[function read
   bind count:integer = 99 : integer
-  assign <M.count + 1> : integer
-  return <M.count + M.end> : integer
+  assign (test.count + 1) : integer
+  return (test.count + test.end) : integer
+initializer
+  assign 17 : integer
+  assign 4 : integer
 ]])
 end
 
@@ -606,17 +609,17 @@ function optional<|T|>(a: T?): boolean
     return not a
 end
 ]], [[function negate
-  return <not a> : boolean
+  return not(test(boolean)(a)) : boolean
 function conjoin
-  return <a and b> : boolean
+  return (test(boolean)(a) and test(boolean)(b)) : boolean
 function disjoin
-  return <a or b> : boolean
+  return (test(boolean)(a) or test(boolean)(b)) : boolean
 function boolean_default
-  bind result:value = <a or false> : value
+  bind result:value = (a or wrap(value)(false)) : value
 function strict
   return strict(boolean)(a) : boolean
 function optional
-  return <not a> : boolean
+  return not(test(boolean)(a)) : boolean
 ]])
   plans([[function identity(x: integer)
     local y: integer = x
@@ -651,9 +654,9 @@ end
 ]], [[function produce
   return <1> : integer?
 function inferred
-  return {expand(produce();;tail@1 present:integer)} : { integer }
+  return {expand(produce() slots[] lua -1;;tail@1 present:integer)} : { integer }
 function contextual
-  bind values:{ float } = {expand(produce();;tail@1 optional(present,keep,int_to_float):float)} : { float }
+  bind values:{ float } = {expand(produce() slots[] lua -1;;tail@1 optional(present,keep,int_to_float):float)} : { float }
   return values : { float }
 ]])
   plans([[local function short(x: integer): integer

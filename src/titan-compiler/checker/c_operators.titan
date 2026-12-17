@@ -153,7 +153,7 @@ local function Frame:c_pointer_op(span: source.Span, op: syntax.BinaryOp, a: Exp
     local valid = false
     if p and q then
       if function_pointer(p) or function_pointer(q) then valid = equality and p:same(q)
-      else valid = cmodel.normalized(p):same(cmodel.normalized(q)) or (equality and (c_void(p) or c_void(q))) end
+      else valid = equality or cmodel.normalized(p):same(cmodel.normalized(q)) end
     elseif equality then
       if p and b.ty:same(nil_type) then r, valid = l, true
       elseif q and a.ty:same(nil_type) then l, valid = r, true end
@@ -162,13 +162,17 @@ local function Frame:c_pointer_op(span: source.Span, op: syntax.BinaryOp, a: Exp
       const ty = self.raw and types.Type.foreign(self.state:c_builtin("int", token)) or boolean_type
       return Expression(ty, span, ExpressionKind.compare(op, as_c(a, l), as_c(b, r), types.Comparison.foreign()), token)
     end
-    if p and q then
-      self.state:problem(span, "Incomparable", "incompatible C pointer comparison")
+    const found = " (found '" .. a.ty:display() .. "' and '" .. b.ty:display() .. "')"
+    if p and q and (function_pointer(p) or function_pointer(q)) then
+      self.state:problem(span, "Incomparable", "C binary operator '" .. token:text() ..
+                         "' only matching function pointers support equality" .. found)
+    elseif p and q then
+      self.state:problem(span, "Incomparable", "C binary operator '" .. token:text() ..
+                         "' pointer ordering requires qualification-compatible object types" .. found)
     else
       const operands = equality and "arithmetic operands, object pointers, a pointer and nil, or matching function pointers"
                        or "arithmetic operands or qualification-compatible object pointers"
-      self.state:problem(span, "Incomparable", "C binary operator '" .. token:text() .. "' requires " .. operands ..
-                         " (found '" .. a.ty:display() .. "' and '" .. b.ty:display() .. "')")
+      self.state:problem(span, "Incomparable", "C binary operator '" .. token:text() .. "' requires " .. operands .. found)
     end
     return nil
   end

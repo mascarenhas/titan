@@ -232,6 +232,33 @@ local function place_text(place: checker.PlacePlan): string
   end
 end
 
+-- Written actuals, each with its conversion, then the parameter slots they
+-- fill and the results the call delivers.
+local function call_text(plan: checker.CallPlan): string
+  local text = "call"
+  case plan.callee when direct(fn) then text = fn:qualified_name() end
+  const actuals: {string} = {}
+  for i = 1, #plan.actuals do
+    const actual = plan.actuals[i]
+    actuals[i] = shape(actual.expr)
+    case actual.conversion when identity() then
+    else actuals[i] = conversion_text(actual.conversion) .. "(" .. actuals[i] .. ")" end
+  end
+  const slots: {string} = {}
+  for i = 1, #plan.slots do
+    case plan.slots[i]
+    when take(actual, projection) then slots[i] = actual .. "." .. projection
+    when omitted(conversion) then slots[i] = "omit " .. conversion_text(conversion)
+    end
+  end
+  return text .. "(" .. list(actuals) .. ") slots[" .. list(slots) .. "] lua " .. plan.results.lua_request
+end
+
+local function operator(expr: checker.Expression, left: checker.Expression, right: checker.Expression): string
+  const token? = expr.operator_span
+  return "(" .. shape(left) .. " " .. (token and token:text() or "?") .. " " .. shape(right) .. ")"
+end
+
 -- A compact rendering of a checked expression tree: the semantic plans a
 -- test pins, not source spelling.
 local function shape(expr: checker.Expression): string
@@ -240,9 +267,17 @@ local function shape(expr: checker.Expression): string
   when read(place) then return place_text(place)
   when convert(source_expr, plan) then return conversion_text(plan) .. "(" .. shape(source_expr) .. ")"
   when adjust(input, plan) then return "adjust " .. plan_text(plan) .. "(" .. shape(input) .. ")"
-  when call(plan) then
-    case plan.callee when direct(fn) then return fn:qualified_name() .. "()" end
-    return "call()"
+  when call(plan) then return call_text(plan)
+  when add(left, right) then return operator(expr, left, right)
+  when sub(left, right) then return operator(expr, left, right)
+  when mul(left, right) then return operator(expr, left, right)
+  when less(left, right) then return operator(expr, left, right)
+  when binary(_, left, right) then return operator(expr, left, right)
+  when logical(left, right, is_and) then
+    return "(" .. shape(left) .. (is_and and " and " or " or ") .. shape(right) .. ")"
+  when unary(_, input) then
+    const token? = expr.operator_span
+    return (token and token:text() or "?") .. "(" .. shape(input) .. ")"
   when expand(input, slots, tail) then
     const parts: {string} = {}
     for i = 1, #slots do parts[i] = projection_text(slots[i]) end
@@ -335,6 +370,9 @@ local function block_plans(module: checker.CheckedModule, statements: const {che
     when evaluate() then out = out .. indent .. "eval " .. shapes(stmt) .. "\n"
     when iterate(plan, body) then
       out = out .. indent .. "iterate " .. iterator_text(plan) .. "\n" .. block_plans(module, body.statements, indent .. "  ")
+    when scope(body) then out = out .. indent .. "do\n" .. block_plans(module, body.statements, indent .. "  ")
+    when while_loop(condition, body) then
+      out = out .. indent .. "while " .. shape(condition) .. "\n" .. block_plans(module, body.statements, indent .. "  ")
     end
   end
   return out
@@ -348,5 +386,7 @@ local function plans(text: string, wanted: string)
     const fn = module.functions[i]
     got = got .. "function " .. fn.symbol:qualified_name() .. "\n" .. block_plans(module, fn.body.statements, "  ")
   end
+  const initializer? = module.initializer
+  if initializer then got = got .. "initializer\n" .. block_plans(module, initializer.statements, "  ") end
   same(got, wanted, "plans")
 end

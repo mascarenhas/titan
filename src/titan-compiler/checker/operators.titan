@@ -315,6 +315,10 @@ local function State:unary(span: source.Span, op: syntax.UnaryOp, input: Express
                  " instead of an array, integer-keyed map, string, C array, or counted owned C array")
     return nil
   end
-  self:problem(span, "OperandType", "operator '" .. token:text() .. "' requires a number instead of " .. ty:display())
+  case op
+  when bit_not() then
+    self:problem(span, "OperandType", "trying to bitwise negate a " .. ty:display() .. " instead of an integer")
+  else self:problem(span, "OperandType", "trying to negate a " .. ty:display() .. " instead of a number")
+  end
   return nil
 end

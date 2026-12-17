@@ -63,16 +63,23 @@ local function Frame:bound(expr: syntax.Expr, ty: types.Type?, bound: string): E
   return self.state:adjust(input, actual, "'for' " .. bound .. " expression")
 end
 
+-- A numeric for control variable is an integer or a float, or a C number in
+-- foreign code.
+local function Frame:numeric_control(index: syntax.Binding, ty: types.Type): boolean
+  if numeric(ty) or (self.raw and c_number(ty)) then return true end
+  self.state:problem(index.name.span, "ForType", "type of for control variable " .. index.name.text .. " must be integer or float")
+  return false
+end
+
 local function Frame:numeric_for(index: syntax.Binding, first: syntax.Expr, last: syntax.Expr,
                                   step: syntax.Expr?, body: syntax.Block): StatementKind?
   const declared? = index.annotation and self.state:resolve(index.annotation)
+  -- A written control type is checked before the bounds it types.
+  if declared and not self:numeric_control(index, declared) then return nil end
   const start? = self:bound(first, declared, "start")
   if not start then return nil end
   const ty = start.ty
-  if not numeric(ty) and not (self.raw and c_number(ty)) then
-    self.state:problem(index.name.span, "ForType", "type of for control variable " .. index.name.text .. " must be integer or float")
-    return nil
-  end
+  if not self:numeric_control(index, ty) then return nil end
   const finish? = self:bound(last, ty, "finish")
   local integer = ty:same(integer_type)
   local mode = integer and types.Step.integer() or types.Step.floating()

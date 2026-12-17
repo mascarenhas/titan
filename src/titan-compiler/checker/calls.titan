@@ -29,7 +29,20 @@ local function Frame:callee(expr: syntax.Expr, checked: Expression?, received: E
     return Callee.raw(raw), nil, nil, nil, nil
   end
   local access: Access?, computed: Expression?
-  const record_symbol? = self:record_namespace(expr)
+  const nominal? = self:nominal_namespace(expr)
+  local record_symbol: Symbol?
+  if nominal then
+    case nominal.kind when declaration(_, item) then
+      case item
+      when record_type() then record_symbol = nominal
+      when union_type(owner) then
+        -- A union names its variants; it has no constructor of its own.
+        self.state:problem(expr.span, "NotCallable", "'" .. expr.span:text() .. "' is not a function but " ..
+                           self.state:owner_type(owner):display())
+        return nil, nil, nil, nil, nil
+      end
+    end
+  end
   if record_symbol then
     case expr.kind
     when member(_, name) then access = self:constructor_access(record_symbol, name.span, false, expr)

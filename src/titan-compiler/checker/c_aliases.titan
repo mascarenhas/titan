@@ -98,14 +98,13 @@ local function Frame:c_value(name: syntax.Identifier, write: boolean): Access?
     self.state:problem(name.span, "MissingMember", "member '" .. name.text .. "' not found inside module 'ffi'")
     return nil
   end
-  local writable = false
-  case decl.category
-  when function_decl() then
+  case decl.category when function_decl() then
     if write then self.state:problem(name.span, "FunctionAssignment", "trying to assign to a function") end
     return Access(PlacePlan.c_value(decl), types.Type.foreign(cmodel.CType.pointer(decl.ty)), nil)
-  when lvalue(readonly) then writable = not readonly
   end
-  if write and not writable then
+  -- A C variable is written through its fields, elements, a pointer or a C
+  -- setter, never rebound by name.
+  if write then
     self.state:problem(name.span, "ReadonlyCValue", "cannot assign to foreign variable '" .. name.text .. "'")
   end
   if not self.raw then
