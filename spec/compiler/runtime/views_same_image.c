@@ -43,6 +43,14 @@ int same_image_long_name(lua_State *L) {
   return 0;
 }
 
+static const TitanLinkedModule dso_catalog_entries[1] = {
+  {"unrelated.entry", NULL, NULL},
+};
+
+const TitanLinkedModule *same_image_dso_catalog(void) {
+  return dso_catalog_entries;
+}
+
 #ifdef WITH_CO_LINKED_PROVIDER
 extern const TitanRuntimeModule *fixture_views_runtime(void);
 extern void *fixture_views_symbols(const char *);

@@ -739,10 +739,12 @@ typedef struct TitanLinkedModules {
 /* Prefer initialized state, a matching native preload descriptor, and the
 ** launcher's private linked-module set, in that order, before opening a
 ** fallback image. A NULL file permits only the initialized canonical lookup;
-** an empty file disables the caller's fallback. Without a launcher catalog,
-** native ABI 3 imports with an empty file check the caller's own dynamic image
-** for a co-linked provider before falling back to the installed Titan package
-** searcher. All successful lookups and checks preserve the Lua stack. */
+** an empty file disables the caller's fallback. Native ABI 3 imports with an
+** empty file check the caller's own dynamic image for a co-linked provider
+** before falling back to the installed Titan package searcher when either no
+** launcher catalog is present or the caller lives in a dynamic DSO distinct
+** from both the main executable and the catalog entry owner. All successful
+** lookups and checks preserve the Lua stack. */
 TITAN_RUNTIME_FUNC TitanModuleProvider titan_module_provider(lua_State *L,
     const char *module, const char *file);
 TITAN_RUNTIME_FUNC void *titan_module_symbol(lua_State *L,

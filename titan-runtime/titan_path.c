@@ -1581,22 +1581,24 @@ static TitanModuleProvider titan_path_find_linked_module(lua_State *L,
     if (linked != NULL) {
         const TitanLinkedModule *begin = linked->begin;
         const TitanLinkedModule *end = linked->end;
-        /* abi3_entry.c heap-allocates TitanLinkedModules in a Lua userdata;
-        ** entries (`begin`) live in the launcher executable's immutable image. */
-        *catalog_owner = begin != NULL ? (const void *)begin : (const void *)linked;
-        while (begin < end) {
-            const TitanLinkedModule *entry = begin + (end - begin) / 2;
-            int order = strcmp(module, entry->name);
-            if (order == 0) {
-                result.symbols = entry->symbols;
+        /* Only immutable catalog entry storage (`begin`) establishes ownership;
+        ** a NULL-begin catalog (whether static, stack, or heap) stays closed. */
+        *catalog_owner = (const void *)begin;
+        if (begin != NULL && end != NULL) {
+            while (begin < end) {
+                const TitanLinkedModule *entry = begin + (end - begin) / 2;
+                int order = strcmp(module, entry->name);
+                if (order == 0) {
+                    result.symbols = entry->symbols;
 #if !defined(TITAN_TARGET_BROWSER)
-                if (entry->provider != NULL)
-                    result.handle = loadlib(L, entry->provider);
+                    if (entry->provider != NULL)
+                        result.handle = loadlib(L, entry->provider);
 #endif
-                break;
+                    break;
+                }
+                if (order < 0) end = entry;
+                else begin = entry + 1;
             }
-            if (order < 0) end = entry;
-            else begin = entry + 1;
         }
     }
     return result;
@@ -1662,6 +1664,13 @@ static TitanModuleSymbols titan_path_same_image_symbols(lua_State *L,
 #else
     {
         Dl_info info;
+#if defined(__linux__) && defined(__GLIBC__)
+        struct link_map *caller_map = NULL;
+        if (dladdr1(caller_addr, &info, (void **)&caller_map, RTLD_DL_LINKMAP) != 0 &&
+            info.dli_fname != NULL && info.dli_fname[0] != '\0' &&
+            info.dli_fbase != NULL &&
+            caller_map != NULL && caller_map->l_prev != NULL) {
+#else
         if (dladdr(caller_addr, &info) != 0 &&
             info.dli_fname != NULL && info.dli_fname[0] != '\0' &&
             info.dli_fbase != NULL) {
@@ -1670,6 +1679,7 @@ static TitanModuleSymbols titan_path_same_image_symbols(lua_State *L,
                 lua_settop(L, top);
                 return NULL;
             }
+#endif
 #endif
             void *handle = dlopen(info.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
             if (handle != NULL) {
@@ -1720,6 +1730,14 @@ static int titan_path_is_external_dso(const void *catalog_owner,
     {
         Dl_info caller_info;
         Dl_info cat_info;
+#if defined(__linux__) && defined(__GLIBC__)
+        struct link_map *caller_map = NULL;
+        if (dladdr1(caller_addr, &caller_info, (void **)&caller_map, RTLD_DL_LINKMAP) == 0 ||
+            caller_info.dli_fname == NULL || caller_info.dli_fname[0] == '\0' ||
+            caller_info.dli_fbase == NULL ||
+            caller_map == NULL || caller_map->l_prev == NULL)
+            return 0;
+#else
         if (dladdr(caller_addr, &caller_info) == 0 ||
             caller_info.dli_fname == NULL || caller_info.dli_fname[0] == '\0' ||
             caller_info.dli_fbase == NULL)
@@ -1727,6 +1745,7 @@ static int titan_path_is_external_dso(const void *catalog_owner,
 #if defined(__APPLE__)
         if (caller_info.dli_fbase == (const void *)_dyld_get_image_header(0))
             return 0;
+#endif
 #endif
         if (dladdr(catalog_owner, &cat_info) == 0 || cat_info.dli_fbase == NULL)
             return 0;
