@@ -881,23 +881,43 @@ function main(args: ct.Args): integer return #args end
   when program() then
   else raise "expected standalone program via binary-provider main alias" end
 
-  -- 3. L5107 + L15092: generic main<|T|>, bad signatures, non-functions are NOT main;
+  -- 3. L5107 + L15092 + patch_066@512 (Item 62 #5): generic main<|T|>, bad signatures,
+  -- local main, method-only R:main, and non-functions report exact per-module reasons;
   -- second main rejected on program/infer, ALLOWED on -c (Product.objects())!
-  const bad_mains: const {string} = {
-    "function answer(): integer return 42 end\n",
-    "function main() end\n",
-    "function main<|T|>(args: {string}): integer return #args end\n",
-    "function main(...: string): integer return 0 end\n",
-    "function main(args: {string}?): integer return 0 end\n",
-    "main: integer = 1\n",
-    "record main x: integer end\n",
-    "type main = integer\n",
+  const bad_mains: const {{string}} = {
+    {"function answer(): integer return 42 end\n", "module 'bad' does not define 'main' and --test was not passed"},
+    {"function main(): integer return 0 end\n", "defines 'main' with signature '(): integer', expected '({string}): integer'"},
+    {"function main() end\n", "defines 'main' with signature '(): ()', expected '({string}): integer'"},
+    {"function main<|T|>(args: {string}): integer return #args end\n", "defines 'main' with signature '<|T|>({string}): integer', expected '({string}): integer'"},
+    {"function main(...: string): integer return 0 end\n", "defines 'main' with signature '(...: string): integer', expected '({string}): integer'"},
+    {"function main(args: {string}?): integer return 0 end\n", "defines 'main' with signature '({string}?): integer', expected '({string}): integer'"},
+    {"local function main(args: {string}): integer return #args end\n", "defines 'main' as a local function with signature '({string}): integer', expected an exported function with signature '({string}): integer'"},
+    {"record R x: integer end\nfunction R:main() end\n", "module 'bad' does not define 'main' and --test was not passed"},
+    {"const main: integer = 1\n", "defines 'main' as a variable of type 'integer', expected a function with signature '({string}): integer'"},
+    {"record main x: integer end\n", "defines 'main' as a record, expected a function with signature '({string}): integer'"},
+    {"type main = integer\n", "defines 'main' as a type alias, expected a function with signature '({string}): integer'"},
   }
   for i = 1, #bad_mains do
-    const f = resolver.memory({["src/bad.titan"] = bad_mains[i]})
+    const f = resolver.memory({["src/bad.titan"] = bad_mains[i][1]})
     const r_bad, _ = run_build(f, {}, build.Request({"bad"}, "out", build.Product.program("out/bad.mjs"), false))
-    expect_failed(r_bad, "MissingMain")
+    case r_bad
+    when failed(issues) then
+      test.assert(#issues > 0 and issue_label(issues[1]) == "MissingMain", issue_label(issues[1]))
+      const msg = issue_message(issues[1])
+      test.assert(strings.find(msg, bad_mains[i][2]) ~= nil, "case " .. i .. ": " .. msg)
+    else raise "expected MissingMain on case " .. i end
   end
+  const multi_none = resolver.memory({
+    ["src/x.titan"] = "function a(): integer return 1 end\n",
+    ["src/y.titan"] = "function b(): integer return 2 end\n",
+  })
+  const r_none, _ = run_build(multi_none, {}, build.Request({"x", "y"}, "out", build.Product.program("out/xy.mjs"), false))
+  case r_none
+  when failed(issues) then
+    test.assert(#issues > 0 and issue_label(issues[1]) == "MissingMain")
+    const msg = issue_message(issues[1])
+    test.assert(strings.find(msg, "none of the root modules ('x', 'y') define 'main'") ~= nil, msg)
+  else raise "expected MissingMain for multi-root without main" end
 
   const two_mains = resolver.memory({
     ["src/a.titan"] = "function main(_: {string}): integer return 0 end\n",

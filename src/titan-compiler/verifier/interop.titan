@@ -38,14 +38,52 @@ local function boxable(ty: types.Type): boolean
   else return true end
 end
 
+local function is_void_type(ty: cmodel.CType): boolean
+  case ty when void_type() then return true else return false end
+end
+
+local function is_function_type(ty: cmodel.CType): boolean
+  case ty when function_type() then return true else return false end
+end
+
+local function unqualified_c(ty: cmodel.CType): cmodel.CType
+  const base, immutable, volatile = cmodel.normalized(ty)
+  if immutable or volatile then return base end
+  return ty
+end
+
+-- C11 6.2.7 compatibility for function-pointer conversions and equality:
+-- top-level parameter qualifiers are ignored and unknown/known array extents match.
+local function c_compatible(a: cmodel.CType, b: cmodel.CType): boolean
+  if a:same(b) then return true end
+  const x, x_const, x_volatile = cmodel.normalized(a)
+  const y, y_const, y_volatile = cmodel.normalized(b)
+  if x_const ~= y_const or x_volatile ~= y_volatile then return false end
+  case x
+  when pointer(p) then case y when pointer(q) then return c_compatible(p, q) end
+  when array(p, n) then case y when array(q, m) then return (n == nil or m == nil or n == m) and c_compatible(p, q) end
+  when function_type(f) then
+    case y when function_type(g) then
+      if #f.inputs ~= #g.inputs or f.variadic ~= g.variadic or not c_compatible(f.result, g.result) then return false end
+      for i = 1, #f.inputs do
+        if not c_compatible(unqualified_c(f.inputs[i]), unqualified_c(g.inputs[i])) then return false end
+      end
+      return true
+    end
+  else return x:same(y) end
+  return false
+end
+
 local function pointer_conversion(a: cmodel.CType, b: cmodel.CType): boolean
   const left?, right? = element_of(a), element_of(b)
   if not left or not right then return false end
   const src, sc, sv = cmodel.normalized(left)
   const dst, dc, dv = cmodel.normalized(right)
+  if is_function_type(src) or is_function_type(dst) then
+    if is_void_type(src) or is_void_type(dst) then return true end
+    return c_compatible(left, right)
+  end
   if (sc and not dc) or (sv and not dv) then return false end
-  case src when function_type() then case dst when void_type() then return true else return src:same(dst) end end
-  case dst when function_type() then case src when void_type() then return true else return false end end
   return true
 end
 
@@ -94,14 +132,6 @@ local function Graph:c_arithmetic(kind: tir.Arithmetic, a: tir.Def, b: tir.Def, 
   raise problem(span, "COperator", "inconsistent promoted C operands or result")
 end
 
-local function is_void_type(ty: cmodel.CType): boolean
-  case ty when void_type() then return true else return false end
-end
-
-local function is_function_type(ty: cmodel.CType): boolean
-  case ty when function_type() then return true else return false end
-end
-
 local function Graph:c_compare(kind: tir.Predicate, a: tir.Def, b: tir.Def, out: const {tir.Def}, span: source.Span)
   const x, y = foreign_type(a.ty, span), foreign_type(b.ty, span)
   if self.module.physical then ordinary_carrier(a); ordinary_carrier(b) end
@@ -110,7 +140,7 @@ local function Graph:c_compare(kind: tir.Predicate, a: tir.Def, b: tir.Def, out:
   if p and q then
     const left, right = cmodel.normalized(p), (cmodel.normalized(q))
     if is_function_type(left) or is_function_type(right) then
-      valid = equality(kind) and left:same(right)
+      valid = equality(kind) and c_compatible(p, q)
     else
       valid = equality(kind) or (not is_void_type(left) and not is_void_type(right) and left:same(right))
     end

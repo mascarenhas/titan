@@ -62,6 +62,184 @@ local function has_main(view: types.InterfaceSnapshot): boolean
   return false
 end
 
+local function format_main_type(ty: types.Type): string
+  case ty
+  when option(inner) then
+    case inner
+    when callable() then return "(" .. format_main_type(inner) .. ")?"
+    when foreign() then return "(" .. format_main_type(inner) .. ")?"
+    when owned() then return "(" .. format_main_type(inner) .. ")?"
+    else return format_main_type(inner) .. "?"
+    end
+  when array(qualifier, element) then
+    local prefix = ""
+    case qualifier
+    when immutable() then prefix = "const "
+    when view() then prefix = "const? "
+    end
+    return prefix .. "{" .. format_main_type(element) .. "}"
+  when map(key, element) then
+    return "{" .. format_main_type(key) .. ": " .. format_main_type(element) .. "}"
+  when callable(sig) then
+    return "function" .. format_main_sig(sig, nil)
+  when nominal(owner, args) then
+    const base = owner.module .. "." .. owner.name
+    if #args == 0 then return base end
+    const out = strings.writer()
+    defer out:close()
+    out:write(base .. "<|")
+    for i = 1, #args do
+      if i > 1 then out:write(", ") end
+      out:write(format_main_type(args[i]))
+    end
+    out:write("|>")
+    return out:drain()
+  else return ty:display()
+  end
+end
+
+local function format_main_sig(sig: types.Signature, scheme: types.Scheme?): string
+  const out = strings.writer()
+  defer out:close()
+  if scheme and #scheme.parameters > 0 then
+    out:write("<|")
+    for i = 1, #scheme.parameters do
+      if i > 1 then out:write(", ") end
+      out:write(scheme.parameters[i].name)
+    end
+    out:write("|>")
+  end
+  out:write("(")
+  for i = 1, #sig.inputs do
+    if i > 1 then out:write(", ") end
+    out:write(format_main_type(sig.inputs[i]))
+  end
+  if sig.vararg then
+    if #sig.inputs > 0 then out:write(", ") end
+    out:write("...: " .. format_main_type(sig.vararg))
+  end
+  out:write("): ")
+  if #sig.results == 0 and not sig.flex then
+    out:write("()")
+  elseif #sig.results == 1 and not sig.flex then
+    out:write(format_main_type(sig.results[1]))
+  else
+    out:write("(")
+    for i = 1, #sig.results do
+      if i > 1 then out:write(", ") end
+      out:write(format_main_type(sig.results[i]))
+    end
+    if sig.flex then
+      if #sig.results > 0 then out:write(", ") end
+      out:write("...: " .. format_main_type(sig.flex))
+    end
+    out:write(")")
+  end
+  return out:drain()
+end
+
+local function describe_main_entry(modname: string, entries: const {types.Export}, is_local: boolean): string?
+  for i = 1, #entries do
+    case entries[i]
+    when func(symbol) then
+      if not symbol.owner and symbol.name == "main" then
+        const sig = format_main_sig(symbol.declared, symbol.scheme)
+        if is_local then
+          return "module '" .. modname .. "' defines 'main' as a local function with signature '" ..
+                 sig .. "', expected an exported function with signature '({string}): integer'"
+        end
+        return "module '" .. modname .. "' defines 'main' with signature '" ..
+               sig .. "', expected '({string}): integer'"
+      end
+    when variable(vname, vty) then
+      if vname == "main" then
+        return "module '" .. modname .. "' defines 'main' as a variable of type '" ..
+               format_main_type(vty) .. "', expected a function with signature '({string}): integer'"
+      end
+    when record_type(owner) then
+      if owner.name == "main" then
+        return "module '" .. modname .. "' defines 'main' as a record, expected a function with signature '({string}): integer'"
+      end
+    when union_type(owner) then
+      if owner.name == "main" then
+        return "module '" .. modname .. "' defines 'main' as a union, expected a function with signature '({string}): integer'"
+      end
+    when interface_type(owner) then
+      if owner.name == "main" then
+        return "module '" .. modname .. "' defines 'main' as an interface, expected a function with signature '({string}): integer'"
+      end
+    when alias(aname) then
+      if aname == "main" then
+        return "module '" .. modname .. "' defines 'main' as a type alias, expected a function with signature '({string}): integer'"
+      end
+    when raw(entry) then
+      if entry.name == "main" then
+        return "module '" .. modname .. "' defines 'main' as a foreign function, expected a function with signature '({string}): integer'"
+      end
+    end
+  end
+  return nil
+end
+
+local function describe_main_root(name: string, item: resolver.SourceModule): string?
+  const pub_msg? = describe_main_entry(name, item.checked:declared_interface().exports, false)
+  if pub_msg then return pub_msg end
+  case item.checked:source_view()
+  when source(_, priv) then
+    const priv_msg? = describe_main_entry(name, priv, true)
+    if priv_msg then return priv_msg end
+  end
+  for i = 1, #item.tree.declarations do
+    case item.tree.declarations[i].kind
+    when import_module(id) then
+      if id.text == "main" then
+        return "module '" .. name .. "' defines 'main' as an import, expected a function with signature '({string}): integer'"
+      end
+    when c_alias(id) then
+      if id.text == "main" then
+        return "module '" .. name .. "' defines 'main' as a foreign type alias, expected a function with signature '({string}): integer'"
+      end
+    end
+  end
+  return nil
+end
+
+local function Job:missing_main_message(): string
+  const prefix = "--exe is only valid when compiling a standalone or test executable"
+  const details: {string} = {}
+  for i = 1, #self.roots do
+    const name = self.roots[i]
+    const item? = self.by_name[name]
+    if item then
+      const detail? = describe_main_root(name, item)
+      if detail then details[#details + 1] = detail end
+    end
+  end
+  if #details > 0 then
+    const out = strings.writer()
+    defer out:close()
+    out:write(prefix .. ": ")
+    for i = 1, #details do
+      if i > 1 then out:write("; ") end
+      out:write(details[i])
+    end
+    return out:drain()
+  elseif #self.roots == 1 then
+    return prefix .. ": module '" .. self.roots[1] .. "' does not define 'main' and --test was not passed"
+  elseif #self.roots > 1 then
+    const out = strings.writer()
+    defer out:close()
+    out:write(prefix .. ": none of the root modules (")
+    for i = 1, #self.roots do
+      if i > 1 then out:write(", ") end
+      out:write("'" .. self.roots[i] .. "'")
+    end
+    out:write(") define 'main' and --test was not passed")
+    return out:drain()
+  end
+  return prefix
+end
+
 -- Compare only complete dotted components. A public prefix may end in a
 -- component called 'titan' even though that spelling is reserved on imports.
 local function common_prefix(roots: const {string}): string
@@ -230,7 +408,7 @@ local function Job:plan()
   self.obligations = take<|resolver.Obligations|>(self.graph:obligations(obligation_roots, library, self.cancel))
   case self.request.product
   when program(filename) then
-    if not self.entry then fail("MissingMain", "no requested module declares main(args: {string}): integer") end
+    if not self.entry then fail("MissingMain", self:missing_main_message()) end
     if #filename == 0 then fail("ProgramPath", "executable path cannot be empty") end
     case spec.object_format
     when wasm() then if strings.sub(filename, -4) ~= ".mjs" then fail("ProgramPath", "browser executable path must end in .mjs") end

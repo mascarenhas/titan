@@ -625,6 +625,44 @@ await runCases(logPath, [
     assert.equal(hits(optHits), 4, 'swapping WASM_OPT must invalidate browser --test cert');
     runBrowser(join(root, 'out-br-test/sample_test.mjs'), 1);
   }],
+  ['cli.driver.test_patch066_exe_missing_main_diagnostics_fresh_and_incremental', async () => {
+    // Item 62 #5 (spec/coder/patch_066_spec.lua@512): specific --exe mismatch
+    // reasons on both fresh and cached incremental object metadata.
+    const src = 'exe-diag';
+    write(`${src}/bad_sig.titan`, 'function main(): integer return 0 end\n');
+    write(`${src}/opt_sig.titan`, 'function main(args: {string}?): integer return 0 end\n');
+    write(`${src}/var_main.titan`, 'const main: integer = 1\n');
+    write(`${src}/local_main.titan`, 'local function main(args: {string}): integer return #args end\n');
+    write(`${src}/method_only.titan`, 'record R x: integer end\nfunction R:main() end\n');
+    write(`${src}/no_main.titan`, 'function helper(): integer return 1 end\n');
+    write(`${src}/good_main.titan`, 'function main(_: {string}): integer return 0 end\n');
+    const exe = join(root, 'exe-diag-out/app');
+
+    const badSig = runRaw(['--target-pack', resolve(linuxPack), '-t', src, '-o', 'exe-o1', '--exe', exe, 'bad_sig'], 1, cleanEnv());
+    assert.ok(badSig.stderr.includes("defines 'main' with signature '(): integer', expected '({string}): integer'"), badSig.stderr);
+
+    const optSig = runRaw(['--target-pack', resolve(linuxPack), '-t', src, '-o', 'exe-o-opt', '--exe', exe, 'opt_sig'], 1, cleanEnv());
+    assert.ok(optSig.stderr.includes("defines 'main' with signature '({string}?): integer', expected '({string}): integer'"), optSig.stderr);
+
+    const locMain = runRaw(['--target-pack', resolve(linuxPack), '-t', src, '-o', 'exe-o-loc', '--exe', exe, 'local_main'], 1, cleanEnv());
+    assert.ok(locMain.stderr.includes("defines 'main' as a local function with signature '({string}): integer'"), locMain.stderr);
+
+    const methOnly = runRaw(['--target-pack', resolve(linuxPack), '-t', src, '-o', 'exe-o-meth', '--exe', exe, 'method_only'], 1, cleanEnv());
+    assert.ok(methOnly.stderr.includes("module 'method_only' does not define 'main'"), methOnly.stderr);
+
+    // Cached incremental objects: bad_sig and var_main still report exact reasons!
+    runRaw(['--target-pack', resolve(linuxPack), '-t', src, '-o', 'exe-o2', '-c', '--incremental', 'bad_sig'], 0, cleanEnv());
+    const incBad = runRaw(['--target-pack', resolve(linuxPack), '-t', src, '-o', 'exe-o2', '--incremental', '--exe', exe, 'bad_sig'], 1, cleanEnv());
+    assert.ok(incBad.stderr.includes("defines 'main' with signature '(): integer', expected '({string}): integer'"), incBad.stderr);
+
+    runRaw(['--target-pack', resolve(linuxPack), '-t', src, '-o', 'exe-o2v', '-c', '--incremental', 'var_main'], 0, cleanEnv());
+    const incVar = runRaw(['--target-pack', resolve(linuxPack), '-t', src, '-o', 'exe-o2v', '--incremental', '--exe', exe, 'var_main'], 1, cleanEnv());
+    assert.ok(incVar.stderr.includes("defines 'main' as a variable of type 'integer'"), incVar.stderr);
+
+    // Multi-root with exactly one valid main succeeds with --exe!
+    runRaw(['--target-pack', resolve(linuxPack), '-t', src, '-o', 'exe-o3', '--exe', exe, 'no_main', 'good_main'], 0, cleanEnv());
+    assert.equal(spawnSync(exe, [], { encoding: 'utf8' }).status, 0);
+  }],
 ]);
 
 console.log('PASS: driver Batch 3A R2 CLI regressions (#1976/#1984/#2001-#2005)');
