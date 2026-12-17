@@ -115,14 +115,12 @@ async function cleanChromium(result) {
 test("Windows engine jobs validate descriptors, retain native IPC and retire engine on either owner loss",
     { skip: !windows && "platform: requires Windows Job Objects" }, async t => {
     const helper = resolve(dirname(runner), "../../../bin/titan-browser-job.exe");
-    const providerPath = resolve(dirname(runner), "../../titan/0.6");
     for (const [name, slot] of [["engine", 3], ["acknowledgement", 4], ["owner", 5]]) {
         await t.test(`rejects unopened ${name} descriptor`, () => {
             const stdio = ["ignore", "pipe", "pipe", "pipe", "pipe", "pipe"];
             stdio[slot] = "ignore";
             const result = spawnSync(helper, [process.execPath, "-e", "console.log('engine reached')"], {
                 windowsHide: true, stdio, timeout: 10000, encoding: "utf8",
-                env: { ...process.env, TITAN_PATH_0_6: providerPath },
             });
             assert.ifError(result.error);
             assert.equal(result.status, 125, result.stderr);
@@ -134,7 +132,6 @@ test("Windows engine jobs validate descriptors, retain native IPC and retire eng
         const worker = "require('node:fs').closeSync(4); setInterval(() => {}, 1000)";
         const child = spawn(helper, [process.execPath, "-e", worker], {
             detached: true, windowsHide: true, stdio: ["ignore", "ignore", "pipe", "pipe", "pipe", "pipe", "pipe"],
-            env: { ...process.env, TITAN_PATH_0_6: providerPath },
         });
         const closed = new Promise((resolve, reject) => {
             child.once("error", reject); child.once("close", resolve);
@@ -160,16 +157,20 @@ test("Windows engine jobs validate descriptors, retain native IPC and retire eng
         const path = mode === "ipc" ? "C:\\caller λ;;C:\\with space\\" : mode === "ipc-empty" ? "" : undefined;
         const worker = ipc
             ? `process.on('message', value => process.send({value, argv: process.argv.slice(1),
-                path: process.env.TITAN_PATH_0_6 ?? null, saved: process.env.TITAN_BROWSER_JOB_SAVED_PATH ?? null},
+                path: process.env.TITAN_PATH_0_7 ?? null, saved: process.env.TITAN_BROWSER_JOB_SAVED_PATH ?? null},
                 () => process.exit(37)))`
             : `const child = require('node:child_process').spawn(process.execPath,
                 ['-e', 'setInterval(() => {}, 1000)'], {detached: true, stdio: 'ignore'});
                console.log(process.pid + ' ' + child.pid); setInterval(() => {}, 1000)`;
+        const env = { ...process.env };
+        for (const key of Object.keys(env)) {
+            if (key.toUpperCase() === "TITAN_PATH_0_7" || key.toUpperCase() === "TITAN_BROWSER_JOB_SAVED_PATH") delete env[key];
+        }
+        if (path !== undefined) env.TITAN_PATH_0_7 = path;
         const child = spawn(helper, [process.execPath, "-e", worker, "--", ...argv], {
             windowsHide: true,
             stdio: ["ignore", "pipe", "pipe", ...(ipc ? ["ipc"] : []), "pipe", "pipe"],
-            env: { ...process.env, TITAN_PATH_0_6: providerPath,
-                TITAN_BROWSER_JOB_SAVED_PATH: path === undefined ? "0" : `1${path}` },
+            env,
         });
         const closed = new Promise((resolve, reject) => {
             child.once("error", reject); child.once("close", resolve);

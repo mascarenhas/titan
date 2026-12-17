@@ -297,7 +297,7 @@ export class Destination {
         assert(nativePrefix && existsSync(join(nativePrefix, 'bin/titanc.exe')),
           'Windows browser SDK requires an installed native titanc.exe (set PREFIX or TITAN_NATIVE_PREFIX)');
         const jobOut = dir(join(root, 'windows-job'));
-        const jobExe = join(jobOut, 'bin/titan-browser-job.exe');
+        const jobExe = join(dir(join(root, 'windows-job-bin')), 'titan-browser-job.exe');
         const mingwInc = join(process.env.MINGW_PREFIX || 'C:/msys64/clang64', 'include');
         const jobEnv = {
           PATH: `${join(nativePrefix, 'bin')};${dirname(clang)}`,
@@ -306,14 +306,17 @@ export class Destination {
           TITAN_CLANG: clang, TITAN_AR: ar, TITAN_LLD: process.env.LD_LLD || join(dirname(clang), 'ld.lld.exe'),
           TITAN_CLANG_RESOURCES: this.tools.resources,
           TITAN_SYSTEM_INCLUDES: existsSync(mingwInc) ? mingwInc : '',
+          ...(process.env.TEMP ? {TEMP: process.env.TEMP} : {}),
+          ...(process.env.TMP ? {TMP: process.env.TMP} : {}),
           ...(process.env.SystemRoot ? {SystemRoot: process.env.SystemRoot} : {}),
+          ...(process.env.WINDIR ? {WINDIR: process.env.WINDIR} : {}),
         };
         runNative(join(nativePrefix, 'bin/titanc.exe'), [
           '-q', '--target', 'windows', '--no-uv-bootstrap', '-t', resolve('titan-runtime/browser'),
           '-o', jobOut, '--exe', jobExe, '_titan_browser.windows_job',
         ], {cwd: root, env: jobEnv});
+        // ABI 3 --exe embeds _titan_browser.windows_job directly into the executable (no separate DLL).
         copy(jobExe, join(this.prefix, 'bin/titan-browser-job.exe'));
-        copy(join(jobOut, '_titan_browser/windows_job.dll'), join(this.prefix, 'lib/titan/0.7/_titan_browser/windows_job.dll'));
         this.windowsNativePrefix = nativePrefix;
       }
       this.tools.sdk = this.sdk;
@@ -546,7 +549,10 @@ end\n`;
     // Exercise the installed browser runner end-to-end (including bin/titan-browser-job.exe on Windows).
     const runnerEnv = process.platform === 'win32'
       ? {PATH: `${join(prefix, 'bin')};${join(stage.windowsNativePrefix, 'bin')}`,
-         ...(process.env.SystemRoot ? {SystemRoot: process.env.SystemRoot} : {})}
+         ...(process.env.TEMP ? {TEMP: process.env.TEMP} : {}),
+         ...(process.env.TMP ? {TMP: process.env.TMP} : {}),
+         ...(process.env.SystemRoot ? {SystemRoot: process.env.SystemRoot} : {}),
+         ...(process.env.WINDIR ? {WINDIR: process.env.WINDIR} : {})}
       : {PATH: dir(join(root, 'runner-empty')), HOME: process.env.HOME, TMPDIR: process.env.TMPDIR};
     runNative(process.execPath, [join(sdk, 'titan-browser-run.mjs'), '--engine', 'node', '--timeout', '60000',
       '--grace', '0', '--root', app, join(app, 'run.mjs')], {cwd: app, env: runnerEnv}, 37);

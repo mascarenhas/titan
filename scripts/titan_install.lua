@@ -269,7 +269,6 @@ local function sdk_pack(relative)
             head == "titan-browser-run" or head == "absent-modules" or head == "libtitan-lpeglabel.a") then
             return browser_pack
         end
-        if native == "_titan_browser/windows_job.dll" then return browser_pack end
     end
     local tool = relative:gsub("%.exe$", "")
     if tool == "bin/titanc" or tool == "bin/titanc-driver" or
@@ -1271,10 +1270,8 @@ function installer.uninstall_browser_sdk(sdk_tree, release)
         paths[#paths + 1] = destination .. "/" .. asset
     end
     for _, name in ipairs(installer.browser_sdk_owned) do append(relative .. "/" .. name) end
-    local windows_provider = windows and "lib/titan/" .. release .. "/_titan_browser"
-    if windows_provider then
+    if windows then
         append("bin/titan-browser-job.exe")
-        append(windows_provider .. "/windows_job.dll")
     end
     for _, path in ipairs(paths) do
         local mode = lfs.symlinkattributes(path, "mode")
@@ -1288,7 +1285,6 @@ function installer.uninstall_browser_sdk(sdk_tree, release)
             if not deleted then return nil, "cannot remove " .. path .. ": " .. tostring(message) end
         end
     end
-    if windows_provider then lfs.rmdir(destination .. "/" .. windows_provider) end
     lfs.rmdir(destination .. "/" .. relative)
     lfs.rmdir(destination .. "/lib/titan-browser")
     return true
