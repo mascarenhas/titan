@@ -1241,94 +1241,11 @@ end
 -- root scope (argument evaluation and body) at its continuation and ancestor
 -- unwind targets, after the target publishes its own incoming parameters.
 -- Demanded result roots and enclosing locals stay live in the caller.
-local record CleanupLiveness
-  const index_of: {tir.Block: integer}
-  const succs: {{integer}}
-  const per_block_code: {{tir.Inst}}
-  const save_region: {integer: tir.Region}
-  const save_action: {integer: tir.Action}
-  const cleanup_idx: {tir.Region: integer}
-  const dispatch_idx: {tir.Region: integer}
-  const dispatch_arms: {tir.Region: const {tir.Resume}}
-  const cleanup_nodes: {tir.Region: {integer}}
-  const cleanup_set: {tir.Region: {integer: boolean}}
-  const cleanup_own: {tir.Region: {tir.Home: boolean}}
-  const t_live_in: {{tir.Home: boolean}}
-  const t_term_kill: {{tir.Home: boolean}}
-  const t_term_use: {{tir.Home: boolean}}
-  const step_back: function(tir.Op, {tir.Home: boolean})
-end
-
-local function CleanupLiveness:own(region: tir.Region, outer_in: {integer: {tir.Home: boolean}}?,
-                                   outer_set: {integer: boolean}?, active: {tir.Region: boolean}): {tir.Home: boolean}
-  const nodes? = self.cleanup_nodes[region]
-  if not nodes or active[region] then return {} end
-  active[region] = true
-  const member = self.cleanup_set[region]
-  const d_idx? = self.dispatch_idx[region]
-  const c_idx = self.cleanup_idx[region]
-  const own_in: {integer: {tir.Home: boolean}} = {}
-  for j = 1, #nodes do own_in[nodes[j]] = {} end
-  const live_at = function(idx: integer): {tir.Home: boolean}
-    if member[idx] then return own_in[idx] end
-    if outer_set and outer_in and outer_set[idx] then return outer_in[idx] end
-    return self.t_live_in[idx]
-  end
-  const scoped_set: {integer: boolean} = {}
-  if outer_set then for idx in iteration.pairs(outer_set) do scoped_set[idx] = true end end
-  for idx in iteration.pairs(member) do scoped_set[idx] = true end
-  local local_changed = true
-  while local_changed do
-    local_changed = false
-    for j = #nodes, 1, -1 do
-      const b = nodes[j]
-      const cur: {tir.Home: boolean} = {}
-      if b ~= d_idx then
-        const sr? = self.save_region[b]
-        if sr and sr ~= region and self.cleanup_idx[sr] then
-          const inner_c = self.cleanup_idx[sr]
-          const inner_live = live_at(inner_c)
-          local own_sr: {tir.Home: boolean}
-          if scoped_set[inner_c] then
-            const merged_in: {integer: {tir.Home: boolean}} = {}
-            if outer_in then for k, v in iteration.pairs(outer_in) do merged_in[k] = v end end
-            for k, v in iteration.pairs(own_in) do merged_in[k] = v end
-            own_sr = self:own(sr, merged_in, scoped_set, active)
-          else
-            own_sr = self.cleanup_own[sr]
-          end
-          for h in iteration.pairs(own_sr) do cur[h] = true end
-          const arms? = self.dispatch_arms[sr]
-          const act = self.save_action[b]
-          if arms then
-            for a = 1, #arms do
-              if arms[a].action == act then
-                const t_set = live_at(self.index_of[arms[a].target.target])
-                for h in iteration.pairs(t_set) do
-                  if inner_live[h] then cur[h] = true end
-                end
-              end
-            end
-          end
-        else
-          const es = self.succs[b]
-          for e = 1, #es do
-            for h in iteration.pairs(live_at(es[e])) do cur[h] = true end
-          end
-        end
-      end
-      for h in iteration.pairs(self.t_term_kill[b]) do cur[h] = nil end
-      for h in iteration.pairs(self.t_term_use[b]) do cur[h] = true end
-      const code = self.per_block_code[b]
-      for k = #code, 1, -1 do self.step_back(code[k].op, cur) end
-      const prev = own_in[b]
-      for h in iteration.pairs(cur) do
-        if not prev[h] then prev[h], local_changed = true, true end
-      end
-    end
-  end
-  active[region] = nil
-  return own_in[c_idx]
+local record CleanupContext
+  const nested: const {tir.Region}
+  const in_nested: {tir.Region: boolean}
+  const parent_ctx: {tir.Region: tir.Region}
+  const ctx_in: {tir.Region: {integer: {tir.Home: boolean}}}
 end
 
 local function is_escape_sink(term: tir.Term): boolean
@@ -1684,18 +1601,132 @@ local function seal_pending(pending: const {Pending}, entry: tir.Block, homes: {
         cleanup_nodes[region], cleanup_set[region], cleanup_own[region] = nodes, member, {}
       end
     end
-    const liveness = CleanupLiveness(index_of, succs, per_block_code, save_region, save_action,
-                                     cleanup_idx, dispatch_idx, dispatch_arms, cleanup_nodes,
-                                     cleanup_set, cleanup_own, t_live_in, t_term_kill,
-                                     t_term_use, step_back_tail)
+    -- Precompute each cleanup region's fixed lexical nesting context once.
+    -- Solving all nested subregions in one monotone joint fixed point avoids
+    -- exponential recursive re-solving across nested save_exit arms.
+    const contexts: {tir.Region: CleanupContext} = {}
+    for r = 1, #region_list do
+      const root = region_list[r]
+      const root_set? = cleanup_set[root]
+      if root_set then
+        const nested: {tir.Region} = {}
+        const in_nested: {tir.Region: boolean} = {}
+        for j = 1, #region_list do
+          const cand = region_list[j]
+          const c_idx? = cleanup_idx[cand]
+          if c_idx and cleanup_nodes[cand] and root_set[c_idx] then
+            nested[#nested + 1] = cand
+            in_nested[cand] = true
+          end
+        end
+        -- Order innermost-first by cleanup subgraph size so joint sweeps settle rapidly.
+        for a = 2, #nested do
+          const item = nested[a]
+          const size = #cleanup_nodes[item]
+          local pos = a - 1
+          while pos >= 1 and #cleanup_nodes[nested[pos]] > size do
+            nested[pos + 1] = nested[pos]
+            pos = pos - 1
+          end
+          nested[pos + 1] = item
+        end
+        const parent_ctx: {tir.Region: tir.Region} = {}
+        const ctx_in: {tir.Region: {integer: {tir.Home: boolean}}} = {}
+        for a = 1, #nested do
+          const sub = nested[a]
+          const sub_nodes = cleanup_nodes[sub]
+          const table_in: {integer: {tir.Home: boolean}} = {}
+          for j = 1, #sub_nodes do table_in[sub_nodes[j]] = {} end
+          ctx_in[sub] = table_in
+          if sub ~= root then
+            const sub_c = cleanup_idx[sub]
+            local best: tir.Region?
+            local best_size = 0
+            for b_i = 1, #nested do
+              const enc = nested[b_i]
+              if enc ~= sub and cleanup_set[enc][sub_c] then
+                const enc_size = #cleanup_nodes[enc]
+                if not best or enc_size < best_size then best, best_size = enc, enc_size end
+              end
+            end
+            if best then parent_ctx[sub] = best end
+          end
+        end
+        contexts[root] = CleanupContext(nested as const {tir.Region}, in_nested, parent_ctx, ctx_in)
+      end
+    end
     local t_changed = true
     while t_changed do
       t_changed = false
       for r = 1, #region_list do
-        const region = region_list[r]
-        if cleanup_nodes[region] then
-          const summary = cleanup_own[region]
-          for h in iteration.pairs(liveness:own(region, nil, nil, {})) do
+        const root = region_list[r]
+        const ctx? = contexts[root]
+        if ctx then
+          const nested = ctx.nested
+          const in_nested = ctx.in_nested
+          const parent_ctx = ctx.parent_ctx
+          const ctx_in = ctx.ctx_in
+          const live_at = function(sub: tir.Region, idx: integer): {tir.Home: boolean}
+            local cur?: tir.Region = sub
+            while cur do
+              if cleanup_set[cur][idx] then return ctx_in[cur][idx] end
+              cur = parent_ctx[cur]
+            end
+            return t_live_in[idx]
+          end
+          local local_changed = true
+          while local_changed do
+            local_changed = false
+            for ni = 1, #nested do
+              const sub = nested[ni]
+              const nodes = cleanup_nodes[sub]
+              const sub_set = cleanup_set[sub]
+              const d_idx? = dispatch_idx[sub]
+              const own_in = ctx_in[sub]
+              for j = #nodes, 1, -1 do
+                const b = nodes[j]
+                const cur: {tir.Home: boolean} = {}
+                if b ~= d_idx then
+                  const sr? = save_region[b]
+                  if sr and sr ~= sub and cleanup_idx[sr] then
+                    const inner_c = cleanup_idx[sr]
+                    const inner_live = live_at(sub, inner_c)
+                    local own_sr: {tir.Home: boolean}
+                    if in_nested[sr] and sub_set[inner_c] then own_sr = ctx_in[sr][inner_c]
+                    else own_sr = cleanup_own[sr] end
+                    for h in iteration.pairs(own_sr) do cur[h] = true end
+                    const arms? = dispatch_arms[sr]
+                    const act = save_action[b]
+                    if arms then
+                      for a = 1, #arms do
+                        if arms[a].action == act then
+                          const t_set = live_at(sub, index_of[arms[a].target.target])
+                          for h in iteration.pairs(t_set) do
+                            if inner_live[h] then cur[h] = true end
+                          end
+                        end
+                      end
+                    end
+                  else
+                    const es = succs[b]
+                    for e = 1, #es do
+                      for h in iteration.pairs(live_at(sub, es[e])) do cur[h] = true end
+                    end
+                  end
+                end
+                for h in iteration.pairs(t_term_kill[b]) do cur[h] = nil end
+                for h in iteration.pairs(t_term_use[b]) do cur[h] = true end
+                const code = per_block_code[b]
+                for k = #code, 1, -1 do step_back_tail(code[k].op, cur) end
+                const prev = own_in[b]
+                for h in iteration.pairs(cur) do
+                  if not prev[h] then prev[h], local_changed = true, true end
+                end
+              end
+            end
+          end
+          const summary = cleanup_own[root]
+          for h in iteration.pairs(ctx_in[root][cleanup_idx[root]]) do
             if not summary[h] then summary[h], t_changed = true, true end
           end
         end

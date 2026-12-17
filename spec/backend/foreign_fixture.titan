@@ -546,4 +546,12 @@ function bad_nested_projection(): {value}
   return {sample, bits, -1, "0x1.4p+0"}
 end
 
+function rvalue_macro_index(i: integer): integer
+  return ffi.SAMPLE_MACRO.elements[i] as integer + ffi.SAMPLE_MACRO.value as integer
+end
+
+function rvalue_macro_const_ref(): integer
+  return ffi.pointed(ffi.SAMPLE_MACRO.elements[2]) as integer
+end
+
 function main(_: {string}): integer return 37 end

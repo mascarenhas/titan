@@ -98,7 +98,10 @@ local function Builder:c_place(receiver: checker.Expression, fields: {cmodel.CFi
       if borrowed then return CBase.address(borrowed) end
       const slot? = self.locations[binding]
       if slot then self:use_home(slot); return CBase.home(slot) end
-    when c_value(decl) then return CBase.address(self:c_global_address(decl, receiver.span))
+    when c_value(decl) then
+      if decl.category then
+        case decl.category when lvalue() then return CBase.address(self:c_global_address(decl, receiver.span)) end
+      end
     when c_field(outer, field) then
       const pointee? = pointer_type(outer.ty)
       if pointee then

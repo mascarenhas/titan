@@ -239,7 +239,9 @@ int check(void) {
         "assert(not pcall(m.checked,1e50) and not pcall(m.checked, 0/0))\n"
         "assert(m.single_round(0x4000004000000001) == 0x4000008000000000)\n"
         "local ok,why = pcall(m.missing); assert(not ok and why:find('cannot call a NULL C function pointer',1,true),why)\n"
-        "assert(m.callback(13) == 13)\n");
+        "assert(m.callback(13) == 13)\n"
+        "assert(m.rvalue_macro_index(1) == 16 and m.rvalue_macro_index(3) == 18 and m.rvalue_macro_const_ref() == 6)\n"
+        "assert(not pcall(m.rvalue_macro_index, 4) and not pcall(m.rvalue_macro_index, -1))\n");
     if (status != LUA_OK) {
         fprintf(stderr, "foreign client: %s\n", lua_tostring(L, -1));
     } else {
