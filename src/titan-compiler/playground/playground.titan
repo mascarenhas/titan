@@ -466,23 +466,32 @@ local function dts_cache_keys(files: {string: string}): (boolean, string, string
   return true, h_dts:finish(), h_usr:finish()
 end
 
-local function Service:run_dts(files: {string: string}): DtsResult
+local function Service:run_dts(files: {string: string}): (DtsResult?, string?)
   const has_dts, dts_fp, usr_fp = dts_cache_keys(files)
   const hook? = self.dts_hook
-  if not has_dts or not hook then return DtsResult({}, {}, nil, {}, {}, {}, {}) end
+  if not has_dts or not hook then return DtsResult({}, {}, nil, {}, {}, {}, {}), nil end
   const prev? = self.dts_cache
-  if prev and prev.dts_fp == dts_fp and prev.user_paths_fp == usr_fp then return prev.result end
+  if prev and prev.dts_fp == dts_fp and prev.user_paths_fp == usr_fp then return prev.result, nil end
   const gen = hook:generate(files)
+  for rel in iteration.pairs(gen.files) do
+    const bad? = validate_project_path(rel, self.packages)
+    if bad then return nil, bad end
+  end
+  for rel in iteration.pairs(gen.bindings) do
+    const bad? = validate_project_path(rel, self.packages)
+    if bad then return nil, bad end
+  end
   self.dts_cache = DtsCache(dts_fp, usr_fp, gen)
-  return gen
+  return gen, nil
 end
 
-local function Service:expand_files(files: {string: string}): ({string: string}, const {PgDiagnostic})
+local function Service:expand_files(files: {string: string}): ({string: string}?, const {PgDiagnostic}, string?)
   const merged: {string: string} = {}
   for k, v in iteration.pairs(files) do merged[k] = v end
-  const gen = self:run_dts(files)
+  const gen?, err? = self:run_dts(files)
+  if not gen or err then return nil, {}, err or "invalid generated project files" end
   for k, v in iteration.pairs(gen.files) do merged[k] = v end
-  return merged, gen.diagnostics
+  return merged, gen.diagnostics, nil
 end
 
 local function Service:ensure_snapshot(files: {string: string}, cancel: diagnostic.Cancel): diagnostic.Result<|CachedSnapshot|>
@@ -492,7 +501,8 @@ local function Service:ensure_snapshot(files: {string: string}, cancel: diagnost
   const prev? = self.cache
   if prev and prev.fingerprint == fp then return diagnostic.Result.ok(prev) end
 
-  const expanded, dts_diags = self:expand_files(files)
+  const expanded?, dts_diags, exp_err? = self:expand_files(files)
+  if not expanded or exp_err then return pg_failed("InvalidProject", exp_err or "invalid generated project files") end
   const vfs?, vfs_err? = build_vfs(expanded, self.bundle)
   if not vfs or vfs_err then return pg_failed("InvalidProject", vfs_err or "invalid project files") end
   const disc_res = discover_project_roots(vfs, expanded, self.bundle.target.source_label, cancel)
@@ -760,7 +770,9 @@ local function split_doc_tags(doc: types.Document?, decl_base: string?): (HoverO
       const parsed? = parse_origin_tag(tag.value)
       if parsed then
         const resolved? = resolve_origin_path(decl_base, parsed.path)
-        origin = HoverOrigin(resolved or parsed.path, parsed.line, parsed.col, parsed.end_col)
+        if resolved then
+          origin = HoverOrigin(resolved, parsed.line, parsed.col, parsed.end_col)
+        end
       end
     elseif tag.name ~= "module" and tag.name ~= "name" and tag.name ~= "class" then
       visible[#visible + 1] = tag
@@ -769,20 +781,23 @@ local function split_doc_tags(doc: types.Document?, decl_base: string?): (HoverO
   return origin, visible as const {types.Tag}
 end
 
-local function build_rich_hover(graph: resolver.Graph, current_mod: string, hover: analysis.Hover,
-                                def_range: analysis.Range?, fact: checker.Fact?): HoverResult
+local function build_rich_hover(graph: resolver.Graph, current_mod: string, user_files: {string: string},
+                                hover: analysis.Hover, def_range: analysis.Range?, fact: checker.Fact?): HoverResult
   const at = Span0(strip_project_prefix(hover.range.canonical_path), hover.range.first - 1, hover.range.limit - 1)
   local decl: Span0?
+  local decl_base: string? = nil
   if def_range then
-    decl = Span0(strip_project_prefix(def_range.canonical_path), def_range.first - 1, def_range.limit - 1)
+    const dpath = strip_project_prefix(def_range.canonical_path)
+    decl_base = dpath
+    if user_files[dpath] ~= nil then
+      decl = Span0(dpath, def_range.first - 1, def_range.limit - 1)
+    end
   end
   local summary: string?, description: string?
   if hover.documentation then
     if #hover.documentation.summary > 0 then summary = hover.documentation.summary end
     if #hover.documentation.description > 0 then description = hover.documentation.description end
   end
-  local decl_base: string? = nil
-  if decl then decl_base = decl.path end
   if not decl_base and fact then
     const owner_mod?, _ = fact:origin()
     if owner_mod then
@@ -1053,7 +1068,7 @@ function Service:hover(files: {string: string}, rel_path: string, offset: intege
     end
     const def_range? = an:definition(pt)
     const resolved_fact? = find_fact(graph, canonical, hv.range.first)
-    return diagnostic.Result.ok(build_rich_hover(graph, modname, hv, def_range, resolved_fact))
+    return diagnostic.Result.ok(build_rich_hover(graph, modname, files, hv, def_range, resolved_fact))
   end
 end
 
@@ -1232,7 +1247,8 @@ function Service:emit(files: {string: string}, identity_hex: string,
   if not key_bytes then return pg_failed("InvalidIdentity", "emit identity must be 64 lowercase hex characters") end
   const bad? = self:validate_files(files)
   if bad then return pg_failed("InvalidProject", bad) end
-  const expanded, dts_diags = self:expand_files(files)
+  const expanded?, dts_diags, exp_err? = self:expand_files(files)
+  if not expanded or exp_err then return pg_failed("InvalidProject", exp_err or "invalid generated project files") end
   const vfs?, vfs_err? = build_vfs(expanded, self.bundle)
   if not vfs or vfs_err then return pg_failed("InvalidProject", vfs_err or "invalid project files") end
   -- Resolve ONLY module `main` and its reached closure so unrelated broken or
@@ -1404,5 +1420,7 @@ end
 function Service:generate_dts(files: {string: string}, _: diagnostic.Cancel): diagnostic.Result<|DtsResult|>
   const bad? = self:validate_files(files)
   if bad then return pg_failed("InvalidProject", bad) end
-  return diagnostic.Result.ok(self:run_dts(files))
+  const gen?, err? = self:run_dts(files)
+  if not gen or err then return pg_failed("InvalidProject", err or "invalid generated project files") end
+  return diagnostic.Result.ok(gen)
 end

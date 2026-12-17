@@ -9,13 +9,14 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
-  existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync,
+  existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync,
   symlinkSync, writeFileSync,
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gunzipSync } from 'node:zlib';
 import { runCases } from './compiler_cases.mjs';
-import { parsePrintedCObjects, within } from './playground_sdk.mjs';
+import { parsePrintedCObjects, validRelativeArchive, within } from './playground_sdk.mjs';
 
 const [, , outRoot, browserSdkDir, titancBin, llvmWorkerFile, wasiSdkDir, prebuiltRunnerDir] = process.argv;
 assert(outRoot && browserSdkDir && titancBin && llvmWorkerFile && wasiSdkDir,
@@ -40,9 +41,9 @@ const BROWSER_STDLIB_ROOTS = [
   'titan.thread', 'titan.timer', 'titan.transfer', 'titan.url', 'titan.websocket',
 ];
 
-function runSdk(args, envExtra = {}) {
+function runSdk(args, envExtra = {}, cwd = REPO_ROOT) {
   const res = spawnSync(process.execPath, [join(REPO_ROOT, 'scripts', 'playground_sdk.mjs'), ...args], {
-    cwd: REPO_ROOT,
+    cwd,
     encoding: 'utf8',
     env: {
       ...process.env,
@@ -157,6 +158,32 @@ const cases = [
       assert.equal(existsSync(join(recOut, '.titan.a.gz.stage')), false, 'stale .stage must be reclaimed');
       assert.equal(readFileSync(join(recOut, 'titan.a'), 'utf8'), 'legacy provider', 'legacy titan.a must survive failed retry');
 
+      // B4: hardlinked file in marked bundle output is refused before mutating unrelated inode!
+      const hlBundle = join(ws, 'hl-bundle');
+      const unrelatedBundle = join(ws, 'unrelated-bundle.txt');
+      writeFile(unrelatedBundle, 'do not touch bundle');
+      writeFile(join(hlBundle, '.playground-bundle'), '');
+      linkSync(unrelatedBundle, join(hlBundle, 'link-plan.json'));
+      const rHLB = runBundle(join(ws, 'build-unused'), hlBundle);
+      assert.notEqual(rHLB.status, 0);
+      assert.match(rHLB.out, /hardlinked/);
+      assert.equal(readFileSync(unrelatedBundle, 'utf8'), 'do not touch bundle');
+
+      // B6: --skip-smoke MUST still audit --llvm-worker and reject an 8-byte empty Wasm module!
+      const emptyWasm = join(ws, 'empty.wasm');
+      writeFileSync(emptyWasm, Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]));
+      const badWorkerOut = join(ws, 'bad-worker-out');
+      const rBadW = runSdk([
+        '--build-dir', join(ws, 'bad-worker-build'), '--out', badWorkerOut,
+        '--sdk', sdkDir, '--repo', REPO_ROOT, '--titanc', titanc, '--skip-smoke',
+        '--llvm-worker', emptyWasm,
+        ...(prebuiltRunner ? ['--playground-runner', prebuiltRunner] : []),
+        'titan.math',
+      ]);
+      assert.notEqual(rBadW.status, 0);
+      assert.match(rBadW.out, /missing required Wasm worker export/);
+      assert.equal(existsSync(join(badWorkerOut, 'link-plan.json')), false);
+
       // Confirm preflight refusals never created unused build/out directories!
       assert.equal(existsSync(join(ws, 'build-unused')), false);
       assert.equal(existsSync(freshOut), false);
@@ -182,6 +209,14 @@ const cases = [
       assert.equal(within('C:\\Work\\Out2\\a', 'c:/work/out', true), false);
       assert.equal(within('/tmp/a/b', '/tmp/a', false), true);
       assert.equal(within('/tmp/ab', '/tmp/a', false), false);
+
+      // B3: validRelativeArchive matches catalog.titan:101-131 rules strictly!
+      assert.equal(validRelativeArchive('demo.a'), 'demo');
+      assert.equal(validRelativeArchive('pkg/sub.a'), 'pkg.sub');
+      assert.equal(validRelativeArchive('TITAN.a'), 'TITAN');
+      for (const bad of ['1bad.a', 'demo.v2.a', 'titan.a', 'titan/json.a', 'pkg/titan.a', 'a//b.a', '/demo.a', '../demo.a']) {
+        assert.equal(validRelativeArchive(bad), null, `expected null for ${bad}`);
+      }
 
       // L2598: --provider overlap and symlink refusals!
       const ws = join(workRoot, 'prov-own');
@@ -237,6 +272,44 @@ const cases = [
       const r6 = runProv(join(ws, 'b-unused'), depDir, bundle, tree, ['--provider-path', depDir]);
       assert.notEqual(r6.status, 0);
       assert.match(r6.out, /overlaps a dependency provider directory/);
+
+      // B7 (L2598): symlink-then-`..` physical overlap control (`link_sub -> real/sub`, tree `link_sub/..`)!
+      const realDir = join(ws, 'real');
+      mkdirSync(join(realDir, 'sub'), { recursive: true });
+      writeFile(join(realDir, 'demo.titan'), 'function answer(): integer return 42 end\n');
+      const linkSub = join(ws, 'link_sub');
+      symlinkSync(join(realDir, 'sub'), linkSub);
+      const r7 = runProv(join(realDir, 'build'), join(ws, 'out-phys'), bundle, join(linkSub, '..'));
+      assert.notEqual(r7.status, 0);
+      assert.match(r7.out, /overlaps the provider source tree/);
+
+      // B3: invalid archive names and wrong-prefix root are refused BEFORE claiming directories!
+      for (const [badName, pat] of [
+        ['1bad.a', /invalid provider archive name/],
+        ['demo.v2.a', /invalid provider archive name/],
+        ['other.a', /does not belong to archive prefix/],
+      ]) {
+        const badOut = join(ws, `bad-out-${badName}`);
+        const rBadName = runSdk([
+          '--provider', bundle, '--build-dir', join(ws, 'b-unused'), '--out', badOut,
+          '--sdk', sdkDir, '--repo', REPO_ROOT, '--titanc', titanc, '--name', badName,
+          '--tree', tree, 'demo',
+        ]);
+        assert.notEqual(rBadName.status, 0);
+        assert.match(rBadName.out, pat);
+        assert.equal(existsSync(badOut), false);
+      }
+
+      // B4: hardlinked demo.lock.json in marked provider output is refused without touching unrelated.txt!
+      const hlOut = join(ws, 'hard-prov');
+      const unrelated = join(ws, 'unrelated.txt');
+      writeFile(unrelated, 'unrelated files must not be overwritten');
+      writeFile(join(hlOut, '.playground-provider'), '');
+      linkSync(unrelated, join(hlOut, 'demo.lock.json'));
+      const rHL = runProv(join(ws, 'b-unused'), hlOut, bundle, tree);
+      assert.notEqual(rHL.status, 0);
+      assert.match(rHL.out, /hardlinked/);
+      assert.equal(readFileSync(unrelated, 'utf8'), 'unrelated files must not be overwritten');
     },
   ],
   [
@@ -265,22 +338,53 @@ const cases = [
       ], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
       assert.equal(smokeRes.status, 0, `standalone playground_smoke failed:\n${smokeRes.stdout}${smokeRes.stderr}`);
 
-      // Also exercise standalone `--provider` mode packaging an external `demo.a` with C payload!
+      // B2: published titan.a.gz must contain ZERO host build-directory paths!
+      const rawTitanA = gunzipSync(readFileSync(join(oDir, 'titan.a.gz')));
+      assert.equal(rawTitanA.includes(Buffer.from(bDir, 'utf8')), false, `titan.a.gz leaked build dir '${bDir}'`);
+      assert.equal(rawTitanA.includes(Buffer.from(workRoot, 'utf8')), false, `titan.a.gz leaked work root '${workRoot}'`);
+
+      // B2 + B3: standalone `--provider` with literal "TTMD ordinary data" in BOTH Titan and C objects,
+      // relative `--build-dir`/`--out`/`--tree`, AND two-root byte-for-byte reproducibility!
       const provTree = join(workRoot, 'ext-demo');
-      writeFile(join(provTree, 'demo_c.h'), 'int demo_c_val(void);\n');
-      writeFile(join(provTree, 'demo_c.c'), '#include "demo_c.h"\nint demo_c_val(void) { return 77; }\n');
-      writeFile(join(provTree, 'demo.titan'), 'foreign import "demo_c.h"\nfunction val(): integer return ffi.demo_c_val() as integer end\n');
-      const provOut = join(workRoot, 'ext-prov-out');
-      const provRes = runSdk([
-        '--provider', oDir, '--build-dir', bDir, '--out', provOut, '--sdk', sdkDir,
+      writeFile(join(provTree, 'demo_c.h'), 'int demo_c_val(void); const char *demo_ttmd(void);\n');
+      writeFile(join(provTree, 'demo_c.c'),
+        '#include "demo_c.h"\nint demo_c_val(void) { return 77; }\n' +
+        'const char *demo_ttmd(void) { return "TTMD ordinary data"; }\n');
+      writeFile(join(provTree, 'demo.titan'),
+        'foreign import "demo_c.h"\n' +
+        'function marker(): string return "TTMD ordinary data" end\n' +
+        'function val(): integer return ffi.demo_c_val() as integer end\n');
+
+      // Run 1: relative `--build-dir`, `--out`, `--tree` from a scratch cwd (`rel-cwd`).
+      const relCwd = join(workRoot, 'rel-cwd');
+      mkdirSync(relCwd, { recursive: true });
+      const provRes1 = runSdk([
+        '--provider', oDir, '--build-dir', 'b-rel', '--out', 'out-rel', '--sdk', sdkDir,
+        '--repo', REPO_ROOT, '--titanc', titanc, '--name', 'demo.a', '--tree', '../ext-demo',
+        '--c-source', 'demo_c.c', 'demo',
+      ], {}, relCwd);
+      assert.equal(provRes1.status, 0, `relative --provider failed:\n${provRes1.out}`);
+      assert.match(provRes1.out, /playground-provider: wrote/);
+
+      // Run 2: completely distinct absolute build & output root!
+      const absBuild2 = join(workRoot, 'completely-different-build-root-2');
+      const absOut2 = join(workRoot, 'completely-different-out-root-2');
+      const provRes2 = runSdk([
+        '--provider', oDir, '--build-dir', absBuild2, '--out', absOut2, '--sdk', sdkDir,
         '--repo', REPO_ROOT, '--titanc', titanc, '--name', 'demo.a', '--tree', provTree,
         '--c-source', 'demo_c.c', 'demo',
       ]);
-      assert.equal(provRes.status, 0, `standalone --provider failed:\n${provRes.out}`);
-      assert.match(provRes.out, /playground-provider: wrote/);
-      assert.ok(lstatSync(join(provOut, 'demo.a.gz')).isFile());
-      assert.ok(lstatSync(join(provOut, 'demo_catalog.bin')).isFile());
-      assert.ok(lstatSync(join(provOut, 'demo.lock.json')).isFile());
+      assert.equal(provRes2.status, 0, `second-root --provider failed:\n${provRes2.out}`);
+
+      // Byte-for-byte identity across the two distinct roots + zero host build-path leakage!
+      for (const leaf of ['demo.a.gz', 'demo_catalog.bin', 'demo.lock.json']) {
+        const b1 = readFileSync(join(relCwd, 'out-rel', leaf));
+        const b2 = readFileSync(join(absOut2, leaf));
+        assert.equal(Buffer.compare(b1, b2), 0, `two-root mismatch on ${leaf}`);
+      }
+      const rawDemoA = gunzipSync(readFileSync(join(absOut2, 'demo.a.gz')));
+      assert.equal(rawDemoA.includes(Buffer.from(absBuild2, 'utf8')), false, `demo.a.gz leaked '${absBuild2}'`);
+      assert.equal(rawDemoA.includes(Buffer.from(workRoot, 'utf8')), false, `demo.a.gz leaked '${workRoot}'`);
     },
   ],
 ];

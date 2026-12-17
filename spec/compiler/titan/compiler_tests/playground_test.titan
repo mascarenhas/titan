@@ -615,6 +615,11 @@ end
 
 function MockDtsHook:generate(files: {string: string}): playground.DtsResult
   self.calls = self.calls + 1
+  if files["demo.d.ts"] then
+    return playground.DtsResult(
+        {["demo.browser.titan"] = "function other(): integer\n  return 7\nend\n"},
+        {}, nil, {}, {}, {}, {})
+  end
   const src? = files["api.d.ts"]
   if not src then return playground.DtsResult({}, {}, nil, {}, {}, {}, {}) end
   if strings.find(src, "unknown_bad_type") ~= nil then
@@ -639,7 +644,7 @@ function test_incremental_invalidation_union_variants_and_rich_hover(_: test.Con
   const dts_hook = MockDtsHook(0)
   const dts_spec = browser_spec()
   const dts_sdk_sha = strings.rep("f", 64)
-  const dts_sdk_cat, _ = make_sdk_catalog(dts_spec, dts_sdk_sha)
+  const dts_sdk_cat, dts_sdk_envs = make_sdk_catalog(dts_spec, dts_sdk_sha)
   const dts_bundle = expect_ok(playground.open_bundle(dts_spec, dts_sdk_cat, dts_sdk_sha, {}), "dts bundle")
   const dts_svc = playground.open(dts_bundle, dts_hook)
   const base_dts = "interface Calc { scale(x: number): number; }\n"
@@ -676,10 +681,33 @@ function test_incremental_invalidation_union_variants_and_rich_hover(_: test.Con
   const h_scale? = expect_ok(dts_svc:hover(dts_proj, "lib.titan", (h_scale_pos as integer), never), "dts hover")
   test.assert(h_scale ~= nil and (h_scale as playground.HoverResult).signature == "api.scale(x: float): float")
   const hs = h_scale as playground.HoverResult
+  test.assert(hs.declaration == nil, "generated .browser.titan hover must omit declaration span")
   test.assert(hs.origin ~= nil and (hs.origin as playground.HoverOrigin).path == "api.d.ts" and
               (hs.origin as playground.HoverOrigin).line == 1 and (hs.origin as playground.HoverOrigin).col == 18 and
               (hs.origin as playground.HoverOrigin).end_col == 23, "dts hover origin")
   test.assert(#hs.tags == 1 and hs.tags[1].name == "see" and hs.tags[1].value == "math", "dts hover visible tags")
+  -- Traversal @dts_origin outside project root is discarded (origin == nil) while user declaration stays intact.
+  const trav_api = "--- probe\n-- @dts_origin ../outside.d.ts:1:2:5\nfunction foo(): integer\n  return 10\nend\n"
+  const trav_main = 'local a = import "trav"\nfunction main(_: {string}): integer\n  return a.foo()\nend\n'
+  const trav_pos? = strings.find(trav_main, "foo()")
+  const h_trav? = expect_ok(dts_svc:hover({["trav.titan"] = trav_api, ["main.titan"] = trav_main},
+      "main.titan", (trav_pos as integer), never), "traversal hover")
+  test.assert(h_trav ~= nil and (h_trav as playground.HoverResult).origin == nil and
+              (h_trav as playground.HoverResult).declaration ~= nil, "traversal @dts_origin must be dropped")
+  -- B5: generated .browser.titan that shadows a loaded extra provider package is refused consistently
+  -- across generate_dts, check, and emit before caching/merging.
+  const demo_asset, _ = make_provider(dts_spec, dts_sdk_sha, "demo.a", strings.rep("9", 64), {
+    ["demo.titan"] = "function val(): integer\n  return 37\nend\n",
+  }, {"demo"}, dts_sdk_envs)
+  const demo_bundle = expect_ok(playground.open_bundle(dts_spec, dts_sdk_cat, dts_sdk_sha, {}, {demo_asset}), "demo bundle")
+  const demo_svc = playground.open(demo_bundle, MockDtsHook(0))
+  const shadow_proj = {
+    ["demo.d.ts"] = "declare function other(): number;\n",
+    ["main.titan"] = 'local d = import "demo"\nfunction main(_: {string}): integer\n  return d.val()\nend\n',
+  }
+  expect_err(demo_svc:generate_dts(shadow_proj, never), "shadows package 'demo'", "dts shadow generate_dts")
+  expect_err(demo_svc:check(shadow_proj, never), "shadows package 'demo'", "dts shadow check")
+  expect_err(demo_svc:emit(shadow_proj, strings.rep("a", 64), never), "shadows package 'demo'", "dts shadow emit")
   test.assert(#expect_ok(dts_svc:check({["api.d.ts"] = base_dts, ["main.titan"] = main_ok}, never), "dts del") > 0)
   test.assert(#expect_ok(dts_svc:check(dts_proj, never), "dts post-del recover") == 0)
   const em_dts = expect_ok(dts_svc:emit(dts_proj, strings.rep("a", 64), never), "dts emit")

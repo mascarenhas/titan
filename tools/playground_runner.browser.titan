@@ -75,6 +75,14 @@ local function first_error(issues: const {diagnostic.Issue}): string
   return "invalid browser target pack"
 end
 
+-- Check the framed operation tag without decoding the full request twice on
+-- ordinary `WireHost:handle` calls.
+local function is_load_dts_frame(payload: string): boolean
+  if #payload < 16 then return false end
+  const count, len = strings.unpack("<I4I4", payload, 1)
+  return (count as integer) >= 1 and (len as integer) == 8 and strings.sub(payload, 9, 16) == "load_dts"
+end
+
 function main(_args: {string}): integer
   const stream = FrameStream("", 1, false)
   const pack_bytes?, pack_bad = stream:next_frame()
@@ -106,11 +114,6 @@ function main(_args: {string}): integer
   end
   const active? = host
   if not active then return 1 end
-  local dts_hook: playground_dts.LuaDtsHook?
-  defer do
-    const h? = dts_hook
-    if h then h:close() end
-  end
   write_frame(playground.encode_frame({"ok"}))
   while true do
     const req?, bad = stream:next_frame()
@@ -119,18 +122,15 @@ function main(_args: {string}): integer
       return 1
     end
     if not req then return 0 end
-    const parts?, dec_err? = playground.decode_frame(req)
-    if not dec_err and parts and #parts >= 1 and parts[1] == "load_dts" then
-      if #parts ~= 2 then
-        write_frame(playground.encode_frame({"error", "malformed load_dts request"}))
+    if is_load_dts_frame(req) then
+      const parts?, dec_err? = playground.decode_frame(req)
+      if dec_err or not parts or #parts ~= 2 then
+        write_frame(playground.encode_frame({"error", dec_err or "malformed load_dts request"}))
       else
         const loaded?, load_err? = playground_dts.load(parts[2])
         if not loaded or load_err then
           write_frame(playground.encode_frame({"error", load_err or "failed to load dts bundle"}))
         else
-          const prev? = dts_hook
-          if prev then prev:close() end
-          dts_hook = loaded
           active:set_dts_hook(loaded)
           write_frame(playground.encode_frame({"ok", "true"}))
         end

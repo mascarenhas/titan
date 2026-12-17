@@ -1,8 +1,11 @@
 --- Audited pure-Lua `.d.ts` bridge for the browser playground Wasm runner.
--- Executes the bundled decoupled `titan-compiler/dts*.lua` generator inside an
--- isolated sandbox environment (pure Lua base/math/string/table/utf8 + private
--- LPegLabel from `titan_lpeglabel_open`, zero `io`/`os`/`debug` and zero
--- `titan.lua` / VFS / process linkage).
+-- Executes the trusted bundled `titan-compiler/dts*.lua` generator (loaded
+-- strictly in text-only `"t"` mode) inside a minimal pure-Lua `_ENV` (base/
+-- math/string/table/utf8 tables plus private LPegLabel from
+-- `titan_lpeglabel_open`, without `io`/`os`/`debug` or `titan.lua`).
+-- Note on trust model: sharing standard library tables in `_ENV` restricts
+-- accidental host access for trusted bundled compiler code; it is NOT a
+-- security sandbox against untrusted Lua code.
 foreign import "lua.h"
 foreign import "lauxlib.h"
 foreign import "stddef.h"
@@ -53,68 +56,106 @@ local function parse_nonneg_int(text: string): integer?
   return acc
 end
 
-local function stack_error_text(): string
-  const raw: value = ffi.lua_totvalue(L, -1)
-  if raw is string then return raw as string end
+local function error_text(err: value): string
+  if err is string then return err as string end
   return "dts bundle runtime error"
 end
 
+--- Traced owner holding the narrowed Lua `.d.ts` generator callable directly.
+-- No registry slots or manual release protocol are needed: the GC traces
+-- `generator` with the hook record, and every call goes through Titan's
+-- ordinary typed generic-call boundary under `catch`.
 record LuaDtsHook
-  local ref: integer
+  local const generator: function (string): string
 end
 
---- Release the Lua registry reference held by this `.d.ts` hook.
-function LuaDtsHook:close()
-  if self.ref ~= ffi.LUA_NOREF then
-    ffi.luaL_unref(L, ffi.LUA_REGISTRYINDEX, self.ref as foreign int)
-    self.ref = ffi.LUA_NOREF
-  end
-end
-
---- Load a bundled pure-Lua `dts-bundle.lua` chunk inside an isolated sandbox.
-function load(bundle_lua: string): (LuaDtsHook?, string?)
+-- Trusted raw Lua boundary: push the private LPegLabel C loader and copy it
+-- into a traced Titan `value` before restoring the Lua stack.
+-- Stack effect: net 0 (snapshots `top`, reserves +2, max height +1, restores
+-- `top` via `defer`). May allocate one C closure; never yields or calls Lua.
+local function lpeg_opener(): (value, string?)
   const top = ffi.lua_gettop(L)
   defer ffi.lua_settop(L, top)
-  if ffi.lua_checkstack(L, 8) == 0 then
+  if ffi.lua_checkstack(L, 2) == 0 then
+    return nil, "cannot reserve Lua stack for LPegLabel loader"
+  end
+  ffi.lua_pushcclosure(L, ffi.titan_lpeglabel_open, 0)
+  return ffi.lua_totvalue(L, -1), nil
+end
+
+-- Trusted raw Lua boundary: build a minimal pure-Lua `_ENV` with `lpeg_table`,
+-- compile `bundle_lua` strictly as text (`"t"` mode, rejecting bytecode), bind
+-- `_ENV` as upvalue 1, and copy the compiled chunk into a traced Titan `value`.
+-- Stack effect: net 0 (snapshots `top`, reserves +6, max height +3:
+-- `[env, chunk, env_copy]`, restores `top` via `defer`). Does not execute Lua.
+local function compile_bundle(bundle_lua: string, lpeg_table: value): (value, string?)
+  const top = ffi.lua_gettop(L)
+  defer ffi.lua_settop(L, top)
+  if ffi.lua_checkstack(L, 6) == 0 then
     return nil, "cannot reserve Lua stack for dts bundle"
   end
 
-  -- 1. Build isolated sandbox `_ENV` containing only pure-Lua globals + LPegLabel.
+  -- Stack: +1 (`env`)
   ffi.lua_createtable(L, 0, (#safe_globals + 2) as foreign int)
   for i = 1, #safe_globals do
     const name = safe_globals[i]
-    ffi.lua_getglobal(L, name)
-    ffi.lua_setfield(L, -2, name)
+    ffi.lua_getglobal(L, name)  -- +1 (height +2)
+    ffi.lua_setfield(L, -2, name) -- -1 (height +1)
   end
-  ffi.lua_pushvalue(L, -1)
-  ffi.lua_setfield(L, -2, "_G")
+  ffi.lua_pushvalue(L, -1) -- +1 (height +2)
+  ffi.lua_setfield(L, -2, "_G") -- -1 (height +1)
 
-  -- Private LPegLabel instance opened directly via C entrypoint.
-  ffi.lua_pushcclosure(L, ffi.titan_lpeglabel_open, 0)
-  if ffi.lua_pcallk(L, 0, 1, 0, 0, nil) ~= ffi.LUA_OK then
-    return nil, "cannot initialize LPegLabel for dts bundle: " .. stack_error_text()
-  end
-  ffi.lua_setfield(L, -2, "__titan_lpeglabel")
+  ffi.lua_pushtvalue(L, lpeg_table) -- +1 (height +2)
+  ffi.lua_setfield(L, -2, "__titan_lpeglabel") -- -1 (height +1)
 
-  -- 2. Compile chunk, attach sandbox `_ENV` as upvalue 1, and obtain its runner function.
+  -- Compile trusted Lua source text-only ("t" refuses binary bytecode).
+  -- Stack on LUA_OK: +1 (`chunk`, height +2); on error: +1 (`errmsg`, height +2).
   const load_status = ffi.luaL_loadbufferx(
-      L, bundle_lua, #bundle_lua as foreign size_t, "=(dts-bundle)", nil)
+      L, bundle_lua, #bundle_lua as foreign size_t, "=(dts-bundle)", "t")
   if load_status ~= ffi.LUA_OK then
-    return nil, "invalid dts bundle: " .. stack_error_text()
+    return nil, "invalid dts bundle: " .. error_text(ffi.lua_totvalue(L, -1))
   end
-  -- Stack: [env, chunk]. Push a copy of env and assign as upvalue 1 of chunk.
-  ffi.lua_pushvalue(L, -2)
+
+  -- Bind `env` as upvalue 1 of `chunk` (consumes `env_copy`, height returns to +2).
+  ffi.lua_pushvalue(L, -2) -- +1 (height +3)
   if ffi.lua_setupvalue(L, -2, 1) == nil then
     return nil, "dts bundle has no environment upvalue"
   end
-  if ffi.lua_pcallk(L, 0, 1, 0, 0, nil) ~= ffi.LUA_OK then
-    return nil, "dts bundle failed to initialize: " .. stack_error_text()
+  return ffi.lua_totvalue(L, -1), nil
+end
+
+--- Load trusted pure-Lua `dts-bundle.lua` source (text-only) and return its
+-- traced generator hook.
+function load(bundle_lua: string): (LuaDtsHook?, string?)
+  const raw_opener, open_err? = lpeg_opener()
+  if open_err then return nil, open_err end
+  if not (raw_opener is function (): value) then
+    return nil, "LPegLabel loader is not callable"
   end
-  if ffi.lua_type(L, -1) ~= ffi.LUA_TFUNCTION then
+  const opener = raw_opener as function (): value
+  local lpeg_table: value = nil
+  do
+    lpeg_table = opener()
+  catch
+    return nil, "cannot initialize LPegLabel for dts bundle: " .. error_text(error)
+  end
+
+  const raw_chunk, compile_err? = compile_bundle(bundle_lua, lpeg_table)
+  if compile_err then return nil, compile_err end
+  if not (raw_chunk is function (): value) then
+    return nil, "compiled dts bundle is not callable"
+  end
+  const init_chunk = raw_chunk as function (): value
+  local raw_gen: value = nil
+  do
+    raw_gen = init_chunk()
+  catch
+    return nil, "dts bundle failed to initialize: " .. error_text(error)
+  end
+  if not (raw_gen is function (string): string) then
     return nil, "dts bundle did not return a generator function"
   end
-  const ref = ffi.luaL_ref(L, ffi.LUA_REGISTRYINDEX) as integer
-  return LuaDtsHook(ref), nil
+  return LuaDtsHook(raw_gen as function (string): string), nil
 end
 
 local function dts_error_result(message: string): playground.DtsResult
@@ -212,11 +253,8 @@ local function decode_dts_reply(payload: string): playground.DtsResult
                               diags as const {playground.PgDiagnostic})
 end
 
---- Compile `.d.ts` files in `files` through the sandboxed `dts-bundle.lua`.
+--- Compile `.d.ts` files in `files` through the loaded `dts-bundle.lua` hook.
 function LuaDtsHook:generate(files: {string: string}): playground.DtsResult
-  if self.ref == ffi.LUA_NOREF then
-    return dts_error_result("dts generator is closed")
-  end
   const keys: {string} = {}
   for k in iteration.pairs(files) do keys[#keys + 1] = k end
   sort_strings(keys)
@@ -226,20 +264,9 @@ function LuaDtsHook:generate(files: {string: string}): playground.DtsResult
     req_parts[#req_parts + 1] = files[keys[i]]
   end
   const encoded = playground.encode_frame(req_parts as const {string})
-
-  const top = ffi.lua_gettop(L)
-  defer ffi.lua_settop(L, top)
-  if ffi.lua_checkstack(L, 4) == 0 then
-    return dts_error_result("cannot reserve Lua stack for dts generation")
+  do
+    return decode_dts_reply(self.generator(encoded))
+  catch
+    return dts_error_result("dts generation error: " .. error_text(error))
   end
-  ffi.lua_rawgeti(L, ffi.LUA_REGISTRYINDEX, self.ref as foreign lua_Integer)
-  ffi.lua_pushlstring(L, encoded, #encoded as foreign size_t)
-  if ffi.lua_pcallk(L, 1, 1, 0, 0, nil) ~= ffi.LUA_OK then
-    return dts_error_result("dts generation error: " .. stack_error_text())
-  end
-  const raw: value = ffi.lua_totvalue(L, -1)
-  if not (raw is string) then
-    return dts_error_result("dts generator did not return a framed string")
-  end
-  return decode_dts_reply(raw as string)
 end

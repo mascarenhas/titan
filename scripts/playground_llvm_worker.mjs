@@ -118,7 +118,13 @@ function llvmArchiveClosure(llvmBuild) {
   return archives;
 }
 
-async function auditWorker(wasmBytes, mapPath) {
+export async function auditWorkerWasm(wasmBytes, mapPath = null) {
+  if (!(wasmBytes instanceof Uint8Array) || wasmBytes.length === 0) {
+    throw new Error('Wasm worker payload is empty');
+  }
+  if (wasmBytes.length > MAX_RAW_BYTES) {
+    throw new Error(`raw worker ${wasmBytes.length} exceeds 128 MiB decoded cap`);
+  }
   const mod = await WebAssembly.compile(wasmBytes);
   const imports = WebAssembly.Module.imports(mod);
   for (const imp of imports) {
@@ -208,10 +214,7 @@ export async function buildPlaygroundLlvmWorker(opts) {
     execFileSync(cxx, linkArgs, { stdio: 'inherit' });
 
     const wasmBytes = readFileSync(opts.out);
-    if (wasmBytes.length > MAX_RAW_BYTES) {
-      throw new Error(`raw worker ${wasmBytes.length} exceeds 128 MiB decoded cap`);
-    }
-    const audit = await auditWorker(wasmBytes, mapFile);
+    const audit = await auditWorkerWasm(wasmBytes, mapFile);
     const sha256 = createHash('sha256').update(wasmBytes).digest('hex');
 
     let gzipBytes = null;

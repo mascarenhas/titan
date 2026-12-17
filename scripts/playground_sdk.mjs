@@ -23,7 +23,7 @@ import {
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync, gzipSync } from 'node:zlib';
-import { buildPlaygroundLlvmWorker } from './playground_llvm_worker.mjs';
+import { auditWorkerWasm, buildPlaygroundLlvmWorker } from './playground_llvm_worker.mjs';
 import { providerSupport } from './provider_support.mjs';
 import { parseBrowserTargetPack } from '../titan-runtime/playground/llvm_worker.mjs';
 
@@ -110,6 +110,7 @@ const BROWSER_OPTIMIZER_FLAGS = [
 
 const BUNDLE_ENTRIES = Object.freeze({
   'titanc.runner.mjs': 'file',
+  'titanc.runner.worker.mjs': 'file',
   'titanc.wasm.gz': 'file',
   'titanc.mjs': 'file',
   'llvm-worker.wasm.gz': 'file',
@@ -192,12 +193,25 @@ export function within(candidate, directory, isWindows = process.platform === 'w
   return a === b || a.startsWith(`${b}/`);
 }
 
+const VALID_ARCHIVE_SEGMENT = /^[A-Za-z_][A-Za-z0-9_-]*$/;
+
 export function validRelativeArchive(name) {
   if (typeof name !== 'string' || !name.endsWith('.a')) return null;
   const stem = name.slice(0, -2);
-  if (!/^[A-Za-z0-9_-][A-Za-z0-9_.-]*$/.test(stem)) return null;
-  if (stem === 'titan' || stem.startsWith('titan.') || stem.includes('..')) return null;
-  return stem;
+  if (!stem || stem.startsWith('/') || stem.endsWith('/') ||
+      stem.includes('\\') || stem.includes('//') || stem.includes('\0')) {
+    return null;
+  }
+  const parts = stem.split('/');
+  for (const seg of parts) {
+    if (!VALID_ARCHIVE_SEGMENT.test(seg)) return null;
+  }
+  if (parts[0] === 'titan' || parts[parts.length - 1] === 'titan') return null;
+  return parts.join('.');
+}
+
+function moduleMatchesPrefix(modName, prefix) {
+  return modName === prefix || modName.startsWith(`${prefix}.`);
 }
 
 function u32le(n) {
@@ -281,11 +295,39 @@ export function normalizeGzip(rawBytes, expectedSha256) {
   return gz;
 }
 
+let atomicSeq = 0;
+
+function writeFileAtomic(destPath, data) {
+  const dir = dirname(destPath);
+  mkdirSync(dir, { recursive: true });
+  const stage = join(dir, `.playground-tmp.${process.pid}.${++atomicSeq}`);
+  let fd;
+  let created = false;
+  try {
+    fd = openSync(stage, 'wx', 0o644);
+    created = true;
+    writeFileSync(fd, data);
+    closeSync(fd);
+    fd = undefined;
+    renameSync(stage, destPath);
+  } catch (err) {
+    if (fd !== undefined) { try { closeSync(fd); } catch {} }
+    if (created) { try { unlinkSync(stage); } catch {} }
+    throw err;
+  }
+}
+
+function copyFileAtomic(srcPath, destPath) {
+  writeFileAtomic(destPath, readFileSync(srcPath));
+}
+
 export function publishGzipAtomic(rawBytes, stagePath, destPath, expectedSha256) {
   const gz = normalizeGzip(rawBytes, expectedSha256);
   const st = tryLstat(stagePath);
   if (st) {
-    if (!st.isFile()) throw new Error(`staging path '${stagePath}' is not a regular file`);
+    if (!st.isFile() || st.nlink > 1) {
+      throw new Error(`staging path '${stagePath}' is not an unaliased regular file`);
+    }
     unlinkSync(stagePath);
   }
   mkdirSync(dirname(destPath), { recursive: true });
@@ -308,7 +350,7 @@ export function publishGzipAtomic(rawBytes, stagePath, destPath, expectedSha256)
 
 export function buildDtsBundle(repoDir) {
   const parts = [];
-  parts.push('-- Bundled pure-Lua Titan offline .d.ts bindgen (sandboxed inside playground_runner.wasm).');
+  parts.push('-- Bundled trusted pure-Lua Titan offline .d.ts bindgen (loaded inside playground_runner.wasm).');
   parts.push('local __preload = {}');
   parts.push('local __loaded = {}');
   parts.push('__preload["lpeglabel"] = function() return __titan_lpeglabel end');
@@ -316,7 +358,7 @@ export function buildDtsBundle(repoDir) {
   parts.push('  local hit = __loaded[name]');
   parts.push('  if hit ~= nil then return hit end');
   parts.push('  local loader = __preload[name]');
-  parts.push('  if not loader then error("sandboxed dts bundle cannot require: " .. tostring(name), 2) end');
+  parts.push('  if not loader then error("dts bundle cannot require: " .. tostring(name), 2) end');
   parts.push('  local res = loader(name)');
   parts.push('  if res == nil then res = true end');
   parts.push('  __loaded[name] = res');
@@ -458,13 +500,24 @@ function sortedEntries(dir) {
   return readdirSync(dir).sort(bytewiseLess);
 }
 
-function refuseSymlinks(dir, label) {
+function refuseSymlinks(dir, label, forbidHardlinks = false) {
   for (const name of sortedEntries(dir)) {
     const full = join(dir, name);
     const st = lstatSync(full);
     if (st.isSymbolicLink()) fail(`${label} contains symbolic link '${full}'`);
-    if (st.isDirectory()) refuseSymlinks(full, label);
+    if (forbidHardlinks && st.isFile() && st.nlink > 1) {
+      fail(`${label} contains hardlinked file '${full}' (nlink=${st.nlink}); refusing to overwrite aliased path`);
+    }
+    if (st.isDirectory()) refuseSymlinks(full, label, forbidHardlinks);
   }
+}
+
+function assertOwnedLeaf(filePath, label) {
+  const st = tryLstat(filePath);
+  if (!st) return;
+  if (st.isSymbolicLink()) fail(`${label} '${filePath}' is a symbolic link`);
+  if (!st.isFile()) fail(`${label} '${filePath}' is not a regular file`);
+  if (st.nlink > 1) fail(`${label} '${filePath}' is hardlinked (nlink=${st.nlink}); refusing to overwrite aliased path`);
 }
 
 function copyTreeNoSymlinks(src, dst) {
@@ -480,12 +533,44 @@ function copyTreeNoSymlinks(src, dst) {
   }
 }
 
-function isProviderPackageFile(name) {
-  return name === PROVIDER_MARKER ||
-    /^[A-Za-z0-9_-][A-Za-z0-9_.-]*\.a\.gz$/.test(name) ||
-    /^[A-Za-z0-9_-][A-Za-z0-9_.-]*_catalog\.bin$/.test(name) ||
-    /^[A-Za-z0-9_-][A-Za-z0-9_.-]*\.lock\.json$/.test(name) ||
-    /^\.[A-Za-z0-9_-][A-Za-z0-9_.-]*\.a\.gz\.stage$/.test(name);
+function isProviderPackageRelPath(relPath) {
+  if (relPath === PROVIDER_MARKER) return true;
+  if (relPath.endsWith('.a.gz')) return validRelativeArchive(relPath.slice(0, -3)) !== null;
+  if (relPath.endsWith('_catalog.bin')) return validRelativeArchive(`${relPath.slice(0, -12)}.a`) !== null;
+  if (relPath.endsWith('.lock.json')) return validRelativeArchive(`${relPath.slice(0, -10)}.a`) !== null;
+  const slash = relPath.lastIndexOf('/');
+  const dirPart = slash >= 0 ? relPath.slice(0, slash + 1) : '';
+  const leaf = slash >= 0 ? relPath.slice(slash + 1) : relPath;
+  if (leaf.startsWith('.') && leaf.endsWith('.a.gz.stage')) {
+    return validRelativeArchive(`${dirPart}${leaf.slice(1, -6)}`) !== null;
+  }
+  return false;
+}
+
+function validateProviderOutputTree(rootDir, curDir = rootDir, relPrefix = '') {
+  for (const name of sortedEntries(curDir)) {
+    const full = join(curDir, name);
+    const rel = relPrefix ? `${relPrefix}/${name}` : name;
+    const st = lstatSync(full);
+    if (st.isSymbolicLink()) {
+      fail(`the output directory '${rootDir}' holds symbolic link '${rel}'`);
+    }
+    if (st.isDirectory()) {
+      if (!VALID_ARCHIVE_SEGMENT.test(name)) {
+        fail(`the output directory '${rootDir}' holds '${rel}', which is not a provider package file`);
+      }
+      validateProviderOutputTree(rootDir, full, rel);
+    } else if (st.isFile()) {
+      if (!isProviderPackageRelPath(rel)) {
+        fail(`the output directory '${rootDir}' holds '${rel}', which is not a provider package file`);
+      }
+      if (st.nlink > 1) {
+        fail(`the output directory '${rootDir}' holds hardlinked file '${rel}' (nlink=${st.nlink}); refusing to overwrite aliased path`);
+      }
+    } else {
+      fail(`the output directory '${rootDir}' holds '${rel}', which is not a provider package file`);
+    }
+  }
 }
 
 function findClangBuiltins(wasiRoot) {
@@ -501,41 +586,110 @@ function findClangBuiltins(wasiRoot) {
   fail(`cannot locate libclang_rt.builtins.a under ${clangLib}`);
 }
 
-function extractEnvelopesFromArchive(archivePath, arBin, workDir) {
-  const dir = join(workDir, 'ar-extract');
-  rmSync(dir, { recursive: true, force: true });
-  mkdirSync(dir, { recursive: true });
-  execFileSync(arBin, ['x', resolve(archivePath)], { cwd: dir, stdio: 'pipe' });
-  const envs = {};
-  for (const name of sortedEntries(dir)) {
-    if (!name.endsWith('.o')) continue;
-    const buf = readFileSync(join(dir, name));
-    const at = buf.indexOf(Buffer.from('TTMD'));
-    if (at < 0) continue; // Non-Titan C support object (`support.*.o` or `--c-source`).
-    if (at + 12 > buf.length) fail(`truncated TTMD header in '${name}'`);
-    const len = buf.readUInt32LE(at + 8);
-    if (at + len > buf.length) fail(`truncated TTMD payload in '${name}'`);
-    const env = buf.subarray(at, at + len);
-    // Extract canonical logical module name directly from TTMD Header:
-    // magic(4) + abi(4) + total_len(4) + ... Wait: read module name from the
-    // protobuf string page or decode the exact member symbol `luaopen_<mangled>`?
-    // Even cleaner: TTMD payload starts with module_name (field 1 length-delimited)
-    // right after the 20-byte framing header! Verify via exact TTMD frame layout.
-    const modName = readTtmdModuleName(env, name);
-    if (envs[modName]) fail(`duplicate TTMD owner '${modName}' in '${archivePath}'`);
-    envs[modName] = Buffer.from(env);
-  }
-  return envs;
+// Structural Wasm linking-v2 `.titan.meta` extractor (never scans raw object
+// bytes for a "TTMD" literal, which may appear in user string literals or plain
+// C objects). Mirrors `scripts/bootstrap_sdk.mjs`.
+function wasmCursor(bytes, label) {
+  let at = 0;
+  const take = (n) => {
+    if (n < 0 || n > bytes.length - at) fail(`truncated Wasm object '${label}'`);
+    at += n;
+    return bytes.subarray(at - n, at);
+  };
+  const byte = () => take(1)[0];
+  const uleb = () => {
+    let n = 0;
+    for (let i = 0; i < 5; i++) {
+      const v = byte();
+      n += (v & 0x7f) * (2 ** (7 * i));
+      if (v < 0x80) return n;
+    }
+    fail(`invalid Wasm LEB128 in '${label}'`);
+  };
+  const skipSleb = () => {
+    for (let i = 0; i < 10; i++) {
+      if ((byte() & 0x80) === 0) return;
+    }
+    fail(`invalid Wasm SLEB128 in '${label}'`);
+  };
+  return { byte, uleb, skipSleb, take, field: () => take(uleb()), done: () => at === bytes.length };
 }
 
-// Read the logical module name (protobuf field 1) from a validated ABI 3 TTMD
-// Directory (`metadata/framing.titan`: 16-byte prefix + 32-byte SHA-256 + Directory).
-function readTtmdModuleName(env, memberFile) {
-  if (env.length < 48 || env.subarray(0, 4).toString('latin1') !== 'TTMD') {
-    fail(`invalid TTMD magic in '${memberFile}'`);
+function extractTitanMetaSegment(objectBytes, memberFile) {
+  const input = wasmCursor(objectBytes, memberFile);
+  if (!input.take(8).equals(Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]))) {
+    fail(`archive member '${memberFile}' is not a valid Wasm object`);
   }
+  const segments = [];
+  let meta = null;
+  while (!input.done()) {
+    const id = input.byte();
+    const section = wasmCursor(input.field(), memberFile);
+    if (id === 11) {
+      const count = section.uleb();
+      for (let i = 0; i < count; i++) {
+        const mode = section.uleb();
+        if (mode > 2) fail(`unsupported Wasm data segment mode ${mode} in '${memberFile}'`);
+        if (mode === 2) {
+          const memIdx = section.uleb();
+          if (memIdx !== 0) fail(`unsupported Wasm memory index ${memIdx} in '${memberFile}'`);
+        }
+        if (mode !== 1) {
+          const op = section.byte();
+          if (op !== 0x41) fail(`unsupported Wasm data segment init opcode 0x${op.toString(16)} in '${memberFile}'`);
+          section.skipSleb();
+          if (section.byte() !== 0x0b) fail(`unterminated Wasm data segment init expr in '${memberFile}'`);
+        }
+        segments.push(section.field());
+      }
+      if (!section.done()) fail(`trailing bytes in Wasm data section of '${memberFile}'`);
+    } else if (id === 0) {
+      const name = section.field().toString('utf8');
+      if (name !== 'linking') continue;
+      const version = section.uleb();
+      if (version !== 2) fail(`unsupported Wasm linking version ${version} in '${memberFile}'`);
+      while (!section.done()) {
+        const kind = section.byte();
+        const info = wasmCursor(section.field(), memberFile);
+        if (kind !== 5) continue;
+        const n = info.uleb();
+        if (n !== segments.length) {
+          fail(`Wasm segment info count mismatch (${n} vs ${segments.length}) in '${memberFile}'`);
+        }
+        for (let i = 0; i < n; i++) {
+          const segName = info.field().toString('utf8');
+          info.uleb(); // alignment
+          info.uleb(); // flags
+          if (segName === '.titan.meta') {
+            if (meta !== null) fail(`duplicate .titan.meta segment in '${memberFile}'`);
+            meta = segments[i];
+          }
+        }
+        if (!info.done()) fail(`trailing bytes in Wasm segment info of '${memberFile}'`);
+      }
+    }
+  }
+  return meta;
+}
+
+// Validate a public ABI 3 TTMD envelope (magic, version, ABI, length, SHA-256
+// checksum, directory protobuf, and abi_key) and return its logical module name.
+function validateTtmdEnvelope(env, memberFile, expectedAbiKey) {
+  if (env.length < 48 || !env.subarray(0, 8).equals(Buffer.from('TTMD\x01\x02\x03\x00', 'latin1'))) {
+    fail(`invalid public ABI 3 TTMD header in '${memberFile}'`);
+  }
+  const totalLen = env.readUInt32LE(8);
   const dirLen = env.readUInt32LE(12);
-  if (48 + dirLen > env.length) fail(`truncated TTMD directory in '${memberFile}'`);
+  if (totalLen !== env.length || 48 + dirLen > env.length) {
+    fail(`truncated or mismatched TTMD envelope length in '${memberFile}'`);
+  }
+  const expectedHash = createHash('sha256')
+    .update(env.subarray(0, 16))
+    .update(env.subarray(48))
+    .digest();
+  if (!expectedHash.equals(env.subarray(16, 48))) {
+    fail(`corrupt TTMD checksum in '${memberFile}'`);
+  }
   const page = env.subarray(48, 48 + dirLen);
   let p = 0;
   const readVarint = () => {
@@ -548,6 +702,8 @@ function readTtmdModuleName(env, memberFile) {
     }
     fail(`truncated protobuf varint in '${memberFile}'`);
   };
+  let modName = null;
+  let abiKey = null;
   while (p < page.length) {
     const tag = readVarint();
     const field = tag >>> 3;
@@ -558,12 +714,95 @@ function readTtmdModuleName(env, memberFile) {
       if (p + slen > page.length) fail(`truncated protobuf string in '${memberFile}'`);
       const slice = page.subarray(p, p + slen);
       p += slen;
-      if (field === 1) return slice.toString('utf8');
+      if (field === 1) modName = slice.toString('utf8');
+      else if (field === 4) abiKey = slice;
     } else if (wire === 5) { p += 4; }
     else if (wire === 1) { p += 8; }
-    else break;
+    else fail(`unsupported protobuf wire type ${wire} in '${memberFile}'`);
   }
-  fail(`cannot read module name from TTMD directory in '${memberFile}'`);
+  if (!modName) fail(`cannot read module name from TTMD directory in '${memberFile}'`);
+  if (expectedAbiKey && (!abiKey || !Buffer.from(abiKey).equals(Buffer.from(expectedAbiKey)))) {
+    fail(`TTMD abi_key mismatch for '${modName}' in '${memberFile}'`);
+  }
+  return modName;
+}
+
+function extractEnvelopesFromArchive(archivePath, arBin, workDir, expectedAbiKey) {
+  const dir = join(workDir, 'ar-extract');
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(dir, { recursive: true });
+  execFileSync(arBin, ['x', resolve(archivePath)], { cwd: dir, stdio: 'pipe' });
+  const envs = {};
+  for (const name of sortedEntries(dir)) {
+    if (!name.endsWith('.o')) continue;
+    const buf = readFileSync(join(dir, name));
+    const meta = extractTitanMetaSegment(buf, name);
+    if (!meta) continue; // Plain C support / --c-source object with no .titan.meta segment.
+    const modName = validateTtmdEnvelope(meta, name, expectedAbiKey);
+    if (envs[modName]) fail(`duplicate TTMD owner '${modName}' in '${archivePath}'`);
+    envs[modName] = Buffer.from(meta);
+  }
+  return envs;
+}
+
+function verifyPublishedCatalog(catalogBytes, expectedAbiKey, expectedArchiveSha256, label) {
+  if (catalogBytes.length < 4 + 4 + 32 + 64 + 4 + 32) {
+    fail(`${label} is truncated`);
+  }
+  if (!catalogBytes.subarray(0, 4).equals(Buffer.from('TPG\x01', 'latin1'))) {
+    fail(`${label} has invalid TPG1 magic`);
+  }
+  const payload = catalogBytes.subarray(0, catalogBytes.length - 32);
+  const trailer = catalogBytes.subarray(catalogBytes.length - 32);
+  if (!sha256Buf(payload).equals(trailer)) {
+    fail(`${label} has corrupt trailing SHA-256`);
+  }
+  if (payload.readUInt32LE(4) !== 3) {
+    fail(`${label} has unsupported ABI revision`);
+  }
+  if (!payload.subarray(8, 40).equals(Buffer.from(expectedAbiKey))) {
+    fail(`${label} abi_key does not match the installed browser SDK`);
+  }
+  const catSha = payload.subarray(40, 104).toString('utf8');
+  if (catSha !== expectedArchiveSha256) {
+    fail(`${label} archive SHA-256 (${catSha}) does not match titan.a.gz (${expectedArchiveSha256})`);
+  }
+}
+
+async function auditRunnerWasm(wasmBytes, repoDir, runnerMjsText, outDir) {
+  const mod = await WebAssembly.compile(wasmBytes);
+  const imports = WebAssembly.Module.imports(mod);
+  const invPath = join(repoDir, 'scripts', 'browser_imports.lua');
+  const invText = readFileSync(invPath, 'utf8');
+  const allow = new Map();
+  for (const m of invText.matchAll(/\{\s*"([^"]+)"\s*,\s*"([^"]+)"\s*,\s*"([^"]+)"/g)) {
+    allow.set(`${m[2]}.${m[3]}`, m[1]);
+  }
+  let usesVfs = false;
+  for (const imp of imports) {
+    if (imp.module === 'wasi_snapshot_preview1') continue;
+    const key = `${imp.module}.${imp.name}`;
+    const cls = allow.get(key);
+    if (!cls) fail(`playground runner Wasm has unreviewed import '${key}'`);
+    if (cls === 'process' || cls === 'thread' || cls === 'sql') {
+      fail(`playground runner Wasm unexpectedly imports ${cls} symbol '${key}'`);
+    }
+    if (cls === 'vfs') usesVfs = true;
+  }
+  const referenced = new Set();
+  for (const m of runnerMjsText.matchAll(/"(titanc\.runner\.(?:worker\.mjs|sqlite3\.wasm))"/g)) {
+    referenced.add(m[1]);
+  }
+  if (usesVfs && !referenced.has('titanc.runner.worker.mjs')) {
+    fail('playground runner Wasm imports VFS symbols without a matching titanc.runner.worker.mjs companion');
+  }
+  for (const dep of referenced) {
+    const st = tryLstat(join(outDir, dep));
+    if (!st || !st.isFile() || st.nlink > 1) {
+      fail(`playground runner loader references '${dep}', which is missing or aliased in '${outDir}'`);
+    }
+  }
+  return { importCount: imports.length, usesVfs, companions: [...referenced].sort(bytewiseLess) };
 }
 
 function collectStdlibSources(repoDir, catalogNames) {
@@ -679,7 +918,7 @@ function parseCli(argv) {
   return opts;
 }
 
-function runTitanc(titancBin, args, { cwd, sdkDir, installTree, binaryRoots = [], wasiSdk, captureStdout = false }) {
+function runTitanc(titancBin, args, { cwd, sdkDir, installTree, binaryRoots = [], wasiSdk }) {
   const cleanEnv = { ...process.env };
   for (const k of [
     'TITAN_PATH', 'TITAN_PATH_0_6', 'TITAN_EXTRA_CPPFLAGS', 'TITAN_EXTRA_CFLAGS', 'TITAN_EXTRA_LDFLAGS',
@@ -695,7 +934,7 @@ function runTitanc(titancBin, args, { cwd, sdkDir, installTree, binaryRoots = []
       cwd,
       env: cleanEnv,
       encoding: 'utf8',
-      stdio: captureStdout ? ['ignore', 'pipe', 'pipe'] : ['ignore', 'pipe', 'pipe'],
+      stdio: ['ignore', 'pipe', 'pipe'],
       maxBuffer: 32 * 1024 * 1024,
     });
   } catch (err) {
@@ -705,9 +944,16 @@ function runTitanc(titancBin, args, { cwd, sdkDir, installTree, binaryRoots = []
 }
 
 function packageProvider({ opts, buildDir, outDir, sdkDir, titancBin, installTree, arBin, objcopyBin, wasiSdk, sdkSha256, sdkAbiKey, providerReq }) {
-  const stem = validRelativeArchive(providerReq.name);
-  if (!stem) fail(`invalid provider archive name '${providerReq.name}'`);
-  const root = join(buildDir, 'providers', stem);
+  const prefix = validRelativeArchive(providerReq.name);
+  if (!prefix) fail(`invalid provider archive name '${providerReq.name}'`);
+  for (const mod of opts.roots) {
+    if (!moduleMatchesPrefix(mod, prefix)) {
+      fail(`provider root '${mod}' does not belong to archive prefix '${prefix}' (from '${providerReq.name}')`);
+    }
+  }
+  const relStem = providerReq.name.slice(0, -2);
+  const safeBuildKey = prefix.replace(/\./g, '__');
+  const root = join(buildDir, 'providers', safeBuildKey);
   const sources = join(root, 'src');
   const compileOut = join(root, 'out');
   const strippedDir = join(root, 'stripped');
@@ -717,18 +963,20 @@ function packageProvider({ opts, buildDir, outDir, sdkDir, titancBin, installTre
   mkdirSync(strippedDir, { recursive: true });
   copyTreeNoSymlinks(providerReq.tree, sources);
 
+  // Use relative `-t .` / `-I .` / `--c-source <rel>` with `cwd: sources` so
+  // compiled objects never embed host build-directory paths.
   const args = [
     '-T', 'browser', '--output', compileOut, '-c',
-    '-j', String(opts.jobs), '-q', '-t', sources, '-I', sources,
+    '-j', String(opts.jobs), '-q', '-t', '.', '-I', '.',
   ];
   for (const dir of providerReq.paths) {
-    args.push('--binary-root', physical(dir));
+    args.push('--binary-root', dir);
   }
   for (const csrc of providerReq.cSources) {
     if (isAbsolute(csrc) || csrc.split(/[/\\]/).includes('..')) {
       fail(`provider C source '${csrc}' must be relative to its tree`);
     }
-    args.push('--c-source', join(sources, csrc));
+    args.push('--c-source', csrc);
   }
   if (providerReq.cSources.length > 0) args.push('--print-c-objects');
   for (const mod of opts.roots) args.push(mod);
@@ -737,9 +985,8 @@ function packageProvider({ opts, buildDir, outDir, sdkDir, titancBin, installTre
     cwd: sources,
     sdkDir,
     installTree,
-    binaryRoots: providerReq.paths.map(physical),
+    binaryRoots: providerReq.paths,
     wasiSdk,
-    captureStdout: providerReq.cSources.length > 0,
   });
 
   // Collect compiled module .o files bytewise (excluding hidden dirs), strip
@@ -769,20 +1016,35 @@ function packageProvider({ opts, buildDir, outDir, sdkDir, titancBin, installTre
 
   const parsedC = parsePrintedCObjects(printed, providerReq.cSources.length, providerReq.name);
   if (!parsedC.ok) fail(parsedC.error);
+  let cSeq = 0;
   for (const cObj of parsedC.objects) {
     const canon = physical(cObj);
-    if (!seen.has(canon)) { seen.add(canon); objects.push(cObj); }
+    if (!seen.has(canon)) {
+      seen.add(canon);
+      // Give each C object a path-independent deterministic archive member name
+      // (avoiding any host-path hash embedded in `--output/.native/<hash>.o`).
+      const cCopy = join(strippedDir, `c${++cSeq}.o`);
+      copyFileSync(cObj, cCopy);
+      objects.push(cCopy);
+    }
   }
   if (objects.length === 0) fail(`provider '${providerReq.name}' produced zero object files`);
 
   const archivePath = join(root, providerReq.name);
+  mkdirSync(dirname(archivePath), { recursive: true });
   rmSync(archivePath, { force: true });
   execFileSync(arBin, ['rcsD', archivePath, ...objects], { stdio: 'pipe' });
 
   const archiveBytes = readFileSync(archivePath);
   const archiveSha = sha256Hex(archiveBytes);
-  const envs = extractEnvelopesFromArchive(archivePath, arBin, join(root, '.catalog-extract'));
-  if (Object.keys(envs).length === 0) fail(`provider '${providerReq.name}' archive contains no Titan metadata`);
+  const envs = extractEnvelopesFromArchive(archivePath, arBin, join(root, '.catalog-extract'), sdkAbiKey);
+  const modNames = Object.keys(envs);
+  if (modNames.length === 0) fail(`provider '${providerReq.name}' archive contains no Titan metadata`);
+  for (const mod of modNames) {
+    if (!moduleMatchesPrefix(mod, prefix)) {
+      fail(`provider archive '${providerReq.name}' compiled module '${mod}' outside prefix '${prefix}'`);
+    }
+  }
   const catBytes = buildCatalog(envs, archiveSha, sdkAbiKey);
   const catSha = sha256Hex(catBytes);
   const memSha = membersSha256(envs);
@@ -797,13 +1059,15 @@ function packageProvider({ opts, buildDir, outDir, sdkDir, titancBin, installTre
     sdk_sha256: sdkSha256,
   };
 
-  const archiveFile = `${stem}.a.gz`;
-  const catalogFile = `${stem}_catalog.bin`;
-  const lockFile = `${stem}.lock.json`;
-  mkdirSync(outDir, { recursive: true });
-  publishGzipAtomic(archiveBytes, join(outDir, `.${archiveFile}.stage`), join(outDir, archiveFile), archiveSha);
-  writeFileSync(join(outDir, catalogFile), catBytes);
-  writeFileSync(join(outDir, lockFile), canonicalJson({
+  const archiveFile = `${relStem}.a.gz`;
+  const catalogFile = `${relStem}_catalog.bin`;
+  const lockFile = `${relStem}.lock.json`;
+  const archiveDest = join(outDir, archiveFile);
+  const stageDest = join(dirname(archiveDest), `.${basename(archiveFile)}.stage`);
+  mkdirSync(dirname(archiveDest), { recursive: true });
+  publishGzipAtomic(archiveBytes, stageDest, archiveDest, archiveSha);
+  writeFileAtomic(join(outDir, catalogFile), catBytes);
+  writeFileAtomic(join(outDir, lockFile), canonicalJson({
     archive: { bytes: archiveBytes.length, encoding: 'gzip', path: archiveFile },
     catalog: { bytes: catBytes.length, path: catalogFile },
     lock,
@@ -901,21 +1165,16 @@ async function main() {
   }
 
   if (tryLstat(opts.buildDir)?.isDirectory()) {
-    refuseSymlinks(opts.buildDir, `the build directory '${opts.buildDir}'`);
+    refuseSymlinks(opts.buildDir, `the build directory '${opts.buildDir}'`, true);
   }
   if (opts.provider) {
-    refuseSymlinks(opts.provider.tree, `the provider source tree '${opts.provider.tree}'`);
+    refuseSymlinks(opts.provider.tree, `the provider source tree '${opts.provider.tree}'`, false);
   }
 
   const noticeNames = opts.provider ? [] : sortedEntries(join(repoDir, 'LICENSES'));
   if (tryStat(opts.outDir)?.isDirectory()) {
     if (opts.provider) {
-      for (const name of sortedEntries(opts.outDir)) {
-        const st = lstatSync(join(opts.outDir, name));
-        if (!isProviderPackageFile(name) || !st.isFile()) {
-          fail(`the output directory '${opts.outDir}' holds '${name}', which is not a provider package file`);
-        }
-      }
+      validateProviderOutputTree(opts.outDir);
     } else {
       const expectedRoot = { ...BUNDLE_ENTRIES, ...LEGACY_BUNDLE, [OUT_MARKER]: 'file', [PROVIDER_STAGE]: 'file' };
       const expectedNotices = Object.fromEntries(noticeNames.map((n) => [n, 'file']));
@@ -927,7 +1186,36 @@ async function main() {
           if (kind !== allowed[name]) {
             fail(`the output directory '${opts.outDir}' holds '${name}', which is not a bundle file`);
           }
+          if (st.isFile() && st.nlink > 1) {
+            fail(`the output directory '${opts.outDir}' holds hardlinked file '${name}' (nlink=${st.nlink}); refusing to overwrite aliased path`);
+          }
         }
+      }
+    }
+  }
+
+  // Normalize all validated paths to canonical absolute paths ONCE before any
+  // `cwd` change so relative `--build-dir` / `--out` / `--tree` stay exact.
+  const buildDir = physBuild;
+  const outDir = physOut;
+  const playgroundRunnerDir = opts.playgroundRunnerDir ? physical(opts.playgroundRunnerDir) : null;
+  const llvmWorkerPath = opts.llvmWorker ? physical(opts.llvmWorker) : null;
+  const llvmBuildDir = opts.llvmBuild ? physical(opts.llvmBuild) : null;
+  const providerReq = opts.provider ? {
+    bundle: physical(opts.provider.bundle),
+    name: opts.provider.name,
+    tree: physical(opts.provider.tree),
+    paths: opts.provider.paths.map(physical),
+    cSources: opts.provider.cSources,
+  } : null;
+
+  // Validate provider archive name & root prefix BEFORE claiming any directory!
+  if (providerReq) {
+    const prefix = validRelativeArchive(providerReq.name);
+    if (!prefix) fail(`invalid provider archive name '${providerReq.name}'`);
+    for (const mod of opts.roots) {
+      if (!moduleMatchesPrefix(mod, prefix)) {
+        fail(`provider root '${mod}' does not belong to archive prefix '${prefix}' (from '${providerReq.name}')`);
       }
     }
   }
@@ -946,8 +1234,8 @@ async function main() {
   const arBin = join(wasiSdk, 'bin', `llvm-ar${exe}`);
   const objcopyBin = join(wasiSdk, 'bin', `llvm-objcopy${exe}`);
 
-  if (opts.provider) {
-    const bundleDir = physical(opts.provider.bundle);
+  if (providerReq) {
+    const bundleDir = providerReq.bundle;
     const bMarker = tryLstat(join(bundleDir, OUT_MARKER));
     if (!bMarker || !bMarker.isFile()) {
       fail(`'${opts.provider.bundle}' is not a playground bundle (no ${OUT_MARKER})`);
@@ -961,34 +1249,74 @@ async function main() {
     if (typeof sdkSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(sdkSha256)) {
       fail(`bundle '${opts.provider.bundle}' link-plan.json is missing provider_archive.sha256`);
     }
-    mkdirSync(opts.buildDir, { recursive: true });
-    writeFileSync(join(opts.buildDir, BUILD_MARKER), '');
-    mkdirSync(opts.outDir, { recursive: true });
-    writeFileSync(join(opts.outDir, PROVIDER_MARKER), '');
+    const bundleArchivePath = join(bundleDir, 'titan.a.gz');
+    if (!existsSync(bundleArchivePath)) fail(`bundle '${opts.provider.bundle}' is missing titan.a.gz`);
+    const bundleRawArchive = gunzipSync(readFileSync(bundleArchivePath));
+    const actualBundleSha = sha256Hex(bundleRawArchive);
+    if (actualBundleSha !== sdkSha256 || bundleRawArchive.length !== bundlePlan.provider_archive?.bytes) {
+      fail(`bundle '${opts.provider.bundle}' titan.a.gz does not match link-plan.json provider_archive`);
+    }
+    const bundleCatalogPath = join(bundleDir, 'stdlib_catalog.bin');
+    if (!existsSync(bundleCatalogPath)) fail(`bundle '${opts.provider.bundle}' is missing stdlib_catalog.bin`);
+    verifyPublishedCatalog(readFileSync(bundleCatalogPath), sdkPack.abiKey, actualBundleSha, bundleCatalogPath);
+
+    mkdirSync(buildDir, { recursive: true });
+    writeFileAtomic(join(buildDir, BUILD_MARKER), '');
+    mkdirSync(outDir, { recursive: true });
+    writeFileAtomic(join(outDir, PROVIDER_MARKER), '');
     packageProvider({
-      opts, buildDir: opts.buildDir, outDir: opts.outDir, sdkDir, titancBin,
-      installTree, arBin, objcopyBin, wasiSdk, sdkSha256, sdkAbiKey: sdkPack.abiKey,
-      providerReq: opts.provider,
+      opts, buildDir, outDir, sdkDir, titancBin,
+      installTree, arBin, objcopyBin, wasiSdk, sdkSha256: actualBundleSha, sdkAbiKey: sdkPack.abiKey,
+      providerReq,
     });
-    console.log(`playground-provider: wrote ${opts.outDir}`);
+    console.log(`playground-provider: wrote ${outDir}`);
     return;
   }
 
-  // 3. Bundle mode: claim build & output directories and reclaim stale regular staging file.
-  mkdirSync(opts.buildDir, { recursive: true });
-  writeFileSync(join(opts.buildDir, BUILD_MARKER), '');
-  mkdirSync(opts.outDir, { recursive: true });
-  writeFileSync(join(opts.outDir, OUT_MARKER), '');
-  const stagePath = join(opts.outDir, PROVIDER_STAGE);
+  // 3. Bundle mode: audit any prebuilt/SDK worker BEFORE claiming directories or publishing!
+  let llvmRawBytes;
+  if (llvmWorkerPath) {
+    const srcBytes = readFileSync(llvmWorkerPath);
+    llvmRawBytes = llvmWorkerPath.endsWith('.gz') ? gunzipSync(srcBytes) : srcBytes;
+    try {
+      await auditWorkerWasm(llvmRawBytes);
+    } catch (err) {
+      fail(`invalid --llvm-worker '${opts.llvmWorker}': ${err.message}`);
+    }
+  } else if (!llvmBuildDir) {
+    const sdkWorker = existsSync(join(sdkDir, 'llvm-worker.wasm.gz'))
+      ? join(sdkDir, 'llvm-worker.wasm.gz')
+      : existsSync(join(sdkDir, 'llvm-worker.wasm')) ? join(sdkDir, 'llvm-worker.wasm') : null;
+    if (!sdkWorker) {
+      fail('specify --llvm-worker FILE or --llvm-build DIR (or set TITAN_WASM_LLVM_WORKER / TITAN_WASM_LLVM_BUILD)');
+    }
+    const srcBytes = readFileSync(sdkWorker);
+    llvmRawBytes = sdkWorker.endsWith('.gz') ? gunzipSync(srcBytes) : srcBytes;
+    try {
+      await auditWorkerWasm(llvmRawBytes);
+    } catch (err) {
+      fail(`invalid SDK llvm-worker '${sdkWorker}': ${err.message}`);
+    }
+  }
+
+  // Claim build & output directories and reclaim stale regular staging file.
+  mkdirSync(buildDir, { recursive: true });
+  writeFileAtomic(join(buildDir, BUILD_MARKER), '');
+  mkdirSync(outDir, { recursive: true });
+  writeFileAtomic(join(outDir, OUT_MARKER), '');
+  const stagePath = join(outDir, PROVIDER_STAGE);
   const stStage = tryLstat(stagePath);
-  if (stStage && stStage.isFile()) unlinkSync(stagePath);
+  if (stStage && stStage.isFile()) {
+    assertOwnedLeaf(stagePath, 'staging file');
+    unlinkSync(stagePath);
+  }
 
   // Step 1: Extract titan.peg C support objects from SDK titan.a to build provider.tps,
   // then compile a clean link-only `titan.a` (`--no-source-records --source-first`) from repo/titan.
-  const leanDir = join(opts.buildDir, 'provider');
+  const leanDir = join(buildDir, 'provider');
   const leanSrc = join(leanDir, 'src', 'titan');
   const leanOut = join(leanDir, 'out');
-  const supportDir = join(opts.buildDir, 'support');
+  const supportDir = join(buildDir, 'support');
   rmSync(leanDir, { recursive: true, force: true });
   rmSync(supportDir, { recursive: true, force: true });
   mkdirSync(leanSrc, { recursive: true });
@@ -1007,12 +1335,14 @@ async function main() {
   const tpsDir = join(supportDir, 'tps');
   mkdirSync(tpsDir, { recursive: true });
   const tpsFiles = providerSupport(sdkDir, [{ owner: 'titan.peg', file: pegArchive }], arBin);
-  for (const [name, data] of tpsFiles) writeFileSync(join(tpsDir, name), data);
+  for (const [name, data] of tpsFiles) writeFileAtomic(join(tpsDir, name), data);
 
   copyTreeNoSymlinks(join(repoDir, 'titan'), leanSrc);
+  // Use relative `-t .` with `cwd: join(leanDir, 'src')` so compiled stdlib
+  // objects record `titan/...` rather than host build-directory paths.
   runTitanc(titancBin, [
     '-T', 'browser', '--output', leanOut, '--source-first', '--no-source-records',
-    '-j', String(opts.jobs), '-q', '-t', join(leanDir, 'src'),
+    '-j', String(opts.jobs), '-q', '-t', '.',
     '--provider-support', join(tpsDir, 'provider.tps'),
     ...opts.roots,
   ], { cwd: join(leanDir, 'src'), sdkDir, installTree, wasiSdk });
@@ -1022,123 +1352,121 @@ async function main() {
   const providerSha256 = sha256Hex(providerBytes);
 
   // Publish canonical titan.a.gz atomically, then remove legacy titan.a if present.
-  publishGzipAtomic(providerBytes, stagePath, join(opts.outDir, 'titan.a.gz'), providerSha256);
+  publishGzipAtomic(providerBytes, stagePath, join(outDir, 'titan.a.gz'), providerSha256);
   for (const legacy of Object.keys(LEGACY_BUNDLE)) {
-    const legacyPath = join(opts.outDir, legacy);
+    const legacyPath = join(outDir, legacy);
     if (tryLstat(legacyPath)?.isFile()) unlinkSync(legacyPath);
   }
 
   // Step 2: Build authenticated TPG\1 stdlib_catalog.bin, target.tpk, absent-modules, stdlib-sources.json, dts-bundle.lua.
-  const stdlibEnvs = extractEnvelopesFromArchive(providerPath, arBin, join(opts.buildDir, 'stdlib-extract'));
+  const stdlibEnvs = extractEnvelopesFromArchive(providerPath, arBin, join(buildDir, 'stdlib-extract'), sdkPack.abiKey);
   const catalogBytes = buildCatalog(stdlibEnvs, providerSha256, sdkPack.abiKey);
   const absentText = readAbsentModules(sdkDir, repoDir);
   const stdlibSources = collectStdlibSources(repoDir, Object.keys(stdlibEnvs));
   const dtsBundleText = buildDtsBundle(repoDir);
 
-  writeFileSync(join(opts.outDir, 'target.tpk'), sdkPackBytes);
-  writeFileSync(join(opts.outDir, 'absent-modules'), absentText);
-  writeFileSync(join(opts.outDir, 'stdlib_catalog.bin'), catalogBytes);
-  writeFileSync(join(opts.outDir, 'stdlib-sources.json'), canonicalJson(stdlibSources) + '\n');
-  writeFileSync(join(opts.outDir, 'dts-bundle.lua'), dtsBundleText);
+  writeFileAtomic(join(outDir, 'target.tpk'), sdkPackBytes);
+  writeFileAtomic(join(outDir, 'absent-modules'), absentText);
+  writeFileAtomic(join(outDir, 'stdlib_catalog.bin'), catalogBytes);
+  writeFileAtomic(join(outDir, 'stdlib-sources.json'), canonicalJson(stdlibSources) + '\n');
+  writeFileAtomic(join(outDir, 'dts-bundle.lua'), dtsBundleText);
 
-  // Step 3: Build (or copy prebuilt) playground_runner -> titanc.runner.mjs + titanc.wasm.gz.
+  // Step 3: Build (or copy prebuilt) playground_runner -> titanc.runner.mjs (+ any companion worker) + titanc.wasm.gz.
   let runnerMjsPath;
   let runnerWasmPath;
-  if (opts.playgroundRunnerDir) {
-    runnerMjsPath = join(opts.playgroundRunnerDir, 'titanc.runner.mjs');
-    runnerWasmPath = join(opts.playgroundRunnerDir, 'titanc.runner.wasm');
+  if (playgroundRunnerDir) {
+    runnerMjsPath = join(playgroundRunnerDir, 'titanc.runner.mjs');
+    runnerWasmPath = join(playgroundRunnerDir, 'titanc.runner.wasm');
     if (!existsSync(runnerMjsPath) || !existsSync(runnerWasmPath)) {
       fail(`--playground-runner directory '${opts.playgroundRunnerDir}' missing titanc.runner.{mjs,wasm}`);
     }
   } else {
-    const compilerDir = join(opts.buildDir, 'compiler');
+    const compilerDir = join(buildDir, 'compiler');
     rmSync(compilerDir, { recursive: true, force: true });
     mkdirSync(compilerDir, { recursive: true });
     runnerMjsPath = join(compilerDir, 'titanc.runner.mjs');
     runnerWasmPath = join(compilerDir, 'titanc.runner.wasm');
     runTitanc(titancBin, [
       '-T', 'browser', '--no-source-records', '-j', String(opts.jobs), '-q',
-      '-t', `${join(repoDir, 'src')};${join(repoDir, 'tools')}`,
+      '-t', 'src;tools',
       '-o', compilerDir, '--exe', runnerMjsPath, 'playground_runner',
     ], { cwd: repoDir, sdkDir, installTree, wasiSdk });
   }
   const compilerWasmBytes = readFileSync(runnerWasmPath);
   const compilerWasmSha = sha256Hex(compilerWasmBytes);
-  copyFileSync(runnerMjsPath, join(opts.outDir, 'titanc.runner.mjs'));
+  const runnerMjsText = readFileSync(runnerMjsPath, 'utf8');
+  writeFileAtomic(join(outDir, 'titanc.runner.mjs'), runnerMjsText);
+  const runnerWorkerSrc = join(dirname(runnerMjsPath), 'titanc.runner.worker.mjs');
+  const needsRunnerWorker = /"titanc\.runner\.worker\.mjs"/.test(runnerMjsText);
+  if (needsRunnerWorker) {
+    if (!existsSync(runnerWorkerSrc)) {
+      fail(`playground runner loader references 'titanc.runner.worker.mjs', which is missing beside '${runnerMjsPath}'`);
+    }
+    copyFileAtomic(runnerWorkerSrc, join(outDir, 'titanc.runner.worker.mjs'));
+  } else {
+    const staleWorker = join(outDir, 'titanc.runner.worker.mjs');
+    if (tryLstat(staleWorker)?.isFile()) unlinkSync(staleWorker);
+  }
+  await auditRunnerWasm(compilerWasmBytes, repoDir, runnerMjsText, outDir);
   publishGzipAtomic(
     compilerWasmBytes,
-    join(opts.buildDir, '.titanc.wasm.gz.stage'),
-    join(opts.outDir, 'titanc.wasm.gz'),
+    join(buildDir, '.titanc.wasm.gz.stage'),
+    join(outDir, 'titanc.wasm.gz'),
     compilerWasmSha,
   );
 
-  // Step 4: Build or copy+audit offline llvm-worker.wasm.gz.
-  let llvmRawBytes;
-  if (opts.llvmWorker) {
-    const srcBytes = readFileSync(opts.llvmWorker);
-    llvmRawBytes = opts.llvmWorker.endsWith('.gz') ? gunzipSync(srcBytes) : srcBytes;
-    const mod = await WebAssembly.compile(llvmRawBytes);
-    for (const imp of WebAssembly.Module.imports(mod)) {
-      if (imp.module !== 'wasi_snapshot_preview1') {
-        fail(`prebuilt llvm-worker has unexpected import ${imp.module}.${imp.name}`);
-      }
-    }
-  } else if (opts.llvmBuild) {
-    const workerOut = join(opts.buildDir, 'llvm-worker', 'llvm-worker.wasm');
+  // Step 4: Build (if --llvm-build) & publish audited offline llvm-worker.wasm.gz.
+  if (llvmBuildDir && !llvmWorkerPath) {
+    const workerOut = join(buildDir, 'llvm-worker', 'llvm-worker.wasm');
     await buildPlaygroundLlvmWorker({
       out: workerOut,
-      llvmBuild: opts.llvmBuild,
-      llvmSrc: process.env.TITAN_WASM_LLVM_SRC || resolve(opts.llvmBuild, '..', 'src', 'llvm-project-23.1.7.src'),
+      llvmBuild: llvmBuildDir,
+      llvmSrc: process.env.TITAN_WASM_LLVM_SRC || resolve(llvmBuildDir, '..', 'src', 'llvm-project-23.1.7.src'),
       wasiSdk,
       repo: repoDir,
     });
     llvmRawBytes = readFileSync(workerOut);
-  } else {
-    const sdkWorker = existsSync(join(sdkDir, 'llvm-worker.wasm.gz'))
-      ? join(sdkDir, 'llvm-worker.wasm.gz')
-      : existsSync(join(sdkDir, 'llvm-worker.wasm')) ? join(sdkDir, 'llvm-worker.wasm') : null;
-    if (!sdkWorker) {
-      fail('specify --llvm-worker FILE or --llvm-build DIR (or set TITAN_WASM_LLVM_WORKER / TITAN_WASM_LLVM_BUILD)');
-    }
-    const srcBytes = readFileSync(sdkWorker);
-    llvmRawBytes = sdkWorker.endsWith('.gz') ? gunzipSync(srcBytes) : srcBytes;
+    await auditWorkerWasm(llvmRawBytes);
   }
   const llvmWorkerSha = sha256Hex(llvmRawBytes);
   publishGzipAtomic(
     llvmRawBytes,
-    join(opts.buildDir, '.llvm-worker.wasm.gz.stage'),
-    join(opts.outDir, 'llvm-worker.wasm.gz'),
+    join(buildDir, '.llvm-worker.wasm.gz.stage'),
+    join(outDir, 'llvm-worker.wasm.gz'),
     llvmWorkerSha,
   );
 
   // Step 5: Link-only browser runtime & sysroot archives (debug-stripped liblua.a, zero headers.tar).
-  const runtimeDir = join(opts.buildDir, 'runtime');
+  const runtimeDir = join(buildDir, 'runtime');
   mkdirSync(runtimeDir, { recursive: true });
   const strippedLua = join(runtimeDir, 'liblua.a');
   execFileSync(objcopyBin, ['--strip-debug', join(sdkDir, 'lib', 'liblua.a'), strippedLua], { stdio: 'pipe' });
-  copyFileSync(strippedLua, join(opts.outDir, 'liblua.a'));
-  copyFileSync(join(sdkDir, 'lib', 'titan-runtime.a'), join(opts.outDir, 'titan-runtime.a'));
+  copyFileAtomic(strippedLua, join(outDir, 'liblua.a'));
+  copyFileAtomic(join(sdkDir, 'lib', 'titan-runtime.a'), join(outDir, 'titan-runtime.a'));
   const syslib = join(sdkDir, 'sysroot', 'lib', 'wasm32-wasip1');
-  for (const name of SYSROOT_LINK_INPUTS) copyFileSync(join(syslib, name), join(opts.outDir, name));
-  copyFileSync(findClangBuiltins(wasiSdk), join(opts.outDir, 'libclang_rt.builtins.a'));
+  for (const name of SYSROOT_LINK_INPUTS) copyFileAtomic(join(syslib, name), join(outDir, name));
+  copyFileAtomic(findClangBuiltins(wasiSdk), join(outDir, 'libclang_rt.builtins.a'));
 
   // Step 6: Browser loaders, JS adapters, link-plan.json, and notices.
-  for (const name of BROWSER_JS_COMPANIONS) copyFileSync(join(sdkDir, name), join(opts.outDir, name));
-  copyFileSync(join(repoDir, 'titan-runtime', 'playground', 'titanc.mjs'), join(opts.outDir, 'titanc.mjs'));
-  copyFileSync(join(repoDir, 'titan-runtime', 'playground', 'llvm_worker.mjs'), join(opts.outDir, 'llvm_worker.mjs'));
-  for (const name of ['LICENSE', 'THIRD_PARTY_NOTICES.md']) copyFileSync(join(repoDir, name), join(opts.outDir, name));
-  mkdirSync(join(opts.outDir, 'LICENSES'), { recursive: true });
-  for (const name of noticeNames) copyFileSync(join(repoDir, 'LICENSES', name), join(opts.outDir, 'LICENSES', name));
+  for (const name of BROWSER_JS_COMPANIONS) copyFileAtomic(join(sdkDir, name), join(outDir, name));
+  copyFileAtomic(join(repoDir, 'titan-runtime', 'playground', 'titanc.mjs'), join(outDir, 'titanc.mjs'));
+  copyFileAtomic(join(repoDir, 'titan-runtime', 'playground', 'llvm_worker.mjs'), join(outDir, 'llvm_worker.mjs'));
+  for (const name of ['LICENSE', 'THIRD_PARTY_NOTICES.md']) copyFileAtomic(join(repoDir, name), join(outDir, name));
+  mkdirSync(join(outDir, 'LICENSES'), { recursive: true });
+  for (const name of noticeNames) copyFileAtomic(join(repoDir, 'LICENSES', name), join(outDir, 'LICENSES', name));
+
+  const compilerPlan = {
+    bytes: compilerWasmBytes.length,
+    encoding: 'gzip',
+    path: 'titanc.wasm.gz',
+    runner: 'titanc.runner.mjs',
+    sha256: compilerWasmSha,
+  };
+  if (needsRunnerWorker) compilerPlan.worker = 'titanc.runner.worker.mjs';
 
   const linkPlan = {
     abi: 3,
-    compiler_wasm: {
-      bytes: compilerWasmBytes.length,
-      encoding: 'gzip',
-      path: 'titanc.wasm.gz',
-      runner: 'titanc.runner.mjs',
-      sha256: compilerWasmSha,
-    },
+    compiler_wasm: compilerPlan,
     dts_bundle: {
       bytes: Buffer.byteLength(dtsBundleText, 'utf8'),
       path: 'dts-bundle.lua',
@@ -1175,35 +1503,35 @@ async function main() {
       triple: sdkPack.triple,
     },
   };
-  writeFileSync(join(opts.outDir, 'link-plan.json'), canonicalJson(linkPlan) + '\n');
+  writeFileAtomic(join(outDir, 'link-plan.json'), canonicalJson(linkPlan) + '\n');
 
   // Verify every published asset exists and stays strictly under the 25 MiB static-host cap.
   const published = Object.entries(BUNDLE_ENTRIES)
-    .filter(([, kind]) => kind === 'file')
+    .filter(([name, kind]) => kind === 'file' && (needsRunnerWorker || name !== 'titanc.runner.worker.mjs'))
     .map(([name]) => name)
     .concat(noticeNames.map((n) => `LICENSES/${n}`))
     .sort(bytewiseLess);
   for (const rel of published) {
-    const st = tryLstat(join(opts.outDir, rel));
+    const st = tryLstat(join(outDir, rel));
     if (!st || !st.isFile()) fail(`the bundle file '${rel}' was not written`);
     if (st.size >= MAX_ASSET_BYTES) {
       fail(`the bundle file '${rel}' is ${st.size} bytes; the limit is ${MAX_ASSET_BYTES}`);
     }
   }
   if (tryLstat(stagePath) !== null) {
-    fail(`the staging file '${PROVIDER_STAGE}' remained in '${opts.outDir}'`);
+    fail(`the staging file '${PROVIDER_STAGE}' remained in '${outDir}'`);
   }
 
   // Step 7: Build mock extra providers (`za.a` with C payload + `zb.a` importing `za`) and run smoke suite.
   if (!opts.skipSmoke) {
-    const smokeSources = join(opts.buildDir, 'smoke-sources');
-    const smokeProviders = join(opts.buildDir, 'smoke-providers');
+    const smokeSources = join(buildDir, 'smoke-sources');
+    const smokeProviders = join(buildDir, 'smoke-providers');
     rmSync(smokeSources, { recursive: true, force: true });
     rmSync(smokeProviders, { recursive: true, force: true });
     mkdirSync(join(smokeSources, 'za'), { recursive: true });
     mkdirSync(join(smokeSources, 'zb'), { recursive: true });
     mkdirSync(smokeProviders, { recursive: true });
-    writeFileSync(join(smokeProviders, PROVIDER_MARKER), '');
+    writeFileAtomic(join(smokeProviders, PROVIDER_MARKER), '');
     writeFileSync(join(smokeSources, 'za', 'za_native.h'), 'int za_native_base(void);\n');
     writeFileSync(join(smokeSources, 'za', 'za_native.c'), '#include "za_native.h"\nint za_native_base(void) { return 40; }\n');
     writeFileSync(join(smokeSources, 'za', 'za.titan'), [
@@ -1239,7 +1567,7 @@ async function main() {
 
     const zaBuilt = packageProvider({
       opts: { ...opts, roots: ['za'] },
-      buildDir: opts.buildDir,
+      buildDir,
       outDir: smokeProviders,
       sdkDir,
       titancBin,
@@ -1250,7 +1578,7 @@ async function main() {
       sdkSha256: providerSha256,
       sdkAbiKey: sdkPack.abiKey,
       providerReq: {
-        bundle: opts.outDir,
+        bundle: outDir,
         name: 'za.a',
         tree: join(smokeSources, 'za'),
         cSources: ['za_native.c'],
@@ -1259,7 +1587,7 @@ async function main() {
     });
     packageProvider({
       opts: { ...opts, roots: ['zb'] },
-      buildDir: opts.buildDir,
+      buildDir,
       outDir: smokeProviders,
       sdkDir,
       titancBin,
@@ -1270,7 +1598,7 @@ async function main() {
       sdkSha256: providerSha256,
       sdkAbiKey: sdkPack.abiKey,
       providerReq: {
-        bundle: opts.outDir,
+        bundle: outDir,
         name: 'zb.a',
         tree: join(smokeSources, 'zb'),
         cSources: [],
@@ -1280,7 +1608,7 @@ async function main() {
 
     execFileSync(process.execPath, [
       join(repoDir, 'scripts', 'playground_smoke.mjs'),
-      opts.outDir,
+      outDir,
       smokeProviders,
     ], {
       stdio: 'inherit',
@@ -1288,7 +1616,7 @@ async function main() {
     });
   }
 
-  console.log(`playground-sdk: wrote ${opts.outDir}`);
+  console.log(`playground-sdk: wrote ${outDir}`);
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

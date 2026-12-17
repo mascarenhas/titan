@@ -1,7 +1,7 @@
 // Browser- and Node-portable ABI 3 playground compiler adapter.
 // Instantiates the compiled Titan playground runner (`titanc.wasm` via
 // `titanc.runner.mjs`), streams `<I4>`-framed binary RPC requests over stdin/stdout,
-// optionally loads the sandboxed pure-Lua `.d.ts` bundle (`dts-bundle.lua`),
+// optionally loads the trusted pure-Lua `.d.ts` bundle (`dts-bundle.lua`),
 // and converts between the editor's 0-based UTF-16 offsets and the compiler's
 // UTF-8 byte positions. Zero Node-only imports.
 
@@ -123,7 +123,6 @@ function checkStringOrBytes(value, message) {
  * - `absentModules`: optional string or `Uint8Array` of newline-separated absent stdlib module names
  * - `dtsBundle`: optional string or `Uint8Array` of `dts-bundle.lua` for virtual `.d.ts` projects
  * - `providers`: optional array of `{ lock, catalog }` extra provider packages
- * - `requireTrace`: optional boolean (default `false`)
  */
 export async function openCompiler(options) {
   if (!options || typeof options !== 'object') {
@@ -138,8 +137,10 @@ export async function openCompiler(options) {
     absentModules = '',
     dtsBundle,
     providers = [],
-    requireTrace = false,
   } = options;
+  if ('requireTrace' in options) {
+    throw new TypeError('openCompiler does not support requireTrace (compiler bundle does not ship a trace table)');
+  }
 
   if (!(wasm instanceof Uint8Array) && !(wasm instanceof WebAssembly.Module)) {
     throw new TypeError('openCompiler requires wasm bytes or a WebAssembly.Module');
@@ -199,8 +200,9 @@ export async function openCompiler(options) {
     if (!replyWaiter || outBuf.length < 4) return;
     const len = new DataView(outBuf.buffer, outBuf.byteOffset, outBuf.byteLength).getUint32(0, true);
     if (outBuf.length < 4 + len) return;
-    const frame = outBuf.subarray(4, 4 + len).slice();
-    outBuf = outBuf.subarray(4 + len);
+    const total = 4 + len;
+    const frame = outBuf.subarray(4, total);
+    outBuf = total === outBuf.length ? new Uint8Array(0) : outBuf.subarray(total);
     const { resolve } = replyWaiter;
     replyWaiter = null;
     resolve(frame);
@@ -208,8 +210,8 @@ export async function openCompiler(options) {
 
   const image = runnerCreate({
     wasmModule,
-    requireTrace,
-    ...(requireTrace ? {} : { traceBytes: null }),
+    requireTrace: false,
+    traceBytes: null,
     stdin() {
       if (inQueue.length > 0) return inQueue.shift();
       return new Promise((resolve) => { inWaiter = resolve; });
