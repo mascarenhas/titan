@@ -189,6 +189,14 @@ end
 end
 ]],
     [[]])
+  -- Parentheses around a numeral, inside or outside its negation, keep it contextual.
+  out:module([[foreign function grouped(): long long
+    local small: signed char = -(5)
+    local paren: signed char = (5)
+    return -(9223372036854775808)
+end
+]],
+    [[]])
   -- S0 foreign_functions_spec.lua@427: keeps non-fitting and cross-kind literals at their C99 types
   out:module([[foreign function rejected(input: int)
     local number: unsigned char = 300                end

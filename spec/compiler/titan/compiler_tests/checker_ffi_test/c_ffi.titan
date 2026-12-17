@@ -4,8 +4,18 @@ function test_c_ffi_cases(_: test.Context)
   const out = Mismatches("")
   -- S0 c_ffi_spec.lua@107: publishes complete, empty, and unavailable parameter-name metadata
   out:module([[foreign import "c_ffi/3.h"
+local function use(): integer
+  return ffi.ffi_named { count = 1, path = "x" } + ffi.ffi_zero()
+end
 ]],
     [[]])
+  out:module([[foreign import "c_ffi/3.h"
+local function use(): integer
+  return ffi.ffi_oldstyle { count = 1 }
+end
+]],
+    [[test.titan:3:27: type error: parameter names are unavailable for foreign function 'ffi.ffi_oldstyle' because its prototypes do not provide one complete unambiguous list
+]])
   -- S0 c_ffi_spec.lua@128: keeps Titan keyword spellings usable as contextual C names
   out:module([[foreign import "c_ffi/11.h"
 
@@ -1146,6 +1156,46 @@ function f(x: foreign ffi_count): integer
     return 1
 end
 ]])})
+  -- The state-scope builtins are compiler-provided like lua_State, so an
+  -- ordinary importer needs no header for them.
+  out:module([[local p = import "prov"
+local function relay(token: foreign titan_scope_token, scope: foreign *titan_scope): foreign titan_scope_token
+  p.keep(scope)
+  return p.pass(token)
+end
+]],
+    [[]],
+    {Provider("prov", [[function pass(token: foreign titan_scope_token): foreign titan_scope_token
+  return token
+end
+function keep(scope: foreign *titan_scope): foreign *titan_scope
+  return scope
+end
+]])})
+  -- A multidimensional const array has const elements however deep they are.
+  out:module([[foreign import "storage_graphs.h"
+local function use()
+  ffi.graph_observe(ffi.graph_matrix)
+  ffi.graph_take(ffi.graph_matrix)
+end
+]],
+    [[test.titan:4:18: type error: unsafe C conversion from 'foreign *(const int[3])' to 'foreign *void' would discard const in argument 1 of call to function 'ffi.graph_take'
+]])
+  -- An owned payload is allocatable storage, which a C function is not.
+  out:module([[foreign import "storage_graphs.h"
+local function keep(callback: owned *graph_callback) end
+local function bad(callback: owned graph_callback) end
+]],
+    [[test.titan:3:30: type error: cannot allocate C function type 'foreign function (int): int' in this FFI version
+]])
+  -- An exported C graph reaches every field of its aggregates, through
+  -- pointers too; a self-referential aggregate stays exportable.
+  out:module([[foreign import "storage_graphs.h"
+function holder(item: foreign *graph_holder) end
+function node(item: foreign *graph_node): foreign *graph_node return item end
+]],
+    [[test.titan:2:1: type error: cannot export C FFI type 'foreign *graph_holder' from Titan module 'test'; this non-portable header-defined type remains local to modules that import its header
+]])
   -- S0 c_ffi_spec.lua@2299: exports record fields with named header C typedefs
   out:module([[foreign import "c_ffi/37.h"
 

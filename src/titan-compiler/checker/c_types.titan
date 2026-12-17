@@ -35,12 +35,30 @@ local function State:c_name(name: syntax.Identifier): cmodel.CType?
   if c_integrals[word] or word == "void" or word == "bool" or word == "float" or
      word == "double" or word == "long double" then return self:c_builtin(word, name.span) end
   const decl? = self:question(cmodel.Query.type_name(word, name.span))
-  if decl then return decl.ty end
-  return nil
+  if not decl then return nil end
+  -- Only a struct or union tag names a C type by itself; an enum needs a typedef.
+  case decl.ty when tag(_, kind) then
+    case kind when c_enum() then
+      self:problem(name.span, "MissingCDeclaration", "foreign type '" .. word .. "' is not declared")
+      return nil
+    end
+  end
+  return decl.ty
 end
 
 local function c_void(ty: cmodel.CType): boolean
   case cmodel.normalized(ty) when void_type() then return true else return false end
+end
+
+-- The const and volatile qualifiers of a C object type. A qualified array is an
+-- array of qualified elements (C99 6.7.3p8), however many dimensions it has.
+local function c_qualifiers(ty: cmodel.CType): (boolean, boolean)
+  const base, immutable, volatile = cmodel.normalized(ty)
+  case base when array(item) then
+    const element_const, element_volatile = c_qualifiers(item)
+    return immutable or element_const, volatile or element_volatile
+  end
+  return immutable, volatile
 end
 
 -- A value kept in a Lua slot (behind an Option, in a module variable or in an

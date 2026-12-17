@@ -45,8 +45,22 @@ foreign import "c_ffi_declaration_compatibility/4/header3.h"
   -- S0 c_ffi_declaration_compatibility_spec.lua@145: retains names in array and callback abstract-declarator repeats
   out:module([[foreign import "c_ffi_declaration_compatibility/5/header1.h"
 foreign import "c_ffi_declaration_compatibility/5/header2.h"
+local function use(values: foreign *int): integer
+  local row = foreign int.new_array(7)
+  return ffi.ffi_array { values = values } + ffi.ffi_callback { callback = nil } +
+         ffi.ffi_array_pointer { values = row }
+end
 ]],
     [[]])
+  out:module([[foreign import "c_ffi_declaration_compatibility/5/header1.h"
+foreign import "c_ffi_declaration_compatibility/5/header2.h"
+local function use(): integer
+  local row = foreign int.new_array(6)
+  return ffi.ffi_array_pointer(row)
+end
+]],
+    [[test.titan:5:32: type error: types in argument 1 of call to function 'ffi.ffi_array_pointer' do not match, expected foreign *(int[7]) but found foreign int[6]
+]])
   -- S0 c_ffi_declaration_compatibility_spec.lua@163: accepts function and object redeclarations through equivalent typedefs
   out:module([[foreign import "c_ffi_declaration_compatibility/6/header1.h"
 foreign import "c_ffi_declaration_compatibility/6/header2.h"
@@ -73,43 +87,98 @@ foreign import "c_ffi_declaration_compatibility/9/header2.h"
   -- S0 c_ffi_declaration_compatibility_spec.lua@207: normalizes typedef and direct pointee qualifiers
   out:module([[foreign import "c_ffi_declaration_compatibility/10/header1.h"
 foreign import "c_ffi_declaration_compatibility/10/header2.h"
+local function use(): integer
+  const pointer: foreign const *int = ffi.ffi_pointer
+  return ffi.ffi_scalar + pointer[0] + #ffi.ffi_values
+end
 ]],
     [[]])
   -- S0 c_ffi_declaration_compatibility_spec.lua@223: forms a known-bound array composite in either order
   out:module([[foreign import "c_ffi_declaration_compatibility/11/header1.h"
 foreign import "c_ffi_declaration_compatibility/11/header2.h"
+local function count(): integer
+  return #ffi.ffi_values
+end
 ]],
     [[]])
   out:module([[foreign import "c_ffi_declaration_compatibility/12/header1.h"
 foreign import "c_ffi_declaration_compatibility/12/header2.h"
+local function count(): integer
+  return #ffi.ffi_values
+end
 ]],
     [[]])
   -- S0 c_ffi_declaration_compatibility_spec.lua@234: completes only the redeclared object without mutating its array typedef
   out:module([[foreign import "c_ffi_declaration_compatibility/13/header1.h"
 foreign import "c_ffi_declaration_compatibility/13/header2.h"
+local function count(): integer
+  return #ffi.ffi_values
+end
+]],
+    [[]])
+  out:module([[foreign import "c_ffi_declaration_compatibility/13/header1.h"
+foreign import "c_ffi_declaration_compatibility/13/header2.h"
+local function count(): integer
+  return #ffi.ffi_untouched
+end
+]],
+    [[test.titan:4:10: type error: trying to take the length of a foreign ffi_array instead of an array, integer-keyed map, string, C array, or counted owned C array
+]])
+  out:module([[foreign import "c_ffi_declaration_compatibility/14/header1.h"
+foreign import "c_ffi_declaration_compatibility/14/header2.h"
+local function count(): integer
+  return #ffi.ffi_values
+end
 ]],
     [[]])
   out:module([[foreign import "c_ffi_declaration_compatibility/14/header1.h"
 foreign import "c_ffi_declaration_compatibility/14/header2.h"
+local function count(): integer
+  return #ffi.ffi_untouched
+end
 ]],
-    [[]])
+    [[test.titan:4:10: type error: trying to take the length of a foreign ffi_array instead of an array, integer-keyed map, string, C array, or counted owned C array
+]])
   -- S0 c_ffi_declaration_compatibility_spec.lua@252: completes nested pointer and function arrays without mutating other uses
   out:module([[foreign import "c_ffi_declaration_compatibility/15/header1.h"
 foreign import "c_ffi_declaration_compatibility/15/header2.h"
+local function count(): integer
+  return #ffi.ffi_pointer[0] + ffi.ffi_function(ffi.ffi_pointer)
+end
 ]],
     [[]])
+  out:module([[foreign import "c_ffi_declaration_compatibility/15/header1.h"
+foreign import "c_ffi_declaration_compatibility/15/header2.h"
+local function count(): integer
+  return #ffi.ffi_untouched[0]
+end
+]],
+    [[test.titan:4:10: type error: trying to take the length of a foreign int[] instead of an array, integer-keyed map, string, C array, or counted owned C array
+]])
   -- S0 c_ffi_declaration_compatibility_spec.lua@273: retains exact pointer, array, and function declarator ordering
   out:module([[foreign import "c_ffi_declaration_compatibility/16/header1.h"
+local function use(): integer
+  const first: foreign *int = ffi.ffi_pointer_array[0]
+  return #ffi.ffi_pointer_array + #ffi.ffi_array_pointer[0] + #ffi.ffi_callbacks +
+         ffi.ffi_callbacks[1](4) + #ffi.ffi_row_factory()[0] + first[0]
+end
 ]],
     [[]])
   -- S0 c_ffi_declaration_compatibility_spec.lua@300: adjusts matrix and bare callback parameters to their pointer forms
   out:module([[foreign import "c_ffi_declaration_compatibility/17/header1.h"
 foreign import "c_ffi_declaration_compatibility/17/header2.h"
+local function use(): integer
+  return ffi.ffi_matrix(nil) + ffi.ffi_callback(nil) + ffi.ffi_qualifiers { value = 1, pointer = nil }
+end
 ]],
     [[]])
   -- S0 c_ffi_declaration_compatibility_spec.lua@320: preserves qualified nonvoid and void returns through typedefs
   out:module([[foreign import "c_ffi_declaration_compatibility/18/header1.h"
 foreign import "c_ffi_declaration_compatibility/18/header2.h"
+local function use(): integer
+  ffi.ffi_nothing()
+  return ffi.ffi_number()
+end
 ]],
     [[]])
   -- S0 c_ffi_declaration_compatibility_spec.lua@334: accepts nested aliased callbacks in direct, array, and returned value paths
@@ -134,30 +203,49 @@ end
   -- S0 c_ffi_declaration_compatibility_spec.lua@395: accepts C-equivalent enum and numeric bounds
   out:module([[foreign import "c_ffi_declaration_compatibility/21/header1.h"
 foreign import "c_ffi_declaration_compatibility/21/header2.h"
+local function count(): integer
+  return #ffi.ffi_values
+end
 ]],
     [[]])
   out:module([[foreign import "c_ffi_declaration_compatibility/22/header1.h"
 foreign import "c_ffi_declaration_compatibility/22/header2.h"
+local function count(): integer
+  return #ffi.ffi_values
+end
 ]],
     [[]])
   out:module([[foreign import "c_ffi_declaration_compatibility/23/header1.h"
 foreign import "c_ffi_declaration_compatibility/23/header2.h"
+local function count(): integer
+  return #ffi.ffi_values
+end
 ]],
     [[]])
   out:module([[foreign import "c_ffi_declaration_compatibility/24/header1.h"
 foreign import "c_ffi_declaration_compatibility/24/header2.h"
+local function count(): integer
+  return #ffi.ffi_values
+end
 ]],
     [[]])
   out:module([[foreign import "c_ffi_declaration_compatibility/25/header1.h"
 foreign import "c_ffi_declaration_compatibility/25/header2.h"
+local function count(): integer
+  return #ffi.ffi_values
+end
 ]],
     [[]])
   -- S0 c_ffi_declaration_compatibility_spec.lua@401: lets earlier macros suppress later declarations before type conversion
   out:module([[foreign import "c_ffi_declaration_compatibility/26/header1.h"
 foreign import "c_ffi_declaration_compatibility/26/header2.h"
 foreign import "c_ffi_declaration_compatibility/26/header3.h"
+local function count(): integer
+  return #ffi.ffi_values
+end
 ]],
-    [[]])
+    [[test.titan:5:10: type error: trying to take the length of a foreign int[] instead of an array, integer-keyed map, string, C array, or counted owned C array
+]])
   -- S0 c_ffi_declaration_compatibility_spec.lua@417: uses final redefinition and undef state for macro members
   out:module([[foreign import "c_ffi_declaration_compatibility/27/header1.h"
 foreign import "c_ffi_declaration_compatibility/27/header2.h"
@@ -168,29 +256,70 @@ foreign import "c_ffi_declaration_compatibility/27/header2.h"
   out:module([[foreign import "c_ffi_declaration_compatibility/29/header1.h"
 foreign import "c_ffi_declaration_compatibility/29/header2.h"
 foreign import "c_ffi_declaration_compatibility/29/header3.h"
+local function read(): float
+  return ffi.ffi_conditional()
+end
 ]],
     [[]])
+  out:module([[foreign import "c_ffi_declaration_compatibility/29/header1.h"
+foreign import "c_ffi_declaration_compatibility/29/header2.h"
+foreign import "c_ffi_declaration_compatibility/29/header3.h"
+local function read(): integer
+  return ffi.ffi_conditional()
+end
+]],
+    [[test.titan:5:10: type error: types in return do not match, expected integer but found foreign double
+]])
   -- S0 c_ffi_declaration_compatibility_spec.lua@459: keeps distinct anonymous aliases when one conflicting object is suppressed
   out:module([[foreign import "c_ffi_declaration_compatibility/30/header1.h"
 foreign import "c_ffi_declaration_compatibility/30/header2.h"
+local function read(): foreign ffi_first
+  return ffi.ffi_object
+end
 ]],
     [[]])
+  out:module([[foreign import "c_ffi_declaration_compatibility/30/header1.h"
+foreign import "c_ffi_declaration_compatibility/30/header2.h"
+local function read(): foreign ffi_second
+  return ffi.ffi_object
+end
+]],
+    [[test.titan:4:10: type error: types in return do not match, expected foreign ffi_second but found foreign ffi_first
+]])
   -- S0 c_ffi_declaration_compatibility_spec.lua@475: parses one guarded anonymous definition through repeated real includes
   out:module([[foreign import "c_ffi_declaration_compatibility/31/header1.h"
 foreign import "c_ffi_declaration_compatibility/31/header2.h"
 foreign import "c_ffi_declaration_compatibility/31/header3.h"
+local function read(): foreign ffi_common
+  const outer: foreign ffi_outer_b = ffi.ffi_object
+  const second: foreign ffi_outer_a = outer
+  return second
+end
 ]],
     [[]])
   -- S0 c_ffi_declaration_compatibility_spec.lua@496: honors pragma once for repeated inclusion of the same authored header
   out:module([[foreign import "c_ffi_declaration_compatibility/32/header1.h"
 foreign import "c_ffi_declaration_compatibility/32/header2.h"
 foreign import "c_ffi_declaration_compatibility/32/header3.h"
+local function read(): foreign ffi_common
+  return ffi.ffi_object
+end
 ]],
     [[]])
   -- S0 c_ffi_declaration_compatibility_spec.lua@510: shares an anonymous union only among declarators of that definition
   out:module([[foreign import "c_ffi_declaration_compatibility/33/header1.h"
+local function same(value: foreign ffi_first): foreign ffi_second
+  return value
+end
 ]],
     [[]])
+  out:module([[foreign import "c_ffi_declaration_compatibility/33/header1.h"
+local function distinct(value: foreign ffi_first): foreign ffi_distinct
+  return value
+end
+]],
+    [[test.titan:3:10: type error: types in return do not match, expected foreign ffi_distinct but found foreign ffi_first
+]])
   -- S0 c_ffi_declaration_compatibility_spec.lua@523: keeps incompatible callback signatures strict at direct argument boundaries
   out:module([[foreign import "c_ffi_declaration_compatibility/34/header1.h"
 local function use()
@@ -203,8 +332,18 @@ end
   out:module([[foreign import "c_ffi_declaration_compatibility/35/header1.h"
 foreign import "c_ffi_declaration_compatibility/35/header2.h"
 foreign import "c_ffi_declaration_compatibility/35/header3.h"
+local function use(): integer
+  return ffi.ffi_function(nil)
+end
 ]],
     [[]])
+  out:module([[foreign import "c_ffi_declaration_compatibility/35/header1.h"
+foreign import "c_ffi_declaration_compatibility/35/header2.h"
+foreign import "c_ffi_declaration_compatibility/35/header3.h"
+local function tag(p: foreign *ffi_local) end
+]],
+    [[test.titan:4:32: unknown C declaration: ffi_local
+]])
   -- S0 c_ffi_declaration_compatibility_spec.lua@576: rejects old-style promotion conflicts in the combined context
   out:module([[foreign import "c_ffi_declaration_compatibility/36/header1.h"
 foreign import "c_ffi_declaration_compatibility/36/header2.h"

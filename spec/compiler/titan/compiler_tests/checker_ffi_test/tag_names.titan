@@ -4,6 +4,9 @@ function test_tag_name_cases(_: test.Context)
   const out = Mismatches("")
   -- S0 c_ffi_tag_names_spec.lua@35: publishes complete struct and union tags as direct type aliases
   out:module([[foreign import "c_ffi_tag_names/10.h"
+local function total(item: foreign Item, cell: foreign Cell): float
+  return item.value + cell.count + cell.number
+end
 ]],
     [[]])
   -- S0 c_ffi_tag_names_spec.lua@72: gives a syntactic same-name typedef precedence
@@ -46,8 +49,21 @@ end
     [[]])
   -- S0 c_ffi_tag_names_spec.lua@117: excludes anonymous, enum, and prototype-only tags
   out:module([[foreign import "c_ffi_tag_names/1.h"
+local function use(): integer
+  return ffi.consume(nil) + ffi.CHOICE_A + ffi.anonymous_value.value
+end
 ]],
     [[]])
+  out:module([[foreign import "c_ffi_tag_names/1.h"
+local function choice(c: foreign Choice) end
+]],
+    [[test.titan:2:34: type error: foreign type 'Choice' is not declared
+]])
+  out:module([[foreign import "c_ffi_tag_names/1.h"
+local function prototype(p: foreign *PrototypeOnly) end
+]],
+    [[test.titan:2:38: unknown C declaration: PrototypeOnly
+]])
   -- S0 c_ffi_tag_names_spec.lua@134: keeps ordinary values ahead of the separate tag namespace
   out:module([[foreign import "c_ffi_tag_names/2.h"
 
@@ -209,11 +225,17 @@ end
   out:module([[foreign import "c_ffi_tag_names/13.h"
 foreign import "c_ffi_tag_names/14.h"
 foreign import "c_ffi_tag_names/15.h"
+local function use(same: foreign *SameHeader, prior: foreign *PriorImport): integer
+  return ffi.consume_same(same, same) + ffi.consume_prior(prior, prior)
+end
 ]],
     [[]])
   -- S0 c_ffi_tag_names_spec.lua@470: keeps repeated prototype-local tags distinct from later file tags
   out:module([[foreign import "c_ffi_tag_names/16.h"
 foreign import "c_ffi_tag_names/17.h"
+local function use(): integer
+  return ffi.consume_later(nil, nil)
+end
 ]],
     [[]])
   -- S0 c_ffi_tag_names_spec.lua@499: rejects a wrong-kind prototype reference across imports
@@ -224,8 +246,17 @@ foreign import "c_ffi_tag_names/18.h"
 ]])
   -- S0 c_ffi_tag_names_spec.lua@520: does not leak aggregate-member callback prototype tags
   out:module([[foreign import "c_ffi_tag_names/19.h"
+local function use(callbacks: foreign Callbacks)
+  callbacks.one(nil)
+  callbacks.two(nil)
+end
 ]],
     [[]])
+  out:module([[foreign import "c_ffi_tag_names/19.h"
+local function leaked(p: foreign *Local) end
+]],
+    [[test.titan:2:35: unknown C declaration: Local
+]])
   -- S0 c_ffi_tag_names_spec.lua@539: retains sizeof and alignof for a complete FAM struct
   out:module([[foreign import "c_ffi_tag_names/20.h"
 local packet_size = foreign Packet.sizeof

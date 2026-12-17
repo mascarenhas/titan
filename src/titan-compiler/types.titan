@@ -649,6 +649,21 @@ end
 
 local const integer_names = { "char", "short", "int", "long", "long long", "__int128" }
 
+-- C writes an array's extents outermost first: int[2][3] is two rows of three.
+local function c_extents(ty: cmodel.CType): (cmodel.CType, string)
+  case ty when array(base, n) then
+    const item, rest = c_extents(base)
+    return item, (n and "[" .. n .. "]" or "[]") .. rest
+  end
+  return ty, ""
+end
+
+-- A pointer to an array parenthesizes it, as the pointee of the whole array.
+local function pointee_display(ty: cmodel.CType): string
+  case ty when array() then return "(" .. c_display(ty) .. ")" end
+  return c_display(ty)
+end
+
 local function c_display(ty: cmodel.CType): string
   case ty
   when tag(origin) then return origin.name
@@ -670,14 +685,14 @@ local function c_display(ty: cmodel.CType): string
     case base
     when function_type() then return c_display(base)
     when qualified(item, immutable, volatile) then
-      return (immutable and "const " or "") .. (volatile and "volatile " or "") .. "*" .. c_display(item)
-    else return "*" .. c_display(base)
+      return (immutable and "const " or "") .. (volatile and "volatile " or "") .. "*" .. pointee_display(item)
+    else return "*" .. pointee_display(base)
     end
   when qualified(base, immutable, volatile) then
     return (immutable and "const " or "") .. (volatile and "volatile " or "") .. c_display(base)
-  when array(base, n) then
-    if n then return c_display(base) .. "[" .. n .. "]" end
-    return c_display(base) .. "[]"
+  when array() then
+    const item, extents = c_extents(ty)
+    return c_display(item) .. extents
   when function_type(proto) then
     const out = strings.writer()
     defer out:close()

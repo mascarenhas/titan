@@ -324,9 +324,12 @@ local function State:imported_declaration(raw: cmodel.CType, name: string, edge:
   return false
 end
 
--- The compiler provides lua_State from the pack's own Lua headers to every module.
+-- The compiler provides lua_State from the pack's own Lua headers, and the
+-- state-scope builtins from its titan/scope.h, to every module.
 local function provided(origin: cmodel.Origin): boolean
-  return origin.name == "lua_State" and strings.sub(origin.root, 33, 37) == "pack:"
+  if strings.sub(origin.root, 33, 37) ~= "pack:" then return false end
+  if origin.name == "lua_State" then return true end
+  return (origin.name == "titan_scope" or origin.name == "titan_scope_token") and origin.relative_path == "titan/scope.h"
 end
 
 local function State:imported_c(raw: cmodel.CType, edge: CImport, seen: {string: boolean})

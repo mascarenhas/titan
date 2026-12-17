@@ -1,28 +1,35 @@
 -- A carrier is evidence for this compilation, not a public portable enum.
--- The declared ABI graph includes every wrapper and callback signature. An
--- aggregate with a flexible array member has no fixed extent to describe,
--- even behind a pointer.
-local function State:private_c_graph(raw: cmodel.CType, at: source.Span): boolean
+-- The declared ABI graph includes every wrapper and callback signature and
+-- every field of an aggregate it reaches. An aggregate with a flexible array
+-- member has no fixed extent to describe, even behind a pointer. The types the
+-- compiler provides to every module are opaque to the graph.
+local function State:private_c_graph(raw: cmodel.CType, at: source.Span, seen: {cmodel.CRecordLayout: boolean}): boolean
   case raw
   when tag(origin, kind) then
+    if provided(origin) then return false end
     case kind when c_enum() then return true end
     if origin.name == "" or strings.sub(origin.name, 1, 1) == "@" then return true end
     const layout? = self:c_layout(raw, at)
-    return layout ~= nil and has_flexible_member(layout)
-  when qualified(item) then return self:private_c_graph(item, at)
-  when pointer(item) then return self:private_c_graph(item, at)
-  when typedef(_, base) then return self:private_c_graph(base, at)
-  when array(item) then return self:private_c_graph(item, at)
+    if not layout or seen[layout] then return false end
+    if has_flexible_member(layout) then return true end
+    seen[layout] = true
+    for i = 1, layout:physical_count() do
+      if self:private_c_graph(layout.fields[i].ty, at, seen) then return true end
+    end
+  when qualified(item) then return self:private_c_graph(item, at, seen)
+  when pointer(item) then return self:private_c_graph(item, at, seen)
+  when typedef(_, base) then return self:private_c_graph(base, at, seen)
+  when array(item) then return self:private_c_graph(item, at, seen)
   when function_type(proto) then
     if proto.variadic then return true end
-    for i = 1, #proto.inputs do if self:private_c_graph(proto.inputs[i], at) then return true end end
-    return self:private_c_graph(proto.result, at)
+    for i = 1, #proto.inputs do if self:private_c_graph(proto.inputs[i], at, seen) then return true end end
+    return self:private_c_graph(proto.result, at, seen)
   end
   return false
 end
 
 local function State:public_c(at: source.Span, raw: cmodel.CType)
-  if self:private_c_graph(raw, at) then
+  if self:private_c_graph(raw, at, {}) then
     self:problem(at, "PrivateCType", "cannot export C FFI type '" .. types.Type.foreign(raw):display() ..
                  "' from Titan module '" .. self.module.name ..
                  "'; this non-portable header-defined type remains local to modules that import its header")

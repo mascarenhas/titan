@@ -148,17 +148,20 @@ local function Frame:raw_designator(expr: syntax.Expr, call: boolean): RawSymbol
   return nil
 end
 
--- A numeral in a foreign function, negated or not, takes the C arithmetic type
--- its context expects when its exact value lies in that type, as a C constant
--- does. Anything else keeps its own C type and meets the ordinary conversion.
+-- A numeral in a foreign function, negated or parenthesized or not, takes the C
+-- arithmetic type its context expects when its exact value lies in that type,
+-- as a C constant does. Anything else keeps its own C type and meets the
+-- ordinary conversion.
 local function Frame:contextual_numeral(expr: syntax.Expr, expected: types.Type?): Expression?
   const target? = as_foreign(expected)
   if not target then return nil end
   local leaf, negative, peeling = expr, false, true
   while peeling do
     peeling = false
-    case leaf.kind when unary(op, operand) then
+    case leaf.kind
+    when unary(op, operand) then
       case op when negate() then leaf, negative, peeling = operand, not negative, true end
+    when group(inner) then leaf, peeling = inner, true
     end
   end
   local value: types.Constant?

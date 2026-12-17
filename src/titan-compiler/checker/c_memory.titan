@@ -10,8 +10,10 @@ local function c_element(ty: cmodel.CType): cmodel.CType?
 end
 
 local function compatible_pointee(a: cmodel.CType, b: cmodel.CType): boolean
-  const from, immutable, volatile = cmodel.normalized(a)
-  const to, target_const, target_volatile = cmodel.normalized(b)
+  const from = cmodel.normalized(a)
+  const to = cmodel.normalized(b)
+  const immutable, volatile = c_qualifiers(a)
+  const target_const, target_volatile = c_qualifiers(b)
   if (immutable and not target_const) or (volatile and not target_volatile) then return false end
   return from:same(to) or c_void(to)
 end

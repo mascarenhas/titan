@@ -2445,6 +2445,9 @@ foreign import "not_a_header_file"
              "<FIXTURES>/bare_define.h:2:8: macro name missing\n", nil)
   -- S0 checker_spec.lua@2122
   out:module([[foreign import "stdio.h"
+local function greet()
+  ffi.printf("%d\n", 1 as foreign int)
+end
 ]],
              [[]], nil)
   -- S0 checker_spec.lua@2138

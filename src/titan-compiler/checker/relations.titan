@@ -32,6 +32,8 @@ local function owned_payload(ty: cmodel.CType): string?
   when void_type() then return "cannot allocate C void type in this FFI version"
   when array() then
     case item when typedef() then return "cannot allocate C array typedefs as owned storage in this FFI version" end
+  when function_type() then
+    return "cannot allocate C function type '" .. types.Type.foreign(item):display() .. "' in this FFI version"
   when tag(_, kind, complete) then
     if not complete then
       local kind_name = "struct"
@@ -235,12 +237,14 @@ local function sink_hint(from: types.Type, to: types.Type): string
   return ""
 end
 
--- The qualifier a C pointer conversion would drop from its pointee.
+-- The qualifier a C pointer conversion, or an array decay, would drop from
+-- its pointee.
 local function discarded(from: types.Type, to: types.Type): string?
-  const p?, q? = pointer_item(as_foreign(from)), pointer_item(as_foreign(to))
+  const source? = as_foreign(from)
+  const p?, q? = source and c_element(source), pointer_item(as_foreign(to))
   if not p or not q then return nil end
-  const _, source_const, source_volatile = cmodel.normalized(p)
-  const _, target_const, target_volatile = cmodel.normalized(q)
+  const source_const, source_volatile = c_qualifiers(p)
+  const target_const, target_volatile = c_qualifiers(q)
   if source_const and not target_const then return "const" end
   if source_volatile and not target_volatile then return "volatile" end
   return nil
@@ -249,7 +253,13 @@ end
 local function mismatch_text(context: string, from: types.Type, to: types.Type): string
   const qualifier? = discarded(from, to)
   if qualifier then
-    return "unsafe C conversion from '" .. from:display() .. "' to '" .. to:display() .. "' would discard " ..
+    -- An array converts as the pointer it decays to.
+    local source = from
+    const raw? = as_foreign(from)
+    if raw then
+      case cmodel.normalized(raw) when array(item) then source = types.Type.foreign(cmodel.CType.pointer(item)) end
+    end
+    return "unsafe C conversion from '" .. source:display() .. "' to '" .. to:display() .. "' would discard " ..
            qualifier .. " in " .. context
   end
   return "types in " .. context .. " do not match, expected " .. to:display() .. " but found " .. from:display() ..
