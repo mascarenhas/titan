@@ -327,6 +327,9 @@ union IndexBounds
   unchecked()
   fixed(count: integer)
   owned()
+  --- A flexible array member indexed through its object: an automatic
+  -- object's literal count, or the count an `owned *T` stores.
+  flexible(field: cmodel.CField, count: integer?)
 end
 
 union CStorage
@@ -334,6 +337,8 @@ union CStorage
   automatic_object()
   automatic_array(count: integer)
   automatic_view(count: integer)
+  --- A struct whose flexible array member holds `count` elements.
+  automatic_fam(count: integer)
   inline_field(field: Field)
   inline_tail(field: Field)
 end

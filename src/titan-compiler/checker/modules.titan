@@ -419,7 +419,7 @@ local function run(module: syntax.ModuleSyntax, imports: const {Imported}, desti
     private_owners = {}, imported_shapes = {}, source_orders = {}, source_calls = {}, source_variables = {},
     source_aliases = {},
     catalog = public_catalog, visibility = visibility, foreign_config = config, registered = {}, retained = {},
-    probe = probe, c = nil, stopped = false,
+    flexible_counts = {}, probe = probe, c = nil, stopped = false,
   }
   if state:cancelled() then return state, nil end
   state:reserve()

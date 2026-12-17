@@ -167,6 +167,7 @@ local function Printer:operation(op: Op): string
     when automatic_object() then return "allocate.c.object"
     when automatic_array(n) then return "allocate.c.array " .. n
     when automatic_view(n) then return "allocate.c.view " .. n
+    when automatic_fam(n) then return "allocate.c.flexible " .. n
     when inline_field() then return "invalid.unfused.field"
     when inline_tail() then return "invalid.unfused.tail"
     end
@@ -182,6 +183,7 @@ local function Printer:operation(op: Op): string
     when owned() then return "index.c.counted"
     when fixed(n) then return "index.c.fixed " .. n
     when unchecked() then return "index.c.pointer"
+    when flexible(field, count) then return "index.c.flexible " .. field.name .. (count and " " .. count or "")
     end
   when raw_index() then return "index.c.raw"
   when c_load() then return "load.c"

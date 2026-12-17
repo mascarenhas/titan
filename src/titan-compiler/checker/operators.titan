@@ -323,6 +323,11 @@ local function State:unary(span: source.Span, op: syntax.UnaryOp, input: Express
       const text = self:adjust(input, string_type, "length")
       return Expression(integer_type, span, ExpressionKind.string_length(text), token)
     end
+    const field?, object?, count? = self:flexible(input)
+    if field and object then
+      if count then return Expression(integer_type, span, ExpressionKind.constant(types.Constant.integer(count)), token) end
+      return Expression(integer_type, span, ExpressionKind.length(object), token)
+    end
     if collection_length(ty) then
       self.linear:allow_builder_read(input)
       const collection = self:adjust(input, ty, "length")

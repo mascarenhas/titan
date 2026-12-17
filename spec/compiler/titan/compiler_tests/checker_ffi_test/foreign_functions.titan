@@ -574,6 +574,21 @@ foreign function bad(): ffi_int end
 ]],
     [[test.titan:2:1: type error: foreign function can reach its end without returning a value
 ]])
+  -- S0 foreign_functions_spec.lua@1036: plans zeroed automatic locals at a direct foreign-body sink
+  out:module([[foreign import "foreign_functions/14.h"
+foreign function zeroed(): ffi_int
+    local item = foreign ffi_item.new()
+    local typed: ffi_item = foreign ffi_item.new()
+    local row = foreign ffi_int.new_array(3)
+    local counted = foreign ffi_int.new_array(ffi.FFI_COUNT)
+    local view: ffi_int[] = foreign ffi_int.new_array(3)
+    local pointer: *ffi_int = foreign ffi_int.new_array(3)
+    local tail = foreign ffi_tail.new(2)
+    return item.value + typed.value + row[0] + counted[0]
+        + view[0] + pointer[0] + tail.count
+end
+]],
+    [[]])
   -- S0 foreign_functions_spec.lua@1067: rejects foreign-body allocations that need a Lua owner
   out:module([[foreign import "foreign_functions/1.h"
 foreign function bad(): void

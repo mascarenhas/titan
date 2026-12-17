@@ -178,6 +178,9 @@ local function Flow:index_bound(owner: tir.Def, bounds: types.IndexBounds): inte
   when fixed(n) then return self.image:integer(n)
   when owned() then return self.image:external("titan_owned_count", i64, {ptr}, {self.values[owner]})
   when unchecked() then return self.image:integer(-1)
+  when flexible(_, count) then
+    if count then return self.image:integer(count) end
+    return self.image:external("titan_owned_count", i64, {ptr}, {self.values[owner]})
   end
 end
 

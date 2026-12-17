@@ -775,9 +775,10 @@ extent
 max(sizeof(T), offsetof(T, field) + count * sizeof(E))
 ```
 
-and zero all of it. Before recording `automatic_fam`,
-`checker._validate_automatic_fam_extent` asks the configured C probe context to
-prove `count <= (((size_t)-1 - offsetof(T, field)) / sizeof(E))`, so the literal
+and zero all of it. Before recording `CStorage.automatic_fam(count)`,
+`State:flexible_extent` (`checker/c_memory.titan`) proves
+`count <= (((size_t)-1 - offsetof(T, field)) / sizeof(E))` from the field's
+layout offset and the configured target's `size_t` traits, so the literal
 bounds provenance and the generated backing extent agree without host layout
 guesses. The automatic form is a union of an unsigned-byte member of the
 complete constant extent, declared first, and a `T` for alignment. The owned form evaluates
@@ -786,12 +787,17 @@ overflow, allocates exactly that many payload bytes, and stores the logical
 count in one private integer user value. `Udata.len` stays the byte extent, so
 padding is never mistaken for an element count.
 
-Field checking attaches `_c_fam_access` (`checker/variables.lua`) only while
-allocation provenance is present. Direct `owner.field[i]` and
-`automatic.field[i]` are 0-based and use the stored or literal count for bounds
-and `#field`. Converting either object to a raw `T *` erases that annotation:
-the unsized field then has no recoverable length or count-aware index path.
-Titan does not model a collection of variably extended `T` objects.
+`State:flexible` recognizes the provenance: a field read of the flexible member
+whose object is an `owned *T`, or a local binding recorded in
+`State.flexible_counts` when it was declared from an `automatic_fam`
+allocation. Direct `owner.field[i]` and `automatic.field[i]` are 0-based and
+index with `IndexBounds.flexible(field, count)`, where `count` is the literal
+for an automatic object and absent for an owner, whose stored count bounds the
+access. `#automatic.field` folds to the literal count and `#owner.field` is a
+`length` of the owner. Any other path to the field (a copy of the local, a raw
+`T *`, a C variable, a call result) has no provenance, and indexing it reports
+`UnknownCLength`. Titan does not model a collection of variably extended `T`
+objects.
 
 ### Copies to owners
 

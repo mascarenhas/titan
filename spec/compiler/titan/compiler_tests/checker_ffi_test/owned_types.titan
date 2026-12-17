@@ -334,7 +334,29 @@ foreign type Bad = *Item
 ]],
     [[test.titan:3:21: unknown C declaration: Item
 ]])
+  -- S0 c_ffi_owned_types_spec.lua@465: allocates flexible-array-member structs with count provenance
+  out:module([[foreign import "c_ffi_owned_types/1.h"
+local function allocations(count: integer)
+    local automatic = foreign ffi_flexible.new(4)
+    local owner: owned *ffi_flexible =
+        foreign ffi_flexible.new(count)
+    local dynamic = foreign ffi_flexible.new(count)
+
+    automatic.bytes[3] = 1
+    owner.bytes[0] = 2
+    local automatic_count = #automatic.bytes
+    local owner_count = #owner.bytes
+end
+]],
+    [[]])
   -- S0 c_ffi_owned_types_spec.lua@511: rejects overflowing automatic flexible-array extents
+  out:module([[foreign import "c_ffi_owned_types/1.h"
+local function bad()
+    local item = foreign ffi_wide_flexible.new(4611686018427387904)
+end
+]],
+    [[test.titan:3:18: type error: automatic C allocation extent for flexible-array field 'foreign ffi_wide_flexible.items' with count 4611686018427387904 exceeds SIZE_MAX on the configured target
+]])
   out:module([[foreign import "c_ffi_owned_types/1.h"
 local function keep_owned()
     local item: owned *ffi_flexible =

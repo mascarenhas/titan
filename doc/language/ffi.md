@@ -388,7 +388,7 @@ local heap_pkt: owned *Packet = foreign Packet.new(n)   -- dynamic GC-owned exte
 local len = #heap_pkt.items                             -- n (bounds-checked)
 ```
 
-`foreign T.new()` without a count and `foreign T.new_array(...)` are rejected for FAM structs. Converting the parent to a raw `foreign *Packet` erases count provenance, removing `#` and bounds checks on the flexible member.
+`foreign T.new()` without a count and `foreign T.new_array(...)` are rejected for FAM structs. Only the `owned *T` owner and the automatic local itself carry the count: reaching the flexible member through a copy of the local, a raw `foreign *Packet`, a C variable, or a call result erases provenance, and the member can then be neither indexed ("cannot index C array with unknown length") nor measured with `#`.
 
 ### C storage after a caught error
 

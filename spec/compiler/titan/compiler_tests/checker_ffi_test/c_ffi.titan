@@ -702,6 +702,14 @@ test.titan:10:23: type error: cannot allocate incomplete C struct type 'foreign 
 ]])
   -- S0 c_ffi_spec.lua@1412: requires a FAM count and rejects arrays of extended structs
   out:module([[foreign import "c_ffi/14.h"
+function accepted()
+    local packet = foreign ffi_packet.new(3)
+    packet.data[2] = 1
+    local count = #packet.data
+end
+]],
+    [[]])
+  out:module([[foreign import "c_ffi/14.h"
             function bad()
     local packet = foreign ffi_packet.new()
 end
@@ -742,6 +750,14 @@ end
 ]],
     [[]])
   -- S0 c_ffi_spec.lua@1495: rejects indexing unsized C array fields
+  out:module([[foreign import "c_ffi/15.h"
+
+function f(): integer
+    return ffi.ffi_pkt.data[0] as integer
+end
+]],
+    [[test.titan:4:12: type error: cannot index C array with unknown length in this FFI version
+]])
   out:module([[foreign import "c_ffi/15.h"
 
 function f(): integer

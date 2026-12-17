@@ -146,6 +146,10 @@ local function Frame:bind(is_const: boolean, names: const {syntax.Binding},
         end
       end
       bindings[i] = self:declare(binding.name, ty, is_const, false, empty and not ty:accepts_nil(), nil, owner)
+      const value? = values.expressions[i]
+      if value then case value.kind when allocate_c(_, _, storage) then
+        case storage when automatic_fam(count) then self.state.flexible_counts[bindings[i]] = count end
+      end end
     end
   end
   if not values:finish(self.state, nil, nil) then return nil end

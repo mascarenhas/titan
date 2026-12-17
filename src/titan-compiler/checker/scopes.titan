@@ -84,6 +84,8 @@ local record State
   const foreign_config: ForeignConfig?
   const registered: {string: boolean}
   const retained: {types.Type: boolean}
+  -- Automatic locals whose flexible array member holds a literal count.
+  const flexible_counts: {Binding: integer}
   const probe: Probe?
   c: ForeignUnit?
   stopped: boolean

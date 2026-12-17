@@ -201,6 +201,34 @@ local function integral_index(ty: types.Type): boolean
   return false
 end
 
+-- A flexible array member's length is known while its object's allocation is:
+-- an `owned *T` stores the count, and an automatic local fixes it. The object
+-- is returned only with that provenance.
+local function State:flexible(expr: Expression): (cmodel.CField?, Expression?, integer?)
+  case expr.kind when read(place) then
+    case place when c_field(object, field) then
+      if not field.is_flexible then return nil, nil, nil end
+      case object.ty when owned() then return field, object, nil end
+      case object.kind when read(root) then
+        case root when binding(binding) then
+          const count? = self.flexible_counts[binding]
+          if count then return field, object, count end
+        end
+      end
+      return field, nil, nil
+    end
+  end
+  return nil, nil, nil
+end
+
+-- A C variable declared as an array of unknown length.
+local function c_object(expr: Expression): boolean
+  case expr.kind when read(place) then
+    case place when c_value() then return true end
+  end
+  return false
+end
+
 local function Frame:c_index(base: Expression, key: Expression, storage: cmodel.CType, counted: boolean, write: boolean): Access?
   const item? = c_element(storage)
   if not item or c_void(item) or c_prototype(storage) then
@@ -235,6 +263,17 @@ local function Frame:c_index(base: Expression, key: Expression, storage: cmodel.
     elseif count then
       bounds = types.IndexBounds.fixed(count)
       if write then self.state:check_c_storage(base, base.span) end
+    else
+      -- A `foreign T[]` view is unchecked, but a C object of unknown length
+      -- is indexed only while its allocation supplies one.
+      const field?, object?, extent? = self.state:flexible(base)
+      if field and object then
+        bounds = types.IndexBounds.flexible(field, extent)
+        if write then self.state:check_c_storage(base, base.span) end
+      elseif field or c_object(base) then
+        self.state:problem(base.span, "UnknownCLength", "cannot index C array with unknown length in this FFI version")
+        return nil
+      end
     end
   end
   return Access(PlacePlan.c_index(base, index, item, bounds), types.Type.foreign(elem), nil)
@@ -248,11 +287,44 @@ local function allocation_callee(expr: syntax.Expr): (syntax.TypeSyntax?, syntax
   return nil, nil
 end
 
-local function literal_extent(expr: syntax.Expr): integer?
+local function literal_count(expr: syntax.Expr): integer?
   case expr.kind
-  when literal(item) then case item when integer(n) then if n > 0 then return n end end
+  when literal(item) then case item when integer(n) then if n >= 0 then return n end end
   end
   return nil
+end
+
+local function literal_extent(expr: syntax.Expr): integer?
+  const n? = literal_count(expr)
+  if n and n > 0 then return n end
+  return nil
+end
+
+-- The quotient of `x` read as unsigned by a positive `d`.
+local function unsigned_quotient(x: integer, d: integer): integer
+  if x >= 0 then return x // d end
+  local q = ((x >> 1) // d) << 1
+  if not math.ult(x - q * d, d) then q = q + 1 end
+  return q
+end
+
+-- An automatic flexible object spans `offsetof(T, f) + count * sizeof(E)`
+-- bytes, which must fit the target's size_t.
+local function State:flexible_extent(payload: cmodel.CType, layout: cmodel.CRecordLayout, count: integer,
+                                     span: source.Span): boolean
+  const field = layout.fields[layout:physical_count()]
+  const item? = c_element(field.ty)
+  const size? = item and self:c_extent(item, span)
+  const facts? = self.destination.runtime_layout:scalar("size_t")
+  if not size or size == 0 or not facts then return true end
+  const most = facts.bits >= 64 and -1 or (1 << facts.bits) - 1
+  if math.ult(unsigned_quotient(most - field.bit_offset // 8, size), count) then
+    self:problem(span, "CAllocationExtent", "automatic C allocation extent for flexible-array field '" ..
+                 types.Type.foreign(payload):display() .. "." .. field.name .. "' with count " .. count ..
+                 " exceeds SIZE_MAX on the configured target")
+    return false
+  end
+  return true
 end
 
 -- A positive integer literal or proven C integer constant fixes an automatic
@@ -275,7 +347,10 @@ end
 local function State:automatic(ty: types.Type, payload: cmodel.CType, count: Expression?, storage: types.CStorage,
                                span: source.Span): Expression?
   local kind = "automatic C array element type"
-  case storage when automatic_object() then kind = "automatic C object type" end
+  case storage
+  when automatic_object() then kind = "automatic C object type"
+  when automatic_fam() then kind = "automatic C object type"
+  end
   if self:untraced(payload, span, kind, "automatic C objects") then return nil end
   return Expression(ty, span, ExpressionKind.allocate_c(payload, count, storage))
 end
@@ -407,8 +482,17 @@ local function Frame:allocate_c(span: source.Span, annotation: syntax.TypeSyntax
         return self.state:automatic(expected, payload, count, types.CStorage.automatic_view(extent), span)
       end
     end
-  elseif direct and not array and aggregate and not flex and (not expected or (raw and raw:same(payload))) then
-    return self.state:automatic(types.Type.foreign(payload), payload, nil, types.CStorage.automatic_object(), span)
+  elseif direct and not array and aggregate and (not expected or (raw and raw:same(payload))) then
+    if not flex then
+      return self.state:automatic(types.Type.foreign(payload), payload, nil, types.CStorage.automatic_object(), span)
+    end
+    -- A literal count fixes the flexible member's extent; any other count
+    -- allocates an owner that stores it.
+    const n? = literal_count(args[1])
+    if n and layout then
+      if not self.state:flexible_extent(payload, layout, n, span) then return nil end
+      return self.state:automatic(types.Type.foreign(payload), payload, count, types.CStorage.automatic_fam(n), span)
+    end
   end
   case cmodel.normalized(payload) when array() then
     self.state:problem(operation.span, "CAllocation", "cannot allocate C array typedefs as owned storage in this FFI version")

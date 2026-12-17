@@ -530,6 +530,66 @@ end]]), {}))
   else raise "missing token declaration" end
 end
 
+local function flexible_bounds(stmt: checker.Statement): (string, integer?)
+  case stmt.kind when assign(places) then
+    case places[1] when c_index(_, _, _, bounds) then
+      case bounds when flexible(field, count) then return field.name, count end
+    end
+  end
+  raise "expected a flexible member index"
+end
+
+local function allocation(stmt: checker.Statement): (string, types.CStorage)
+  const value = initializer(stmt)
+  case value.kind when allocate_c(_, _, storage) then return value.ty:display(), storage end
+  raise "expected a C allocation"
+end
+
+-- S0 c_ffi_owned_types_spec.lua@465: a literal count at a direct local is an
+-- automatic object; any other count is an owner.
+function test_flexible_provenance(_: test.Context)
+  const module = checked(inspect(parse("app", [[foreign import "c_ffi_owned_types/1.h"
+local function use(count: integer): integer
+  local automatic = foreign ffi_flexible.new(4)
+  local owner: owned *ffi_flexible = foreign ffi_flexible.new(count)
+  local dynamic = foreign ffi_flexible.new(count)
+  automatic.bytes[3] = 1
+  owner.bytes[0] = 2
+  return #automatic.bytes + #owner.bytes
+end]]), {}))
+  const stats = module.functions[1].body.statements
+  const shown, storage = allocation(stats[1])
+  test.assert(shown == "foreign ffi_flexible")
+  case storage when automatic_fam(count) then test.assert(count == 4) else raise "not an automatic flexible object" end
+  for i = 2, 3 do
+    const held_type, held = allocation(stats[i])
+    test.assert(held_type == "owned *ffi_flexible")
+    case held when owned() then else raise "a counted owner lost its storage" end
+  end
+  const automatic, extent? = flexible_bounds(stats[4])
+  test.assert(automatic == "bytes" and extent == 4)
+  const held, stored? = flexible_bounds(stats[5])
+  test.assert(held == "bytes" and stored == nil)
+  case returned(module.functions[1].body).kind when add(left, right) then
+    case left.kind when constant(item) then
+      case item when integer(n) then test.assert(n == 4) else raise "wrong literal length" end
+    else raise "automatic length is not its literal count" end
+    case right.kind when length(object) then test.assert(object.span:text() == "owner") else raise "owned length lost its owner" end
+  else raise "missing sum" end
+  -- A copy or a raw pointer no longer knows the allocation's count.
+  rejection(inspect(parse("copy", [[foreign import "c_ffi_owned_types/1.h"
+local function use(): integer
+  local automatic = foreign ffi_flexible.new(4)
+  local copy = automatic
+  return copy.bytes[0] as integer
+end]]), {}), "UnknownCLength")
+  rejection(inspect(parse("view", [[foreign import "c_ffi_owned_types/1.h"
+local function use(owner: owned *ffi_flexible): integer
+  local view: foreign *ffi_flexible = owner
+  return view.bytes[0] as integer
+end]]), {}), "UnknownCLength")
+end
+
 local function check_state_scopes()
   const lib = checked(inspect(parse("lib", [[local foreign function use(token:titan_scope_token, input:int):int
   local result:int=0
