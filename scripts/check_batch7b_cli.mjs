@@ -1206,7 +1206,7 @@ await runCases(join(resolve(outRoot), 'batch7b-cli.log'), [
     runCli(['--static', '--incremental', '--binary-root', chPkg, '-t', 'chain-u', '-o', chOut, 'use'], 1);
     assert.deepEqual(readFileSync(join(chOut, 'use')), chExeBytes);
     renameSync(join(chPkg, 'leaf.a.bak'), join(chPkg, 'leaf.a'));
-    // L440: distinguishable default DSO (40) vs strict --static archive (41) for a private member of another selected archive
+    // L440: non-overlapping default DSO fallback, split-brain DuplicateOwner refusal, and strict --static archive (41)
     write('l440-a/bundle/leaf.titan', 'function answer(): integer return 41 end\n');
     const l440Pkg = join(root, 'lpc-l440');
     runCli(['-t', 'l440-a', '-o', l440Pkg, 'bundle.leaf'], 0);
@@ -1666,6 +1666,9 @@ await runCases(join(resolve(outRoot), 'batch7b-cli.log'), [
     const dupMembers = execFileSync(ar, ['t', join(dupPkg, 'dmod.a')], { encoding: 'utf8' }).trim().split('\n');
     assert.equal(dupMembers.filter((m) => m === 'leaf.o').length, 2, `expected 2 ordered leaf.o members in dmod.a: ${dupMembers}`);
     assertLua('assert(require("dmod").sum() == 42)', `${dupPkg};${sdkPack}`);
+    const payload = execFileSync(ar, ['p', join(dupPkg, 'dmod.a')]);
+    const expected = Buffer.concat([readFileSync(dupA), readFileSync(dupB)]);
+    assert.deepEqual(payload.subarray(-expected.length), expected);
     const dupArcOnly = join(root, 'scm-dup-arconly');
     mkdirSync(dupArcOnly, { recursive: true });
     copyFileSync(join(dupPkg, 'dmod.a'), join(dupArcOnly, 'dmod.a'));
@@ -1735,6 +1738,15 @@ await runCases(join(resolve(outRoot), 'batch7b-cli.log'), [
     const spmWrongMod = join(root, 'spm-wrongmod');
     mkdirSync(join(spmWrongMod, 'protocol'), { recursive: true });
     copyFileSync(join(spmOtherPkg, 'protocol/other.a'), join(spmWrongMod, 'protocol/api.a'));
+    const wrong = runCheckProvider(['--provider-root', spmWrongMod, join(spmWrongMod, 'protocol/api.a')], 1);
+    assert(wrong.stderr.includes('no module matches installed prefix protocol.api'));
+    write('spm-rename/protocol/api.titan', 'function stable(renamed: integer): integer return renamed end\n');
+    const spmPair = join(root, 'spm-pair');
+    runCli(['-t', 'spm-rename', '-o', spmPair, 'protocol.api'], 0);
+    const pairArgs = [join(spmPair, 'protocol/api.a'), join(spmPair, 'protocol/api.so')];
+    runCheckProvider(pairArgs, 0);
+    copyFileSync(join(spmPkg, 'protocol/api.so'), pairArgs[1]);
+    assert(runCheckProvider(pairArgs, 1).stderr.includes('provider pair mismatch: protocol.api'));
     const spmOut3 = join(root, 'spm-out3');
     runCli(['--static', '--binary-root', spmWrongMod, '-t', 'spm-app', '-o', spmOut3, 'app'], 1);
     assert(!existsSync(join(spmOut3, 'app')), 'L252 must not publish executable on mismatched provider module');
