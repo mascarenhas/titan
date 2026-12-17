@@ -750,7 +750,8 @@ function test_replacement_multi_view_overlap_and_mangling_collisions(_: test.Con
     ["src/views/owner.titan"] = "record Box current: string end\n",
     ["src/right/facade.titan"] = 'local o = import "views.owner"\ntype Box = o.Box\n',
   }, {"right.facade", "views.owner"})
-  const check_1049 = function(roots: const {string})
+  const check_1049 = function(roots: const {string}, explicit_source: boolean, source_first: boolean)
+    const src_import = explicit_source and 'views.owner.titan' or 'views.owner'
     const f1049 = CountingFiles(resolver.memory({
       ["bin/left.so"] = left_so,
       ["bin/right.so"] = right_so,
@@ -758,10 +759,10 @@ function test_replacement_multi_view_overlap_and_mangling_collisions(_: test.Con
       ["src/use_left.titan"] = 'local l = import "left.facade"\nfunction id(b: l.Box): l.Box return b end\n',
       ["src/use_right.titan"] = 'local r = import "right.facade"\nfunction id(b: r.Box): r.Box return b end\n',
       ["src/use_hop.titan"] = 'local t = import "use_src"\nfunction k(): integer return 1 end\n',
-      ["src/use_src.titan"] = 'local o = import "views.owner.titan"\nfunction id(b: o.Box): o.Box return b end\n',
+      ["src/use_src.titan"] = 'local o = import "' .. src_import .. '"\nfunction id(b: o.Box): o.Box return b end\n',
     }), {}, {}, false)
     const g1049 = expect_ok(resolver.resolve(f1049, {"src"}, spec, analysis.Request(roots, {}), nil, active,
-      resolver.Providers(f1049, {"bin"}, spec, false, metadata.reader())))
+      resolver.Providers(f1049, {"bin"}, spec, false, metadata.reader()), resolver.Options(nil, nil, source_first)))
     local saw = false
     const issues = g1049:diagnostics()
     for i = 1, #issues do
@@ -770,19 +771,33 @@ function test_replacement_multi_view_overlap_and_mangling_collisions(_: test.Con
         saw = true
       end
     end
-    test.assert(saw, "expected InconsistentSelection for " .. roots[1] .. "," .. roots[2] .. "," .. roots[3] .. "; got: " .. dump_issues(issues))
+    test.assert(saw, "expected InconsistentSelection for " .. roots[1] .. "," .. roots[2] .. "," .. roots[3] ..
+      " (explicit=" .. (explicit_source and "1" or "0") .. ", sf=" .. (source_first and "1" or "0") .. "); got: " .. dump_issues(issues))
     test.assert((f1049.reads["bin/left.so"] or 0) == 1 and (f1049.reads["bin/right.so"] or 0) == 1,
       "contextual providers must be read at most once")
   end
-  check_1049({"use_left", "use_right", "use_src"})
-  check_1049({"use_right", "use_left", "use_src"})
-  check_1049({"use_src", "use_right", "use_left"})
-  check_1049({"use_left", "use_right", "use_hop"})
-  check_1049({"use_right", "use_left", "use_hop"})
-  check_1049({"use_hop", "use_right", "use_left"})
-  check_1049({"use_left", "use_hop", "use_right"})
-  check_1049({"use_right", "use_hop", "use_left"})
-  check_1049({"use_hop", "use_left", "use_right"})
+  -- Explicit .titan upgrade across all 9 root permutations.
+  check_1049({"use_left", "use_right", "use_src"}, true, false)
+  check_1049({"use_right", "use_left", "use_src"}, true, false)
+  check_1049({"use_src", "use_right", "use_left"}, true, false)
+  check_1049({"use_left", "use_right", "use_hop"}, true, false)
+  check_1049({"use_right", "use_left", "use_hop"}, true, false)
+  check_1049({"use_hop", "use_right", "use_left"}, true, false)
+  check_1049({"use_left", "use_hop", "use_right"}, true, false)
+  check_1049({"use_right", "use_hop", "use_left"}, true, false)
+  check_1049({"use_hop", "use_left", "use_right"}, true, false)
+  -- #2397 R3: Ordinary `import "views.owner"` under both --source-first (all 6)
+  -- and normal lookup when source fallback elects views.owner.
+  check_1049({"use_left", "use_right", "use_src"}, false, true)
+  check_1049({"use_right", "use_left", "use_src"}, false, true)
+  check_1049({"use_src", "use_left", "use_right"}, false, true)
+  check_1049({"use_left", "use_right", "use_hop"}, false, true)
+  check_1049({"use_right", "use_left", "use_hop"}, false, true)
+  check_1049({"use_hop", "use_left", "use_right"}, false, true)
+  check_1049({"use_left", "use_right", "use_src"}, false, false)
+  check_1049({"use_right", "use_left", "use_src"}, false, false)
+  check_1049({"use_src", "use_left", "use_right"}, false, false)
+  check_1049({"use_hop", "use_left", "use_right"}, false, false)
 
   -- L1169: rejects a producer-dynamic owner physically carried by another selected archive.
   const b1169 = {

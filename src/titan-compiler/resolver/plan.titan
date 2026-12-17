@@ -85,7 +85,7 @@ local function Job:plan_demands(initial: const {Demand}, explicit: {string: bool
   if providers.destination.abi_key ~= self.target.abi_key or providers.destination.triple ~= self.target.triple then
     raise Stop.failed({issue(nil, "ProviderTarget", "provider search and source destination disagree")})
   end
-  const demands: {string: Demand}, queue: {Demand} = {}, {}
+  const demands: {string: Demand}, order: {Demand}, queue: {Demand} = {}, {}, {}
   const seen_origins: {string: {string: boolean}} = {}
   const mark_origin = function(name: string, canonical_path: string): boolean
     local by_file? = seen_origins[name]
@@ -108,7 +108,6 @@ local function Job:plan_demands(initial: const {Demand}, explicit: {string: bool
     if prior then
       if origin and not has_origin(prior.origins, origin.canonical_path) then
         prior.origins[#prior.origins + 1] = origin
-        if prior.source_required then record_origin(name, origin) end
       end
       if required and not prior.source_required then
         prior.source_required = true
@@ -125,13 +124,12 @@ local function Job:plan_demands(initial: const {Demand}, explicit: {string: bool
             end
           end
         end
-        for i = 1, #prior.origins do record_origin(name, prior.origins[i]) end
       end
     else
       const origins: {Provider} = {}
       if origin then origins[1] = origin end
       const next = Demand(name, origin, origins, required)
-      demands[name], queue[#queue + 1] = next, next
+      demands[name], order[#order + 1], queue[#queue + 1] = next, next, next
     end
   end
   for i = 1, #initial do
@@ -154,6 +152,22 @@ local function Job:plan_demands(initial: const {Demand}, explicit: {string: bool
       for i = 1, #frame.edges do
         const edge = frame.edges[i]
         request(edge.name, edge.source_required, origin)
+      end
+    end
+  end
+  -- Every module whose final election is source must be checked against every
+  -- compiled contextual provider that referenced it, whether source was chosen
+  -- via an explicit .titan edge, --source-first, or ordinary source fallback.
+  for i = 1, #order do
+    const item = order[i]
+    const final? = self.plan[item.name]
+    if final then
+      case final
+      when frame(frame) then
+        case frame.input
+        when source() then
+          for j = 1, #item.origins do record_origin(item.name, item.origins[j]) end
+        end
       end
     end
   end
