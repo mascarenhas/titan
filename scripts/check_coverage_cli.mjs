@@ -6,8 +6,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
-  chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync,
-  readFileSync, rmSync, writeFileSync,
+  chmodSync, copyFileSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync,
+  readFileSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { runCases } from './compiler_cases.mjs';
@@ -724,6 +724,33 @@ end
         '--exe', 'overlap', '-t', '.', 'entry'], { cwd: cws });
       assert.notEqual(ov2.status, 0);
       assert.match(ov2.out, /overlaps coverage output/);
+
+      // R3 B4: existing symlink and hardlink aliases from selected report leaf to the executable are refused pre-compile.
+      const repAlias = join(cws, 'rep-alias');
+      mkdirSync(repAlias, { recursive: true });
+      symlinkSync('../measured/entry', join(repAlias, 'coverage.info'));
+      const ovSym = runCli(['-q', '--coverage', '--coverage-output', 'rep-alias', '--coverage-format', 'lcov',
+        '-o', 'measured', '-t', '.', 'entry'], { cwd: cws });
+      assert.notEqual(ovSym.status, 0, `symlink report leaf must fail pre-compile: ${ovSym.out}`);
+      assert.match(ovSym.out, /symlink|overlaps coverage output/);
+
+      // Dangling symlink report leaf is also refused pre-compile before destination exists.
+      const repDang = join(cws, 'rep-dangling');
+      mkdirSync(repDang, { recursive: true });
+      symlinkSync('../fresh-out/entry', join(repDang, 'coverage.info'));
+      const ovDang = runCli(['-q', '--coverage', '--coverage-output', 'rep-dangling', '--coverage-format', 'lcov',
+        '-o', 'fresh-out', '-t', '.', 'entry'], { cwd: cws });
+      assert.notEqual(ovDang.status, 0, `dangling symlink report leaf must fail pre-compile: ${ovDang.out}`);
+      assert.match(ovDang.out, /symlink|overlaps coverage output/);
+
+      // Hardlink alias from selected report leaf to existing destination executable is refused pre-compile.
+      const repHard = join(cws, 'rep-hardlink');
+      mkdirSync(repHard, { recursive: true });
+      linkSync(join(cws, 'measured/entry'), join(repHard, 'coverage.info'));
+      const ovHard = runCli(['-q', '--coverage', '--coverage-output', 'rep-hardlink', '--coverage-format', 'lcov',
+        '-o', 'measured', '-t', '.', 'entry'], { cwd: cws });
+      assert.notEqual(ovHard.status, 0, `hardlink report leaf must fail pre-compile: ${ovHard.out}`);
+      assert.match(ovHard.out, /overlaps coverage output/);
     },
   ],
 ];

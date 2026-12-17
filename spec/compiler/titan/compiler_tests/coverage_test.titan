@@ -347,6 +347,46 @@ function test_copied_local_foreign_stays_at_owner_in_coverage_build(_: test.Cont
   const cov_un_phys = expect_ok(physical.lower(cov_un_sem, Never()), "physical cov unselected").ir
   test.assert(#cov_un_phys.functions == 1 and #cov_un_phys.coverage == 0)
 
+  -- R3 B3 control 1: stripping coverage_build from the omitted-copy module must be rejected as RawBinding!
+  const missing_copy = tir.TirModule(cov_un_phys.name, cov_un_phys.target, cov_un_phys.phase,
+      cov_un_phys.declared, cov_un_phys.requirements, cov_un_phys.functions, cov_un_phys.environment,
+      cov_un_phys.adapters, cov_un_phys.local_entries, cov_un_phys.imported_layouts,
+      cov_un_phys.local_layouts, cov_un_phys.c_declarations, cov_un_phys.source_shapes,
+      cov_un_phys.witnesses, cov_un_phys.method_sites, cov_un_phys.local_surface,
+      false, cov_un_phys.coverage, false)
+  case verifier.physical(missing_copy, Never())
+  when failed(issues) then
+    case issues[1].reason
+    when located(d) then test.assert(d.label == "RawBinding", d.message)
+    else test.assert(false, "expected located RawBinding on missing copied raw body") end
+  else test.assert(false, "ordinary build accepted missing copied raw body") end
+
+  -- R3 B3 control 2: even with coverage_build == true, a present copied raw body with a mismatched declaration
+  -- must STILL be rejected as RawBinding (not bypassed by the missing-body coverage exemption).
+  const bad_funcs: {tir.Func} = {}
+  for i = 1, #ord_phys.functions do
+    const fn = ord_phys.functions[i]
+    case fn.role
+    when raw(r) then
+      const wrong_proto = cmodel.Prototype(r.prototype.inputs, r.prototype.names, cmodel.CType.void_type(),
+          r.prototype.variadic, r.prototype.convention, r.prototype.attributes)
+      const bad_raw = types.RawEntry(r.module, r.name, wrong_proto)
+      bad_funcs[i] = tir.Func(fn.symbol, tir.Role.raw(bad_raw), fn.signature, fn.entry, fn.blocks, fn.homes, fn.regions)
+    else bad_funcs[i] = fn end
+  end
+  const mismatched_copy = tir.TirModule(ord_phys.name, ord_phys.target, ord_phys.phase,
+      ord_phys.declared, ord_phys.requirements, bad_funcs as const {tir.Func}, ord_phys.environment,
+      ord_phys.adapters, ord_phys.local_entries, ord_phys.imported_layouts,
+      ord_phys.local_layouts, ord_phys.c_declarations, ord_phys.source_shapes,
+      ord_phys.witnesses, ord_phys.method_sites, ord_phys.local_surface,
+      false, ord_phys.coverage, true)
+  case verifier.physical(mismatched_copy, Never())
+  when failed(issues) then
+    case issues[1].reason
+    when located(d) then test.assert(d.label == "RawBinding", d.message)
+    else test.assert(false, "expected located RawBinding on mismatched copied raw body") end
+  else test.assert(false, "coverage build bypassed mismatched copied raw body") end
+
   -- Coverage build (client selected): no local copy, zero owner.titan lines in client's sites.
   const cov_sel_sem = expect_ok(lower.build(client_mod, Never(), nil, nil, true, true), "lower cov selected")
   const cov_sel_phys = expect_ok(physical.lower(cov_sel_sem, Never()), "physical cov selected").ir

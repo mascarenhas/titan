@@ -325,18 +325,39 @@ local function Job:plan()
       raw_join(out_root, ".titan"),
       raw_join(out_root, ".coverage"),
     }
+    const try_lstat = function(filename: string): fs.Stat?
+      return fs.lstat(filename)
+    catch
+      if not (error is async.OperationError) then raise end
+      return nil
+    end
     const cov_cfg? = self.request.coverage
     local cov_dir: string?
     const cov_reports: {string} = {}
+    const cov_stats: {fs.Stat} = {}
     if cov_cfg then
       const dir = canonical_output(cov_cfg.output)
       cov_dir = dir
-      cov_reports[1] = raw_join(dir, "coverage.gcov")
+      const add_report = function(name: string)
+        const leaf = raw_join(dir, name)
+        const info? = try_lstat(leaf)
+        if info then
+          if info.kind == "symlink" then
+            fail("OutputCollision", "coverage report path cannot be a symlink: " .. leaf)
+          elseif info.kind == "file" and info.inode ~= 0 then
+            cov_stats[#cov_stats + 1] = info
+          end
+        end
+        cov_reports[#cov_reports + 1] = leaf
+        const real = canonical_output(leaf)
+        if real ~= leaf then cov_reports[#cov_reports + 1] = real end
+      end
+      add_report("coverage.gcov")
       for f = 1, #cov_cfg.formats do
         case cov_cfg.formats[f]
-        when lcov() then cov_reports[#cov_reports + 1] = raw_join(dir, "coverage.info")
-        when cobertura() then cov_reports[#cov_reports + 1] = raw_join(dir, "coverage.xml")
-        when html() then cov_reports[#cov_reports + 1] = raw_join(dir, "coverage.html")
+        when lcov() then add_report("coverage.info")
+        when cobertura() then add_report("coverage.xml")
+        when html() then add_report("coverage.html")
         end
       end
     end
@@ -349,6 +370,16 @@ local function Job:plan()
         for f = 1, #cov_reports do
           if paths_overlap(dest, cov_reports[f]) then
             fail("OutputCollision", output_kind .. " overlaps coverage output: " .. dest)
+          end
+        end
+        if #cov_stats > 0 then
+          const dest_info? = try_lstat(dest)
+          if dest_info and dest_info.kind == "file" and dest_info.inode ~= 0 then
+            for f = 1, #cov_stats do
+              if cov_stats[f].device == dest_info.device and cov_stats[f].inode == dest_info.inode then
+                fail("OutputCollision", output_kind .. " overlaps coverage output: " .. dest)
+              end
+            end
           end
         end
       end

@@ -300,7 +300,8 @@ local function Module:raw_binding(raw: types.RawEntry, span: source.Span, direct
   if direct or raw.module == self.ir.name then
     const fn? = self.raw[cmodel.raw_body(raw.module, raw.name, self.ir.name)]
     if fn and same_raw_declaration(fn, raw) then return end
-    if direct and raw.module ~= self.ir.name and not self.public_raw[qualify(raw.module, raw.name)] then
+    if self.ir.coverage_build and not fn and direct and raw.module ~= self.ir.name and
+       not self.public_raw[qualify(raw.module, raw.name)] then
       for i = 1, #self.ir.declared.imports do
         const dep = self.ir.declared.imports[i]
         if dep.name == raw.module and dep.source_required then return end
