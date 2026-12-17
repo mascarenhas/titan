@@ -721,6 +721,9 @@ end
 function ProgressReporter:close()
   if self.closed then return end
   self.closed = true
+  -- Drain any active writer Task (including a live ticker mid-write) before
+  -- on_close cancels it so queued scrollback/diagnostics are never dropped.
+  self:wait_flush()
   const cleanup? = self.on_close
   if cleanup then cleanup() end
 end

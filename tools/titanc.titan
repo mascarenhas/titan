@@ -772,8 +772,8 @@ function run(args: {string}, inspected: (function(string))?): integer
   end
   const reporter = build.progress_reporter(mode, policy, nil, nil, width_fn, on_close)
   defer do
-    stop_ticker()
     reporter:close()
+    stop_ticker()
   end
   if live_mode then
     ticker = async.run<|nil, nil|>(function(): nil
@@ -792,7 +792,6 @@ function run(args: {string}, inspected: (function(string))?): integer
                                 config.omit_source_records, extra, config.jobs, config.testing, extra_objs, c_inputs,
                                 config.no_uv_bootstrap, active_progress)
   const outcome = compiler:build(request, Active())
-  stop_ticker()
   case outcome
   when ok(result) then
     reporter:finish()

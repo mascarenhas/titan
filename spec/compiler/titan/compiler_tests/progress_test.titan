@@ -548,3 +548,43 @@ function test_live_concurrent_suspending_writer_serialization_and_enospc(_: test
   enospc:finish()
   test.assert(attempts == 1, "expected progress to stop writing after ENOSPC OperationError")
 end
+
+-- #2374/#2376: finish()/close() must drain an active suspending ticker Task
+-- BEFORE on_close cancels/joins it, preserving queued diagnostics and done rows.
+function test_close_drains_flushing_ticker_before_cancelling_on_close(_: test.Context)
+  const buf = strings.writer()
+  defer buf:close()
+  local hold = false
+  local writing = false
+  local ticker: async.Task<|nil, nil|>? = nil
+  const policy = build.ProgressPolicy(false, false, true, "xterm", "", "1", "C", false, 100)
+  const p = build.progress_reporter(build.ProgressMode.live(), policy,
+    function(t: string)
+      if hold then writing = true; timer.sleep(10) end
+      buf:write(t)
+    end,
+    function(): float return 0.0 end, nil,
+    function()
+      const t? = ticker
+      if t then
+        ticker = nil
+        t:cancel()
+        case async.join(t) when failed(e) then e:raise() end
+      end
+    end)
+  p:module_begin("app")
+  hold = true
+  ticker = async.run<|nil, nil|>(function(): nil
+    p:tick()
+    return nil
+  end)
+  while not writing do timer.sleep(0) end
+  p:write("compiler diagnostic retained")
+  p:module_done("app", false)
+  hold = false
+  p:finish()
+  const screen = screen_text(render_screen(buf:drain()))
+  test.assert(strings.find(screen, "compiler diagnostic retained", 1, true) ~= nil, screen)
+  test.assert(strings.find(screen, "ok app", 1, true) ~= nil, screen)
+  test.assert(strings.find(screen, "Finished in 0.0s: 1 compiled", 1, true) ~= nil, screen)
+end

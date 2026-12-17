@@ -146,6 +146,8 @@ writeFiles(src, {
   'app/two.titan': 'local one = import "app.one"\nfunction twice(): string\n  return one.greet() .. one.greet()\nend\n',
   'bad.titan': 'function broken(): integer\n  return "not an integer"\nend\n',
   'app_main.titan': 'function main(_: {string}): integer\n  return 0\nend\n',
+  'missing_imp.titan': 'local nope = import "unavailable_module_37"\nfunction f(): integer return 1 end\n',
+  'syntax_bad.titan': 'function broken( return 1 end\n',
 });
 writeFiles(root, {
   'helper.c': 'int titanc_progress_helper(void) { return 7; }\n',
@@ -236,6 +238,24 @@ const cases = [
     const qLines = badQ.stderr.trim().split('\n');
     assert.equal(qLines.length, 1, badQ.stderr);
     assert(qLines[0].includes('type error') && qLines[0].includes('bad.titan:2:10:'), badQ.stderr);
+
+    // #2375: failed-import edge reports checking -> failed -> Failed after -> diagnostic,
+    // while bare syntax error stays diagnostic-only like S0.
+    const missImp = runTitanc(['--target-pack', sdkPack, '-t', src, '-o', join(root, 'out-miss-imp'), 'missing_imp']);
+    assert.notEqual(missImp.status, 0);
+    assert.equal(missImp.stdout, '');
+    const miChk = missImp.stderr.match(/^missing_imp \.+ checking$/m);
+    const miFail = missImp.stderr.match(/^missing_imp \.+ failed$/m);
+    const miSum = missImp.stderr.match(/^Failed after \d+\.\ds$/m);
+    const miDiag = missImp.stderr.match(/unavailable_module_37/);
+    assert(miChk && miFail && miSum && miDiag, missImp.stderr);
+    assert(miChk.index < miFail.index && miFail.index < miSum.index && miSum.index < miDiag.index, missImp.stderr);
+
+    const synBad = runTitanc(['--target-pack', sdkPack, '-t', src, '-o', join(root, 'out-syn-bad'), 'syntax_bad']);
+    assert.notEqual(synBad.status, 0);
+    assert.equal(synBad.stdout, '');
+    assert(synBad.stderr.includes('syntax error'), synBad.stderr);
+    assert(!synBad.stderr.includes('checking') && !synBad.stderr.includes('Failed after'), synBad.stderr);
   }],
   ['cli.progress.test_c_sources_print_c_objects_and_failures', () => {
     // L732: C source failing during -E preprocess reports no step and no Failed after

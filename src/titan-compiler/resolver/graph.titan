@@ -260,10 +260,9 @@ local function Job:finish(frame: Frame)
       return
     end
     const obs? = self.observer
-    const observe = obs ~= nil and #frame.issues == 0
-    if observe then (obs as Observer):checking(name) end
+    if obs then obs:checking(name) end
     const result = self:check(frame, tree)
-    if observe then (obs as Observer):checked(name, result.checked ~= nil) end
+    if obs then obs:checked(name, result.checked ~= nil) end
     self.modules[#self.modules + 1] = analysis.Module(tree, result)
     const checked? = result.checked
     if checked then
