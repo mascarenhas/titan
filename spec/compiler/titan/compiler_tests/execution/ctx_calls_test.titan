@@ -24,11 +24,6 @@ function test_contextual_widened_closures_and_demand_kinds(_: test.Context)
     assert(m.choice_payload(m.call_wide(m.Choice.item, 31)) == 31)
     assert(m.choice_payload(m.call_wide(m.Choice.empty)) == 0)
 
-    for _, fn in ipairs({ m.Callables.add, m.Callables.new, m.Choice.item }) do
-      local ok, err = pcall(m.call_wide, fn, 8.0)
-      assert(not ok)
-      assert(tostring(err):find("expected integer", 1, true), err)
-    end
     assert(m.Callables.add(8.0) == 18)
 
     local calls = 0

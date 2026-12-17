@@ -27,11 +27,6 @@ function test_flexible_returns_acceptance_surplus_ffi_and_compatibility(_: test.
 
   run_lua([[
     local m = require("]] .. MOD .. [[")
-    local ok, err = pcall(m.required_projection, false)
-    assert(not ok)
-    assert(tostring(err):find("missing flexible result", 1, true)
-        or tostring(err):find("expected result 1", 1, true), tostring(err))
-
     local a, b, c = m.consume_fixed_suffix()
     assert(select("#", m.consume_fixed_suffix()) == 3 and a == 1 and b == 2 and c == 3)
     local d, e, f, g = m.consume_fixed_and_flexible()

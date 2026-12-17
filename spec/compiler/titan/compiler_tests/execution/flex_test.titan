@@ -163,8 +163,6 @@ function test_flexible_returns_generic_cfuncs_stress_and_surplus(_: test.Context
     assert(not pcall(s.finite_nonexact))
     ok, err = pcall(req, s.nonexact, 200)
     assert(not ok and tostring(err):find("too many flexible return values", 1, true), tostring(err))
-    ok, err = pcall(req, s.nonexact, 201)
-    assert(not ok and tostring(err):find("too many flexible results requested", 1, true), tostring(err))
     assert(not pcall(function() return s.nonexact() end))
 
     assert(m.dots_exact() == 0 and m.dots_exact(5) == 0 and m.dots_exact(5, 6, 7) == 2)

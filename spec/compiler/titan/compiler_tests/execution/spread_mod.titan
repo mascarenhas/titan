@@ -309,4 +309,3 @@ end
 function impossible_map(items: {integer: integer}): {integer: integer}
   return {...items[-9223372036854775808, 9223372036854775807]}
 end
-

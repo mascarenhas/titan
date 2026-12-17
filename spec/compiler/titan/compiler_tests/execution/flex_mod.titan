@@ -166,4 +166,3 @@ function foreign_ordered(): integer
   const _ = ffi.flex_order_reset()
   return pair_ab((ffi.flex_order_bump()) as integer, ffi.flex_order_read() as integer)
 end
-

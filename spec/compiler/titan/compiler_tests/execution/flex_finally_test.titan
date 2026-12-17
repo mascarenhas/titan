@@ -45,14 +45,21 @@ function test_flexible_finally_gc_rooting_callables_and_overrides(_: test.Contex
     local m = require("]] .. MOD .. [[")
     collectgarbage("generational")
 
+    local function stack_depth()
+      local d = 0
+      while debug.getinfo(d + 1, "n") do d = d + 1 end
+      return d
+    end
+    local function grow_stack(n, fn)
+      if n == 0 then return fn() end
+      return (grow_stack(n - 1, fn))
+    end
+    assert(grow_stack(80, stack_depth) == stack_depth() + 80)
+
     local calls = 0
     local function force_grow()
       calls = calls + 1
-      local function grow(n)
-        if n == 0 then collectgarbage("collect"); return end
-        return grow(n - 1)
-      end
-      grow(80)
+      grow_stack(80, function() collectgarbage("collect") end)
     end
     local a, b, c, d = m.carry_body(force_grow)
     assert(a == 9 and b == "b1" and c == "b2" and d == "b3")
@@ -73,11 +80,7 @@ function test_flexible_finally_gc_rooting_callables_and_overrides(_: test.Contex
       return first, second, closure
     end
     local function force_check()
-      local function grow(n)
-        if n == 0 then collectgarbage("collect"); return end
-        return grow(n - 1)
-      end
-      grow(80)
+      grow_stack(80, function() collectgarbage("collect") end)
       local alive = {}
       for object, label in pairs(seen) do alive[label] = object end
       assert(alive.first and alive.second and alive.closure)
@@ -126,11 +129,7 @@ function test_flexible_finally_gc_rooting_callables_and_overrides(_: test.Contex
     local function force_all()
       local junk = {}
       for i = 1, 500 do junk[i] = tostring(i):rep(20) end
-      local function grow(n)
-        if n == 0 then collectgarbage("collect"); return #junk end
-        return grow(n - 1)
-      end
-      assert(grow(80) == 500)
+      assert(grow_stack(80, function() collectgarbage("collect"); return #junk end) == 500)
     end
     local s1, s2 = m.root_strings(force_all)
     assert(s1 == "left-string" and s2 == "right-string")

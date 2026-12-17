@@ -33,14 +33,8 @@ static int flex_request_results(lua_State *L) {
   int nresults = (int)lua_tointeger(L, 2);
   luaL_checktype(L, 1, LUA_TFUNCTION);
   lua_settop(L, 1);
+  if (nresults > 0) luaL_checkstack(L, nresults, "flex_request_results");
   lua_call(L, 0, nresults);
-  if (nresults == 200) {
-    int ok = lua_gettop(L) == 200
-      && lua_tointeger(L, 1) == 1
-      && lua_tointeger(L, 200) == 1;
-    lua_pushboolean(L, ok);
-    return 1;
-  }
   return lua_gettop(L);
 }
 
