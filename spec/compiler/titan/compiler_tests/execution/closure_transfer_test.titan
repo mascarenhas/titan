@@ -1,0 +1,69 @@
+local gc = import "gc"
+local lua = import "lua"
+local strings = import "string"
+local test = import "test"
+local transfer = import "transfer"
+local _m = import "compiler_tests.execution.closure_transfer_mod"
+
+local const MOD = "compiler_tests.execution.closure_transfer_mod"
+
+local function expect_function(v: transfer.TransferValue): value
+  case v
+  when is_closure() then return v:to_value()
+  else raise "expected transferred Titan closure"
+  end
+end
+
+function test_closure_transfer_manifest_adapters_generics_and_managed_pointers(_: test.Context)
+  -- L51: direct generic erased capture execution
+  test.assert(_m.run_generic() == 42)
+
+  -- Transfer closures across independent Lua states (portable across Native and Browser JSPI)
+  const state = lua.new()
+  defer state:close()
+
+  -- L11: scalar + traced captures transfer cleanly with independent mutable cells
+  const r1: transfer.TransferValue = state:run(
+    "return require('" .. MOD .. "').make_counter(10)")
+  const counter = expect_function(r1) as function (): (integer, string)
+  const n1, s1 = counter()
+  test.assert(n1 == 15 and s1 == "saved!")
+  const n2, s2 = counter()
+  test.assert(n2 == 21 and s2 == "saved!!")
+
+  -- L38: adjusted callable transfers and preserves adjustment wrapper behavior
+  const r2: transfer.TransferValue = state:run(
+    "return require('" .. MOD .. "').make_adjusted()")
+  const adj = expect_function(r2) as function (integer, value): value
+  test.assert((adj(40, "ignored") as integer) == 42)
+
+  -- L51: generic closure also survives independent-state transfer
+  const r3: transfer.TransferValue = state:run(
+    "return require('" .. MOD .. "').make_generic(42)")
+  const gen = expect_function(r3) as function (): integer
+  test.assert(gen() == 42)
+
+  -- L66: rejects direct and present-optional managed C pointer captures, preserves absent optional
+  local caught_direct = false
+  do
+    const _ = state:run("return require('" .. MOD .. "').make_direct_managed()")
+  catch
+    caught_direct = strings.find(error as string, "transfer", 1, true) ~= nil
+  end
+  test.assert(caught_direct, "expected direct managed C pointer transfer refusal")
+
+  local caught_opt = false
+  do
+    const _ = state:run("return require('" .. MOD .. "').make_optional_managed(true)")
+  catch
+    caught_opt = strings.find(error as string, "transfer", 1, true) ~= nil
+  end
+  test.assert(caught_opt, "expected present optional managed C pointer transfer refusal")
+
+  const r4: transfer.TransferValue = state:run(
+    "return require('" .. MOD .. "').make_optional_managed(false)")
+  state:close()
+  gc.collect()
+  const absent = expect_function(r4) as function (): boolean
+  test.assert(absent(), "expected absent optional managed C pointer to remain nil after transfer")
+end

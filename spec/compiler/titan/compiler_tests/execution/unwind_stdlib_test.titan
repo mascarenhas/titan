@@ -1,0 +1,23 @@
+local coro = import "coroutine"
+local gc = import "gc"
+local test = import "test"
+local m = import "compiler_tests.execution.unwind_stdlib_mod"
+
+function test_unwind_abandoned_coroutine_through_catch_and_finally_boundary(_: test.Context)
+  m.reset()
+  test.assert(m.run_try_defer(function () end) == "body;catch;after-pause;finally;", m.log)
+
+  m.reset()
+  do
+    const co = coro.create(function (_: value): value
+      return m.run_try_defer(function ()
+        const _ = coro.yield("paused", "tag")
+      end)
+    end, "tag")
+    const yielded = co:resume("go") as string
+    test.assert(yielded == "paused", yielded)
+  end
+  gc.collect()
+  gc.collect()
+  test.assert(m.log == "body;catch;finally;", "expected body;catch;finally;, got: " .. m.log)
+end

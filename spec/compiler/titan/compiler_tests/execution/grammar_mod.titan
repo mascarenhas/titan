@@ -1,0 +1,78 @@
+foreign import "titan/ffi.h"
+
+-- L11: reads and writes current-module members and captures their callables
+local count: integer? = nil
+local end: integer = 7
+local function add(n: integer): integer return n + M.end end
+
+function exercise_members(): integer
+  -- titan-lint: allow(unused-local-binding)
+  const count = 99
+  const fn: function (integer): integer = M.add
+  M.count = (M.count or 0) + 1
+  return fn(M.count)
+end
+
+-- L28 & L39: casts the module marker to its actual Udata pointer (direct, generic, inline C)
+local foreign function present_udata(pointer: *Udata): int
+  if pointer ~= nil then return 1 end
+  return 0
+end
+
+local function marker_pointer<|T|>(_: T): foreign *Udata
+  return M as foreign *Udata
+end
+
+local function marker_positive<|T|>(_: T): boolean
+  return M is foreign *Udata
+end
+
+function marker_same(): boolean
+  const first = M as foreign *Udata
+  const second = M as foreign *Udata
+  return (M is foreign *Udata) and first == second
+end
+
+function marker_direct(): boolean
+  const expected = M as foreign *Udata
+  return (M as foreign *Udata) == expected
+    and (present_udata(M as foreign *Udata) as integer) == 1
+end
+
+function marker_generic(): boolean
+  return marker_pointer<|integer|>(1) == (M as foreign *Udata)
+    and marker_positive<|string|>("marker")
+    and (present_udata(marker_pointer<|integer|>(1)) as integer) == 1
+end
+
+-- L79: parenthesized collection and vararg spreads adjusted to one value
+local calls: integer = 0
+local function next_values(): {integer}
+  calls = calls + 1
+  return {17, 19}
+end
+
+function spread_first(): integer
+  const head? = (...next_values())
+  return calls * 100 + head
+end
+
+function spread_second(...: integer): integer?
+  return (...[2,])
+end
+
+function spread_tail_count(...: integer): integer
+  const tail: {integer} = {...[2,]}
+  return #tail + (#... - 1)
+end
+
+-- L105: preserves catch-visible locals read only by an adjusted spread
+function catch_adjusted_spread(): integer
+  local changed = 1
+  do
+    changed = 23
+    raise "recover"
+  catch
+    return (...{changed})
+  end
+end

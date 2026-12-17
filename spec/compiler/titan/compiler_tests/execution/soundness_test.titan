@@ -1,0 +1,197 @@
+local lua = import "lua"
+local test = import "test"
+local _m = import "compiler_tests.execution.soundness_mod"
+
+local const MOD = "compiler_tests.execution.soundness_mod"
+
+local function run_lua(body: string)
+  const chunk = lua.load([[
+    local m = require("]] .. MOD .. [[")
+    local function fails(f, ...)
+      local ok = pcall(f, ...)
+      assert(not ok)
+    end
+  ]] .. body, "soundness_test")
+  const _ = chunk()
+end
+
+function test_soundness_truthiness_strict_vs_dynamic_and_boundary_kinds(_: test.Context)
+  run_lua([[
+    -- L152: strict Titan observations vs dynamic coercion
+    fails(m.implicit_integer, 2.0)
+    assert(m.written_integer(2.0) == 2 and m.is_integer(2.0))
+    fails(m.implicit_boolean, "truthy")
+    assert(m.written_boolean("truthy") == true and m.is_boolean("truthy"))
+    assert(m.lua_integer(3.0) == 3 and m.lua_boolean("truthy") == true)
+    m.number_var = 4.0; m.truth_var = "truthy"
+    assert(m.number_var == 4 and m.truth_var == true)
+    local sb = m.new_strict_box()
+    sb.number = 5.0; sb.truth = "truthy"
+    assert(sb.number == 5 and sb.truth == true)
+    local arr = m.new_integers()
+    arr[1] = 6.0
+    assert(m.read_integer_array(arr) == 6)
+    assert(m.call_integer(function() return 7.0 end) == 7)
+    fails(function() return m.read_integer_map({ x = 8.0 }) end)
+    fails(m.strict_array_read)
+    fails(m.strict_map_read)
+    fails(m.wrong_array_mutation)
+    fails(m.wrong_map_mutation)
+    fails(m.strict_function_number)
+    fails(m.strict_function_boolean)
+    fails(m.strict_option_view, 2.0)
+    assert(m.strict_option_view(2) == 2)
+
+    -- L315: nominal, container, and callable boundary kinds aligned
+    local item = m.new_item(10)
+    local array = m.new_array(20)
+    local map = { x = 30 }
+    local callback = function(x) return x + 40 end
+    assert(m.item_is(item) and m.item_as(item) == 10)
+    assert(not m.item_is({ number = 10 }) and not m.item_is(array))
+    fails(m.item_as, { number = 10 }); fails(m.item_as, array)
+    assert(m.accept_item(item) == 10); fails(m.accept_item, array)
+    assert(m.array_is(array) and m.array_as(array) == 20)
+    assert(not m.array_is({20})); fails(m.array_as, {20})
+    assert(m.accept_array(array) == 20); fails(m.accept_array, {20})
+    local floats = m.new_float_array(20.0)
+    assert(m.array_is(floats)); fails(m.array_as, floats)
+    assert(m.map_is(map) and m.map_as(map) == 30)
+    assert(not m.map_is("map")); fails(m.map_as, "map")
+    assert(m.accept_map(map) == 30); fails(m.accept_map, "map")
+    assert(m.map_is({ x = 30.0 })); fails(m.map_as, { x = 30.0 })
+    assert(m.callback_is(callback) and m.callback_as(callback) == 41)
+    assert(m.callback_is("callback") and m.callback_as_only("callback") == "callback")
+    fails(m.callback_as, "callback")
+    assert(m.accept_callback_only("callback") == "callback")
+    assert(m.accept_callback(callback) == 41); fails(m.accept_callback, "callback")
+    m.item_slot = item; m.array_slot = array; m.map_slot = map; m.callback_slot = callback
+    assert(m.read_item_slot() == 10 and m.read_array_slot() == 20 and m.read_map_slot() == 30 and m.call_callback_slot(1) == 41)
+    fails(function() m.item_slot = {} end); fails(function() m.array_slot = {} end); fails(function() m.map_slot = "map" end)
+    m.callback_slot = "callback"; fails(m.call_callback_slot, 1)
+    m.callback_slot = callback; assert(m.call_callback_slot(1) == 41)
+    local kb = m.new_kind_box()
+    kb.item = item; kb.array = array; kb.map = map; kb.callback = callback
+    assert(m.read_kind_box(kb) == 101)
+    fails(function() kb.item = {} end); fails(function() kb.array = {} end); fails(function() kb.map = "map" end)
+    kb.callback = "callback"; fails(m.read_kind_box, kb)
+    kb.callback = callback; assert(m.read_kind_box(kb) == 101)
+    local items = m.new_item_values(); items[1] = item; fails(function() items[2] = {} end)
+    assert(#items == 1 and m.read_item_values(items) == 10)
+    local arrays = m.new_array_values(); arrays[1] = array; fails(function() arrays[2] = {} end)
+    assert(#arrays == 1 and m.read_array_values(arrays) == 20)
+    arrays[1] = floats; fails(m.read_array_values, arrays)
+    local maps = m.new_map_values(); maps[1] = map; fails(function() maps[2] = "map" end)
+    assert(#maps == 1 and m.read_map_values(maps) == 30)
+    local cbs = m.new_callback_values(); cbs[1] = "callback"; fails(m.read_callback_values, cbs)
+    cbs[1] = callback; assert(m.read_callback_values(cbs) == 41)
+    assert(m.item_result(function() return item end) == 10); fails(m.item_result, function() return {} end)
+    assert(m.array_result(function() return array end) == 20); fails(m.array_result, function() return {} end)
+    assert(m.map_result(function() return map end) == 30); fails(m.map_result, function() return "map" end)
+    assert(m.callback_result(function() return callback end) == 41)
+    assert(m.callback_result_only(function() return "callback" end) == "callback")
+    fails(m.callback_result, function() return "callback" end)
+  ]])
+end
+
+function test_soundness_methods_views_c_scalars_owned_tvalue_and_floats(_: test.Context)
+  run_lua([[
+    -- L636: genuine-Lua record, union, and bound method entries
+    local counter = m.new_counter(10)
+    assert(counter:add(2.0, "enabled") == 12 and counter:add(2.0, nil) == 12)
+    fails(function() counter:add(2.5, "enabled") end)
+    assert(counter.number == 12)
+    local bc = m.bind_counter(counter)
+    assert(bc(3.0, "enabled") == 15 and bc(3.0, nil) == 15)
+    local amt = m.new_amount(20)
+    assert(amt:add(2.0, "enabled") == 22 and amt:add(2.0, nil) == 20)
+    local ba = m.bind_amount(amt)
+    assert(ba(3.0, "enabled") == 23 and ba(3.0, nil) == 20)
+
+    -- L713, L742, L802, L853, L871
+    assert(m.run_structural_forward() == 1)
+    assert(m.written_array() == 4 and m.written_map() == 5 and m.written_callable() == 9)
+    assert(m.written_option(6) == 6 and m.written_option(6.0) == 6)
+    assert(m.option_is_integer(7) and m.option_is_integer(7.0) and m.option_is_integer(nil))
+    fails(m.written_nested_option)
+    assert(m.nested_option_is_integer())
+    assert(m.float_is_integer(2.0) and not m.float_is_integer(2.5))
+    assert(m.optional_float_is_integer(3.0) and not m.optional_float_is_integer(3.5) and not m.optional_float_is_integer(nil))
+    assert(m.float_is_optional_integer(4.0) and not m.float_is_optional_integer(4.5))
+    assert(m.optional_float_is_optional_integer(5.0) and not m.optional_float_is_optional_integer(5.5) and m.optional_float_is_optional_integer(nil))
+    assert(m.optional_integer_is_float(6) and not m.optional_integer_is_float(nil))
+    assert(m.optional_integer_is_optional_float(7) and m.optional_integer_is_optional_float(nil))
+    local cf, cr = m.compare_callable_views()
+    assert(not cf and not cr)
+    assert(m.bool_opt_is_nil(nil) and m.nil_is_bool_opt(nil) and not m.bool_opt_is_present(nil) and not m.nil_is_not_bool_opt(nil))
+    for _, v in ipairs({false, true}) do
+      assert(not m.bool_opt_is_nil(v) and not m.nil_is_bool_opt(v) and m.bool_opt_is_present(v) and m.nil_is_not_bool_opt(v))
+    end
+
+    -- L903, L944, L1001, L1532: C scalar & Option dynamic parity
+    assert(m.read_i8_array_literal() == 1 and m.read_i8_map_literal() == 1)
+    assert(m.i8_is(2) and m.i8_is(2.0) and not m.i8_is(2.5) and m.i8_as(2.0) == 2)
+    fails(m.i8_as, 2.5)
+    assert(m.f32_is(2) and m.f32_is(2.5) and not m.f32_is("float") and m.f32_as(2) == 2.0)
+    fails(m.f32_as, "float")
+    local ti8, tf32 = m.i8_entry(), m.f32_entry()
+    assert(ti8(3.0) == 3); fails(ti8, 3.5); fails(ti8, 128)
+    assert(tf32(3) == 3.0); fails(tf32, "float")
+    local cbox = m.new_c_box()
+    cbox.i8 = 4.0; cbox.f32 = 4
+    local bi8, bf32 = m.read_c_box(cbox)
+    assert(bi8 == 4 and bf32 == 4.0 and math.type(bf32) == "float")
+    fails(function() cbox.i8 = 4.5 end); fails(function() cbox.f32 = "float" end)
+    local i8v = m.new_i8_values(); i8v[1] = 5.0; fails(function() i8v[2] = 5.5 end)
+    assert(#i8v == 1 and m.read_i8_values(i8v) == 5)
+    local f32v = m.new_f32_values(); f32v[1] = 5; fails(function() f32v[2] = "float" end)
+    assert(#f32v == 1 and m.read_f32_values(f32v) == 5.0)
+    local ri8, rf32 = m.i8_result_entry(), m.f32_result_entry()
+    assert(ri8(function() return 6.0 end) == 6); fails(ri8, function() return 6.5 end)
+    assert(rf32(function() return 6 end) == 6.0); fails(rf32, function() return "float" end)
+    -- L1240 & L1293: owned C and raw TValue dynamic targets
+    local owner, other_owner, raw_values = m.new_owner(), m.new_other_owner(), m.new_raw_values()
+    assert(m.owner_is(owner) and not m.owner_is("owner") and not m.owner_is(raw_values) and not m.owner_is(other_owner))
+    assert(m.owner_as(owner) == 2); fails(m.owner_as, "owner"); fails(m.owner_as, other_owner)
+    local town, rown = m.owner_entry(), m.owner_result_entry()
+    assert(town(owner) == 2); fails(town, other_owner)
+    assert(rown(function() return owner end) == 2); fails(rown, function() return other_owner end)
+    local dbox = m.new_dynamic_box(); dbox.owner = owner; dbox.raw = raw_values
+    local dlen, draw = m.read_dynamic_box(dbox); assert(dlen == 2 and draw == raw_values)
+    fails(function() dbox.owner = other_owner end)
+    local owners = m.new_owner_values(); owners[1] = owner; fails(function() owners[2] = other_owner end)
+    assert(#owners == 1 and m.read_owner_values(owners) == 2)
+    local tv = {}; local function fv() end
+    assert(m.raw_is(nil) and m.raw_is(tv) and m.raw_as(nil) == nil and m.raw_as(tv) == tv)
+    local traw, rraw = m.raw_entry(), m.raw_result_entry()
+    assert(traw(tv) == tv and traw(fv) == fv and rraw(function() return tv end) == tv and rraw(function() return fv end) == fv)
+    raw_values[1] = owner; assert(m.read_raw_values(raw_values) == owner)
+    raw_values[1] = tv; assert(m.read_raw_values(raw_values) == tv)
+
+    -- L1475: Option inner conversions and C TValue
+    assert(m.force_float(2) == 2.0); fails(m.force_float, nil)
+    assert(m.force_integer(2.0) == 2); fails(m.force_integer, 2.5)
+    assert(m.wrap_float(3) == 3.0 and m.wrap_integer(4.0) == 4); fails(m.wrap_integer, 4.5)
+    assert(m.raw_option(nil) == nil and m.raw_option(9) == 9)
+    assert(m.force_c_integer(5) == 5); fails(m.force_c_integer, 5.0); fails(m.force_c_integer, nil)
+    assert(m.force_c_float(6.0) == 6.0); fails(m.force_c_float, 6); fails(m.force_c_float, nil)
+
+    -- L1552: C integer range guards before boxing and mutation
+    assert(m.i8_as(-128) == -128 and m.i8_as(127) == 127)
+    fails(m.i8_as, 128)
+    fails(m.widest_to_value)
+    m.reset_mutations()
+    local before = m.mutation_count()
+    fails(m.checked_i8_call, 128); assert(m.mutation_count() == before)
+    assert(m.checked_i8_call(127) == before + 1)
+    assert(m.write_owned_i8(7) == 7); fails(m.write_owned_i8, 128); assert(m.write_owned_i8(7) == 7)
+
+    -- L1772: C float narrowing
+    assert(not m.double_is_float()); fails(m.double_as_float)
+    assert(not m.infinity_is_float()); fails(m.infinity_as_float)
+    assert(not m.nan_is_float()); fails(m.nan_as_float)
+    assert(m.double_infinity() == math.huge and m.float_infinity() == math.huge)
+    local nan = m.double_nan(); assert(nan ~= nan)
+    fails(m.long_double_infinity)
+  ]])
+end

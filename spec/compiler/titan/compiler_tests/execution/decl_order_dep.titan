@@ -1,0 +1,8 @@
+local gc = import "gc"
+
+function echo_with_gc(s: string, xs: const {integer}): string
+  gc.collect()
+  local total = 0
+  for i = 1, #xs do total = total + xs[i] end
+  return s .. ":" .. (total == 6 and "six" or "bad")
+end

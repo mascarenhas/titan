@@ -1,0 +1,54 @@
+foreign import "stdint.h"
+
+record Box
+  const base: integer
+end
+
+interface Handler
+  function on(_: integer, _: string, x: integer): integer
+end
+
+function Box.make(_: integer, _: string, v: integer): Box
+  return Box(v)
+end
+
+function Box:combine(_: integer, _: string, delta: integer): integer
+  return self.base + delta
+end
+
+function Box:on(_: integer, _: string, x: integer): integer
+  return self.base + x
+end
+
+function top(_: integer, _: string, x: integer): integer
+  _ = _ .. "!"
+  const capture = function (): integer
+    return #_ + x
+  end
+  return capture()
+end
+
+function opt_discard(_: integer?, _: string?, x: integer): integer
+  return x * 2
+end
+
+function gen_opt<|T|>(_: integer?, _: string?, x: T): T
+  return x
+end
+
+-- titan-lint: allow(header-dependent-public-c-export)
+foreign function c_add(_: int32_t, _: int32_t, z: int32_t): int32_t
+  return z + 1
+end
+
+function run_all(): integer
+  const b = Box.make(1, "a", 10)
+  const h: Handler = b
+  const lam: function (integer, string, integer): integer = function (_: integer, _: string, v: integer): integer
+    return v + 3
+  end
+  const imm = (function (_: integer, _: string, v: integer): integer return v + 4 end)(1, "b", 5)
+  return top(1, "hi", 10) + b:combine(1, "a", 2) + h:on(1, "a", 3) +
+         lam(1, "a", 4) + imm + (c_add(1, 2, 5) as integer) +
+         opt_discard {x = 7} + gen_opt<|integer|> {x = 8}
+end

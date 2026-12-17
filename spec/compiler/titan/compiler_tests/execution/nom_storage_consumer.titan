@@ -1,0 +1,8 @@
+local provider = import "compiler_tests.execution.nom_storage_provider"
+
+function run(): integer
+  const s = provider.make()
+  s.count = s.count + #s.label
+  s.label = "changed"
+  return provider.check(s)
+end

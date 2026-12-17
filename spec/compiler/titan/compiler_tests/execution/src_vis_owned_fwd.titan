@@ -1,0 +1,11 @@
+local owner = import "compiler_tests.execution.src_vis_owned_owner.titan"
+
+-- titan-lint: allow(unused-local-binding)
+local function make(): owned *Item
+  return owner.make()
+end
+
+-- titan-lint: allow(unused-local-binding)
+local function id(item: owned *Item): owned *Item
+  return owner.id(item)
+end

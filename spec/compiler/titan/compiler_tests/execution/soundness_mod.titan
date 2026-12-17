@@ -1,0 +1,361 @@
+foreign import "titan/ffi.h"
+foreign import "soundness_ffi.h"
+
+-- === L152: separates strict Titan observations from dynamic coercion ===
+number_var: integer = 0
+truth_var: boolean = false
+
+record StrictBox
+  number: integer
+  truth: boolean
+end
+
+function implicit_integer(v: value): integer return v end
+function written_integer(v: value): integer return v as integer end
+function is_integer(v: value): boolean return v is integer end
+function implicit_boolean(v: value): boolean return v end
+function written_boolean(v: value): boolean return v as boolean end
+-- titan-lint: allow(tautological-boolean-test)
+function is_boolean(v: value): boolean return v is boolean end
+function lua_integer(v: integer): integer return v end
+function lua_boolean(v: boolean): boolean return v end
+function new_strict_box(): StrictBox return StrictBox(0, false) end
+function new_integers(): {integer} return {0} end
+function read_integer_array(values: {integer}): integer return values[1] end
+function read_integer_map(values: {string: integer}): integer return values["x"] end
+function call_integer(f: function (): integer): integer return f() end
+function strict_array_read(): integer
+  const dynamic: {value} = {2.0}
+  const typed: {integer} = dynamic
+  return typed[1]
+end
+function strict_map_read(): integer
+  const dynamic: {string: value} = {["x"] = 2.0}
+  const typed: {string: integer} = dynamic
+  return typed["x"]
+end
+function wrong_array_mutation(): integer
+  const original: {integer} = {17}
+  const dynamic: {value} = original
+  dynamic[1] = "wrong"
+  return original[1]
+end
+function wrong_map_mutation(): integer
+  const original: {string: integer} = {["x"] = 17}
+  const dynamic: {string: value} = original
+  dynamic["x"] = "wrong"
+  return original["x"]
+end
+function actual_number(): value return 2.0 end
+function actual_truth(): value return "truthy" end
+function strict_function_number(): integer
+  const f: function (): integer = actual_number
+  return f()
+end
+function strict_function_boolean(): boolean
+  const f: function (): boolean = actual_truth
+  return f()
+end
+function strict_option_view(dynamic: value?): integer
+  const typed: integer? = dynamic
+  return typed
+end
+
+-- === L315: keeps nominal, container, and callable boundary kinds aligned ===
+record Item
+  number: integer
+end
+local function inc_int(x: integer): integer return x + 1 end
+item_slot: Item = Item(1)
+array_slot: {integer} = {1}
+map_slot: {string: integer} = {["x"] = 1}
+callback_slot: function (integer): integer = function (x: integer): integer return x + 1 end
+
+record KindBox
+  item: Item
+  array: {integer}
+  map: {string: integer}
+  callback: function (integer): integer
+end
+
+function new_item(n: integer): Item return Item(n) end
+function new_array(n: integer): {integer} return {n} end
+function new_float_array(n: float): {float} return {n} end
+function new_kind_box(): KindBox return KindBox(Item(2), {2}, {["x"] = 2}, inc_int) end
+function read_item_slot(): integer return item_slot.number end
+function read_array_slot(): integer return array_slot[1] end
+function read_map_slot(): integer return map_slot["x"] end
+function call_callback_slot(x: integer): integer return callback_slot(x) end
+function read_kind_box(box: KindBox): integer
+  return box.item.number + box.array[1] + box.map["x"] + box.callback(1)
+end
+function item_is(v: value): boolean return v is Item end
+function item_as(v: value): integer return (v as Item).number end
+function array_is(v: value): boolean return v is {integer} end
+function array_as(v: value): integer return (v as {integer})[1] end
+function map_is(v: value): boolean return v is {string: integer} end
+function map_as(v: value): integer return (v as {string: integer})["x"] end
+function callback_is(v: value): boolean return v is function (integer): integer end
+function callback_as(v: value): integer return (v as function (integer): integer)(1) end
+function callback_as_only(v: value): value
+  const cb = v as function (integer): integer
+  return cb
+end
+function accept_item(v: Item): integer return v.number end
+function accept_array(v: {integer}): integer return v[1] end
+function accept_map(v: {string: integer}): integer return v["x"] end
+function accept_callback(v: function (integer): integer): integer return v(1) end
+function accept_callback_only(v: function (integer): integer): value return v end
+function item_result(f: function (): Item): integer return f().number end
+function array_result(f: function (): {integer}): integer return f()[1] end
+function map_result(f: function (): {string: integer}): integer return f()["x"] end
+function callback_result(f: function (): function (integer): integer): integer return f()(1) end
+function callback_result_only(f: function (): function (integer): integer): value
+  const cb = f()
+  return cb
+end
+function new_item_values(): {Item} return {Item(3)} end
+function new_array_values(): {{integer}} return {{3}} end
+function new_map_values(): {{string: integer}} return {{["x"] = 3}} end
+function new_callback_values(): {function (integer): integer} return {inc_int} end
+function read_item_values(values: {Item}): integer return values[1].number end
+function read_array_values(values: {{integer}}): integer return values[1][1] end
+function read_map_values(values: {{string: integer}}): integer return values[1]["x"] end
+function read_callback_values(values: {function (integer): integer}): integer return values[1](1) end
+
+-- === L636: coerces genuine-Lua record, union, and bound method entries ===
+record Counter
+  number: integer
+end
+function Counter:add(delta: integer, enabled: boolean): integer
+  if enabled then self.number = self.number + delta end
+  return self.number
+end
+function new_counter(n: integer): Counter return Counter(n) end
+function bind_counter(c: Counter): function (integer, boolean): integer return c:add end
+
+union Amount
+  count(integer)
+end
+function Amount:add(delta: integer, enabled: boolean): integer
+  case self
+  when count(n) then
+    if enabled then return n + delta end
+    return n
+  end
+end
+function new_amount(n: integer): Amount return Amount.count(n) end
+function bind_amount(a: Amount): function (integer, boolean): integer return a:add end
+
+-- === L713: structural flexible-result and variadic forwarding ===
+function flex_produce(): (...: {value}) return {1} end
+function flex_consume(): {{integer}} return {flex_produce()} end
+function varg_sink(...: {{integer}}) end
+function varg_forward(...: {{value}}) varg_sink(...) end
+function run_structural_forward(): integer
+  const collected = flex_consume()
+  const inner: {value} = {2}
+  const outer: {{value}} = {inner}
+  varg_forward(outer)
+  return collected[1][1]
+end
+
+-- === L742: written gradual and callable views ===
+function actual_nine(): integer return 9 end
+function written_array(): integer
+  const src: {integer} = {4}
+  const viewed = src as {value}
+  return viewed[1] as integer
+end
+function written_map(): integer
+  const src: {string: integer} = {["x"] = 5}
+  const viewed = src as {string: value}
+  return viewed["x"] as integer
+end
+function written_callable(): integer
+  const viewed = actual_nine as function (): value
+  return viewed() as integer
+end
+function written_option(v: value): integer
+  const viewed = v as integer?
+  return viewed
+end
+function option_is_integer(v: value): boolean return v is integer? end
+function written_nested_option(): integer
+  const values: {value} = {8.0}
+  const src: {value}? = values
+  const viewed = src as {integer}?
+  return viewed[1]
+end
+function nested_option_is_integer(): boolean
+  const values: {value} = {8.0}
+  const src: {value}? = values
+  return src is {integer}?
+end
+
+-- === L802: direct-coercion type tests match written casts ===
+function float_is_integer(v: float): boolean return v is integer end
+function optional_float_is_integer(v: float?): boolean return v is integer end
+function float_is_optional_integer(v: float): boolean return v is integer? end
+function optional_float_is_optional_integer(v: float?): boolean return v is integer? end
+function optional_integer_is_float(v: integer?): boolean return v is float end
+function optional_integer_is_optional_float(v: integer?): boolean return v is float? end
+
+-- === L853 & L871: asymmetric callable comparisons & boolean option nil comparisons ===
+local function short_fn(x: integer): integer return x end
+function compare_callable_views(): (boolean, boolean)
+  const narrow: function (integer): integer = short_fn
+  const wide: function (integer, integer): integer = short_fn
+  return narrow == wide, wide == narrow
+end
+function bool_opt_is_nil(c: boolean?): boolean return c == nil end
+function nil_is_bool_opt(c: boolean?): boolean return nil == c end
+function bool_opt_is_present(c: boolean?): boolean return c ~= nil end
+function nil_is_not_bool_opt(c: boolean?): boolean return nil ~= c end
+
+-- === L903, L944, L1001, L1532: C scalar container & recursive Option dynamic sinks ===
+function read_i8_array_literal(): integer
+  const one = 1 as foreign ts_i8
+  const xs: {foreign ts_i8} = {one}
+  return xs[1] as integer
+end
+function read_i8_map_literal(): integer
+  const one = 1 as foreign ts_i8
+  const mp: {string: foreign ts_i8} = {["one"] = one}
+  return mp["one"] as integer
+end
+
+local record CBox
+  -- titan-lint: allow(prefer-const-local-field)
+  i8: foreign ts_i8
+  -- titan-lint: allow(prefer-const-local-field)
+  f32: foreign ts_float
+end
+function new_c_box(): value return CBox(1 as foreign ts_i8, 1.25 as foreign ts_float) end
+function read_c_box(v: value): (integer, float)
+  const box = v as CBox
+  return box.i8 as integer, box.f32 as float
+end
+function i8_is(v: value): boolean return v is foreign ts_i8 end
+function i8_as(v: value): integer return (v as foreign ts_i8) as integer end
+function f32_is(v: value): boolean return v is foreign ts_float end
+function f32_as(v: value): float return (v as foreign ts_float) as float end
+
+local function take_i8(v: foreign ts_i8): integer return v as integer end
+local function take_f32(v: foreign ts_float): float return v as float end
+local function result_i8(f: function (): foreign ts_i8): integer return f() as integer end
+local function result_f32(f: function (): foreign ts_float): float return f() as float end
+function i8_entry(): value return take_i8 end
+function f32_entry(): value return take_f32 end
+function i8_result_entry(): value return result_i8 end
+function f32_result_entry(): value return result_f32 end
+
+function new_i8_values(): value
+  const one = 1 as foreign ts_i8
+  return {one}
+end
+function read_i8_values(v: value): integer
+  const values = v as {foreign ts_i8}
+  return values[1] as integer
+end
+function new_f32_values(): value
+  const one = 1.25 as foreign ts_float
+  return {one}
+end
+function read_f32_values(v: value): float
+  const values = v as {foreign ts_float}
+  return values[1] as float
+end
+
+-- === L1240 & L1293: owned C and raw TValue dynamic targets ===
+local type OwnerI8 = owned ts_i8[]
+local type OtherOwnerU8 = owned ts_u8[]
+
+local record DynamicBox
+  -- titan-lint: allow(prefer-const-local-field)
+  owner: OwnerI8
+  -- titan-lint: allow(prefer-const-local-field)
+  raw: foreign TValue
+end
+
+function new_owner(): value return foreign ts_i8.new_array(2) end
+function new_other_owner(): value return foreign ts_u8.new_array(2) end
+function owner_is(v: value): boolean return v is OwnerI8 end
+function owner_as(v: value): integer return #(v as OwnerI8) end
+local function take_owner(v: OwnerI8): integer return #v end
+local function owner_result(f: function (): OwnerI8): integer return #f() end
+function owner_entry(): value return take_owner end
+function owner_result_entry(): value return owner_result end
+function new_dynamic_box(): value
+  const owner: OwnerI8 = foreign ts_i8.new_array(2)
+  const raw: foreign TValue = "initial"
+  return DynamicBox(owner, raw)
+end
+function read_dynamic_box(v: value): (integer, value)
+  const box = v as DynamicBox
+  return #box.owner, box.raw
+end
+function new_owner_values(): value
+  const owner: OwnerI8 = foreign ts_i8.new_array(2)
+  return {owner}
+end
+function read_owner_values(v: value): integer return #(v as {OwnerI8})[1] end
+function raw_is(v: value): boolean return v is foreign TValue end
+function raw_as(v: value): value
+  const raw = v as foreign TValue
+  return raw
+end
+local function take_raw(v: foreign TValue): value return v end
+local function raw_result(f: function (): foreign TValue): value return f() end
+function raw_entry(): value return take_raw end
+function raw_result_entry(): value return raw_result end
+function new_raw_values(): value
+  const raw: foreign TValue = "initial"
+  return {raw}
+end
+function read_raw_values(v: value): value return (v as {foreign TValue})[1] end
+
+-- === L1475: Option inner conversions and C TValue as one checked edge ===
+function force_float(x: integer?): float return x end
+function force_integer(x: float?): integer return x end
+function wrap_float(x: integer): float? return x end
+function wrap_integer(x: float): integer? return x end
+function raw_option(x: integer?): value
+  const raw: foreign TValue = x
+  return raw
+end
+function force_c_integer(x: value?): integer
+  const raw: foreign ts_int = x
+  return raw as integer
+end
+function force_c_float(x: value?): float
+  const raw: foreign ts_double = x
+  return raw as float
+end
+
+-- === L1552: C integer range guards before boxing and mutation ===
+function widest_to_value(): value return ffi.ts_ull_max() end
+function checked_i8_call(v: value): integer
+  ffi.ts_take_i8(v as foreign ts_i8)
+  return ffi.ts_mutation_count() as integer
+end
+function mutation_count(): integer return ffi.ts_mutation_count() as integer end
+function reset_mutations() ffi.ts_reset_mutations() end
+
+local owned_i8s: OwnerI8 = foreign ts_i8.new_array(1)
+function write_owned_i8(v: integer): integer
+  owned_i8s[0] = v
+  return owned_i8s[0] as integer
+end
+
+-- === L1772: C float narrowing ===
+function double_is_float(): boolean return ffi.ts_double_max() is foreign ts_float end
+function double_as_float(): float return (ffi.ts_double_max() as foreign ts_float) as float end
+function infinity_is_float(): boolean return ffi.ts_double_inf() is foreign ts_float end
+function infinity_as_float(): float return (ffi.ts_double_inf() as foreign ts_float) as float end
+function nan_is_float(): boolean return ffi.ts_double_nan() is foreign ts_float end
+function nan_as_float(): float return (ffi.ts_double_nan() as foreign ts_float) as float end
+function double_infinity(): float return ffi.ts_double_inf() as float end
+function double_nan(): float return ffi.ts_double_nan() as float end
+function float_infinity(): float return ffi.ts_float_inf() as float end
+function long_double_infinity(): float return ffi.ts_long_double_inf() as float end

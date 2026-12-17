@@ -1,0 +1,7 @@
+foreign import "stdint.h"
+local p = import "compiler_tests.execution.patch066_prov"
+
+function check_import(): integer
+  return p.top(1, "abc", 2) + p.opt_discard {x = 5} + p.gen_opt<|integer|> {x = 6} +
+         (p.c_add(1, 2, 9) as integer)
+end

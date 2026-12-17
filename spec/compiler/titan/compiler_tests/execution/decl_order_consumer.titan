@@ -1,0 +1,9 @@
+local dep = import "compiler_tests.execution.decl_order_dep"
+
+const prefix = "head" .. "-" .. "tail"
+const nums: const {integer} = {1, 2, 3}
+const combined = dep.echo_with_gc(prefix, nums)
+
+function read(): string
+  return combined
+end

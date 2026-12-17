@@ -1,0 +1,52 @@
+foreign import "titan/ffi.h"
+foreign import "closure_transfer_ffi.h"
+
+-- L11: typed scalar and traced capture boxes
+function make_counter(start: integer): function (): (integer, string)
+  local number = start
+  local text = "saved"
+  return function (): (integer, string)
+    number = number + #text
+    text = text .. "!"
+    return number, text
+  end
+end
+
+-- L38: callable adjustment rebuilt from immediate source closure
+function make_adjusted(): function (integer, value): value
+  const increment = 2
+  return function (input: integer): integer
+    return input + increment
+  end
+end
+
+-- L51: generic erased capture reconstruction
+function make_generic<|T|>(item: T): function (): T
+  return function (): T
+    item = item
+    return item
+  end
+end
+
+function run_generic(): integer
+  const callback = make_generic(42)
+  return callback()
+end
+
+-- L66: rejects managed C pointer captures while preserving absent optionals
+function make_direct_managed(): function (): value
+  local item = M as foreign *Udata
+  return function (): value
+    item = item
+    return item
+  end
+end
+
+function make_optional_managed(present: boolean): function (): boolean
+  local item: (foreign ct_managed_pointer)? = nil
+  if present then item = M as foreign ct_managed_pointer end
+  return function (): boolean
+    item = item
+    return item == nil
+  end
+end

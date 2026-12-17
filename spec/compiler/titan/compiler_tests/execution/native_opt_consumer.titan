@@ -1,0 +1,10 @@
+foreign import "limits.h"
+local provider = import "compiler_tests.execution.native_opt_provider"
+
+function exercise(): boolean
+  const wide = provider.wide(ffi.ULLONG_MAX)
+  const initial = provider.initial()
+  const precise = provider.precise(initial)
+  return (wide as foreign unsigned long long) == ffi.ULLONG_MAX
+    and (precise as foreign long double) == initial
+end

@@ -1,0 +1,54 @@
+local lua = import "lua"
+local test = import "test"
+local _m = import "compiler_tests.execution.gc_keep_alive_mod"
+
+local const MOD = "compiler_tests.execution.gc_keep_alive_mod"
+
+function test_gc_keep_alive_reentrancy_effects_raw_value_and_churn(_: test.Context)
+  test.assert(_m.exercise_direct_smoke())
+  const chunk = lua.load([[
+    local m = require("]] .. MOD .. [[")
+
+    -- L141: reentrantly retired value stays reachable across GC and raise, then collects
+    local function after(probe)
+      collectgarbage("collect")
+      collectgarbage("collect")
+      return probe.finalized, probe.weak[1]
+    end
+    local probe = m.new_probe()
+    assert(m.run_reentrant(probe, true, false) == false)
+    assert(probe.live_in_callback, "rooted payload died during delivery")
+    local finalized, weak = after(probe)
+    assert(finalized == 1 and weak == nil, "rooted payload outlived its frame")
+
+    probe = m.new_probe()
+    assert(m.run_reentrant(probe, true, true) == true)
+    assert(probe.live_in_callback, "rooted payload died before raise")
+    finalized, weak = after(probe)
+    assert(finalized == 1 and weak == nil, "raised frame retained its payload")
+
+    probe = m.new_probe()
+    assert(m.run_reentrant(probe, false, false) == false)
+    assert(not probe.live_in_callback, "oracle missed an unkept payload")
+    assert(probe.finalized == 1)
+
+    -- L243: argument order, effects, and raises
+    local log = m.run_effects()
+    local expected = { "positional", "named", "first", "surplus", "nothing", "tail", "before", "boom" }
+    assert(#log == #expected, "logged " .. #log)
+    for index, label in ipairs(expected) do
+      assert(log[index] == label, index .. ": " .. tostring(log[index]))
+    end
+
+    -- L294: raw value transported without projection, written cast checks
+    for _, name in ipairs({ "intrinsic_positional", "intrinsic_named",
+                            "ordinary_positional", "ordinary_named" }) do
+      local called, failure = pcall(m[name], "not an integer")
+      assert(called, name .. ": " .. tostring(failure))
+    end
+    assert(not pcall(m.written_cast, "not an integer"))
+    assert(pcall(m.written_cast, 7))
+
+  ]], "gc_keep_alive_test")
+  const _ = chunk()
+end

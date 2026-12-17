@@ -1,0 +1,32 @@
+foreign import "src_vis_ffi.h"
+
+foreign type Item = SrcVisOwned
+foreign type FileItem = SrcVisFileMacro
+foreign type Count = src_vis_count
+foreign type Left = SrcVisLeft
+foreign type Right = SrcVisRight
+
+-- titan-lint: allow(unused-local-binding)
+local function make(): owned *Item
+  return foreign Item.new()
+end
+
+-- titan-lint: allow(unused-local-binding)
+local function id(item: owned *Item): owned *Item
+  return item
+end
+
+-- titan-lint: allow(unused-local-binding)
+local function get_file_item(): foreign *FileItem
+  return ffi.src_vis_file_macro_make()
+end
+
+-- titan-lint: allow(unused-local-binding)
+local function count(): foreign Count
+  return ffi.src_vis_count_value()
+end
+
+-- titan-lint: allow(unused-local-binding)
+local function left(): foreign *Left
+  return ffi.src_vis_left()
+end

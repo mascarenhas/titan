@@ -1,0 +1,119 @@
+local async = import "async"
+local json = import "json"
+local sqlite3 = import "sqlite3"
+local strings = import "string"
+local thread = import "thread"
+local url = import "url"
+local websocket = import "websocket"
+
+local record BadTostring
+  const tag: integer
+end
+
+-- L91 (portable 8 of 9 stdlib Errors; ssl.Error tested alongside all 9 in patch066_cli_test.native.titan)
+function verify_portable_errors(): string
+  const bad = BadTostring(1)
+  strings.convertible(bad, function (_: BadTostring): string
+    raise "inner tostring boom"
+  end)
+
+  const _?, uerr? = url.parse("://bad")
+  const s_url = strings.tostring(uerr)
+  if s_url ~= "URL parse error [scheme] at byte 1: expected an HTTP, HTTPS, WS or WSS scheme" then
+    raise "url: " .. s_url
+  end
+
+  local s_json = ""
+  do
+    const _ = json.decode("{")
+  catch
+    s_json = strings.tostring(error)
+  end
+  if strings.find(s_json, "json.Error [", 1, true) == nil then
+    raise "json: " .. s_json
+  end
+
+  const sq = sqlite3.Error {message = "busy", code = 5, extended_code = 261, operation = "step"}
+  const s_sq = strings.tostring(sq)
+  if s_sq ~= "sqlite3.Error [step] (code 5, extended 261): busy" then
+    raise "sqlite3: " .. s_sq
+  end
+
+  const we = websocket.Error("protocol", "read", "bad opcode", 1002)
+  const s_we = strings.tostring(we)
+  if s_we ~= "websocket.Error [protocol/read] (close 1002): bad opcode" then
+    raise "ws: " .. s_we
+  end
+
+  const wh = websocket.HandshakeError("rejected", 403, nil)
+  const s_wh = strings.tostring(wh)
+  if s_wh ~= "websocket.HandshakeError (HTTP 403): rejected" then
+    raise "wsh: " .. s_wh
+  end
+
+  const op = async.OperationError {code = -2, name = "ENOENT", message = "no file", operation = "open"}
+  const s_op = strings.tostring(op)
+  if s_op ~= "open: ENOENT (-2): no file" then
+    raise "op: " .. s_op
+  end
+
+  const ae = async.Error {error = op, traceback = "tb"}
+  const s_ae = strings.tostring(ae)
+  if s_ae ~= "async.Error: open: ENOENT (-2): no file" then
+    raise "ae: " .. s_ae
+  end
+
+  const ae_cyc = async.Error {error = nil, traceback = ""}
+  ae_cyc.error = ae_cyc
+  if strings.tostring(ae_cyc) ~= "async.Error: <cyclic error>" then
+    raise "ae_cyc: " .. strings.tostring(ae_cyc)
+  end
+
+  const ae_bad = async.Error {error = bad, traceback = ""}
+  if strings.tostring(ae_bad) ~= "async.Error: <error while rendering Task failure>" then
+    raise "ae_bad: " .. strings.tostring(ae_bad)
+  end
+
+  const te = thread.Error {error = "worker failed", traceback = "tb"}
+  if strings.tostring(te) ~= "thread.Error: worker failed" then
+    raise "te: " .. strings.tostring(te)
+  end
+
+  const te_bad = thread.Error {error = bad, traceback = ""}
+  if strings.tostring(te_bad) ~= "thread.Error: <error while rendering thread failure>" then
+    raise "te_bad: " .. strings.tostring(te_bad)
+  end
+
+  return "ok"
+end
+
+-- L398: {} inference from unwrapped LHS Array/Map Option in `or` expressions
+function check_or(): integer
+  const a: ({string})? = nil
+  const r_mut = a or {}
+  r_mut[1] = "ok"
+
+  const b: (const {string})? = nil
+  const r_const = b or {}
+
+  const c: (const? {string})? = nil
+  const r_maybe = c or {}
+  const mut_src: {string} = {"x", "y"}
+  const c2: (const? {string})? = mut_src
+  const r_maybe2 = c2 or {}
+
+  const d: ({string: integer})? = nil
+  const r_map = d or {}
+  r_map["k"] = 7
+
+  const e1: ({integer})? = nil
+  const e2: ({integer})? = nil
+  const r_chain = e1 or e2 or {}
+  r_chain[1] = 11
+
+  const r_opt: ({string})? = a or {}
+  local cond_hit = 0
+  if a or {} then cond_hit = 1 end
+
+  return #r_mut + #r_const + #r_maybe + #r_maybe2 + (r_map["k"] or 0) + r_chain[1] + (r_opt ~= nil and 1 or 0) + cond_hit
+end

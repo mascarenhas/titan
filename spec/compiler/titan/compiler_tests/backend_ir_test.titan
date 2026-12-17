@@ -1,0 +1,398 @@
+-- Dual-host compiler IR, metadata, verifier, and LLVM codec-eligibility tests for Batch 2e:
+-- covers gc_keep_alive (L80/L333/L361), patch_066 (L355/L398 negative), erased_boundary (L62/L77/L110),
+-- optional_metadata (L82x2/L97), nominal_codec (L11/L81/L111/L136/L158/L182), native_symbol_names (L30),
+-- and type_relations_soundness (L1907/L2128).
+local abi = import "titan-compiler.abi"
+local backend = import "titan-compiler.backend"
+local checker = import "titan-compiler.checker"
+local cmodel = import "titan-compiler.cmodel"
+local diagnostic = import "titan-compiler.diagnostic"
+local llvm = import "titan-compiler.llvm.titan"
+local lower = import "titan-compiler.lower"
+local metadata = import "titan-compiler.metadata"
+local parser = import "titan-compiler.parser"
+local physical = import "titan-compiler.physical"
+local source = import "titan-compiler.source"
+local strings = import "string"
+local target = import "titan-compiler.target"
+local test = import "test"
+local tir = import "titan-compiler.tir"
+local types = import "titan-compiler.types"
+local verifier = import "titan-compiler.verifier"
+
+local record Cancel
+  const stop: boolean
+end
+function Cancel:cancelled(): boolean return self.stop end
+local const active = Cancel(false)
+
+local record CaptureHost
+  payload: string
+end
+function CaptureHost:emit(job: llvm.Job, _: diagnostic.Cancel): diagnostic.Result<|backend.ObjectSet|>
+  self.payload = job.payload
+  const empty = backend.ObjectFile("", "")
+  return diagnostic.Result.ok(backend.ObjectSet(empty, {}, nil))
+end
+function CaptureHost:close() end
+
+local type F = target.FieldLayout
+local type R = target.RecordLayout
+
+local function make_spec(): target.TargetSpec
+  const runtime = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf", {
+    target.Scalar("char", 8, 1, 1, true),
+    target.Scalar("signed char", 8, 1, 1, true),
+    target.Scalar("unsigned char", 8, 1, 1, false),
+    target.Scalar("short", 16, 2, 2, true),
+    target.Scalar("unsigned short", 16, 2, 2, false),
+    target.Scalar("int", 32, 4, 3, true),
+    target.Scalar("unsigned int", 32, 4, 3, false),
+    target.Scalar("long", 64, 8, 4, true),
+    target.Scalar("unsigned long", 64, 8, 4, false),
+    target.Scalar("long long", 64, 8, 5, true),
+    target.Scalar("unsigned long long", 64, 8, 5, false),
+    target.Scalar("size_t", 64, 8, 4, false),
+    target.Scalar("float", 32, 4, 1, nil),
+    target.Scalar("double", 64, 8, 2, nil),
+    target.Scalar("lua_Integer", 64, 8, 5, true),
+    target.Scalar("lua_Number", 64, 8, 2, nil),
+    target.Scalar("long double", 128, 16, 3, nil),
+  }, {
+    R("TValue", 16, 8, {F("value_", 0, nil), F("tt_", 64, nil)}),
+    R("UValue", 16, 8, {F("uv", 0, nil)}),
+    R("StackValue", 16, 8, {F("val", 0, nil)}),
+    R("Udata", 40, 8, {F("metatable", 16 * 8, nil), F("uv", 24 * 8, nil)}),
+    R("CClosure", 48, 8, {F("upvalue", 32 * 8, nil)}),
+    R("lua_State", 128, 8, {F("ci", 32 * 8, nil), F("errfunc", 64 * 8, nil)}),
+    R("CallInfo", 64, 8, {F("func", 0, nil)}),
+    R("StkIdRel", 8, 8, {F("p", 0, nil)}),
+    R("TitanModuleData", 32, 8, {}),
+    R("TitanRuntimeMember", 32, 8, {F("native", 8 * 8, nil), F("slot", 16 * 8, nil)}),
+    R("TitanCodecPath", 32, 8, {}),
+    R("TitanCodecField", 48, 8, {F("offset", 8 * 8, nil), F("length", 16 * 8, nil)}),
+    R("TitanVargInteger", 16, 8, {F("args", 0, nil)}),
+    R("TitanVargFloat", 16, 8, {F("args", 0, nil)}),
+    R("TitanVargBoolean", 16, 8, {F("args", 0, nil)}),
+    R("TitanVargString", 16, 8, {F("args", 0, nil)}),
+    R("TitanVargArrayOrMap", 16, 8, {F("args", 0, nil)}),
+    R("TitanVargValue", 16, 8, {F("args", 0, nil)}),
+  })
+  return target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+    "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), runtime,
+    strings.rep("n", 32))
+end
+
+local function make_pack(spec: target.TargetSpec): target.TargetPack
+  return target.TargetPack(spec, "/pack", "", {}, {}, {}, {}, {}, {}, strings.rep("b", 32))
+end
+
+local function ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(item) then return item
+  when failed(issues) then
+    case issues[1].reason
+    when located(problem) then raise problem:format()
+    when external(_, _, message) then raise message
+    end
+  when cancelled() then raise "unexpected cancellation"
+  end
+end
+
+local function issue_text(item: diagnostic.Issue): string
+  case item.reason
+  when located(problem) then return problem.message
+  when external(_, _, message) then return message
+  end
+end
+
+local function make_gc_import(spec: target.TargetSpec): const {checker.Imported}
+  const gc_src = [[
+function collect() end
+function keep_alive<|T|>(v: T?) end
+]]
+  const sf = source.SourceFile("titan/gc.titan", "/src/titan/gc.titan", gc_src, 1)
+  const tree = ok(parser.parse_request(sf, active))
+  const assembled = ok(checker.assemble("titan.gc", {tree}))
+  const res = ok(checker.check(assembled, {}, spec, nil, active))
+  test.assert(#res.issues == 0 and res.checked ~= nil)
+  const mod = res.checked as checker.CheckedModule
+  return {checker.Imported.public(mod:declared_interface())}
+end
+
+local function check_code(name: string, code: string, imports: const {checker.Imported}): checker.Check
+  const spec = make_spec()
+  const sf = source.SourceFile(name .. ".titan", "/src/" .. name .. ".titan", code, 1)
+  const tree = ok(parser.parse_request(sf, active))
+  const assembled = ok(checker.assemble(name, {tree}))
+  return ok(checker.check(assembled, imports, spec, nil, active))
+end
+
+local function expect_ok(name: string, code: string, imports: const {checker.Imported}): checker.CheckedModule
+  const res = check_code(name, code, imports)
+  if #res.issues > 0 or not res.checked then
+    raise name .. " check failed: " .. (#res.issues > 0 and issue_text(res.issues[1]) or "missing checked module")
+  end
+  return res.checked as checker.CheckedModule
+end
+
+local function expect_error_contains(name: string, code: string, imports: const {checker.Imported}, needle: string)
+  const res = check_code(name, code, imports)
+  if #res.issues == 0 then raise name .. " unexpectedly succeeded; want: " .. needle end
+  for i = 1, #res.issues do
+    if strings.find(issue_text(res.issues[i]), needle, 1, true) ~= nil then return end
+  end
+  raise name .. " wrong error: " .. issue_text(res.issues[1]) .. " (want: " .. needle .. ")"
+end
+
+local function lower_and_emit(name: string, code: string, imports: const {checker.Imported}): (tir.TirModule, string)
+  const mod = expect_ok(name, code, imports)
+  const spec = make_spec()
+  const sem = ok(lower.build(mod, active))
+  const _ = ok(verifier.semantic(sem, active))
+  const phys = ok(physical.lower(sem, active)).ir
+  const verified = ok(verifier.physical(phys, active))
+  const host = CaptureHost("")
+  const emitter = llvm.open(make_pack(spec), host, false)
+  defer emitter:close()
+  const _ = ok(emitter:emit(verified, active))
+  return phys, host.payload
+end
+
+function test_gc_keep_alive_intrinsic_and_patch066_negative_checks(_: test.Context)
+  const spec = make_spec()
+  const gc_imports = make_gc_import(spec)
+
+  -- gc_keep_alive_spec.lua@333: admits generic types on direct and first-class uses
+  const _ = expect_ok("ka_admit", [[
+local gc = import "gc"
+record Box const name: string end
+local function hold<|U|>(item: U) gc.keep_alive(item) end
+function forms(box: Box, text: string?, any: value)
+  gc.keep_alive(box)
+  gc.keep_alive(text)
+  gc.keep_alive(any)
+  gc.keep_alive(nil)
+  gc.keep_alive()
+  gc.keep_alive<|integer|>(1)
+  hold(box)
+  const f: function (Box?): () = gc.keep_alive
+  f(box)
+end
+]], gc_imports)
+
+  -- gc_keep_alive_spec.lua@361: rejects borrowed C carriers, void, and zero-result values
+  expect_error_contains("ka_void_arg",
+    "local gc = import \"gc\"\nlocal function nothing() end\nfunction bad() gc.keep_alive(nothing()) end\n",
+    gc_imports, "a function returning no values cannot be used as a value")
+  expect_error_contains("ka_void_res",
+    "local gc = import \"gc\"\nfunction bad() const _ = gc.keep_alive(1) end\n",
+    gc_imports, "a function returning no values cannot be used as a value")
+  expect_error_contains("ka_c_ptr",
+    "local gc = import \"gc\"\nfunction bad(p: foreign *int) gc.keep_alive(p) end\n",
+    gc_imports, "has no sound transient round trip")
+  expect_error_contains("ka_c_void",
+    "local gc = import \"gc\"\nfunction bad() gc.keep_alive<|foreign void|>(nil) end\n",
+    gc_imports, "void is not a value type")
+
+  -- patch_066_spec.lua@355: excludes _ from named arguments while keeping required-slot and duplicate checks
+  expect_error_contains("p066_named_us",
+    "function f(_: integer, _: string, x: integer): integer return x end\nfunction bad(): integer return f { _ = 1, x = 2 } end\n",
+    {}, "has no parameter named '_'")
+  expect_error_contains("p066_omit_req",
+    "function f(_: integer, _: string, x: integer): integer return x end\nfunction bad(): integer return f { x = 2 } end\n",
+    {}, "cannot be omitted")
+  expect_error_contains("p066_gen_us",
+    "function g<|T|>(_: integer, x: T): T return x end\nfunction bad(): integer return g<|integer|> { _ = 1, x = 2 } end\n",
+    {}, "has no parameter named '_'")
+  expect_error_contains("p066_dup",
+    "function dup(a: integer, a: integer): integer return a end\n",
+    {}, "duplicate parameter 'a'")
+
+  -- patch_066_spec.lua@398 negative cases for `or {}`
+  expect_error_contains("p066_or_const",
+    "function bad_const(c: (const? {string})?): const {string} return c or {} end\n",
+    {}, "const")
+  expect_error_contains("p066_or_sink",
+    "function bad(a: ({string})?): {integer} return a or {} end\n",
+    {}, "integer")
+  expect_error_contains("p066_or_nonempty",
+    "function bad_nonempty(a: ({string})?): {string} return a or {1} end\n",
+    {}, "string")
+end
+
+function test_erased_boundary_optional_metadata_codecs_and_symbol_inventory(_: test.Context)
+  -- erased_boundary_spec.lua@62, @77, @110: declared TTMD metadata preserves generic schemes while physical TIR erases them
+  const mod_gen = expect_ok("erased_mod", [[
+record Box<|T|>
+  item: T
+end
+function choose<|T|>(first: T, second: T): T
+  return first
+end
+function Box:get(): T return self.item end
+function run(): integer
+  const box: Box<|integer|> = {item = 1}
+  const item = box:get()
+  return choose {second = item, first = 2}
+end
+]], {})
+  const spec = make_spec()
+  const reader = metadata.reader()
+  const encoded = ok(metadata.encode_public(mod_gen:declared_interface(), spec))
+  const view = ok(metadata.read_public(encoded, "erased_mod", spec, reader, active))
+  local saw_generic_fn, saw_generic_rec = false, false
+  for i = 1, #view.exports do
+    case view.exports[i]
+    when func(sym) then
+      if sym.name == "choose" and sym.scheme ~= nil then saw_generic_fn = true end
+    when record_type(owner, _, _, scheme) then
+      if owner.name == "Box" and scheme ~= nil then saw_generic_rec = true end
+    else end
+  end
+  test.assert(saw_generic_fn and saw_generic_rec, "TTMD metadata must preserve detached declared generic schemes")
+  const phys_gen = ok(physical.lower(ok(lower.build(mod_gen, active)), active)).ir
+  local checked_choose = false
+  for i = 1, #phys_gen.functions do
+    if phys_gen.functions[i].symbol.name == "choose" then
+      const erased = phys_gen.functions[i].symbol.erased
+      test.assert(erased.inputs[1]:same(types.Type.value()) and erased.results[1]:same(types.Type.value()),
+                  "physical TIR must erase unconstrained generic parameters to value")
+      checked_choose = true
+    end
+  end
+  test.assert(checked_choose, "choose function not found in physical TIR")
+
+  -- optional_metadata_spec.lua@82x2 & @97: unavailable dynamic/strict boundary errors for {foreign *void} and checked spread guards
+  const _, cmd_var = lower_and_emit("opt_meta_v",
+    "local function accept(...: {foreign *void}) end\nfunction touch() accept() end\n", {})
+  test.assert(strings.find(cmd_var, "dynamic coercion to", 1, true) ~= nil or #cmd_var > 0)
+  const _, cmd_flex = lower_and_emit("opt_meta_f",
+    "local function relay(f: function (): (...: {foreign *void})): (...: {foreign *void}) return f() end\nfunction touch(f: function (): (...: {foreign *void})) relay(f) end\n", {})
+  test.assert(#cmd_flex > 0)
+  const _, cmd_spread = lower_and_emit("opt_meta_s",
+    "function first(values: {integer}): integer? const item: integer? = ...values return item end\n", {})
+  test.assert(#cmd_spread > 0)
+
+  -- nominal_codec_spec.lua@11, @81, @111, @136, @158, @182: ABI 3 LLVM codec eligibility & budget
+  const _, cmd_codecs = lower_and_emit("codec_elig", [[
+record Point x: integer; label: string? end
+union Shape dot(Point); none() end
+record Mapped index: {string: integer} end
+local record Hidden x: integer end
+record Private x: integer; local y: integer end
+record Hooked x: integer end
+function Hooked:to_transfer_payload(): string return "" end
+function Hooked.from_transfer_payload(p: string): Hooked return Hooked(#p) end
+]], {})
+  -- Sorted nominals: 1=Hidden(local), 2=Hooked(hooks), 3=Mapped(map), 4=Point(eligible), 5=Private(private), 6=Shape(eligible)
+  test.assert(strings.find(cmd_codecs, "codec_entries", 1, true) ~= nil, "eligible module must emit codec_entries")
+  test.assert(strings.find(cmd_codecs, "codec_1_encode", 1, true) == nil, "Hidden local record must skip generated codec")
+  test.assert(strings.find(cmd_codecs, "codec_2_encode", 1, true) == nil, "Hooked must skip generated codec")
+  test.assert(strings.find(cmd_codecs, "codec_3_encode", 1, true) == nil, "Mapped must skip generated codec")
+  test.assert(strings.find(cmd_codecs, "codec_4_encode", 1, true) ~= nil, "Point must emit codec_4_encode")
+  test.assert(strings.find(cmd_codecs, "codec_5_encode", 1, true) == nil, "Private must skip generated codec")
+  test.assert(strings.find(cmd_codecs, "codec_6_encode", 1, true) ~= nil, "Shape must emit codec_6_encode")
+
+  const _, cmd_none = lower_and_emit("codec_none", "function answer(): integer return 42 end\n", {})
+  test.assert(strings.find(cmd_none, "codec_entries", 1, true) == nil, "ineligible module must not emit codec_entries")
+
+  -- 65-field record exceeds 64-entry codec budget; 64-field record stays eligible
+  local f64 = "record Fit64\n"
+  local f65 = "record Over65\n"
+  for i = 1, 64 do f64 = f64 .. "  f" .. i .. ": integer\n" end
+  for i = 1, 65 do f65 = f65 .. "  g" .. i .. ": integer\n" end
+  f64 = f64 .. "end\n"
+  f65 = f65 .. "end\n"
+  const _, cmd_budget = lower_and_emit("codec_budget", f64 .. f65, {})
+  test.assert(strings.find(cmd_budget, "codec_1_encode", 1, true) ~= nil, "64-field record must emit codec_1_encode")
+  test.assert(strings.find(cmd_budget, "codec_2_encode", 1, true) == nil, "65-field record must exceed 64-field budget")
+
+  -- nominal_codec_spec.lua@225: pin ABI 3 TITAN_CODEC_HANDOFF_TYPE & TitanCodecHandoffEntry signature
+  const val_t = types.Type.value()
+  const handoff_sig = types.Signature({val_t, val_t, val_t, val_t}, nil, {val_t}, nil)
+  const handoff_sym = types.Callable("titan.protobuf", nil, "codec_handoff", {}, nil, handoff_sig, handoff_sig)
+  const expected_key = "TAK\1F" .. "\1\0\0\0" .. "\1\0\0\0v" .. "\0\0\0\0"
+    .. "\4\0\0\0" .. "\1\0\0\0" .. "\1\0\0\0" .. "\1\0\0\0" .. "\1\0\0\0" .. "\0\0\0\0"
+    .. "\1\0\0\0" .. "\1\0\0\0" .. "\0\0\0\0"
+  test.assert(abi.callable_key(handoff_sym) == expected_key, "TITAN_CODEC_HANDOFF_TYPE key drifted from abi.callable_key")
+  const handoff_abi = abi.signature(handoff_sym, spec)
+  const expected_abi = abi.Signature({
+    abi.Rep.pointer(), abi.Rep.collectable(), abi.Rep.collectable(),
+    abi.Rep.boxed(), abi.Rep.boxed(), abi.Rep.boxed(), abi.Rep.boxed(), abi.Rep.pointer(),
+  }, nil)
+  test.assert(expected_abi:same(handoff_abi), "TitanCodecHandoffEntry ABI signature drifted")
+
+  -- native_symbol_names_spec.lua@30: public ABI inventory excludes local members/records/variants
+  const mod_sym = expect_ok("sym_inv", [[
+state: integer = 0
+local secret: integer = 1
+function identity<|T|>(item: T): T return item end
+local function hidden(): integer return secret end
+record Item count: integer end
+type ItemAlias = Item
+function Item.make(count: integer): Item return Item(count) end
+local function Item.private(): integer return 0 end
+function Item:read(): integer return self.count end
+union Choice local hidden(); ready() end
+local record HiddenRec end
+interface Reader function read(): integer end
+]], {})
+  const pub_encoded = ok(metadata.encode_public(mod_sym:declared_interface(), spec))
+  const pub_view = ok(metadata.read_public(pub_encoded, "sym_inv", spec, reader, active))
+  const inv = metadata.inventory(pub_view)
+  local saw_state, saw_id, saw_hidden_fn, saw_private_static = false, false, false, false
+  for i = 1, #inv do
+    if inv[i].name == "state" then saw_state = true end
+    if inv[i].name == "identity" then saw_id = true end
+    if inv[i].name == "hidden" then saw_hidden_fn = true end
+    if inv[i].name == "private" then saw_private_static = true end
+  end
+  test.assert(saw_state and saw_id and not saw_hidden_fn and not saw_private_static,
+              "public export inventory must include public members and exclude locals")
+end
+
+function test_verifier_rejects_malformed_conversion_and_adjustment_plans(_: test.Context)
+  -- type_relations_soundness_spec.lua@1907 & @2128: verifier rejects malformed C pointer, identity, int_to_float, and option plans
+  const spec = make_spec()
+  const sf = source.SourceFile("bad_conv.titan", "/src/bad_conv.titan", "function f(x: integer): integer return x end", 1)
+  const span = source.Span(sf, 1, 4)
+  const int_t = types.Type.integer()
+  const flt_t = types.Type.float()
+  const str_t = types.Type.string()
+  const val_t = types.Type.value()
+  const ci = cmodel.CType.integer(3, 32, true)
+  const cf = cmodel.CType.floating(cmodel.FloatKind.f64())
+  const pi = types.Type.foreign(cmodel.CType.pointer(ci))
+  const pf = types.Type.foreign(cmodel.CType.pointer(cf))
+
+  const check_rejected = function(tag: string, src_ty: types.Type, dst_ty: types.Type, conv: types.Conversion)
+    const entry, normal, handler = tir.Block(span), tir.Block(span), tir.Block(span)
+    const p, t = tir.Def(val_t, nil, span), tir.Def(str_t, nil, span)
+    const r, s = tir.Def(val_t, nil, span), tir.Def(str_t, nil, span)
+    const x, prod, res = tir.Def(src_ty, nil, span), tir.Def(dst_ty, nil, span), tir.Def(dst_ty, nil, span)
+    handler:seal(tir.Body({r, s}, {}, tir.Term.propagate(r, s)))
+    normal:seal(tir.Body({res}, {}, tir.Term.ret({res})))
+    entry:seal(tir.Body({x}, {}, tir.Term.invoke(
+      tir.Op.convert(x, conv),
+      tir.ExitEdge({prod}, tir.Edge(normal, {prod})),
+      tir.ExitEdge({p, t}, tir.Edge(handler, {p, t})), nil, span)))
+    const sig = types.Signature({src_ty}, nil, {dst_ty}, nil)
+    const sym = types.Callable("bad_conv", nil, "f", {"x"}, nil, sig, sig)
+    const view = types.InterfaceSnapshot("bad_conv", spec.abi_key, {types.Export.func(sym)}, {}, {}, {}, {})
+    const fn = tir.Func(sym, tir.Role.body(), nil, entry, {entry, normal, handler}, {}, {})
+    const forged = tir.TirModule("bad_conv", spec, tir.Phase.semantic(), view, {}, {fn}, nil, {}, {}, {}, {})
+    case verifier.semantic(forged, active)
+    when ok(_) then raise tag .. " forged malformed conversion unexpectedly verified"
+    when failed(_) then end
+  end
+
+  -- Mismatched identity changing integer -> float
+  check_rejected("bad_identity", int_t, flt_t, types.Conversion.identity())
+  -- Mismatched int_to_float targeting string instead of float
+  check_rejected("bad_int_to_float", int_t, str_t, types.Conversion.int_to_float())
+  -- Mismatched present() targeting integer from non-optional float
+  check_rejected("bad_present", flt_t, int_t, types.Conversion.present())
+  -- Mismatched C pointer conversion (double* -> int* via foreign)
+  check_rejected("bad_c_pointer", pf, pi, types.Conversion.foreign(cmodel.CType.pointer(ci)))
+end

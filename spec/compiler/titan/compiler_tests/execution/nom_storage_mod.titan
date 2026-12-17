@@ -1,0 +1,266 @@
+foreign import "limits.h"
+foreign import "titan/ffi.h"
+foreign import "nom_storage_ffi.h"
+
+-- Helper to inspect Lua uservalues portably (works on Linux Native and Browser JSPI)
+function getuservalue(obj: value, n: integer): (value, boolean)
+  local raw: foreign TValue = obj
+  local out: foreign TValue = nil
+  const ok = ffi.ns_get_uv(L, raw, n as foreign int, out)
+  return out, ok ~= 0
+end
+
+-- L15: terminates nil-force failure before optimized nominal field access
+record Point
+  label: string
+  preceding: integer
+  x: integer
+end
+
+function guarded(point: Point?, preceding: integer): integer
+  if point == nil or point.preceding ~= preceding then return 0 end
+  return point.x
+end
+
+function read_point(point: Point?): integer return point.x end
+function write_point(point: Point?) point.x = 42 end
+function recover_point(point: Point?): integer
+  return point.x
+catch
+  return 17
+end
+
+-- L55: keeps raw fields out of UVs and public GC slots before private slots
+record Mixed
+  local const hidden: string
+  count: integer
+  label: string
+  enabled: boolean
+  local const secret: integer
+  optional: integer?
+end
+
+record RawRec
+  count: integer
+  ratio: float
+  flag: boolean
+end
+
+function make_mixed(): Mixed return Mixed("private", 41, "public", true, 7, nil) end
+function make_raw(): RawRec return RawRec(9, 1.5, false) end
+function check_mixed(r: Mixed): integer
+  r.count = r.count + r.secret
+  r.optional = 12
+  return r.count + (r.optional as integer)
+end
+
+-- L148: native tag and variant-specific dense traced payloads
+union Item
+  empty()
+  number(integer)
+  pair(number: integer, label: string)
+end
+
+function read_item(item: Item): integer
+  case item
+  when empty() then return 0
+  when number(n) then return n
+  when pair(n, text) then return n + #text
+  end
+end
+
+-- L176: preserves erased generic fields in traced slots
+record GenBox<|T|>
+  index: integer
+  item: T
+end
+
+function make_gen_box(): GenBox<|integer|> return GenBox(7, 35) end
+function read_gen_box(box: GenBox<|integer|>): integer return box.index + box.item end
+
+-- L193: constructor padding, expansion, surplus effects, and first-class calls
+record PairOpt
+  first: integer?
+  second: integer?
+end
+
+ctor_effects: integer = 0
+local function absent_opt(): integer?
+  ctor_effects = ctor_effects + 1
+  return nil
+end
+local function mark_opt(): integer
+  ctor_effects = ctor_effects + 1
+  return 99
+end
+local function pair_values(): (integer, integer) return 20, 22 end
+function ctor_padded(): PairOpt return PairOpt(absent_opt()) end
+function ctor_expanded(): PairOpt return PairOpt(pair_values()) end
+function ctor_spread(): PairOpt
+  const items: {integer} = {42}
+  return PairOpt(...items)
+end
+function ctor_forwarded(...: integer): PairOpt return PairOpt(...) end
+function ctor_discarded()
+  const _ = PairOpt(1, 2, mark_opt())
+end
+function ctor_indirect(): PairOpt
+  const constructor = PairOpt.new
+  return constructor(3, 4)
+end
+
+-- L239: defers wide native conversion until boxed accessor requested
+record WideRec
+  value: foreign unsigned long long
+end
+function make_wide_rec(): WideRec return WideRec(ffi.ULLONG_MAX) end
+function exact_wide_rec(w: WideRec): boolean return w.value == ffi.ULLONG_MAX end
+
+-- L259: fuses fresh const arrays with lexical checks and distinct empty tails
+record NativeIntArray
+  const length: integer
+  local const array: foreign int[]
+end
+function NativeIntArray.make(len: integer): NativeIntArray
+  return NativeIntArray(len, foreign int.new_array(len))
+end
+function NativeIntArray:set(i: integer, n: integer)
+  self.array[i] = n
+end
+function NativeIntArray:get(i: integer): integer
+  return self.array[i] as integer
+end
+function measured_array(len: integer): (NativeIntArray, integer, integer)
+  ffi.ns_probe_begin(L)
+  const array = NativeIntArray.make(len)
+  const count = ffi.ns_probe_end(L) as integer
+  return array, count, ffi.ns_probe_size() as integer
+end
+
+local record FusedPair
+  local const left: foreign int[]
+  local const right: foreign double[]
+  local const last: integer
+end
+fused_effects: integer = 0
+local function mark_fused(n: integer): integer
+  fused_effects = fused_effects * 10 + n
+  return n
+end
+function fused_empty(): boolean
+  const pair = FusedPair(foreign int.new_array(0), foreign double.new_array(0), 0)
+  return pair.left ~= nil and pair.right ~= nil
+    and (pair.left as foreign *void) ~= (pair.right as foreign *void)
+end
+function fused_ordered(): float
+  fused_effects = 0
+  const pair = FusedPair {
+    right = foreign double.new_array(mark_fused(2)),
+    last = mark_fused(3),
+    left = foreign int.new_array(mark_fused(1)),
+  }
+  pair.left[0] = 19
+  pair.right[0] = 23
+  return ((pair.left[0] as integer) as float) + (pair.right[0] as float)
+end
+function fused_negative()
+  fused_effects = 0
+  const _ = FusedPair(foreign int.new_array(-mark_fused(1)),
+    foreign double.new_array(mark_fused(2)), mark_fused(3))
+end
+
+-- L343: copies fixed objects and snapshots arrays before later argument effects
+local record CopyBox
+  const point: foreign ns_embedded_point
+  const row: foreign ns_embedded_row
+  const effect: integer
+end
+local function change_embedded(): integer
+  ffi.ns_embedded_source[0] = 99
+  return 7
+end
+function embedded_copy(): integer
+  local point = foreign ns_embedded_point.new()
+  point.x = 12
+  const box = CopyBox(point, ffi.ns_embedded_source, change_embedded())
+  point.x = 99
+  const interior = box.point
+  interior.y = 20
+  return (box.point.x as integer) + (box.point.y as integer) + (box.row[0] as integer)
+end
+function embedded_zero(): integer
+  const box = CopyBox(foreign ns_embedded_point.new(), foreign int.new_array(3), 0)
+  const point = box.point
+  const row = box.row
+  point.x = 40
+  row[2] = 2
+  return (point.x as integer) + (point.y as integer) + (row[0] as integer) + (row[1] as integer) + (row[2] as integer)
+end
+
+-- L475: copies fixed array replacements before later RHS effects
+local record ReplaceBox
+  row: foreign ns_replacement_row
+  marker: integer
+end
+local function change_replacement(): integer
+  ffi.ns_replacement_source[0] = 99
+  return 7
+end
+function replace_fixed_array(): integer
+  const holder = ReplaceBox(foreign int.new_array(3), 0)
+  holder.row, holder.marker = ffi.ns_replacement_source, change_replacement()
+  return (holder.row[0] as integer) + (holder.row[1] as integer) + (holder.row[2] as integer) + holder.marker
+end
+function single_fixed_array(): integer
+  const holder = ReplaceBox(foreign int.new_array(3), 0)
+  holder.row = ffi.ns_replacement_source
+  ffi.ns_replacement_source[0] = 1
+  return holder.row[0] as integer
+end
+
+-- L511: aligns multiple array and FAM union tails after fixed payload
+local union PayloadFam
+  data(bytes: foreign *char, packet: foreign *ns_embedded_packet)
+end
+function align_fam_union(n: integer): integer
+  const payload = PayloadFam.data(foreign char.new_array(n), foreign ns_embedded_packet.new(2))
+  case payload
+  when data(_, packet) then
+    if (ffi.ns_packet_aligned(packet) as integer) == 0 then return -1 end
+    packet.tag = 19
+    return ffi.ns_fill_packet(packet) as integer
+  end
+end
+
+-- L548: checks dynamic FAM extents and cumulative tail limits before later effects
+local record PacketFam
+  const packet: foreign *ns_padded_packet
+  const after: foreign *char
+end
+local record LimitedFam
+  const first: foreign *char
+  const second: foreign *char
+  const effect: integer
+end
+fam_effects: integer = 0
+local function fam_count(n: integer): integer
+  fam_effects = fam_effects * 10 + 1
+  return n
+end
+local function fam_later(): integer
+  fam_effects = fam_effects * 10 + 2
+  return 0
+end
+function fam_run(n: integer): boolean
+  const owner = PacketFam(foreign ns_padded_packet.new(n), foreign char.new_array(0))
+  return (ffi.ns_packet_extent(owner.packet, n, owner.after) as integer) ~= 0
+end
+function fam_rejected(n: integer)
+  fam_effects = 0
+  const _ = PacketFam(foreign ns_padded_packet.new(fam_count(n)), foreign char.new_array(fam_later()))
+end
+function fam_cumulative()
+  fam_effects = 0
+  const n = ffi.ns_half_limit() as integer
+  const _ = LimitedFam(foreign char.new_array(fam_count(n)), foreign char.new_array(fam_count(n)), fam_later())
+end

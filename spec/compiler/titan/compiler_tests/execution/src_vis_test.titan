@@ -1,0 +1,41 @@
+local lua = import "lua"
+local test = import "test"
+local _c = import "compiler_tests.execution.src_vis_consumer"
+
+local const CONS = "compiler_tests.execution.src_vis_consumer"
+local const MEMB = "compiler_tests.execution.src_vis_members"
+
+function test_source_import_local_visibility_members_nominals_and_c_origins(_: test.Context)
+  test.assert(_c.direct_members() == 42)
+  test.assert(_c.first_class_members() == 42)
+  test.assert(_c.stable_member_identity())
+  test.assert(_c.run_local_nominals() == 42)
+  test.assert(_c.run_owned_c() == 42)
+  test.assert(_c.run_file_macro() == 1234)
+  test.assert(_c.run_c_probes() == 42)
+  test.assert(_c.run_retained_typedef() == 33)
+  const chunk = lua.load([[
+    local c = require("]] .. CONS .. [[")
+    -- L56: generational GC stability + hidden Lua boundary
+    collectgarbage("collect")
+    collectgarbage("generational")
+    collectgarbage("collect")
+    local message = string.rep("source-private module value", 256)
+    local expected = #message
+    c.remember_message(message)
+    message = nil
+    for i = 1, 5000 do local _ = { i, tostring(i), {} } end
+    for _ = 1, 10 do collectgarbage("step", 1000) end
+    assert(c.remembered_length() == expected)
+    collectgarbage("incremental")
+
+    local provider = require("]] .. MEMB .. [[")
+    assert(not pcall(function() return provider.total end))
+    assert(not pcall(function() return provider.messages end))
+    assert(not pcall(function() return provider.combine end))
+    assert(provider.Counter ~= nil)
+    assert(provider.Counter.new == nil)
+    assert(provider.Counter.from == nil)
+  ]], "src_vis_test")
+  const _ = chunk()
+end

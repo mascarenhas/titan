@@ -1,0 +1,161 @@
+local gc = import "gc"
+local collector = import "gc"
+
+-- L80: direct & first-class forms
+interface Named
+  name: string
+end
+
+record Box
+  const name: string
+end
+
+function direct_forms(text: string, named: Named, slice: owned int[], box: Box?)
+  gc.keep_alive(text)
+  gc.keep_alive(named)
+  gc.keep_alive(42)
+  gc.keep_alive {v = slice}
+  gc.keep_alive<|Box?|>(box)
+  collector.keep_alive(text)
+end
+
+function rooted_field(box: Box)
+  gc.keep_alive(box.name)
+end
+
+function indirect_keep_alive(text: string)
+  const f: function (string): () = gc.keep_alive
+  f(text)
+end
+
+-- L141: keeps a reentrantly retired value reachable across GC & raise
+record Payload
+  const label: string
+end
+
+record Owner
+  slot: Payload?
+end
+
+record Probe
+  const weak: {value: value}
+  finalized: integer
+  live_in_callback: boolean
+end
+
+local function track(probe: Probe, owner: Owner)
+  const payload = Payload("tracked")
+  probe.weak[1] = payload
+  gc.finalizable<|Payload|>(payload, function (_: Payload)
+    probe.finalized = probe.finalized + 1
+  end)
+  owner.slot = payload
+end
+
+local function deliver(owner: Owner, callback: function (Owner))
+  const kept? = owner.slot
+  owner.slot = Payload("replacement")
+  callback(owner)
+  gc.keep_alive(kept)
+end
+
+local function deliver_unkept(owner: Owner, callback: function (Owner))
+  owner.slot = Payload("replacement")
+  callback(owner)
+end
+
+function new_probe(): Probe
+  const weak: {value: value} = {}
+  gc.weak(weak)
+  return Probe(weak, 0, false)
+end
+
+function run_reentrant(probe: Probe, kept: boolean, fail: boolean): boolean
+  const owner = Owner(nil)
+  track(probe, owner)
+  const callback = function (target: Owner)
+    target.slot = Payload("callback")
+    for index = 1, 256 do
+      const churn = {Payload("churn " .. index)}
+      if #churn ~= 1 then raise "lost churn" end
+    end
+    gc.collect()
+    gc.collect()
+    probe.live_in_callback = probe.weak[1] ~= nil and probe.finalized == 0
+    if fail then raise "boom" end
+  end
+  local raised = false
+  do
+    if kept then deliver(owner, callback) else deliver_unkept(owner, callback) end
+  catch
+    raised = error == "boom"
+  end
+  return raised
+end
+
+-- L243: preserves argument order, effects, and raises
+local log: {string} = {}
+
+local function note(label: string): string
+  log[#log + 1] = label
+  return label
+end
+
+local function nothing()
+  log[#log + 1] = "nothing"
+end
+
+local function fail_note(): string
+  raise "boom"
+end
+
+local function forward(label: string)
+  return gc.keep_alive(note(label))
+end
+
+function run_effects(): {string}
+  log = {}
+  gc.keep_alive(note("positional"))
+  gc.keep_alive {v = note("named")}
+  gc.keep_alive(note("first"), note("surplus"), nothing())
+  forward("tail")
+  do
+    gc.keep_alive(note("before"), fail_note())
+  catch
+    log[#log + 1] = error as string
+  end
+  return log
+end
+
+-- L294: transports raw value like an ordinary generic call
+local function ignore<|T|>(item: T) const _ = item end
+
+function intrinsic_positional(raw: value)
+  gc.keep_alive<|integer|>(raw)
+end
+
+function intrinsic_named(raw: value)
+  gc.keep_alive<|integer|> {v = raw}
+end
+
+function ordinary_positional(raw: value)
+  ignore<|integer|>(raw)
+end
+
+function ordinary_named(raw: value)
+  ignore<|integer|> {item = raw}
+end
+
+function written_cast(raw: value)
+  gc.keep_alive<|integer|>(raw as integer)
+end
+
+function exercise_direct_smoke(): boolean
+  const b = Box("ok")
+  const n: Named = b
+  const sl: owned int[] = foreign int.new_array(2)
+  direct_forms("ok", n, sl, b)
+  rooted_field(b)
+  indirect_keep_alive("ok")
+  return true
+end

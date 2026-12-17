@@ -1,0 +1,83 @@
+local gc = import "gc"
+local reflect = import "reflect"
+local strings = import "string"
+local test = import "test"
+local m = import "compiler_tests.execution.refl_proj_mod"
+
+local function as_record(v: value): reflect.RecordValue
+  case reflect.inspect(v)
+  when is_record(rv) then return rv
+  else raise "expected reflected record"
+  end
+end
+
+function test_reflection_projection_native_lossless_structs_owned_and_bitfields(_: test.Context)
+  const project_all = function(rv: reflect.RecordValue): const {value}
+    const out: {value} = {}
+    for i = 1, rv.n_fields do out[i] = rv:project(i) end
+    return out as const {value}
+  end
+
+  -- L10: lossless unsigned long long + long double projection & default construct bypassing custom .new
+  const msg = m.make_message()
+  const rv1 = as_record(msg)
+  const projected1 = project_all(rv1)
+  test.assert(#projected1 == 4)
+  const rebuilt1 = rv1.type:construct(projected1) as m.Message
+  gc.collect()
+  test.assert(m.verify_message(rebuilt1), "lossless wide/long-double projection roundtrip failed")
+  local bad_arity = false
+  do
+    const extra: const {value} = {projected1[1], projected1[2], projected1[3], projected1[4], 99}
+    const _ = rv1.type:construct(extra)
+  catch
+    bad_arity = strings.find(error as string, "too many", 1, true) ~= nil
+  end
+  test.assert(bad_arity, "expected arity error on extra reflected argument")
+
+  -- L38: embedded C struct (div_t) projection, roundtrip, and non-integer bit rejection
+  const nd = m.make_native_div()
+  const rv2 = as_record(nd)
+  const projected2 = project_all(rv2)
+  test.assert(#projected2 == 1)
+  const rebuilt2 = rv2.type:construct(projected2)
+  test.assert(m.check_native_div(rebuilt2), "embedded div_t projection roundtrip failed")
+  local bad_bits = false
+  do
+    const bad_div: const {value} = {"not-int", 2}
+    const _ = rv2.type:construct({bad_div})
+  catch
+    bad_bits = strings.find(error as string, "integer", 1, true) ~= nil
+  end
+  test.assert(bad_bits, "expected native integer projection error on bad struct field")
+
+  -- L54: owned foreign arrays in traced slots survive projection, construction, and GC
+  const no = m.make_native_owned()
+  const rv3 = as_record(no)
+  const projected3 = project_all(rv3)
+  test.assert(#projected3 == 2)
+  const rebuilt3 = rv3.type:construct(projected3)
+  gc.collect()
+  gc.collect()
+  test.assert(m.check_native_owned(rebuilt3), "owned foreign array projection roundtrip failed")
+
+  -- L69: qualified pointers and adjacent bitfields roundtrip + bitfield range rejection
+  const q = m.make_qualified()
+  const rv4 = as_record(q)
+  const projected4 = project_all(rv4)
+  test.assert(#projected4 == 2)
+  const rebuilt4 = rv4.type:construct(projected4)
+  test.assert(m.check_qualified(rebuilt4), "qualified bitfield projection roundtrip failed")
+  local bad_bf = false
+  do
+    -- first is unsigned : 3 (range 0..7); 8 must be rejected
+    const data_proj = projected4[2] as const {value}
+    const row_vals: const {value} = {31, 37}
+    const q_vals: const {value} = {23, 8, -3, 19, 29, data_proj[6], row_vals}
+    const _ = rv4.type:construct({projected4[1], q_vals})
+  catch
+    bad_bf = strings.find(error as string, "bitfield", 1, true) ~= nil
+      or strings.find(error as string, "range", 1, true) ~= nil
+  end
+  test.assert(bad_bf, "expected bitfield range error on out-of-range bitfield projection")
+end

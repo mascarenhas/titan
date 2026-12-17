@@ -1,0 +1,164 @@
+foreign import "limits.h"
+foreign import "native_opt_ffi.h"
+
+-- L31: wide Options exact across locals, functions, records, and union cases
+record Wide
+  item: (foreign unsigned long long)?
+end
+
+union Choice
+  some((foreign unsigned long long)?)
+end
+
+function identity(x: (foreign unsigned long long)?): (foreign unsigned long long)?
+  return x
+end
+
+function pick(x: (foreign unsigned long long)?, y: (foreign unsigned long long)?): (foreign unsigned long long)?
+  const r: (foreign unsigned long long)? = x or y
+  return r
+end
+
+function equal(x: (foreign unsigned long long)?, y: (foreign unsigned long long)?): boolean
+  return x == y
+end
+
+function make_wide(): Wide
+  return Wide(identity(ffi.ULLONG_MAX))
+end
+
+function exact_wide(w: Wide): boolean
+  const x = identity(w.item)
+  local y: (foreign unsigned long long)? = nil
+  y = x
+  if not equal(x, y) then return false end
+  if not y then return false end
+  const fallback: foreign unsigned long long = 0
+  if (y or fallback) ~= ffi.ULLONG_MAX then return false end
+  case Choice.some(y)
+  when some(v) then return (v as foreign unsigned long long) == ffi.ULLONG_MAX
+  end
+end
+
+function clear_wide(w: Wide): boolean
+  w.item = nil
+  return not w.item
+end
+
+function replace_wide(w: Wide): boolean
+  w.item = identity(ffi.ULLONG_MAX)
+  return exact_wide(w)
+end
+
+-- L91: preserves long double precision and typedefs in native optional ABI
+record Values
+  local const wide: (foreign optional_wide_t)?
+  precise: (foreign long double)?
+end
+
+function identity_ld(x: (foreign long double)?): (foreign long double)?
+  return x
+end
+
+local function same_wide_type(x: (foreign optional_wide_t)?): boolean
+  return x is (foreign unsigned long long)?
+end
+
+function exercise_precise(): boolean
+  const initial = ffi.optional_precise()
+  const r = Values(ffi.ULLONG_MAX, identity_ld(initial))
+  const wide: (foreign unsigned long long)? = r.wide
+  const exact = r.precise as foreign long double
+  r.precise = nil
+  r.precise = identity_ld(exact)
+  return exact == initial
+    and same_wide_type(r.wide)
+    and (r.precise as foreign long double) == initial
+    and (wide as foreign unsigned long long) == ffi.ULLONG_MAX
+end
+
+-- L117: keeps optional adjustment exact for variadic and immediate returns
+function echo_wide(...: (foreign unsigned long long)?): (...: (foreign unsigned long long)?)
+  return ...
+end
+
+function exercise_variadic_immediate(): boolean
+  const a: (foreign unsigned long long)?, b: (foreign unsigned long long)? =
+    echo_wide(ffi.ULLONG_MAX)
+  const c: (foreign unsigned long long)?, d: (foreign unsigned long long)? =
+    (function (): (...: (foreign unsigned long long)?)
+      return ffi.ULLONG_MAX
+    end)()
+  return (a as foreign unsigned long long) == ffi.ULLONG_MAX
+    and (c as foreign unsigned long long) == ffi.ULLONG_MAX
+    and not b and not d
+end
+
+-- L137: roundtrips Lua Options and checks genuine boxing before destination mutation
+record Box
+  item: value
+end
+
+function assign_wide(box: Box)
+  const native: (foreign unsigned long long)? = ffi.ULLONG_MAX
+  box.item = native
+end
+
+function make_box(): Box
+  return Box("unchanged")
+end
+
+-- L161: checks optional numeric maps and preserves native values across catch recovery
+function fits(x: (foreign unsigned long long)?): boolean
+  return x is integer?
+end
+
+function widen(x: integer?): (foreign unsigned long long)?
+  return x
+end
+
+function force_wide(x: (foreign unsigned long long)?): foreign unsigned long long
+  return x
+end
+
+function exercise_catch(): boolean
+  local saved: (foreign unsigned long long)? = nil
+  do
+    saved = ffi.ULLONG_MAX
+    raise "recover"
+  catch
+    return not fits(saved) and force_wide(saved) == ffi.ULLONG_MAX
+  end
+  return false
+end
+
+-- L193: checks native Interface snapshots without changing their source fields
+interface WideView
+  item: foreign unsigned long long
+end
+
+interface OptionalView
+  item: (foreign unsigned long long)?
+end
+
+record WideSource
+  const item: foreign unsigned long long
+end
+
+record OptionalSource
+  const item: (foreign unsigned long long)?
+end
+
+function make_wide_source(): WideSource return WideSource(ffi.ULLONG_MAX) end
+function make_opt_source(): OptionalSource return OptionalSource(ffi.ULLONG_MAX) end
+function wide_view(source: WideSource): WideView return source end
+function optional_view(source: OptionalSource): OptionalView return source end
+
+function exact_sources(wide: WideSource, optional: OptionalSource): boolean
+  return wide.item == ffi.ULLONG_MAX
+    and (optional.item as foreign unsigned long long) == ffi.ULLONG_MAX
+end
+
+function small_views(): (WideView, OptionalView, OptionalView)
+  return WideSource(42), OptionalSource(17), OptionalSource(nil)
+end

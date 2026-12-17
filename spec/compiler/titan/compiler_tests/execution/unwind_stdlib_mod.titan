@@ -1,0 +1,25 @@
+-- unwind_stdlib_spec.lua@46: abandoned coroutine unwinds a catch boundary guarded by an enclosing cleanup/finally
+log: string = ""
+
+function add(text: string)
+  log = log .. text
+end
+
+function reset()
+  log = ""
+end
+
+function run_try_defer(pause: function (): ()): string
+  do
+    defer add("finally;")
+    do
+      add("body;")
+      raise "boom"
+    catch
+      add("catch;")
+      pause()
+      add("after-pause;")
+    end
+  end
+  return log
+end

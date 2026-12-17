@@ -1,0 +1,127 @@
+local lua = import "lua"
+local test = import "test"
+local _m = import "compiler_tests.execution.nom_storage_mod"
+local _c = import "compiler_tests.execution.nom_storage_consumer"
+
+local const MOD = "compiler_tests.execution.nom_storage_mod"
+local const CONS = "compiler_tests.execution.nom_storage_consumer"
+
+function test_nominal_storage_layout_uv_order_fused_arrays_embedded_c_and_fams(_: test.Context)
+  test.assert(_c.run() == 60)
+  test.assert(_m.embedded_copy() == 42)
+  test.assert(_m.embedded_zero() == 42)
+  test.assert(_m.replace_fixed_array() == 67)
+  test.assert(_m.single_fixed_array() == 99)
+  for n = 0, 17 do test.assert(_m.align_fam_union(n) == 42) end
+  const chunk = lua.load([[
+    local m = require("]] .. MOD .. [[")
+    local c = require("]] .. CONS .. [[")
+    local guv = m.getuservalue
+
+    -- L15: nil-force failure before nominal field access
+    local pt = m.Point("present", 3, 9)
+    assert(m.guarded(pt, 3) == 9)
+    assert(m.guarded(pt, 4) == 0)
+    assert(m.guarded(nil, 3) == 0)
+    assert(m.read_point(pt) == 9)
+    m.write_point(pt)
+    assert(pt.x == 42 and m.recover_point(pt) == 42)
+    for _, op in ipairs({m.read_point, m.write_point}) do
+      local ok, err = pcall(op, nil)
+      assert(not ok and tostring(err):find("Point but found nil", 1, true), tostring(err))
+    end
+    assert(m.recover_point(nil) == 17)
+
+    -- L55: raw fields out of UVs, public GC slots before private slots
+    local r = m.make_mixed()
+    assert(r.count == 41 and r.label == "public" and r.enabled)
+    assert(r.optional == nil)
+    local uv1, p1 = guv(r, 1)
+    assert(p1 and uv1 == "public")
+    local uv2, p2 = guv(r, 2)
+    assert(p2 and uv2 == "private")
+    local _, p3 = guv(r, 3)
+    assert(not p3)
+    assert(m.check_mixed(r) == 60)
+    assert(r.optional == 12)
+    r.optional = nil
+    assert(r.optional == nil)
+    local raw = m.make_raw()
+    assert(raw.count == 9 and raw.ratio == 1.5 and raw.flag == false)
+    local _, pr = guv(raw, 1)
+    assert(not pr)
+
+    -- L98: cross-module public prefix
+    assert(c.run() == 60)
+
+    -- L148: union native tag + variant-specific dense traced payloads
+    local a, b, it = m.Item.empty(), m.Item.number(42), m.Item.pair(40, "hi")
+    assert(m.read_item(a) == 0 and m.read_item(b) == 42 and m.read_item(it) == 42)
+    local _, pa = guv(a, 1); assert(not pa)
+    local _, pb = guv(b, 1); assert(not pb)
+    local uvc, pc1 = guv(it, 1); assert(pc1 and uvc == "hi")
+    local _, pc2 = guv(it, 2); assert(not pc2)
+
+    -- L176: erased generic fields in traced slots
+    local gb = m.make_gen_box()
+    assert(m.read_gen_box(gb) == 42)
+    local uvg, pg1 = guv(gb, 1); assert(pg1 and uvg == 35)
+    local _, pg2 = guv(gb, 2); assert(not pg2)
+
+    -- L193: constructor padding, expansion, surplus effects, first-class calls
+    local po = m.ctor_padded()
+    assert(po.first == nil and po.second == nil and m.ctor_effects == 1)
+    po = m.ctor_expanded()
+    assert(po.first == 20 and po.second == 22)
+    po = m.ctor_spread()
+    assert(po.first == 42 and po.second == nil)
+    po = m.ctor_forwarded(10, 11, 12)
+    assert(po.first == 10 and po.second == 11)
+    m.ctor_discarded()
+    assert(m.ctor_effects == 2)
+    po = m.ctor_indirect()
+    assert(po.first == 3 and po.second == 4)
+
+    -- L239: wide native conversion deferred until boxed accessor
+    local wr = m.make_wide_rec()
+    assert(m.exact_wide_rec(wr))
+    assert(not pcall(function() return wr.value end))
+    assert(m.exact_wide_rec(wr))
+    wr.value = 42
+    assert(wr.value == 42)
+    assert(not pcall(function() wr.value = "wrong" end))
+    assert(wr.value == 42)
+
+    -- L259: fused fresh const arrays with single allocation, lexical checks, distinct empty tails
+    local na = m.NativeIntArray.make(4)
+    for i = 0, 3 do assert(na:get(i) == 0) end
+    na:set(2, 42)
+    collectgarbage("collect")
+    assert(na:get(2) == 42)
+    local _, pna = guv(na, 1); assert(not pna)
+    for _, n in ipairs({0, 1, 16, 1024}) do
+      local measured, count, bytes = m.measured_array(n)
+      assert(measured.length == n and count == 1 and bytes > 0)
+    end
+    assert(m.fused_empty())
+    assert(m.fused_ordered() == 42 and m.fused_effects == 231)
+    local ok, msg = pcall(m.fused_negative)
+    assert(not ok and tostring(msg):find("count cannot be negative", 1, true), tostring(msg))
+    assert(m.fused_effects == 1)
+    ok, msg = pcall(m.NativeIntArray.make, math.maxinteger)
+    assert(not ok and tostring(msg):find("size overflow", 1, true), tostring(msg))
+
+    -- L548: dynamic FAM extents and cumulative tail limits before later effects
+    for _, n in ipairs({0, 1, 7, 8, 17}) do assert(m.fam_run(n)) end
+    for _, item in ipairs({{-1, "count cannot be negative"}, {math.maxinteger, "size overflow"}}) do
+      local ok2, msg2 = pcall(m.fam_rejected, item[1])
+      assert(not ok2 and tostring(msg2):find(item[2], 1, true), tostring(msg2))
+      assert(tostring(msg2):find("nom_storage_mod.titan:%d+:", 1), tostring(msg2))
+      assert(m.fam_effects == 1)
+    end
+    local ok3, msg3 = pcall(m.fam_cumulative)
+    assert(not ok3 and tostring(msg3):find("size overflow", 1, true), tostring(msg3))
+    assert(m.fam_effects == 11)
+  ]], "nom_storage_test")
+  const _ = chunk()
+end
