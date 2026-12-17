@@ -1,0 +1,429 @@
+-- Dual-host unit regressions for Titan 0.7 terminal progress reporting
+-- (Item 37, porting spec/progress_spec.lua).
+local strings = import "string"
+local test = import "test"
+local build = import "titan-compiler.build"
+
+local function strip_sgr(text: string): string
+  const out = strings.writer()
+  defer out:close()
+  local i = 1
+  const n = #text
+  while i <= n do
+    if strings.byte(text, i) == 27 and i < n and strings.byte(text, i + 1) == 91 then
+      local j = i + 2
+      while j <= n do
+        const c = strings.byte(text, j)
+        if (c >= 48 and c <= 57) or c == 59 then j = j + 1
+        else break end
+      end
+      if j <= n and ((strings.byte(text, j) >= 65 and strings.byte(text, j) <= 90) or
+                     (strings.byte(text, j) >= 97 and strings.byte(text, j) <= 122)) then
+        i = j + 1
+      else
+        out:write(strings.sub(text, i, i))
+        i = i + 1
+      end
+    else
+      out:write(strings.sub(text, i, i))
+      i = i + 1
+    end
+  end
+  return out:drain()
+end
+
+-- Minimal VT100 terminal screen emulator matching spec/support/terminal_screen.lua
+-- for \r, \n, \27[J (erase to end of display), \27[NA (cursor up), and SGR codes.
+local function render_screen(transcript: string): const {string}
+  const rows: {string} = {""}
+  local row, col = 1, 1
+  local i = 1
+  const n = #transcript
+  while i <= n do
+    const b = strings.byte(transcript, i)
+    if b == 27 and i < n and strings.byte(transcript, i + 1) == 91 then
+      local j = i + 2
+      while j <= n do
+        const c = strings.byte(transcript, j)
+        if (c >= 48 and c <= 57) or c == 59 then j = j + 1 else break end
+      end
+      if j <= n then
+        const cmd = strings.byte(transcript, j)
+        const param = strings.sub(transcript, i + 2, j - 1)
+        if cmd == 74 then -- 'J': erase from cursor to end of screen
+          const current = rows[row] or ""
+          rows[row] = col > 1 and strings.sub(current, 1, col - 1) or ""
+          for k = #rows, row + 1, -1 do rows[k] = nil end
+        elseif cmd == 65 then -- 'A': cursor up N lines
+          const delta = build.parse_columns(param) or 1
+          row = row - delta
+          if row < 1 then row = 1 end
+        end
+        i = j + 1
+      else
+        i = i + 1
+      end
+    elseif b == 13 then
+      col = 1
+      i = i + 1
+    elseif b == 10 then
+      row = row + 1
+      col = 1
+      if not rows[row] then rows[row] = "" end
+      i = i + 1
+    else
+      const cur = rows[row] or ""
+      const ch = strings.sub(transcript, i, i)
+      if col > #cur then
+        rows[row] = cur .. strings.rep(" ", col - #cur - 1) .. ch
+      else
+        rows[row] = strings.sub(cur, 1, col - 1) .. ch .. strings.sub(cur, col + 1)
+      end
+      col = col + 1
+      i = i + 1
+    end
+  end
+  while #rows > 0 and rows[#rows] == "" do rows[#rows] = nil end
+  return rows as const {string}
+end
+
+local function screen_text(rows: const {string}): string
+  const out = strings.writer()
+  defer out:close()
+  for i = 1, #rows do
+    if i > 1 then out:write("\n") end
+    out:write(rows[i])
+  end
+  return out:drain()
+end
+
+local function mode_name(mode: build.ProgressMode): string
+  case mode
+  when quiet() then return "quiet"
+  when plain() then return "plain"
+  when live() then return "live"
+  end
+end
+
+function test_progress_mode_selection_glyphs_colour_and_formatting(_: test.Context)
+  -- L74: quiet always wins
+  test.assert(mode_name(build.select_progress(build.ProgressPolicy(true))) == "quiet")
+  test.assert(mode_name(build.select_progress(build.ProgressPolicy(true, true, true, "xterm"))) == "quiet")
+  -- L80: verbose uses plain even on a TTY
+  test.assert(mode_name(build.select_progress(build.ProgressPolicy(false, true, false))) == "plain")
+  test.assert(mode_name(build.select_progress(build.ProgressPolicy(false, true, true, "xterm"))) == "plain")
+  -- L85: non-TTY uses plain
+  test.assert(mode_name(build.select_progress(build.ProgressPolicy(false, false, false))) == "plain")
+  test.assert(mode_name(build.select_progress(build.ProgressPolicy())) == "plain")
+  -- L90: dumb terminal refuses live
+  test.assert(mode_name(build.select_progress(build.ProgressPolicy(false, false, true, "xterm-256color"))) == "live")
+  test.assert(mode_name(build.select_progress(build.ProgressPolicy(false, false, true, "dumb"))) == "plain")
+  -- L95: parent make jobserver refuses live, plain -j8 keeps live
+  test.assert(mode_name(build.select_progress(build.ProgressPolicy(false, false, true, "xterm", "-j8 --jobserver-auth=3,4"))) == "plain")
+  test.assert(mode_name(build.select_progress(build.ProgressPolicy(false, false, true, "xterm", "--jobserver-fds=3,4 -j"))) == "plain")
+  test.assert(mode_name(build.select_progress(build.ProgressPolicy(false, false, true, "xterm", "-j8"))) == "live")
+
+  -- L110: Unicode only for UTF-8 on Unix, ASCII otherwise and always on Windows
+  const uni = build.glyphs_for("en_US.UTF-8", false)
+  test.assert(uni.unicode and uni.ok == "✓" and uni.failed == "✗" and uni.separator == " · " and #uni.spinner == 10)
+  const uni2 = build.glyphs_for("pt_BR.utf8", false)
+  test.assert(uni2.unicode and uni2.ok == "✓")
+  const asc = build.glyphs_for("C", false)
+  test.assert(not asc.unicode and asc.ok == "ok" and asc.failed == "FAILED" and asc.separator == " | " and #asc.spinner == 4)
+  test.assert(asc.spinner[1] == "-" and asc.spinner[2] == "\\" and asc.spinner[3] == "|" and asc.spinner[4] == "/")
+  const win = build.glyphs_for("en_US.UTF-8", true)
+  test.assert(not win.unicode and win.ok == "ok" and win.failed == "FAILED" and win.separator == " | ")
+
+  -- L126: locale chain LC_ALL > LC_CTYPE > LANG
+  test.assert(build.locale_from("C", "en_US.UTF-8", "pt_BR.UTF-8") == "C")
+  test.assert(build.locale_from("", "en_US.UTF-8", "C") == "en_US.UTF-8")
+  test.assert(build.locale_from(nil, "", "fr_FR.UTF-8") == "fr_FR.UTF-8")
+  test.assert(build.locale_from(nil, nil, "") == nil)
+
+  -- L136: colour policy
+  test.assert(build.colour_enabled(true, "xterm-256color", nil))
+  test.assert(build.colour_enabled(true, "xterm-256color", ""))
+  test.assert(not build.colour_enabled(true, "xterm-256color", "1"))
+  test.assert(not build.colour_enabled(true, "dumb", nil))
+  test.assert(not build.colour_enabled(false, "xterm-256color", nil))
+
+  -- L145: negative and NaN duration / clock clamp to zero
+  const nan = 0.0 / 0.0
+  test.assert(build.format_duration(-5.0) == "0.0s")
+  test.assert(build.format_duration(nan) == "0.0s")
+  test.assert(build.format_clock(-5.0) == "0:00")
+  test.assert(build.format_clock(nan) == "0:00")
+
+  -- L152: link_basename
+  test.assert(build.link_basename("/out/app.so") == "app.so")
+  test.assert(build.link_basename("app.so/") == "app.so")
+  test.assert(build.link_basename("C:\\out\\app.exe") == "app.exe")
+  test.assert(build.link_basename("//") == "//")
+
+  -- L160: elapsed duration and footer clock formatting
+  test.assert(build.format_duration(3.44) == "3.4s")
+  test.assert(build.format_duration(14.25) == "14.2s")
+  test.assert(build.format_duration(72.0) == "1m12s")
+  test.assert(build.format_duration(7500.0) == "2h05m")
+  test.assert(build.format_clock(23.0) == "0:23")
+  test.assert(build.format_clock(725.0) == "12:05")
+  test.assert(build.format_clock(3723.0) == "1:02:03")
+
+  -- parse_columns validation
+  test.assert(build.parse_columns("48") == 48)
+  test.assert(build.parse_columns("0") == nil and build.parse_columns("-5") == nil and build.parse_columns("abc") == nil)
+end
+
+function test_null_and_plain_renderers(_: test.Context)
+  -- L172: quiet/null renderer writes nothing at all
+  const q_buf = strings.writer()
+  defer q_buf:close()
+  const q = build.progress_reporter(build.ProgressMode.quiet(), build.ProgressPolicy(true),
+    function(s: string) q_buf:write(s) end, function(): float return 1.0 end)
+  q:plan(2); q:module_begin("a"); q:module_phase("a", "lowering", nil); q:module_done("a", false)
+  q:module_begin("b"); q:module_failed("b"); q:up_to_date(); q:up_to_date_drained()
+  q:link_begin("app.so"); q:link_done("app.so"); q:link_up_to_date("x.so")
+  q:source_begin("h.c"); q:source_done("h.c"); q:source_up_to_date()
+  q:write("ignored"); q:tick(); q:finish(); q:fail()
+  test.assert(q_buf:drain() == "")
+  test.assert(not q:animates())
+
+  -- L194, L212, L220, L238, L257, L297, L303, L315: plain renderer formatting, padding, summaries, cert hits
+  local now = 0.0
+  const p_buf = strings.writer()
+  defer p_buf:close()
+  const p = build.progress_reporter(build.ProgressMode.plain(), build.ProgressPolicy(),
+    function(s: string) p_buf:write(s) end, function(): float return now end)
+  p:module_begin("app.one")
+  p:module_phase("app.one", "lowering", nil)
+  p:module_phase("app.one", "compiling", "LLVM")
+  now = 1.2
+  p:module_done("app.one", false)
+  -- L212: name past column 26 still gets 3 dots minimum
+  const long_name = "very.long.module.name.past.column.twenty.six"
+  p:module_begin(long_name)
+  p:module_phase(long_name, "lowering", nil)
+  now = 2.0
+  p:module_done(long_name, false)
+  -- L220: up-to-date drained once (idempotent)
+  p:up_to_date()
+  p:up_to_date_drained()
+  p:up_to_date_drained()
+  -- L238: authored C source and link steps
+  p:source_begin("helper.c")
+  now = 2.5
+  p:source_done("helper.c")
+  p:source_up_to_date()
+  p:source_up_to_date()
+  p:link_begin("app.so")
+  now = 3.0
+  p:link_done("app.so")
+  -- L297 & L303: link cert hit reported as up to date and never counted as linked
+  p:link_up_to_date("cached.so")
+  now = 3.4
+  p:finish()
+  const plain_out = p_buf:drain()
+  test.assert(strings.find(plain_out, "app.one .................. lowering\n", 1, true) ~= nil, plain_out)
+  test.assert(strings.find(plain_out, "app.one .................. compiling (LLVM)\n", 1, true) ~= nil, plain_out)
+  test.assert(strings.find(plain_out, "app.one .................. done 1.2s\n", 1, true) ~= nil, plain_out)
+  test.assert(strings.find(plain_out, long_name .. " ... lowering\n", 1, true) ~= nil, plain_out)
+  test.assert(strings.find(plain_out, "1 module up to date\n", 1, true) ~= nil, plain_out)
+  -- Exactly one occurrence of "1 module up to date"
+  const first_hit = strings.find(plain_out, "1 module up to date\n", 1, true) as integer
+  test.assert(strings.find(plain_out, "1 module up to date\n", first_hit + 1, true) == nil, plain_out)
+  test.assert(strings.find(plain_out, "helper.c ................. compiling C source\n", 1, true) ~= nil, plain_out)
+  test.assert(strings.find(plain_out, "helper.c ................. done 0.5s\n", 1, true) ~= nil, plain_out)
+  test.assert(strings.find(plain_out, "app.so ................... linking\n", 1, true) ~= nil, plain_out)
+  test.assert(strings.find(plain_out, "app.so ................... done 0.5s\n", 1, true) ~= nil, plain_out)
+  test.assert(strings.find(plain_out, "cached.so ................ up to date\n", 1, true) ~= nil, plain_out)
+  test.assert(strings.find(plain_out, "Finished in 3.4s: 2 compiled, 1 up to date, 2 C sources up to date, linked app.so, cached.so up to date\n", 1, true) ~= nil, plain_out)
+
+  -- L303: link-hit-only summary never contains "linked"
+  const h_buf = strings.writer()
+  defer h_buf:close()
+  const h = build.progress_reporter(build.ProgressMode.plain(), build.ProgressPolicy(),
+    function(s: string) h_buf:write(s) end, function(): float return 0.2 end)
+  h:up_to_date(); h:up_to_date(); h:up_to_date_drained(); h:link_up_to_date("app.so"); h:finish()
+  const h_out = h_buf:drain()
+  test.assert(strings.find(h_out, "2 modules up to date\n", 1, true) ~= nil, h_out)
+  test.assert(strings.find(h_out, "Finished in 0.0s: 2 up to date, app.so up to date\n", 1, true) ~= nil, h_out)
+  test.assert(strings.find(h_out, "linked", 1, true) == nil, h_out)
+
+  -- L338 & L545: plain failure reports failed step & Failed after before diagnostics
+  local fnow = 0.0
+  const f_buf = strings.writer()
+  defer f_buf:close()
+  const f = build.progress_reporter(build.ProgressMode.plain(), build.ProgressPolicy(),
+    function(s: string) f_buf:write(s) end, function(): float return fnow end)
+  f:source_begin("broken.c")
+  fnow = 0.7
+  f:source_failed("broken.c")
+  f:fail()
+  const f_out = f_buf:drain()
+  test.assert(f_out == "broken.c ................. compiling C source\nbroken.c ................. failed\nFailed after 0.7s\n", f_out)
+
+  -- L356: plain renderer stays silent when zero events occurred
+  const s_buf = strings.writer()
+  defer s_buf:close()
+  const s1 = build.progress_reporter(build.ProgressMode.plain(), build.ProgressPolicy(),
+    function(t: string) s_buf:write(t) end, function(): float return 0.0 end)
+  s1:finish()
+  const s2 = build.progress_reporter(build.ProgressMode.plain(), build.ProgressPolicy(),
+    function(t: string) s_buf:write(t) end, function(): float return 0.0 end)
+  s2:fail()
+  test.assert(s_buf:drain() == "")
+
+  -- L798: default monotonic clock when no clock is injected
+  const mc_buf = strings.writer()
+  defer mc_buf:close()
+  const mc = build.progress_reporter(build.ProgressMode.plain(), build.ProgressPolicy(),
+    function(t: string) mc_buf:write(t) end)
+  mc:module_begin("m"); mc:module_done("m", false); mc:finish()
+  const mc_out = mc_buf:drain()
+  test.assert(strings.find(mc_out, "Finished in ", 1, true) ~= nil, mc_out)
+end
+
+function test_display_width_and_truncation(_: test.Context)
+  -- L364: ASCII 1 cell, multibyte UTF-8 2 cells
+  test.assert(build.display_width("hello") == 5)
+  test.assert(build.display_width("café") == 5)
+  test.assert(build.display_width("日本語") == 6)
+  test.assert(build.display_width("a✓b") == 4)
+
+  -- L379: malformed UTF-8 bytes each count as 2 cells
+  test.assert(build.display_width("\128") == 2)
+  test.assert(build.display_width("\255") == 2)
+  test.assert(build.display_width("\195") == 2)
+  test.assert(build.display_width("\226\130") == 4)
+  test.assert(build.display_width("\226\65\130") == 5) -- bad lead(2) + 'A'(1) + stray cont(2)
+
+  -- L397: truncate on codepoint boundaries
+  test.assert(build.truncate_width("abcdef", 0) == "")
+  test.assert(build.truncate_width("abcdef", 3) == "abc")
+  test.assert(build.truncate_width("café", 4) == "caf")
+  test.assert(build.truncate_width("café", 5) == "café")
+  test.assert(build.truncate_width("日本語", 3) == "日")
+  test.assert(build.truncate_width("日本語", 4) == "日本")
+
+  -- L461: plain line dots padded by display width
+  const w_buf = strings.writer()
+  defer w_buf:close()
+  const w = build.progress_reporter(build.ProgressMode.plain(), build.ProgressPolicy(),
+    function(t: string) w_buf:write(t) end, function(): float return 0.0 end)
+  w:module_begin("日本語")
+  w:module_phase("日本語", "lowering", nil)
+  const w_out = w_buf:drain()
+  -- display_width("日本語") = 6 => 26 - 1 - 6 = 19 dots!
+  test.assert(w_out == "日本語 " .. strings.rep(".", 19) .. " lowering\n", w_out)
+end
+
+function test_live_renderer_screen_scrollback_width_and_styles(_: test.Context)
+  -- L486, L503, L517, L534, L545, L565, L602, L615, L627, L821, L865, L890, L1004
+  local now = 0.0
+  local closed_calls = 0
+  local width_calls = 0
+  local cur_width: integer? = 44
+  const buf = strings.writer()
+  defer buf:close()
+  const policy = build.ProgressPolicy(false, false, true, "xterm-256color", nil, nil, "en_US.UTF-8", false, 60)
+  const r = build.progress_reporter(build.ProgressMode.live(), policy,
+    function(t: string) buf:write(t) end,
+    function(): float return now end,
+    function(): integer? width_calls = width_calls + 1; return cur_width end,
+    function() closed_calls = closed_calls + 1 end)
+
+  test.assert(r:animates())
+  -- L729 & L655: width_fn preferred over columns (60) and queried live
+  test.assert(r:width() == 44)
+  r:plan(3)
+  r:module_begin("app.one")
+  r:module_phase("app.one", "lowering", "IR")
+  now = 1.5
+  cur_width = 52
+  r:tick() -- L821: advances spinner frame 0 -> 1 ("⠙") and re-queries live width
+  test.assert(r:width() == 52 and width_calls >= 4)
+  -- L615 & L890: write without trailing newline survives subsequent redraws!
+  r:write("warning: no newline")
+  r:up_to_date() -- L865: footer completed numerator advances [1/3] and shows 1 up to date
+  r:module_done("app.one", false) -- L503: moves to scrollback
+  r:module_begin("app.bad")
+  r:module_failed("app.bad") -- L517: failed row in scrollback
+  r:link_up_to_date("cached.so") -- L534: up-to-date link in scrollback
+  r:source_begin("bad.c")
+  r:source_failed("bad.c") -- L545: failed C source in scrollback
+  now = 4.2
+  r:finish()
+  test.assert(closed_calls == 1 and not r:animates())
+  -- Idempotent close/finish
+  r:finish()
+  test.assert(closed_calls == 1)
+
+  const raw = buf:drain()
+  -- L1004: ANSI styles enabled
+  test.assert(strings.find(raw, "\27[36m", 1, true) ~= nil, raw)
+  test.assert(strings.find(raw, "\27[1m", 1, true) ~= nil, raw)
+  test.assert(strings.find(raw, "\27[2m", 1, true) ~= nil, raw)
+  test.assert(strings.find(raw, "\27[32m", 1, true) ~= nil, raw)
+  test.assert(strings.find(raw, "\27[31m", 1, true) ~= nil, raw)
+  test.assert(strings.find(raw, "\27[0m", 1, true) ~= nil, raw)
+  -- L821: spinner ticked from ⠋ to ⠙
+  test.assert(strings.find(raw, "⠋", 1, true) ~= nil and strings.find(raw, "⠙", 1, true) ~= nil, raw)
+  -- L865: footer counted up_to_date in numerator and suffix
+  test.assert(strings.find(strip_sgr(raw), "[1/3] 1 running · 1 up to date", 1, true) ~= nil, strip_sgr(raw))
+
+  -- Final rendered VT100 screen: warning survived, scrollback rows visible, zero stale spinner!
+  const screen = render_screen(raw)
+  const text = screen_text(screen)
+  test.assert(strings.find(text, "warning: no newline", 1, true) ~= nil, text)
+  test.assert(strings.find(text, "✓ app.one", 1, true) ~= nil, text)
+  test.assert(strings.find(text, "✗ app.bad", 1, true) ~= nil, text)
+  test.assert(strings.find(text, "✓ cached.so", 1, true) ~= nil, text)
+  test.assert(strings.find(text, "✗ bad.c", 1, true) ~= nil, text)
+  test.assert(strings.find(text, "Finished in 4.2s", 1, true) ~= nil, text)
+  test.assert(strings.find(text, "running", 1, true) == nil, "stale footer survived finish:\n" .. text)
+  -- L434 & L602: verify wide name truncation keeps every row <= width
+  const wide_buf = strings.writer()
+  defer wide_buf:close()
+  const wide_r = build.progress_reporter(build.ProgressMode.live(),
+    build.ProgressPolicy(false, false, true, "xterm", nil, "1", "en_US.UTF-8", false, 30),
+    function(t: string) wide_buf:write(t) end, function(): float return 0.0 end)
+  -- L583: COLUMNS hint = 30
+  test.assert(wide_r:width() == 30)
+  wide_r:module_begin("日本語モジュール名長い名前テスト")
+  wide_r:module_phase("日本語モジュール名長い名前テスト", "compiling", nil)
+  const wide_raw = wide_buf:drain()
+  -- L646: NO_COLOR="1" suppresses SGR colour codes while preserving Unicode spinner
+  test.assert(strings.find(wide_raw, "\27[36m", 1, true) == nil, wide_raw)
+  test.assert(strings.find(wide_raw, "\27[1m", 1, true) == nil, wide_raw)
+  test.assert(strings.find(wide_raw, "⠋", 1, true) ~= nil, wide_raw)
+  const wide_screen = render_screen(wide_raw)
+  for idx = 1, #wide_screen do
+    test.assert(build.display_width(wide_screen[idx]) <= 30,
+      "live row exceeded terminal width 30: " .. wide_screen[idx])
+  end
+  -- L627: fail() erases region cleanly and writes Failed after
+  wide_r:fail()
+  const after_fail = screen_text(render_screen(wide_raw .. wide_buf:drain()))
+  test.assert(strings.find(after_fail, "Failed after 0.0s", 1, true) ~= nil, after_fail)
+  test.assert(strings.find(after_fail, "running", 1, true) == nil, after_fail)
+
+  -- L702, L774, L849: width_fn returning nil falls back to columns then 80; ASCII glyphs use " | " separator
+  const fb_buf = strings.writer()
+  defer fb_buf:close()
+  const fb_col = build.progress_reporter(build.ProgressMode.live(),
+    build.ProgressPolicy(false, false, true, "xterm", nil, nil, "C", false, 46),
+    function(t: string) fb_buf:write(t) end, function(): float return 0.0 end,
+    function(): integer? return nil end)
+  test.assert(fb_col:width() == 46)
+  fb_col:plan(2); fb_col:module_begin("m"); fb_col:up_to_date()
+  const asc_live = strip_sgr(fb_buf:drain())
+  test.assert(strings.find(asc_live, " | 1 up to date | 0:00", 1, true) ~= nil, asc_live)
+  fb_col:finish()
+
+  const fb_80 = build.progress_reporter(build.ProgressMode.live(),
+    build.ProgressPolicy(false, false, true, "xterm", nil, nil, "C", false, nil),
+    function(_: string) end, function(): float return 0.0 end,
+    function(): integer? return 0 end)
+  test.assert(fb_80:width() == 80)
+  fb_80:finish()
+end

@@ -3,11 +3,56 @@ local fs = import "fs"
 local os = import "os"
 local path = import "path"
 local strings = import "string"
+local uv = import "uv"
 local host_os = import "titanc_host_os"
 local resolver = import "titan-compiler.resolver"
 
 function host_target(): string?
   return host_os.name()
+end
+
+function is_windows(): boolean
+  return host_os.name() == "windows"
+end
+
+function stderr_is_tty(): boolean
+  return os.stderr:is_tty()
+catch
+  return false
+end
+
+-- Query live terminal width via a private /dev/tty descriptor on Unix so fd 2
+-- stays inherited and blocking for child processes and final messages.
+function open_terminal_width(): ((function(): integer?)?, (function())?)
+  if is_windows() then return nil, nil end
+  const open_req = uv.fs_t()
+  const fd = uv.fs_open(nil, open_req, "/dev/tty", uv.FS_O_RDONLY or 0, 0)
+  uv.fs_req_cleanup(open_req)
+  if fd < 0 then return nil, nil end
+  const tty = uv.tty_t()
+  const status = uv.tty_init(async.current_loop(), tty, fd, 1)
+  if status < 0 then
+    const close_req = uv.fs_t()
+    uv.fs_close(nil, close_req, fd)
+    uv.fs_req_cleanup(close_req)
+    return nil, nil
+  end
+  uv.unref(tty:as_handle_t())
+  local closed = false
+  const probe = function(): integer?
+    if closed then return nil end
+    const rc, width, _ = uv.tty_get_winsize(tty)
+    if rc == 0 and width > 0 then return width end
+    return nil
+  end
+  const finish = function()
+    if closed then return end
+    closed = true
+    uv.close(tty:as_handle_t())
+  end
+  return probe, finish
+catch
+  return nil, nil
 end
 
 function exe_dir(): string?

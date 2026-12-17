@@ -1,0 +1,697 @@
+--- Terminal progress reporting for `titanc`. Pure selection, width/truncation,
+-- and plain/live renderers live here with injectable writer, clock, and width
+-- hooks so the compiler library stays silent and both renderers are portable.
+
+union ProgressMode
+  quiet()
+  plain()
+  live()
+end
+
+record ProgressPolicy
+  const quiet: boolean
+  const verbose: boolean
+  const tty: boolean
+  const term: string?
+  const makeflags: string?
+  const no_color: string?
+  const locale: string?
+  const windows: boolean
+  const columns: integer?
+end
+
+function ProgressPolicy.new(quiet: boolean?, verbose: boolean?, tty: boolean?,
+                            term: string?, makeflags: string?, no_color: string?,
+                            locale: string?, windows: boolean?, columns: integer?): ProgressPolicy
+  return {
+    quiet = quiet == true,
+    verbose = verbose == true,
+    tty = tty == true,
+    term = term,
+    makeflags = makeflags,
+    no_color = no_color,
+    locale = locale,
+    windows = windows == true,
+    columns = columns,
+  }
+end
+
+record Glyphs
+  const unicode: boolean
+  const spinner: const {string}
+  const ok: string
+  const failed: string
+  const separator: string
+end
+
+interface Progress
+  function plan(total: integer)
+  function module_begin(name: string)
+  function module_phase(name: string, phase: string, detail: string?)
+  function module_done(name: string, check_only: boolean?)
+  function module_failed(name: string)
+  function up_to_date()
+  function up_to_date_drained()
+  function link_begin(name: string)
+  function link_done(name: string)
+  function link_failed(name: string)
+  function link_up_to_date(name: string)
+  function source_begin(filepath: string)
+  function source_done(filepath: string)
+  function source_failed(filepath: string)
+  function source_up_to_date()
+  function write(text: string)
+end
+
+local const progress_line_column = 26
+local const progress_name_column = 24
+local const progress_esc = "\27["
+local const progress_reset = "\27[0m"
+
+local const unicode_spinner: const {string} = {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
+local const ascii_spinner: const {string} = {"-", "\\", "|", "/"}
+
+local const style_codes: {string: string} = {
+  ["bold"] = "\27[1m",
+  ["dim"] = "\27[2m",
+  ["green"] = "\27[32m",
+  ["red"] = "\27[31m",
+  ["cyan"] = "\27[36m",
+}
+
+local function serves_jobserver(makeflags: string?): boolean
+  if not makeflags or #makeflags == 0 then return false end
+  return strings.find(makeflags, "jobserver-auth", 1, true) ~= nil or
+         strings.find(makeflags, "jobserver-fds", 1, true) ~= nil
+end
+
+function select_progress(policy: ProgressPolicy): ProgressMode
+  if policy.quiet then return ProgressMode.quiet() end
+  if policy.verbose then return ProgressMode.plain() end
+  if not policy.tty then return ProgressMode.plain() end
+  if policy.term == "dumb" then return ProgressMode.plain() end
+  if serves_jobserver(policy.makeflags) then return ProgressMode.plain() end
+  return ProgressMode.live()
+end
+
+function locale_from(lc_all: string?, lc_ctype: string?, lang: string?): string?
+  if lc_all and #lc_all > 0 then return lc_all end
+  if lc_ctype and #lc_ctype > 0 then return lc_ctype end
+  if lang and #lang > 0 then return lang end
+  return nil
+end
+
+local function names_utf8(locale: string?): boolean
+  if not locale or #locale == 0 then return false end
+  const low = strings.lower(locale)
+  return strings.find(low, "utf-8", 1, true) ~= nil or strings.find(low, "utf8", 1, true) ~= nil
+end
+
+function glyphs_for(locale: string?, windows: boolean): Glyphs
+  if windows or not names_utf8(locale) then
+    return Glyphs(false, ascii_spinner, "ok", "FAILED", " | ")
+  end
+  return Glyphs(true, unicode_spinner, "✓", "✗", " · ")
+end
+
+function colour_enabled(tty: boolean, term: string?, no_color: string?): boolean
+  if not tty then return false end
+  if term == "dumb" then return false end
+  if no_color and #no_color > 0 then return false end
+  return true
+end
+
+function parse_columns(raw: string?): integer?
+  if not raw or #raw == 0 then return nil end
+  const first = strings.byte(raw, 1)
+  if first < 49 or first > 57 then return nil end
+  local total = first - 48
+  for i = 2, #raw do
+    const b = strings.byte(raw, i)
+    if b < 48 or b > 57 then return nil end
+    const digit = b - 48
+    if total > (9223372036854775807 - digit) // 10 then return nil end
+    total = total * 10 + digit
+  end
+  return total
+end
+
+function format_duration(seconds: float): string
+  local s = seconds
+  if s ~= s or s < 0.0 then s = 0.0 end
+  if s < 60.0 then return strings.format("%.1fs", s) end
+  const total = math.floor(s)
+  if total < 3600 then return strings.format("%dm%02ds", total // 60, total % 60) end
+  return strings.format("%dh%02dm", total // 3600, (total % 3600) // 60)
+end
+
+function format_clock(seconds: float): string
+  local s = seconds
+  if s ~= s or s < 0.0 then s = 0.0 end
+  const total = math.floor(s)
+  if total < 3600 then return strings.format("%d:%02d", total // 60, total % 60) end
+  return strings.format("%d:%02d:%02d", total // 3600, (total % 3600) // 60, total % 60)
+end
+
+function link_basename(filepath: string): string
+  local stop = #filepath
+  while stop > 0 do
+    const b = strings.byte(filepath, stop)
+    if b == 47 or b == 92 then stop = stop - 1 else break end
+  end
+  if stop == 0 then return filepath end
+  local start = stop
+  while start > 0 do
+    const b = strings.byte(filepath, start)
+    if b == 47 or b == 92 then break end
+    start = start - 1
+  end
+  return strings.sub(filepath, start + 1, stop)
+end
+
+-- Conservative terminal cell width: ASCII is 1 cell, any well-formed multibyte
+-- UTF-8 codepoint is 2 cells, and any stray/truncated/invalid byte is 2 cells
+-- so a live row never wraps and leaves a stale line behind.
+local function utf8_cell_step(text: string, index: integer): (integer, integer)
+  const b = strings.byte(text, index)
+  if b < 0x80 then return 1, index + 1 end
+  if b < 0xC0 then return 2, index + 1 end
+  local expected = 0
+  if b <= 0xDF then expected = 1
+  elseif b <= 0xEF then expected = 2
+  elseif b <= 0xF7 then expected = 3
+  else return 2, index + 1 end
+  const n = #text
+  for offset = 1, expected do
+    if index + offset > n then return 2, index + 1 end
+    const follow = strings.byte(text, index + offset)
+    if follow < 0x80 or follow > 0xBF then return 2, index + 1 end
+  end
+  return 2, index + 1 + expected
+end
+
+function display_width(text: string): integer
+  local width, index = 0, 1
+  const n = #text
+  while index <= n do
+    const cells, following = utf8_cell_step(text, index)
+    width = width + cells
+    index = following
+  end
+  return width
+end
+
+function truncate_width(text: string, limit: integer): string
+  if limit <= 0 then return "" end
+  local width, index = 0, 1
+  const n = #text
+  while index <= n do
+    const cells, following = utf8_cell_step(text, index)
+    if width + cells > limit then return strings.sub(text, 1, index - 1) end
+    width = width + cells
+    index = following
+  end
+  return text
+end
+
+local record StyledPiece
+  const text: string
+  const style: string?
+end
+
+local function render_pieces(pieces: const {StyledPiece}, limit: integer, colour: boolean): string
+  const out = strings.writer()
+  defer out:close()
+  local used = 0
+  for i = 1, #pieces do
+    if used >= limit then break end
+    local text = pieces[i].text
+    const w = display_width(text)
+    if w > limit - used then text = truncate_width(text, limit - used) end
+    if #text > 0 then
+      const style? = pieces[i].style
+      if style and colour then
+        const code? = style_codes[style]
+        if code then
+          out:write(code)
+          out:write(text)
+          out:write(progress_reset)
+        else
+          out:write(text)
+        end
+      else
+        out:write(text)
+      end
+      used = used + display_width(text)
+    end
+  end
+  return out:drain()
+end
+
+local function column_padding(name: string, column: integer): string
+  const used = display_width(name)
+  if used >= column then return " " end
+  return strings.rep(" ", column - used)
+end
+
+local record ActiveEntry
+  const name: string
+  const started: float
+  phase: string?
+  detail: string?
+end
+
+record ProgressReporter
+  const mode: ProgressMode
+  const glyphs: Glyphs
+  const colour: boolean
+  local const writer: function(string)
+  local const clock: function(): float
+  local const width_fn: (function(): integer?)?
+  local const on_close: (function())?
+  local const column_hint: integer?
+  local const started: float
+  local const active: {string: ActiveEntry}
+  local const order: {string}
+  local const links: {string}
+  local const link_hits: {string}
+  local total: integer?
+  local completed: integer
+  local compiled: integer
+  local up_to_date_count: integer
+  local up_to_date_printed: integer
+  local sources_up_to_date: integer
+  local frame: integer
+  local events: integer
+  local drawn: boolean
+  local closed: boolean
+end
+
+local function default_stderr_writer(text: string)
+  os.stderr:write(text)
+end
+
+local function default_monotonic_clock(): float
+  return timer.monotonic_ns() / 1000000000.0
+end
+
+function progress_reporter(mode: ProgressMode, policy: ProgressPolicy,
+                           writer: (function(string))?,
+                           clock: (function(): float)?,
+                           width_fn: (function(): integer?)?,
+                           on_close: (function())?): ProgressReporter
+  const now_fn = clock or default_monotonic_clock
+  return {
+    mode = mode,
+    glyphs = glyphs_for(policy.locale, policy.windows),
+    colour = colour_enabled(policy.tty, policy.term, policy.no_color),
+    writer = writer or default_stderr_writer,
+    clock = now_fn,
+    width_fn = width_fn,
+    on_close = on_close,
+    column_hint = policy.columns,
+    started = now_fn(),
+    active = {},
+    order = {},
+    links = {},
+    link_hits = {},
+    total = nil,
+    completed = 0,
+    compiled = 0,
+    up_to_date_count = 0,
+    up_to_date_printed = 0,
+    sources_up_to_date = 0,
+    frame = 0,
+    events = 0,
+    drawn = false,
+    closed = false,
+  }
+end
+
+local function is_quiet(mode: ProgressMode): boolean
+  case mode when quiet() then return true else return false end
+end
+
+local function is_plain(mode: ProgressMode): boolean
+  case mode when plain() then return true else return false end
+end
+
+local function is_live(mode: ProgressMode): boolean
+  case mode when live() then return true else return false end
+end
+
+local function ProgressReporter:elapsed(): float
+  const delta = self.clock() - self.started
+  if delta ~= delta or delta < 0.0 then return 0.0 end
+  return delta
+end
+
+local function entry_lifetime(entry: ActiveEntry, now: float): float
+  const delta = now - entry.started
+  if delta ~= delta or delta < 0.0 then return 0.0 end
+  return delta
+end
+
+function ProgressReporter:width(): integer
+  const probe? = self.width_fn
+  if probe then
+    const w? = probe()
+    if w and w > 0 then return w end
+  end
+  const hint? = self.column_hint
+  if hint and hint > 0 then return hint end
+  return 80
+end
+
+function ProgressReporter:animates(): boolean
+  return is_live(self.mode) and not self.closed
+end
+
+function ProgressReporter:has_events(): boolean
+  return self.events > 0
+end
+
+local function ProgressReporter:out(text: string)
+  if #text > 0 then self.writer(text) end
+end
+
+local function ProgressReporter:line(name: string, state: string)
+  local dots = progress_line_column - 1 - display_width(name)
+  if dots < 3 then dots = 3 end
+  self:out(name .. " " .. strings.rep(".", dots) .. " " .. state .. "\n")
+end
+
+local function ProgressReporter:activate(name: string, phase: string?)
+  if self.active[name] ~= nil then
+    const existing = self.active[name] as ActiveEntry
+    existing.phase = phase
+    existing.detail = nil
+    return
+  end
+  self.active[name] = ActiveEntry(name, self.clock(), phase, nil)
+  if is_live(self.mode) then self.order[#self.order + 1] = name end
+end
+
+local function ProgressReporter:deactivate(name: string): ActiveEntry?
+  const entry? = self.active[name]
+  if not entry then return nil end
+  self.active[name] = nil
+  for i = 1, #self.order do
+    if self.order[i] == name then
+      for j = i, #self.order - 1 do self.order[j] = self.order[j + 1] end
+      self.order[#self.order] = nil
+      break
+    end
+  end
+  return entry
+end
+
+local function ProgressReporter:erase()
+  if not is_live(self.mode) or not self.drawn then return end
+  self:out("\r" .. progress_esc .. "J")
+  self.drawn = false
+end
+
+local function ProgressReporter:region(): const {string}
+  const width = self:width()
+  const lines: {string} = {}
+  const spinner = self.glyphs.spinner[(self.frame % #self.glyphs.spinner) + 1]
+  const now = self.clock()
+  for i = 1, #self.order do
+    const name = self.order[i]
+    const entry = self.active[name] as ActiveEntry
+    const pieces: {StyledPiece} = {
+      StyledPiece("  ", nil),
+      StyledPiece(spinner, "cyan"),
+      StyledPiece(" ", nil),
+      StyledPiece(name, "bold"),
+      StyledPiece(column_padding(name, progress_name_column), nil),
+    }
+    const phase? = entry.phase
+    if phase then
+      const detail? = entry.detail
+      const label = detail and (phase .. " " .. detail) or phase
+      pieces[#pieces + 1] = StyledPiece(label, "dim")
+      pieces[#pieces + 1] = StyledPiece("  ", nil)
+    end
+    pieces[#pieces + 1] = StyledPiece(format_duration(entry_lifetime(entry, now)), "dim")
+    lines[#lines + 1] = render_pieces(pieces as const {StyledPiece}, width, self.colour)
+  end
+  const footer = strings.writer()
+  defer footer:close()
+  footer:write("  ")
+  const tot? = self.total
+  if tot then footer:write("[" .. self.completed .. "/" .. tot .. "] ") end
+  footer:write(#self.order .. " running")
+  if self.up_to_date_count > 0 then
+    footer:write(self.glyphs.separator .. self.up_to_date_count .. " up to date")
+  end
+  footer:write(self.glyphs.separator .. format_clock(self:elapsed()))
+  const footer_pieces: const {StyledPiece} = {StyledPiece(footer:drain(), "dim")}
+  lines[#lines + 1] = render_pieces(footer_pieces, width, self.colour)
+  return lines as const {string}
+end
+
+local function ProgressReporter:redraw()
+  if not is_live(self.mode) or self.closed then return end
+  const lines = self:region()
+  self:erase()
+  const buf = strings.writer()
+  defer buf:close()
+  for i = 1, #lines do
+    if i > 1 then buf:write("\r\n") end
+    buf:write(lines[i])
+  end
+  if #lines > 1 then buf:write("\r" .. progress_esc .. (#lines - 1) .. "A")
+  else buf:write("\r") end
+  self:out(buf:drain())
+  self.drawn = true
+end
+
+function ProgressReporter:tick()
+  if not is_live(self.mode) or self.closed then return end
+  self.frame = self.frame + 1
+  if #self.order == 0 then return end
+  self:redraw()
+end
+
+local function ProgressReporter:scrollback(name: string, succeeded: boolean, note: string)
+  const pieces: const {StyledPiece} = {
+    StyledPiece("  ", nil),
+    StyledPiece(succeeded and self.glyphs.ok or self.glyphs.failed, succeeded and "green" or "red"),
+    StyledPiece(" ", nil),
+    StyledPiece(name, "bold"),
+    StyledPiece(column_padding(name, progress_name_column), nil),
+    StyledPiece(note, "dim"),
+  }
+  self:erase()
+  self:out(render_pieces(pieces, self:width(), self.colour) .. "\r\n")
+  self:redraw()
+end
+
+function ProgressReporter:plan(total: integer)
+  if is_quiet(self.mode) then return end
+  if total >= 0 then self.total = total end
+end
+
+function ProgressReporter:module_begin(name: string)
+  if is_quiet(self.mode) then return end
+  self.events = self.events + 1
+  self:activate(name, nil)
+  self:redraw()
+end
+
+function ProgressReporter:module_phase(name: string, phase: string, detail: string?)
+  if is_quiet(self.mode) then return end
+  self.events = self.events + 1
+  if is_plain(self.mode) then
+    const text = detail and (phase .. " (" .. detail .. ")") or phase
+    self:line(name, text)
+    return
+  end
+  const entry? = self.active[name]
+  if not entry then return end
+  entry.phase = phase
+  entry.detail = detail
+  self:redraw()
+end
+
+function ProgressReporter:module_done(name: string, check_only: boolean?)
+  if is_quiet(self.mode) then return end
+  self.events = self.events + 1
+  if check_only ~= true then self.compiled = self.compiled + 1 end
+  self.completed = self.completed + 1
+  const entry? = self:deactivate(name)
+  const note = format_duration(entry and entry_lifetime(entry, self.clock()) or 0.0)
+  if is_plain(self.mode) then
+    self:line(name, "done " .. note)
+    return
+  end
+  if entry then self:scrollback(entry.name, true, note) end
+end
+
+function ProgressReporter:module_failed(name: string)
+  if is_quiet(self.mode) then return end
+  self.events = self.events + 1
+  self.completed = self.completed + 1
+  const entry? = self:deactivate(name)
+  if is_plain(self.mode) then
+    self:line(name, "failed")
+    return
+  end
+  if entry then self:scrollback(entry.name, false, "failed") end
+end
+
+function ProgressReporter:up_to_date()
+  if is_quiet(self.mode) then return end
+  self.events = self.events + 1
+  self.up_to_date_count = self.up_to_date_count + 1
+  self.completed = self.completed + 1
+  if is_live(self.mode) then self:redraw() end
+end
+
+function ProgressReporter:up_to_date_drained()
+  if not is_plain(self.mode) then return end
+  const n = self.up_to_date_count
+  if n == 0 or n == self.up_to_date_printed then return end
+  self.up_to_date_printed = n
+  self:out(n .. (n == 1 and " module up to date\n" or " modules up to date\n"))
+end
+
+local function ProgressReporter:begin_step(name: string, phase: string)
+  if is_quiet(self.mode) then return end
+  self.events = self.events + 1
+  if is_plain(self.mode) then self:line(name, phase) end
+  self:activate(name, phase)
+  if is_live(self.mode) then self:redraw() end
+end
+
+local function ProgressReporter:end_step(name: string, succeeded: boolean, note: string?)
+  if is_quiet(self.mode) then return end
+  const entry? = self:deactivate(name)
+  if is_plain(self.mode) then
+    if not succeeded then
+      self:line(name, "failed")
+    else
+      const dur = format_duration(entry and entry_lifetime(entry, self.clock()) or 0.0)
+      self:line(name, "done " .. dur)
+    end
+    return
+  end
+  if entry then
+    const final_note = note or format_duration(entry_lifetime(entry, self.clock()))
+    self:scrollback(entry.name, succeeded, final_note)
+  end
+end
+
+function ProgressReporter:link_begin(name: string)
+  self:begin_step(name, "linking")
+end
+
+function ProgressReporter:link_done(name: string)
+  if is_quiet(self.mode) then return end
+  self:end_step(name, true, nil)
+  self.links[#self.links + 1] = name
+end
+
+function ProgressReporter:link_failed(name: string)
+  self:end_step(name, false, "failed")
+end
+
+function ProgressReporter:link_up_to_date(name: string)
+  if is_quiet(self.mode) then return end
+  self.events = self.events + 1
+  self.link_hits[#self.link_hits + 1] = name
+  if is_plain(self.mode) then
+    self:line(name, "up to date")
+    return
+  end
+  self:scrollback(name, true, "up to date")
+end
+
+function ProgressReporter:source_begin(filepath: string)
+  self:begin_step(filepath, "compiling C source")
+end
+
+function ProgressReporter:source_done(filepath: string)
+  self:end_step(filepath, true, nil)
+end
+
+function ProgressReporter:source_failed(filepath: string)
+  self:end_step(filepath, false, "failed")
+end
+
+function ProgressReporter:source_up_to_date()
+  if is_quiet(self.mode) then return end
+  self.events = self.events + 1
+  self.sources_up_to_date = self.sources_up_to_date + 1
+end
+
+function ProgressReporter:write(text: string)
+  if is_quiet(self.mode) or #text == 0 then return end
+  if is_live(self.mode) and self.drawn and not self.closed then
+    self:erase()
+    self:out(text)
+    if strings.byte(text, #text) ~= 10 then self:out("\r\n") end
+    self:redraw()
+  else
+    self:out(text)
+  end
+end
+
+function ProgressReporter:close()
+  if self.closed then return end
+  self.closed = true
+  const cleanup? = self.on_close
+  if cleanup then cleanup() end
+end
+
+local function ProgressReporter:summary(): string
+  const segments: {string} = {}
+  if self.compiled > 0 then segments[#segments + 1] = self.compiled .. " compiled" end
+  if self.up_to_date_count > 0 then segments[#segments + 1] = self.up_to_date_count .. " up to date" end
+  if self.sources_up_to_date > 0 then
+    segments[#segments + 1] = self.sources_up_to_date ..
+      (self.sources_up_to_date == 1 and " C source up to date" or " C sources up to date")
+  end
+  if #self.links > 0 then
+    const joined = strings.writer()
+    defer joined:close()
+    joined:write("linked ")
+    for i = 1, #self.links do
+      if i > 1 then joined:write(", ") end
+      joined:write(self.links[i])
+    end
+    segments[#segments + 1] = joined:drain()
+  end
+  for i = 1, #self.link_hits do segments[#segments + 1] = self.link_hits[i] .. " up to date" end
+  const base = "Finished in " .. format_duration(self:elapsed())
+  if #segments == 0 then return base end
+  const out = strings.writer()
+  defer out:close()
+  out:write(base)
+  out:write(": ")
+  for i = 1, #segments do
+    if i > 1 then out:write(", ") end
+    out:write(segments[i])
+  end
+  return out:drain()
+end
+
+function ProgressReporter:finish()
+  if is_quiet(self.mode) or self.closed then return end
+  local text: string? = nil
+  if self.events > 0 then text = self:summary() end
+  self:erase()
+  self:close()
+  if text then self:out(text .. "\n") end
+end
+
+function ProgressReporter:fail()
+  if is_quiet(self.mode) or self.closed then return end
+  local text: string? = nil
+  if self.events > 0 then text = "Failed after " .. format_duration(self:elapsed()) end
+  self:erase()
+  self:close()
+  if text then self:out(text .. "\n") end
+end

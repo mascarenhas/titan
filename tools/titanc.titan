@@ -1,9 +1,11 @@
 -- `tools/titanc_start.c` handles the exact --print-root request before this
 -- executable, the compiler provider or any helper could be loaded.
+local async = import "async"
 local installation = import "titanc_host"
 local os = import "os"
 local path = import "path"
 local strings = import "string"
+local timer = import "timer"
 local analysis = import "titan-compiler.analysis"
 local backend = import "titan-compiler.backend"
 local build = import "titan-compiler.build"
@@ -432,9 +434,25 @@ local function show(issues: const {diagnostic.Issue})
   for i = 1, #issues do
     case issues[i].reason
     when located(problem) then os.stderr:write(problem:format() .. "\n")
-    when external(name, _, message) then os.stderr:write((name or "titanc") .. ": " .. message .. "\n")
+    when external(name, label_name, message) then
+      if label_name == "ToolOutput" then
+        os.stderr:write(message)
+        if #message > 0 and strings.byte(message, #message) ~= 10 then os.stderr:write("\n") end
+      else
+        os.stderr:write((name or "titanc") .. ": " .. message .. "\n")
+      end
     end
   end
+end
+
+local function drain_ticker(task: async.Task<|nil, nil|>)
+  if task:status():has_finished() then return end
+  local remove: (function (): ())?
+  defer do if remove then remove() end end
+  async.await_cleanup<|nil, nil|>(function (resolve, _, _)
+    remove = task:add_terminal_listener(function (_: async.TaskStatus<|nil, nil|>) resolve(nil) end)
+    if task:status():has_finished() then resolve(nil) end
+  end)
 end
 
 local function take<|T|>(result: diagnostic.Result<|T|>): T
@@ -722,20 +740,79 @@ function run(args: {string}, inspected: (function(string))?): integer
   if #config.extra_objects > 0 then extra_objs = config.extra_objects as const {string} end
   local c_inputs: (const {string})?
   if #config.c_sources > 0 then c_inputs = config.c_sources as const {string} end
+  const tty = installation.stderr_is_tty()
+  const policy = build.ProgressPolicy(
+    config.quiet, config.verbose, tty, variable("TERM"), variable("MAKEFLAGS"),
+    variable("NO_COLOR"), build.locale_from(variable("LC_ALL"), variable("LC_CTYPE"), variable("LANG")),
+    installation.is_windows(), build.parse_columns(variable("COLUMNS")))
+  const mode = build.select_progress(policy)
+  local width_fn: (function(): integer?)? = nil
+  local close_tty: (function())? = nil
+  local live_mode = false
+  local quiet_mode = false
+  case mode
+  when live() then
+    live_mode = true
+    width_fn, close_tty = installation.open_terminal_width()
+  when quiet() then quiet_mode = true
+  end
+  local ticker: async.Task<|nil, nil|>? = nil
+  const stop_ticker = function()
+    const running_ticker? = ticker
+    if running_ticker then
+      ticker = nil
+      running_ticker:cancel()
+      drain_ticker(running_ticker)
+    end
+  end
+  const on_close = function()
+    stop_ticker()
+    const closer? = close_tty
+    if closer then close_tty = nil; closer() end
+  end
+  const reporter = build.progress_reporter(mode, policy, nil, nil, width_fn, on_close)
+  defer do
+    stop_ticker()
+    reporter:close()
+  end
+  if live_mode then
+    ticker = async.run<|nil, nil|>(function(): nil
+      while reporter:animates() do
+        timer.sleep(100)
+        if not reporter:animates() then break end
+        reporter:tick()
+      end
+      return nil
+    end)
+  end
+  local active_progress: build.Progress? = nil
+  if not quiet_mode then active_progress = reporter end
   const request = build.Request(roots, config.output or ".", product(config),
                                 config.incremental and not config.emit_ir, config.output == nil, exports, config.support,
                                 config.omit_source_records, extra, config.jobs, config.testing, extra_objs, c_inputs,
-                                config.no_uv_bootstrap)
-  const result = take(compiler:build(request, Active()))
-  if config.verbose then
-    report("compiled", result.compiled); report("reused", result.reused)
-    report("checked", result.rechecked); report("published", result.outputs)
+                                config.no_uv_bootstrap, active_progress)
+  const outcome = compiler:build(request, Active())
+  stop_ticker()
+  case outcome
+  when ok(result) then
+    reporter:finish()
+    if config.verbose then
+      report("compiled", result.compiled); report("reused", result.reused)
+      report("checked", result.rechecked); report("published", result.outputs)
+    end
+    show(result.issues)
+    if config.print_c_objects then
+      for i = 1, #result.c_objects do os.stdout:write(result.c_objects[i] .. "\n") end
+    end
+    return 0
+  when failed(issues) then
+    reporter:fail()
+    show(issues)
+    raise Stopped.failed()
+  when cancelled() then
+    reporter:fail()
+    raise Stopped.cancelled()
   end
-  show(result.issues)
-  if config.print_c_objects then
-    for i = 1, #result.c_objects do os.stdout:write(result.c_objects[i] .. "\n") end
-  end
-  return 0
 catch
   if error is Usage then os.stderr:write("titanc: " .. (error as Usage).message .. "\n"); return 2 end
   if not (error is Stopped) then raise end

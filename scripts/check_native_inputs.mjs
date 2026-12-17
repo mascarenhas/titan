@@ -107,7 +107,7 @@ write('csrc/helper.c', [
   '',
 ].join('\n'));
 
-const c1 = run(['-c', '--incremental', '-o', 'out-c', '-I', 'cinc', '-D', 'BONUS=2',
+const c1 = run(['-q', '-c', '--incremental', '-o', 'out-c', '-I', 'cinc', '-D', 'BONUS=2',
   '--c-source', 'csrc/helper.c', '--c-source', 'csrc/helper.c', '--print-c-objects']);
 assert.equal(c1.stderr, '');
 const lines1 = c1.stdout.trim().split('\n');

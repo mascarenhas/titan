@@ -4,8 +4,11 @@
 local async = import "async"
 local fs = import "fs"
 local iteration = import "iteration"
+local math = import "math"
+local os = import "os"
 local path = import "path"
 local strings = import "string"
+local timer = import "timer"
 local abi = import "titan-compiler.abi"
 local analysis = import "titan-compiler.analysis"
 local backend = import "titan-compiler.backend"
@@ -61,20 +64,22 @@ record Request
   const extra_objects: (const {string})?
   const c_sources: (const {string})?
   const no_uv_bootstrap: boolean
+  const progress: Progress?
 end
 
 function Request.new(roots: const {string}, output: string, product: Product, incremental: boolean,
                      source_adjacent: boolean?, exports: (const {types.LinkInput})?, support: string?,
                      omit_source_records: boolean?, native_links: (const {LinkArg})?,
                      jobs: integer?, test_build: boolean?, extra_objects: (const {string})?,
-                     c_sources: (const {string})?, no_uv_bootstrap: boolean?): Request
+                     c_sources: (const {string})?, no_uv_bootstrap: boolean?,
+                     progress: Progress?): Request
   local concurrency = 1
   if jobs ~= nil then concurrency = jobs end
   return {roots = roots, output = output, product = product, incremental = incremental,
           source_adjacent = source_adjacent == true, exports = exports, support = support,
           omit_source_records = omit_source_records == true, native_links = native_links,
           jobs = concurrency, test_build = test_build == true, extra_objects = extra_objects,
-          c_sources = c_sources, no_uv_bootstrap = no_uv_bootstrap == true}
+          c_sources = c_sources, no_uv_bootstrap = no_uv_bootstrap == true, progress = progress}
 end
 
 record Services
@@ -93,7 +98,8 @@ interface Stage
   function object(view: types.InterfaceSnapshot, files: backend.ObjectSet, link_files: backend.ObjectSet?, reused: boolean): diagnostic.Result<|string|>
   function launcher(file: backend.ObjectFile): diagnostic.Result<|string|>
   function compile_c(sources: const {string}, config: checker.ForeignConfig?, incremental: boolean,
-                     omit_records: boolean, cancel: diagnostic.Cancel): diagnostic.Result<|const {CompiledC}|>
+                     omit_records: boolean, cancel: diagnostic.Cancel,
+                     progress: Progress?): diagnostic.Result<|const {CompiledC}|>
   function link_reuse(product: Product, roots: const {string}, image_key: string, cacheable: boolean,
                       cancel: diagnostic.Cancel, archive_members: (const {string})?): diagnostic.Result<|(const {string})?|>
   function link(product: Product, roots: const {string}, inputs: const {string}, cancel: diagnostic.Cancel,
@@ -101,7 +107,8 @@ interface Stage
                 support: (const {backend.ObjectFile})?,
                 native_links: (const {LinkArg})?,
                 test_image: boolean?,
-                providers: (const {string})?): diagnostic.Result<|const {string}|>
+                providers: (const {string})?,
+                progress: Progress?): diagnostic.Result<|const {string}|>
   function publish(cancel: diagnostic.Cancel): diagnostic.Result<|const {string}|>
   function close()
 end
@@ -201,19 +208,35 @@ function SlotCancel:cancelled(): boolean
   return limit ~= nil and self.index > limit
 end
 
-local function Job:compile(item: resolver.SourceModule, recipe: Recipe?, cancel: diagnostic.Cancel): backend.ObjectSet
+local function Job:compile(item: resolver.SourceModule, recipe: Recipe?, cancel: diagnostic.Cancel,
+                           report_progress: boolean?): backend.ObjectSet
   const checked = item.checked
+  local progress: Progress? = nil
+  if report_progress then progress = self.request.progress end
+  const name = checked.name
+  if progress then progress:module_begin(name) end
+  local reported_done = false
+  defer do
+    if progress and not reported_done then progress:module_failed(name) end
+  end
   const environment? = checked.environment
   if environment then
     take(metadata.check_c_inputs(environment.headers, checked.c_declarations, checked.target, self.reader, cancel))
   end
+  if progress then progress:module_phase(name, "lowering", nil) end
   const ir = take(lower.build(item.checked, cancel, self.obligations:for_module(item.checked.name), self.exported))
   const verified = take(physical.lower(ir, cancel))
+  if progress then progress:module_phase(name, "compiling", nil) end
   const emitted = take(self.services.emitter:emit(verified, cancel))
   checkpoint(cancel)
-  if not recipe then return emitted end
-  const source_record = recipe:certificate(item.checked, verified.ir.declared, emitted.companions)
-  return take(objects.seal(emitted, source_record, self.services.pack.spec, verified.ir.declared))
+  local sealed = emitted
+  if recipe then
+    const source_record = recipe:certificate(item.checked, verified.ir.declared, emitted.companions)
+    sealed = take(objects.seal(emitted, source_record, self.services.pack.spec, verified.ir.declared))
+  end
+  reported_done = true
+  if progress then progress:module_done(name, false) end
+  return sealed
 end
 
 local function Job:finish_object(item: resolver.SourceModule, filename: string,
@@ -232,7 +255,7 @@ local function Job:finish_object(item: resolver.SourceModule, filename: string,
 end
 
 local function Job:compile_work(work: Work, cancel: diagnostic.Cancel): diagnostic.Result<|Built|>
-  const files = self:compile(work.item, work.recipe, cancel)
+  const files = self:compile(work.item, work.recipe, cancel, not work.synthetic)
   checkpoint(cancel)
   return diagnostic.Result.ok(self:finish_object(work.item, work.filename, files, false, work.synthetic))
 catch
@@ -277,6 +300,16 @@ end
 -- Parallel builds fan out only cache misses across bounded cooperative tasks,
 -- draining every worker with cancellation-immune cleanup before unwinding.
 local function Job:build_objects()
+  const progress? = self.request.progress
+  local planned = 0
+  for i = 1, #self.graph.ordered do
+    const item = self.graph.ordered[i]
+    if not self.obligations:check_only(item.unit.name) and
+       not (self.request.test_build and item.checked.name == test_runner_module) then
+      planned = planned + 1
+    end
+  end
+  if progress then progress:plan(planned) end
   const limit = worker_limit(self.request.jobs)
   if limit <= 1 then
     for i = 1, #self.graph.ordered do
@@ -295,12 +328,17 @@ local function Job:build_objects()
             if self.request.incremental then files = self:restore(item, filename, recipe) end
           end
           const reused = files ~= nil
-          if not files then files = self:compile(item, recipe, self.cancel) end
+          if reused then
+            if progress then progress:up_to_date() end
+          else
+            files = self:compile(item, recipe, self.cancel, true)
+          end
           checkpoint(self.cancel)
-          self:commit_object(self:finish_object(item, filename, files, reused, false))
+          self:commit_object(self:finish_object(item, filename, files as backend.ObjectSet, reused, false))
         end
       end
     end
+    if progress then progress:up_to_date_drained() end
     return
   end
   const built: {Built}, misses: {Work} = {}, {}
@@ -320,10 +358,15 @@ local function Job:build_objects()
         recipe = self:recipe(item)
         if self.request.incremental then files = self:restore(item, filename, recipe) end
       end
-      if files then built[total] = self:finish_object(item, filename, files, true, false)
-      else misses[#misses + 1] = Work(total, item, filename, recipe, false) end
+      if files then
+        if progress then progress:up_to_date() end
+        built[total] = self:finish_object(item, filename, files, true, false)
+      else
+        misses[#misses + 1] = Work(total, item, filename, recipe, false)
+      end
     end
   end
+  if progress then progress:up_to_date_drained() end
   local workers = #misses
   if limit < workers then workers = limit end
   if workers == 1 then
@@ -385,7 +428,8 @@ local function Job:finish(): Report
   const c_inputs? = self.request.c_sources
   if c_inputs and #c_inputs > 0 then
     const compiled = take(self.stage:compile_c(c_inputs, self.options and self.options.foreign_config,
-                                               self.request.incremental, self.request.omit_source_records, self.cancel))
+                                               self.request.incremental, self.request.omit_source_records,
+                                               self.cancel, self.request.progress))
     const linked: {string: boolean} = {}
     local c_index = 0
     for i = 1, #compiled do
@@ -421,11 +465,36 @@ local function Job:finish(): Report
     const cacheable = self.request.incremental and not self.request.omit_source_records and not has_opaque_flags
     local archive_members: (const {string})?
     if #c_members > 0 then archive_members = c_members as const {string} end
+    const progress? = self.request.progress
+    local link_name = ""
+    case product
+    when library() then
+      local ext = ".so"
+      case self.services.pack.spec.object_format
+      when coff() then ext = ".dll"
+      when wasm() then ext = ".a"
+      end
+      link_name = link_basename(slash(common_prefix(self.roots)) .. ext)
+    when program(filename) then
+      local out_name = filename
+      case self.services.pack.spec.object_format
+      when coff() then
+        if strings.lower(strings.sub(out_name, -4)) ~= ".exe" then out_name = out_name .. ".exe" end
+      end
+      link_name = link_basename(out_name)
+    end
     reused_outputs = take(self.stage:link_reuse(product, self.roots, image_key, cacheable, self.cancel, archive_members))
-    if not reused_outputs then
+    if reused_outputs then
+      if progress and #link_name > 0 then progress:link_up_to_date(link_name) end
+    else
+      if progress and #link_name > 0 then progress:link_begin(link_name) end
+      local link_ok = false
+      defer do
+        if progress and #link_name > 0 and not link_ok then progress:link_failed(link_name) end
+      end
       const synth? = self.synthetic_item
       if synth then
-        const files = self:compile(synth, nil, self.cancel)
+        const files = self:compile(synth, nil, self.cancel, false)
         checkpoint(self.cancel)
         self:commit_object(self:finish_object(synth, synth.unit.output_stem .. ".o", files, false, true))
       end
@@ -443,7 +512,9 @@ local function Job:finish(): Report
       end
       take(self.stage:link(product, self.roots, self.inputs as const {string}, self.cancel, key,
                            exported, support and support.members, self.request.native_links,
-                           self.request.test_build, provider_archives))
+                           self.request.test_build, provider_archives, progress))
+      link_ok = true
+      if progress and #link_name > 0 then progress:link_done(link_name) end
     end
   end
   checkpoint(self.cancel)
@@ -516,7 +587,7 @@ function run(files: resolver.Files, source_roots: const {string}, binary_roots: 
   checkpoint(cancel)
   if standalone_c and c_inputs then
     const compiled = take(stage:compile_c(c_inputs, options and options.foreign_config,
-                                          request.incremental, request.omit_source_records, cancel))
+                                          request.incremental, request.omit_source_records, cancel, request.progress))
     const outputs = take(stage:publish(cancel))
     const c_paths: {string} = {}
     for i = 1, #compiled do c_paths[i] = compiled[i].path end
@@ -532,7 +603,20 @@ function run(files: resolver.Files, source_roots: const {string}, binary_roots: 
   local graph = take(resolver.resolve(files, source_roots, target, analysis.Request(roots, {}), queries, cancel, providers,
                                       effective))
   const problems = graph:diagnostics()
-  if #problems > 0 then return diagnostic.Result.failed(problems) end
+  if #problems > 0 then
+    const progress? = request.progress
+    if progress then
+      for i = 1, #graph.modules do
+        const item = graph.modules[i]
+        if #item.result.issues > 0 then
+          progress:module_begin(item.syntax.name)
+          progress:module_phase(item.syntax.name, "checking", nil)
+          progress:module_failed(item.syntax.name)
+        end
+      end
+    end
+    return diagnostic.Result.failed(problems)
+  end
   local runner_source: string?
   if request.test_build then
     for i = 1, #graph.bindings do

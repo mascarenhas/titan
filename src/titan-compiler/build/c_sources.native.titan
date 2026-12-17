@@ -422,7 +422,7 @@ end
 local function Transaction:compile_c_one(files: resolver.Files, native_dir: string, source_arg: string,
                                          canonical: string, prefix: const {string}, tool: ResolvedTool?,
                                          incremental: boolean, omit_records: boolean,
-                                         cancel: diagnostic.Cancel): CompiledC
+                                         cancel: diagnostic.Cancel, progress: Progress?): CompiledC
   checkpoint(cancel)
   const host, pack = self.host, self.host.pack
   const clang = tool and tool.selected or host.tools.clang
@@ -454,7 +454,7 @@ local function Transaction:compile_c_one(files: resolver.Files, native_dir: stri
   pre_args[#pre_args + 1] = "-o"
   pre_args[#pre_args + 1] = pre_i
   const scrub = is_wasm_format(pack.spec.object_format)
-  execute(clang, pre_args, cancel, scrub)
+  execute(clang, pre_args, cancel, scrub, progress)
 
   const dep_bytes = take(files:read(pre_d, file_limit))
   const pre_bytes = take(files:read(pre_i, file_limit))
@@ -524,6 +524,7 @@ local function Transaction:compile_c_one(files: resolver.Files, native_dir: stri
           self:claim_existing(final_cert)
           self:claim_existing(final_dep)
           self:track_linked(final_obj, expected_obj)
+          if progress then progress:source_up_to_date() end
           return CompiledC(final_obj, final_obj, expected_obj, true)
         end
       end
@@ -538,7 +539,12 @@ local function Transaction:compile_c_one(files: resolver.Files, native_dir: stri
   cc_args[#cc_args + 1] = source_arg
   cc_args[#cc_args + 1] = "-o"
   cc_args[#cc_args + 1] = staged
-  execute(clang, cc_args, cancel, scrub)
+  if progress then progress:source_begin(source_arg) end
+  local source_ok = false
+  defer do
+    if progress and not source_ok then progress:source_failed(source_arg) end
+  end
+  execute(clang, cc_args, cancel, scrub, progress)
 
   -- Re-check the selected C tool, source, and every preprocessed header (both
   -- symlink resolution and file bytes) immediately as well as before final publish.
@@ -563,12 +569,14 @@ local function Transaction:compile_c_one(files: resolver.Files, native_dir: stri
   end
   fs.write_file(self:reserve(final_dep), dep_output)
   self:track_linked(staged, obj_digest)
+  source_ok = true
+  if progress then progress:source_done(source_arg) end
   return CompiledC(final_obj, staged, obj_digest, false)
 end
 
 function Transaction:compile_c(sources: const {string}, config: checker.ForeignConfig?,
                                incremental: boolean, omit_records: boolean,
-                               cancel: diagnostic.Cancel): diagnostic.Result<|const {CompiledC}|>
+                               cancel: diagnostic.Cancel, progress: Progress?): diagnostic.Result<|const {CompiledC}|>
   return guarded<|const {CompiledC}|>(diagnostic.Stage.link(), self.root, function(): const {CompiledC}
     if #sources == 0 then return {} end
     const files = resolver.filesystem()
@@ -598,7 +606,7 @@ function Transaction:compile_c(sources: const {string}, config: checker.ForeignC
         if existing then results[i] = existing
         else
           const built = self:compile_c_one(files, native_dir, named, canonical, prefix, tool,
-                                           incremental, omit_records, cancel)
+                                           incremental, omit_records, cancel, progress)
           by_canonical[canonical] = built
           results[i] = built
         end

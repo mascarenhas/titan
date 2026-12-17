@@ -59,13 +59,14 @@ function Transaction:link_reuse(_: Product, _: const {string}, _: string, _: boo
 end
 
 function Transaction:compile_c(sources: const {string}, _: checker.ForeignConfig?, _: boolean, _: boolean,
-                               _: diagnostic.Cancel): diagnostic.Result<|const {CompiledC}|>
+                               _: diagnostic.Cancel, _: Progress?): diagnostic.Result<|const {CompiledC}|>
   if #sources == 0 then return diagnostic.Result.ok({}) end
   return diagnostic.Result.failed({issue(diagnostic.Stage.link(), nil, "NativeInputs",
       "--c-source requires the native compiler host")})
 end
 
-local function Transaction:execute(command: Command, inputs: const {string}, output: string, cancel: diagnostic.Cancel)
+local function Transaction:execute(command: Command, inputs: const {string}, output: string, cancel: diagnostic.Cancel,
+                                   _: Progress?)
   local exports: const {types.LinkInput} = {}
   local providers: const {string} = {}
   local is_program = false

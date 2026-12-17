@@ -133,7 +133,7 @@ for (const [label, pack] of [['linux', linux], ['browser', browser]]) {
     ['cli.lint.test_ordinary_build_ignores_lint_directives', () => {
       assert.match(run(pack, 1, [], false).stderr, /at least one module name is required/);
       const product = mkdtempSync(join(resolve(out), `${label} nonlint `));
-      const built = run(pack, 0, ['-c', '-o', product, 'bad'], false, { ...env, TITAN_LLVM_WORKER: resolve(worker) });
+      const built = run(pack, 0, ['-q', '-c', '-o', product, 'bad'], false, { ...env, TITAN_LLVM_WORKER: resolve(worker) });
       assert.equal(built.stdout + built.stderr, '');
       assert(existsSync(join(product, 'bad.o')));
       assert.match(run(pack, 1, ['bad']).stderr, /invalid titan-lint directive/);

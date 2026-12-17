@@ -4,6 +4,18 @@ function host_target(): string?
   return nil
 end
 
+function is_windows(): boolean
+  return false
+end
+
+function stderr_is_tty(): boolean
+  return false
+end
+
+function open_terminal_width(): ((function(): integer?)?, (function())?)
+  return nil, nil
+end
+
 function exe_dir(): string?
   return nil
 end
