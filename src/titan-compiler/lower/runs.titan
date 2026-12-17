@@ -87,9 +87,9 @@ local function Builder:expand(expr: checker.Expression, input: checker.Expressio
   case input.kind
   when spread(origin, ty, first, last) then run = self:spread(origin, ty, first, last, input.span)
   when call(plan) then
-    local consumed = #self.results - offset + 1 - #plan.results.fixed
-    if consumed < 0 then consumed = 0 end
-    fixed, run = self:produce(plan, input.span, inherit, consumed)
+    const remaining_fixed = #self.results >= offset and (#self.results - offset + 1) or 0
+    const prefix = remaining_fixed - #plan.results.fixed
+    fixed, run = self:produce(plan, input.span, inherit, prefix)
   else raise "checked expansion lost its terminal producer" end
   const values: {tir.Def} = {}
   for i = 1, #slots do

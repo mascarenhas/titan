@@ -79,7 +79,7 @@ end
 local function Image:fixed_from_tail(fn: Function, state: integer, module: integer, source: integer,
                                      at: integer, element: types.Type, target: types.Type,
                                      applied: types.Type, expected: types.Type, action: types.AdapterAction,
-                                     span: source.Span?): integer
+                                     span: source.Span?, label: string, position: integer, is_result: boolean): integer
   case action
   when from_tail(_, plan, absent) then
     const present, missing, join = self:block(fn), self:block(fn), self:block(fn)
@@ -88,7 +88,8 @@ local function Image:fixed_from_tail(fn: Function, state: integer, module: integ
     self:position(missing)
     case absent
     when require_present() then
-      self:helper(abi.Helper.value_error(), {state,self:c_string("missing flexible result")})
+      const kind = is_result and "result" or "argument"
+      self:helper(abi.Helper.value_error(), {state,self:c_string("adapter " .. label .. " expected " .. kind .. " " .. position)})
       self:command(25, "")
     when keep_nil() then self:absent_slot(slot,target); self:jump(join)
     when map_absent(step) then

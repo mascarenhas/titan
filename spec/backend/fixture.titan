@@ -1121,6 +1121,59 @@ function gen_finite_empty(): integer return gen_both<|integer|>(gen_empty()) end
 function gen_finite_cast(v: value): integer return gen_skip<|integer|>((gen_any(v)) as integer) end
 function gen_finite_exact(v: value): integer return gen_skip<|integer|>(gen_typed_fl<|integer|>(v)) end
 
+local i58_hits: integer = 0
+local function i58_zero(): () i58_hits = i58_hits + 1 end
+function i58_void_literals(): integer
+  i58_hits = 0
+  const xs: {integer} = { 1, i58_zero() }
+  const ys: {integer} = { i58_zero() }
+  const mp: {integer: integer} = { 1, i58_zero() }
+  if #xs ~= 1 or xs[1] ~= 1 or #ys ~= 0 or mp[1] ~= 1 or mp[2] ~= nil then return -1 end
+  return i58_hits
+end
+
+function i58_defer_surplus(f: function (): (integer, ...: integer)): (...: integer)
+  defer i58_zero()
+  return f()
+end
+
+function i58_finite_short(f: function (): (...: integer)): integer
+  const a?: integer, b?: integer = f()
+  if not a then return -1 end
+  if not b then return a as integer end
+  return (a as integer) * 10 + (b as integer)
+end
+
+function i58_opt_slice(...: integer): (integer?, integer?, integer?) return ...[1, 3] end
+function i58_opt_neg(...: integer): (integer?, integer?, integer?, integer?) return ...[-1, 2] end
+function i58_req_slice(...: integer): integer
+  const a: integer, b: integer = ...[1, 3]
+  return a + b
+end
+function i58_strict_slice(...: integer): {integer} return {...[1, 3]} end
+function i58_opt_decl_q(...: integer): float
+  const x?: float = ...
+  if x then return x + 0.5 else return -1.0 end
+end
+
+function i58_impossible_array(): {integer}
+  const items: {integer} = {1}
+  return {...items[-9223372036854775808, 9223372036854775807]}
+end
+function i58_impossible_map(items: {integer: integer}): {integer: integer}
+  return {...items[-9223372036854775808, 9223372036854775807]}
+end
+local function i58_proj_source(present: boolean): (...: integer)
+  if present then return 7, 8 end
+  return
+end
+function i58_required_adapter(present: boolean): integer
+  const f: function (boolean): integer = i58_proj_source
+  return f(present)
+end
+function i58_strict_add(n: integer): integer return n + 10 end
+function i58_call_wide(fn: function (...: value): (...: value), ...: value): (...: value) return fn(...) end
+
 function main(args: {string}): integer
   return 63
 end

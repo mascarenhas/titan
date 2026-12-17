@@ -924,6 +924,7 @@ lua_Integer titan_dots_index(lua_State *L, lua_Integer index, lua_Integer start,
 int titan_tail_budget(int want, lua_Integer used, int prefix) {
     if (want < 0) return LUA_MULTRET;
     int budget = prefix + (want > used ? want - (int)used : 0);
+    if (budget < 0) return 0;
     return budget > TITAN_VARARG_MAX ? TITAN_VARARG_MAX : budget;
 }
 
@@ -936,10 +937,11 @@ lua_Integer titan_tail_extent(lua_State *L, lua_Unsigned count, lua_Integer skip
         if (used >= want) return 0;
         if (rest > l_castS2U(want - used)) rest = l_castS2U(want - used);
     }
-    lua_Unsigned limit = sink == 2 ? TITAN_ARRAY_MAX_CAPACITY : TITAN_VARARG_MAX;
+    lua_Unsigned limit = sink >= 2 ? TITAN_ARRAY_MAX_CAPACITY : TITAN_VARARG_MAX;
     if (l_castS2U(used) > limit || rest > limit - l_castS2U(used)) {
-        const char *message = sink == 2 ? "too many constructor elements" :
-            sink == 1 ? "too many flexible return values" : "too many variadic arguments";
+        if (sink == 2) luaL_error(L, "%s:%d:%d: array spread is too large", file, line, column);
+        if (sink == 3) luaL_error(L, "%s:%d:%d: positional map spread is too large", file, line, column);
+        const char *message = sink == 1 ? "too many flexible return values" : "too many variadic arguments";
         luaL_error(L, "%s:%d:%d: %s (max %I)", file, line, column, message, l_castU2S(limit));
     }
     return l_castU2S(rest);
@@ -951,11 +953,14 @@ lua_Integer titan_argument_count(lua_State *L, int fixed) {
     return n > 0 ? n : 0;
 }
 
-int titan_flex_want(lua_State *L, int fixed) {
+int titan_flex_want(lua_State *L, int fixed, const char *name) {
     int n = get_nresults(L->ci->callstatus);
     if (n == LUA_MULTRET) return n;
     n -= fixed;
-    if (n > TITAN_VARARG_MAX) luaL_error(L, "too many flexible results requested (%d, max %d)", n, TITAN_VARARG_MAX);
+    if (n > TITAN_VARARG_MAX) {
+        luaL_error(L, "too many flexible results requested from Titan function %s (%d, max %d)",
+                   name, n, TITAN_VARARG_MAX);
+    }
     return n > 0 ? n : 0;
 }
 
@@ -983,6 +988,7 @@ ptrdiff_t titan_lua_call(lua_State *L, const TValue *value, const TValue *inputs
     titan_value_push(L, value);
     for (int i = 0; i < nargs; ++i) titan_value_push(L, &inputs[i]);
     luaD_callnoyield(L, restorestack(L, base), wanted);
+    if (L->ci->top.p < L->top.p) L->ci->top.p = L->top.p;
     return base;
 }
 

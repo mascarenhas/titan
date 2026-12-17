@@ -48,7 +48,7 @@ local function Image:relay_entry(relay: Relay, payload: integer): integer
   const wrapper = Wrapper(self, relay.strict, state, relay.span, scope, true)
   const carrier = self:external("titan_strict_adapter_carrier", ptr, {ptr, ptr, ptr, self.size_type},
                                 {state, native, strict, self:size(payload)})
-  self:stack_call(wrapper, carrier, relay.native, nil, plan.target)
+  self:stack_call(wrapper, carrier, relay.native, nil, plan.target, relay.display)
   const project = self:declare(relay.native.name .. "_project", internal, void, {ptr, ptr}, uwtable)
   self:start(project)
   self:helper(abi.Helper.project_adapter(), {self:parameter(project, 0), self:parameter(project, 1)})

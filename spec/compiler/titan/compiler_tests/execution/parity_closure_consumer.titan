@@ -1,0 +1,38 @@
+local dep = import "compiler_tests.execution.parity_closure_provider"
+
+local seed: integer?
+
+record Box
+  number: integer
+end
+
+function Box:read(): integer
+  return seed as integer
+end
+
+local indexed: integer = dep.registry["answer"]
+local length = #dep.integers
+local optional_index: integer = dep.maybe_registry["answer"]
+local optional_length = #dep.maybe_integers
+local optional_spread = {...dep.maybe_integers}
+local called = (dep.callable as function (integer): integer)(41)
+local raw_equal = dep.dynamic == ({["k"] = Box(1):read} as value)
+local optional_raw_equal = dep.maybe_registry == ({["k"] = Box(1):read} as {value: value})
+local options_raw_equal = dep.maybe_registry == (({["k"] = Box(1):read} as {value: value}) as ({value: value})?)
+local fresh_index = ({["k"] = Box(1):read} as {value: value})[function (): integer return seed as integer end]
+local finite = {...dep.integers[1, 2]}
+local open = {...dep.integers}
+local adjusted: integer = (...dep.integers)
+
+function run(): boolean
+  return indexed == 42 and length == 2 and called == 42
+    and optional_index == 42 and optional_length == 2
+    and #optional_spread == 2 and optional_spread[1] == 41 and optional_spread[2] == 42
+    and not optional_raw_equal and not options_raw_equal
+    and not raw_equal and fresh_index == nil and seed == 42
+    and #finite == 2 and finite[1] == 41 and finite[2] == 42
+    and #open == 2 and open[1] == 41 and open[2] == 42
+    and adjusted == 41
+end
+
+do seed = 42 end

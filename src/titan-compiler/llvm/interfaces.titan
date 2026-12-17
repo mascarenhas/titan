@@ -281,7 +281,7 @@ local function Image:emit_witnesses(fallback: source.Span?)
                         " [adapter for " .. record_name(pair.concrete) .. ":" .. mapping.source.name .. "]"
         local scope: integer?
         if site then scope = self:subprogram(fn, site, display) end
-        self:method_adapter(fn, mapping, site, scope)
+        self:method_adapter(fn, mapping, site, scope, display)
       end
     end
   end

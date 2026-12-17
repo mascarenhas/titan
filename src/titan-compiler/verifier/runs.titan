@@ -45,7 +45,7 @@ local function Graph:tails(sig: types.Signature, input: tir.Home?, output: tir.F
       if output.want ~= n then raise problem(span, "ResultDemand", "native capacity disagrees with Lua result request") end
     end
     if output.inherit then
-      if output.inherit == output.home or output.want ~= -1 or not output.prefix or output.prefix < 0 or output.prefix > 200 then
+      if output.inherit == output.home or output.want ~= -1 or not output.prefix or output.prefix < -#sig.results or output.prefix > 200 then
         raise problem(span, "ResultBudget", "invalid inherited flexible result budget")
       end
       self:backing(output.inherit, output.inherit.ty, 0, span)

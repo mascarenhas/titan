@@ -1,6 +1,7 @@
 foreign import "ffi_values.h"
 foreign import "lobject.h"
 foreign import "lauxlib.h"
+foreign import "ffi_tvalue_out.h"
 foreign type FixtureSample = Sample
 
 local foreign function identity(x: int): int return x end
@@ -552,6 +553,30 @@ end
 
 function rvalue_macro_const_ref(): integer
   return ffi.pointed(ffi.SAMPLE_MACRO.elements[2]) as integer
+end
+
+function tvalue_out_anchor_named(): integer
+  local raw: foreign TValue = nil
+  ffi.reset_tvalue_out_finalized {}
+  ffi.write_tvalue_out { out = raw, state = L }
+  ffi.collect_now { state = L }
+  if (ffi.get_tvalue_out_finalized {} as integer) ~= 0 then return -1 end
+  if (ffi.is_tvalue_udata { value = raw } as integer) == 0 then return -2 end
+  return 1
+end
+
+function tvalue_out_anchor_cast(): integer
+  local raw: foreign TValue = nil
+  ffi.reset_tvalue_out_finalized {}
+  ffi.write_tvalue_out(L, raw as foreign *void)
+  ffi.collect_now(L)
+  if (ffi.get_tvalue_out_finalized() as integer) ~= 0 then return -1 end
+  if (ffi.is_tvalue_udata(raw) as integer) == 0 then return -2 end
+  return 1
+end
+
+function tvalue_out_finalized_count(): integer
+  return ffi.get_tvalue_out_finalized() as integer
 end
 
 function main(_: {string}): integer return 37 end

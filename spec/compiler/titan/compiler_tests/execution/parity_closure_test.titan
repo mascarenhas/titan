@@ -1,0 +1,196 @@
+local test = import "test"
+local lua = import "lua"
+local _m = import "compiler_tests.execution.parity_closure_mod"
+local _mx = import "compiler_tests.execution.parity_closure_max_mod"
+local _p = import "compiler_tests.execution.parity_closure_provider"
+local _c = import "compiler_tests.execution.parity_closure_consumer"
+
+local const MOD = "compiler_tests.execution.parity_closure_mod"
+local const MAX_MOD = "compiler_tests.execution.parity_closure_max_mod"
+local const PROV = "compiler_tests.execution.parity_closure_provider"
+local const CONS = "compiler_tests.execution.parity_closure_consumer"
+
+local function run_lua(body: string)
+  const chunk = lua.load([[
+    local m = require("]] .. MOD .. [[")
+    local mx = require("]] .. MAX_MOD .. [[")
+  ]] .. body, "parity_closure_test")
+  const _ = chunk()
+end
+
+function test_defer_122_and_batch2b_closure_wrapper_immediate_closures(_: test.Context)
+  test.assert(_m.defer_repeat_until() == 11)
+  test.assert(_m.fcf_erased_vararg(1, "x", 3.5) == 3)
+  run_lua([[
+    -- defer@122
+    assert(m.defer_repeat_until() == 11)
+
+    -- first_class_functions@712 (direct wrapper enforces integer; erased generic preserves raw run)
+    local ok_d, err_d = pcall(m.fcf_direct_vararg, 1, "x", 3.5)
+    assert(not ok_d and tostring(err_d):find("integer", 1, true), tostring(err_d))
+    assert(m.fcf_erased_vararg(1, "x", 3.5) == 3)
+
+    -- closure_adjustment_wrappers@976 (MAXUPVAL=250 fallback returns working closure)
+    local f = mx.make_max_upval_adjusted()
+    local expected = 250 * 251 // 2
+    assert(f(10) == expected + 10)
+    local ok, err = pcall(f, "bad")
+    assert(not ok and tostring(err):find("expected integer", 1, true), tostring(err))
+
+    -- closure_adjustment_wrappers@1064 (callable adapter trace frame)
+    local err2, tb = m.caw_adapter_trace("bad")
+    assert(err2:find("expected integer", 1, true), err2)
+    assert(tb:find("[callable adapter", 1, true) and tb:find("parity_closure_mod.titan:", 1, true), tb)
+
+    -- immediate_functions@741 (open suffix roots released before return)
+    local weak = setmetatable({}, { __mode = "v" })
+    local kept = m.imm_release_open_suffix(function(k)
+      local t = { k }
+      weak[k] = t
+      return t
+    end, function()
+      collectgarbage("collect")
+      collectgarbage("collect")
+      return weak.middle == nil and weak.last == nil
+    end)
+    assert(kept[1] == "first")
+  ]])
+end
+
+function test_batch2c_dense_arrays_record_ns_interfaces_maps_and_generics(_: test.Context)
+  test.assert(_m.gen_1422_fixed_projection() == 1)
+  test.assert(_m.gen_1422_open_projection() == 2)
+  test.assert(_m.gen_1422_constrained() == 42)
+  test.assert(_c.run())
+  run_lua([[
+    -- dense_arrays@2029
+    local first, second = m.da_sample(1), m.da_sample(2)
+    local a, b = m.da_forward(first, nil)
+    assert(rawequal(a, first) and b == nil)
+    local c, d = m.da_spread(first, second)
+    assert(rawequal(c, first) and rawequal(d, second))
+
+    -- record_constructors@178 (writable static namespace .new + yielding coroutine)
+    local original = m.LuaNsItem.new
+    m.LuaNsItem.new = function(value)
+      collectgarbage("collect")
+      return original(value + 1), "extra"
+    end
+    local item, extra = m.LuaNsItem(41)
+    assert(item.value == 42 and extra == "extra")
+    m.LuaNsItem.new = function(value)
+      local next_value = coroutine.yield(value)
+      return original(next_value), nil, "resumed"
+    end
+    local thread = coroutine.create(function() return m.LuaNsItem(7) end)
+    local ok, yielded = coroutine.resume(thread)
+    assert(ok and yielded == 7 and coroutine.status(thread) == "suspended")
+    collectgarbage("collect")
+    local results = table.pack(coroutine.resume(thread, 8))
+    assert(results.n == 4 and results[1] and results[2].value == 8)
+    assert(results[3] == nil and results[4] == "resumed")
+    assert(coroutine.status(thread) == "dead")
+    m.LuaNsItem.new = original
+
+    -- interfaces@2311 (direct, bound, and adjusted interface backtrace frames)
+    local err_d, tb_d = m.iface_direct_trace(-1)
+    assert(err_d:find("impl-boom", 1, true), err_d)
+    assert(tb_d:find("TraceImpl:read", 1, true) and not tb_d:find("TraceReader:read", 1, true) and not tb_d:find("_titan", 1, true), tb_d)
+    local err_b, tb_b = m.iface_bound_trace(-1)
+    assert(err_b:find("impl-boom", 1, true), err_b)
+    assert(tb_b:find("TraceImpl:read", 1, true) and not tb_b:find("_titan", 1, true), tb_b)
+    local err_i, tb_i = m.iface_adapter_trace("bad")
+    assert(err_i:find("expected integer", 1, true), err_i)
+    assert(tb_i:find("TraceReader:adapt [adapter for ", 1, true) and tb_i:find("TraceImpl:adapt]", 1, true) and not tb_i:find("_titan", 1, true), tb_i)
+
+    -- generics@117, @885, @917, @968, @1010, @1075, @1422
+    local g1, g2 = m.gen_117()
+    assert(g1 == 41 and g2 == 41)
+    assert(m.gen_885_finite(true) == 42)
+    local ok_g, err_g = pcall(m.gen_885_finite, false)
+    assert(not ok_g and tostring(err_g):find("expected { integer } but found nil", 1, true), tostring(err_g))
+    assert(m.gen_885_varargs(true) == 42)
+    ok_g, err_g = pcall(m.gen_885_varargs, false)
+    assert(not ok_g and tostring(err_g):find("expected { integer } but found nil", 1, true), tostring(err_g))
+    local rows = m.gen_885_ctor(true)
+    assert(#rows == 2 and rows[1][1] == 20 and rows[2][1] == 22)
+    ok_g, err_g = pcall(m.gen_885_ctor, false)
+    assert(not ok_g and tostring(err_g):find("expected { integer } but found nil", 1, true), tostring(err_g))
+    local f1, f2 = m.gen_917_flex(true)
+    assert(f1[1] == 15 and f2[1] == 27)
+    ok_g, err_g = pcall(function() return m.gen_917_flex(false) end)
+    assert(not ok_g and tostring(err_g):find("expected { integer } but found nil", 1, true), tostring(err_g))
+    local r1, r2 = m.gen_968_forward(true)
+    assert(r1[1] == 19 and r2[1] == 23)
+    ok_g, err_g = pcall(function() return m.gen_968_forward(false) end)
+    assert(not ok_g and tostring(err_g):find("expected { integer } but found nil", 1, true), tostring(err_g))
+    ok_g, err_g = pcall(m.gen_1010_from_value_array, nil)
+    assert(not ok_g and tostring(err_g):find("expected { integer } but found nil", 1, true), tostring(err_g))
+    ok_g, err_g = pcall(m.gen_1010_from_value_array, "bad")
+    assert(not ok_g and tostring(err_g):find("found string", 1, true), tostring(err_g))
+    ok_g, err_g = pcall(m.gen_1010_from_value_map, nil)
+    assert(not ok_g and tostring(err_g):find("expected { string : integer } but found nil", 1, true), tostring(err_g))
+    ok_g, err_g = pcall(m.gen_1010_from_value_map, "bad")
+    assert(not ok_g and tostring(err_g):find("found string", 1, true), tostring(err_g))
+    assert(m.gen_1010_from_value_array(m.gen_1010_polluted()) == 1)
+    assert(m.gen_1010_from_value_map({ item = "wrong element" }) == 1)
+    assert(m.gen_1010_raw_flow("bad") == 1)
+    assert(m.gen_1075_map(true) == 42)
+    ok_g, err_g = pcall(m.gen_1075_map, false)
+    assert(not ok_g and tostring(err_g):find("expected { string : integer } but found nil", 1, true), tostring(err_g))
+    assert(m.gen_1422_constrained() == 42)
+  ]])
+
+  -- map_metamethods@1037: fresh Lua state installs provider metatables BEFORE requiring consumer
+  const state = lua.new()
+  defer state:close()
+  const ok_map = state:run([[
+    local dep = require("]] .. PROV .. [[")
+    dep.registry["answer"] = nil
+    dep.integers[1] = nil
+    dep.integers[2] = nil
+    dep.maybe_registry["answer"] = nil
+    dep.maybe_integers[1] = nil
+    dep.maybe_integers[2] = nil
+    dep.callable = {}
+    local indexed, measured, called, projected = 0, 0, 0, 0
+    setmetatable(dep.registry, {
+      __index = function(_, key)
+        assert(key == "answer")
+        indexed = indexed + 1
+        return 42
+      end,
+      __eq = function() error("raw option equality called __eq") end,
+    })
+    setmetatable(dep.integers, {
+      __len = function()
+        measured = measured + 1
+        return 2
+      end,
+      __index = function(_, key)
+        assert(key == 1 or key == 2)
+        projected = projected + 1
+        return 40 + key
+      end,
+    })
+    setmetatable(dep.maybe_registry, getmetatable(dep.registry))
+    setmetatable(dep.maybe_integers, getmetatable(dep.integers))
+    setmetatable(dep.callable, {
+      __call = function(_, number)
+        called = called + 1
+        return number + 1
+      end,
+    })
+    setmetatable(dep.dynamic, {
+      __eq = function() error("raw value equality called __eq") end,
+    })
+    local consumer = require("]] .. CONS .. [[")
+    assert(consumer.run())
+    assert(indexed == 2 and measured == 5 and called == 1 and projected == 7,
+      string.format("indexed=%d measured=%d called=%d projected=%d", indexed, measured, called, projected))
+    return 1
+  ]])
+  case ok_map
+  when is_integer(n) then test.assert(n == 1)
+  else test.assert(false) end
+end

@@ -139,11 +139,39 @@ local function Builder:map_literal(ty: types.Type, entries: const {checker.MapEn
     const table = self:define(tir.Op.alloc_map(key, item), ty, span)
     for i = 1, #entries do
       const pair = entries[i]
-      const k, v = self:expression(pair.key), (self:expression(pair.item))
-      self:emit(tir.Op.map_init(table, k, v), {}, pair.item.span)
+      const k, v? = self:expression(pair.key), (self:expression(pair.item))
+      if v then self:emit(tir.Op.map_init(table, k, v), {}, pair.item.span) end
     end
     return table
   else raise "checked Map literal lost its declared shape"
+  end
+end
+
+local function mutable_out_binding(expr: checker.Expression): checker.Binding?
+  local current = expr
+  local is_const = points_to_const(current.ty)
+  while true do
+    case current.kind
+    when convert(inner, plan) then
+      case plan
+      when foreign() then
+        if points_to_const(inner.ty) then is_const = true end
+        current = inner
+      else return nil end
+    when address(binding) then
+      if is_const or points_to_const(current.ty) then return nil end
+      return binding
+    else return nil end
+  end
+end
+
+local function Builder:sync_out_roots(actuals: const {checker.Actual}, span: source.Span)
+  for i = 1, #actuals do
+    const binding? = mutable_out_binding(actuals[i].expr)
+    if binding then
+      const loc?, root? = self.locations[binding], self.lexical_roots[binding]
+      if loc and root then self:store(root, self:load(loc, span), span) end
+    end
   end
 end
 
@@ -215,6 +243,7 @@ local function Builder:produce(plan: checker.CallPlan, span: source.Span, inheri
     self:emit(op, outputs, span)
     if self.borrows then op:each_input(function(def: tir.Def) self:keep_owner(def, span) end) end
   end
+  self:sync_out_roots(plan.actuals, span)
   if output and output.want ~= 0 then
     return outputs, self:range(tir.RunSource.buffer(output.home), output.home.ty, nil, nil, span)
   end
@@ -316,11 +345,19 @@ local function Builder:expression(expr: checker.Expression, anchor: checker.Bind
     if #items > 0 then
       case items[#items].kind when expand() then return self:collect(ty, items, token), nil end
     end
-    const array = self:define(tir.Op.alloc_array(ty, #items), ty, token)
-    for i = 1, #items do
+    local count = #items
+    if count > 0 then
+      case items[count].kind
+      when call(plan) then
+        if #plan.results.fixed == 0 and not plan.results.tail then count = count - 1 end
+      end
+    end
+    const array = self:define(tir.Op.alloc_array(ty, count), ty, token)
+    for i = 1, count do
       const input = self:expression(items[i])
       self:emit(tir.Op.array_init(array, i, input), {}, items[i].span)
     end
+    if count < #items then self:expression(items[#items]) end
     return array, nil
   when adjust(inner, plan) then
     const borrows = adjustment_borrows(plan)

@@ -138,11 +138,9 @@ end
 local function Builder:bind(binding: checker.Binding, input: tir.Def)
   const home? = self.locations[binding]
   if home then self:store(home, input, input.span)
-  else
-    self.current.definitions[binding] = input
-    const root? = self.lexical_roots[binding]
-    if root then self:store(root, input, input.span) end
-  end
+  else self.current.definitions[binding] = input end
+  const root? = self.lexical_roots[binding]
+  if root then self:store(root, input, input.span) end
 end
 
 local function Builder:raise_error(input: tir.Def, mode: tir.TraceMode, span: source.Span)

@@ -1,0 +1,200 @@
+foreign import "runs_fixes_ffi.h"
+
+-- named_arguments@413: GC TValue out-parameter anchored after reordered named FFI call
+function ffi_named_gc_copyback(): integer
+  local raw: foreign TValue = nil
+  ffi.rf_reset_outparam_finalized {}
+  ffi.rf_write_gc_value { out = raw, state = L }
+  ffi.rf_collect { state = L }
+  if (ffi.rf_was_outparam_finalized {} as integer) ~= 0 then return -1 end
+  if (ffi.rf_is_userdata { value = raw } as integer) == 0 then return -2 end
+  return 1
+end
+
+function ffi_named_was_finalized(): integer
+  return ffi.rf_was_outparam_finalized {} as integer
+end
+
+-- flexible_returns@1023: surplus 0-return calls in locals, assigns, arrays, maps, for-in, returns
+local surplus_hits: integer = 0
+function zero_eff(): () surplus_hits = surplus_hits + 1 end
+function nil_eff(): nil zero_eff(); return nil end
+function take_opt(a: integer, b: integer?): integer
+  if b then return -1 end
+  return surplus_hits + a - 1
+end
+function stop_iter(): integer? return nil end
+function exercise_surplus(): integer
+  surplus_hits = 0
+  local n: integer = 1, zero_eff()
+  if n ~= 1 or surplus_hits ~= 1 then return -11 end
+  n = 2, zero_eff()
+  if n ~= 2 or surplus_hits ~= 2 then return -12 end
+  const xs: {integer} = { 1, zero_eff() }
+  if #xs ~= 1 or xs[1] ~= 1 or surplus_hits ~= 3 then return -13 end
+  const mp: {integer: integer} = { 1, zero_eff() }
+  if mp[1] ~= 1 or mp[2] ~= nil or surplus_hits ~= 4 then return -14 end
+  for _: integer in stop_iter, nil, nil, nil, zero_eff() do end
+  if surplus_hits ~= 5 then return -15 end
+  return take_opt(1, nil_eff())
+end
+function mapped_surplus_value(): integer
+  const f: function (integer, integer?): integer = take_opt
+  return f(1, nil_eff())
+end
+function return_surplus(): integer return surplus_hits, zero_eff() end
+function get_surplus_hits(): integer return surplus_hits end
+
+-- flexible_returns_finally@446: partial conversion reset, invalid surplus under finite demand, implicit/explicit tail
+local fin_count: integer = 0
+local function bad_flex(): (...: value) return 1, "not-an-integer", 3 end
+local function note_fin() fin_count = fin_count + 1 end
+function get_fin_count(): integer return fin_count end
+function recovered_fin(): (...: integer)
+  -- titan-lint: allow(extra-do-block-around-try)
+  do
+    defer note_fin()
+    return bad_flex()
+  catch
+    return 7, 8
+  end
+end
+function failed_in_catch_fin(): (...: integer)
+  -- titan-lint: allow(extra-do-block-around-try)
+  do
+    defer note_fin()
+    raise "body"
+  catch
+    return bad_flex()
+  end
+end
+function invalid_surplus_fin(f: function (): (integer, ...: integer)): (...: integer)
+  defer note_fin()
+  return f()
+end
+function implicit_tail_fin(good: value, bad_value: value): (...: integer)
+  defer note_fin()
+  return good, bad_value
+end
+function explicit_tail_fin(good: value, bad_value: value): (...: integer)
+  defer note_fin()
+  return good, (bad_value as integer)
+end
+
+-- flexible_returns@443: finite Lua-stack demand on compatible generic callables
+function invoke_finite(f: function (): (...: integer)): integer
+  const a?: integer, b?: integer = f()
+  if not a then return -1 end
+  if not b then return a as integer end
+  return (a as integer) * 10 + (b as integer)
+end
+
+-- spread_expressions@234: nil-fill finite misses vs strict misses on arrays and varargs
+function opt_arr_slice(): (integer?, integer?, integer?)
+  const items: {integer} = {7}
+  return ...items[1, 3]
+end
+function req_arr_slice(): integer
+  const items: {integer} = {7}
+  const first: integer, second: integer = ...items[1, 3]
+  return first + second
+end
+function strict_arr_slice(): {integer}
+  const items: {integer} = {7}
+  return {...items[1, 3]}
+end
+function opt_vararg_slice(...: integer): (integer?, integer?, integer?) return ...[1, 3] end
+function strict_vararg_slice(...: integer): {integer} return {...[1, 3]} end
+function req_vararg_slice(...: integer): integer
+  const first: integer, second: integer = ...[1, 3]
+  return first + second
+end
+
+-- variadic@386, @403, @416, @430, @442, @457: optional adjust-up across representations
+function opt_decl_i2f(...: integer): float
+  const x?: float = ...
+  if x then return x + 0.5 else return -1.0 end
+end
+function opt_assign_i2f(...: integer): float
+  local x?: float = nil
+  x = ...
+  if x then return x + 0.5 else return -1.0 end
+end
+function opt_ret_i2f(...: integer): float? return ... end
+local function take_opt_flt(a: float?): float
+  if a then return a + 0.5 else return -1.0 end
+end
+function opt_arg_i2f(...: integer): float return take_opt_flt(...) end
+function opt_decl_f2i(...: float): integer
+  const x?: integer = ...
+  if x then return x + 1 else return -1 end
+end
+function opt_decl_i2v(...: integer): value
+  const x?: value = ...
+  if x then return x else return -1 end
+end
+
+-- #2410 S0 diagnostic parity: contextual_value_calls@86, flexible_returns_acceptance@152,
+-- flexible_returns@723, spread_expressions@894
+record S0Callables
+  base: integer
+end
+function S0Callables.add(n: integer): integer return n + 10 end
+function S0Callables.identity<|T|>(item: T): T return item end
+function S0Callables:add_to(n: integer): integer return self.base + n end
+function S0Callables:echo<|T|>(item: T): T return item end
+
+union S0Choice
+  item(integer)
+  empty()
+end
+function s0_payload(choice: S0Choice): integer
+  case choice
+  when item(n) then return n
+  when empty() then return 0
+  end
+end
+function s0_call_wide(fn: function (...: value): (...: value), ...: value): (...: value)
+  return fn(...)
+end
+function s0_call_method(fn: function (value, ...: value): (...: value),
+                        receiver: value, ...: value): (...: value)
+  return fn(receiver, ...)
+end
+
+local function s0_projected(present: boolean): (...: integer)
+  if present then return 7, 8 end
+  return
+end
+function s0_required_projection(present: boolean): integer
+  const f: function (boolean): integer = s0_projected
+  return f(present)
+end
+function s0_optional_projection(present: boolean): integer?
+  const f: function (boolean): integer? = s0_projected
+  return f(present)
+end
+
+local function huge_201(): (...: integer)
+  const items: {integer} = {}
+  for i = 1, 201 do items[i] = i end
+  return ...items
+end
+function nonexact(): (...: value)
+  const boxed: value = huge_201
+  const f: function (): (...: value) = boxed
+  return f()
+end
+function s0_demand_probe(): value
+  local out: foreign TValue = nil
+  ffi.rf_push_demand_probe(L, out)
+  return out as value
+end
+
+function s0_impossible_array(): {integer}
+  const items: {integer} = {1}
+  return {...items[-9223372036854775808, 9223372036854775807]}
+end
+function s0_impossible_map(items: {integer: integer}): {integer: integer}
+  return {...items[-9223372036854775808, 9223372036854775807]}
+end

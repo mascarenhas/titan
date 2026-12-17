@@ -113,7 +113,8 @@ local function Flow:indirect(callee: tir.Def, sig: types.Signature, inputs: cons
       nargs = image:binary(add, nargs, image:cast(trunc, raw_n, i32))
     end
   end
-  const base = image:helper(abi.Helper.lua_call(), {state, boxed, snapshots, nargs, image:int(wanted), mode})
+  const lua_want = (output_tail and (output_tail.want ~= 0 or output_tail.inherit ~= nil)) and -1 or wanted
+  const base = image:helper(abi.Helper.lua_call(), {state, boxed, snapshots, nargs, image:int(lua_want), mode})
   local count = 0
   if output_tail then count = image:helper(abi.Helper.open_results(), {state,base,image:int(#outputs),want}) end
   const stride = image.spec.runtime_layout:structure("StackValue").size

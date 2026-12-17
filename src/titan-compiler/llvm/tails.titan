@@ -200,6 +200,26 @@ local function Flow:run_read(run: tir.Run, position: tir.Def, fill: boolean, ty:
   end
   image:position(present)
   image:location(self.body_scope,span)
+  if fill then
+    case run.source
+    when dots(home) then
+      const input, start = self:input_descriptor(home)
+      const count = image:binary(sub, image:tail_count(input), start)
+      const key = image:binary(add, self.values[run.first], index)
+      const offset = image:binary(sub, key, image:integer(1))
+      const in_range = image:block(self.fn)
+      image:branch(image:binary(57, offset, count), in_range, missing)
+      image:position(in_range)
+      image:location(self.body_scope, span)
+      local value = image:tail_load(input, run.element, image:binary(add, start, offset))
+      if not ty:same(run.element) then value = image:wrap(self.state, run.element, ty, value) end
+      image:store_result(self.state, output, ty, value)
+      image:jump(done)
+      image:position(done)
+      image:location(self.body_scope, span)
+      return image:load_result(output, ty)
+    end
+  end
   image:store_result(self.state,output,ty,self:read_selected(run,index,ty,span))
   image:jump(done)
   image:position(done)

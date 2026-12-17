@@ -119,6 +119,17 @@ local function Image:unbox(ty: types.Type, value: integer): integer
   return self:load(address, self:carrier(rep), self.spec.runtime_layout:structure("TValue").alignment)
 end
 
+local function expected_label(ty: types.Type, strict: boolean?): string
+  if strict then
+    case ty
+    when boolean() then return "boolean tag"
+    when integer() then return "integer tag"
+    when float() then return "float tag"
+    end
+  end
+  return ty:display()
+end
+
 local function Image:strict(fn: Function, state: integer, module: integer, from: types.Type, to: types.Type,
                             value: integer, span: source.Span?, scope: integer?): integer
   case from
@@ -127,7 +138,7 @@ local function Image:strict(fn: Function, state: integer, module: integer, from:
     return self:helper(abi.Helper.float_to_integer(),
                        {state, value, self:c_string(span.file.display_path), self:int(line), self:int(column)})
   end
-  return self:checked(fn, state, module, to, value, span, scope)
+  return self:checked(fn, state, module, to, value, span, scope, true)
 end
 
 local function Image:dynamic(fn: Function, state: integer, module: integer, ty: types.Type,
@@ -144,7 +155,7 @@ local function Image:dynamic(fn: Function, state: integer, module: integer, ty: 
 end
 
 local function Image:checked(fn: Function, state: integer, module: integer, ty: types.Type,
-                             value: integer, span: source.Span?, scope: integer?): integer
+                             value: integer, span: source.Span?, scope: integer?, strict: boolean?): integer
   case ty
   when value() then return value
   when foreign(ct) then
@@ -191,7 +202,7 @@ local function Image:checked(fn: Function, state: integer, module: integer, ty: 
     self:branch(self:binary(eq, kind, self:int(1)), done, present)
     self:position(present)
     if span and scope then self:location(scope, span) end
-    const item = self:checked(fn, state, module, base, value, span, scope)
+    const item = self:checked(fn, state, module, base, value, span, scope, strict)
     if result ~= value then self:box(state, result, base, item) end
     self:jump(done)
     self:position(done)
@@ -209,7 +220,7 @@ local function Image:checked(fn: Function, state: integer, module: integer, ty: 
   end
   const actual = self:external("titan_value_kind", i32, {ptr}, {value})
   const expected = ty
-  self:require(fn, self:binary(eq, actual, self:int(type_id(expected))), state, value, expected:display(), span, scope)
+  self:require(fn, self:binary(eq, actual, self:int(type_id(expected))), state, value, expected_label(expected, strict), span, scope)
   case expected
   when nominal(id) then
     const object = self:unbox(expected, value)

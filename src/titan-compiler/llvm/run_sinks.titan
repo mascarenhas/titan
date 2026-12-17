@@ -95,15 +95,13 @@ end
 local function Flow:collect(ty: types.Type, fixed: const {tir.Def}, rest: tir.Append?, span: source.Span): integer
   const image = self.image
   const used = image:integer(#fixed)
+  local array = false
+  case ty when array() then array = true end
   local count = image:integer(0)
-  if rest then count = self:extent(self.values[rest.run.count],rest.plan.first,used,image:int(-1),2,span) end
+  if rest then count = self:extent(self.values[rest.run.count],rest.plan.first,used,image:int(-1),array and 2 or 3,span) end
   const base = image:helper(abi.Helper.values_open(),{self.state,image:int(1)})
   local collection: integer
-  local array = false
-  case ty
-  when array() then
-    array = true
-    collection = self:make_vector(ty,image:binary(add,used,count),base)
+  if array then collection = self:make_vector(ty,image:binary(add,used,count),base)
   else collection = image:helper(abi.Helper.map_new(),{self.state,base}) end
   for i = 1, #fixed do
     const input = fixed[i]

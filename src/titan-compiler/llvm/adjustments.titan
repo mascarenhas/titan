@@ -174,21 +174,22 @@ local function Image:adapter_component(fn: Function, state: integer, module: int
 end
 
 local function Image:method_adapter(fn: Function, mapping: types.MethodMapping, span: source.Span?,
-                                    scope: integer?)
+                                    scope: integer?, label: string?)
   -- The checker alpha-aligns the adapter's method parameters to the
   -- required declaration. Without a plan, the original binder still owns them.
   local scheme? = mapping.source.scheme
   if mapping.adapter then scheme = mapping.target.scheme end
-  self:adaptation(fn, mapping.source.erased, mapping.target.erased, mapping.adapter, mapping.source, nil, span, scheme, scope)
+  self:adaptation(fn, mapping.source.erased, mapping.target.erased, mapping.adapter, mapping.source, nil, span, scheme, scope, label)
 end
 
 local function Image:adaptation(fn: Function, source_sig: types.Signature, target: types.Signature,
                                adapter: types.CallableAdapter?, method: types.Callable?, relay: Relay?, site: source.Span?,
-                               scheme: types.Scheme?, scope: integer?)
+                               scheme: types.Scheme?, scope: integer?, label: string?)
   self:start(fn)
   const state, module = self:parameter(fn, 0), self:parameter(fn, 1)
   const active_scope? = relay and relay.scope or scope
   const span? = relay and relay.span or site
+  const adapter_label = relay and relay.display or label or (method and method.name or "callable")
   if active_scope and span then self:location(active_scope, span) end
   const fixed_roots = #source_sig.inputs + #source_sig.results + #target.results
   const extra = (source_sig.vararg and 200 or 0) + (source_sig.flex and 200 or 0) + (target.flex and 200 or 0)
@@ -234,7 +235,7 @@ local function Image:adaptation(fn: Function, source_sig: types.Signature, targe
     if i > #target.inputs and target.vararg then
       const at = self:binary(add,start,self:integer(i - #target.inputs - 1))
       value = self:fixed_from_tail(fn,state,module,varargs,at,target.vararg,ty,
-                                  applied_target.vararg,applied_source.inputs[i],adapter.inputs[i],span)
+                                  applied_target.vararg,applied_source.inputs[i],adapter.inputs[i],span,adapter_label,i,false)
     else
       value = self:adapter_component(fn, state, module, i, target.inputs, ty, actuals,
                       applied_target.inputs, applied_source.inputs[i], adapter and adapter.inputs, span)
@@ -300,7 +301,7 @@ local function Image:adaptation(fn: Function, source_sig: types.Signature, targe
     local value: integer
     if i > #source_sig.results and source_sig.flex then
       value = self:fixed_from_tail(fn,state,module,incoming,self:integer(i - #source_sig.results - 1),source_sig.flex,ty,
-                                  applied_source.flex,applied_target.results[i],adapter.outputs[i],span)
+                                  applied_source.flex,applied_target.results[i],adapter.outputs[i],span,adapter_label,i,true)
     else
       value = self:adapter_component(fn, state, module, i, source_sig.results, ty, produced,
                       applied_source.results, applied_target.results[i], adapter and adapter.outputs, span)

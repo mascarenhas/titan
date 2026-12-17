@@ -27,7 +27,7 @@ TITAN_RUNTIME_FUNC int titan_tail_budget(int want, lua_Integer used, int prefix)
 TITAN_RUNTIME_FUNC lua_Integer titan_tail_extent(lua_State *L, lua_Unsigned count, lua_Integer skip,
     lua_Integer used, int want, int sink, const char *file, int line, int column);
 TITAN_RUNTIME_FUNC lua_Integer titan_argument_count(lua_State *L, int fixed);
-TITAN_RUNTIME_FUNC int titan_flex_want(lua_State *L, int fixed);
+TITAN_RUNTIME_FUNC int titan_flex_want(lua_State *L, int fixed, const char *name);
 TITAN_RUNTIME_FUNC lua_Integer titan_open_results(lua_State *L, ptrdiff_t base, int prefix, int want);
 TITAN_RUNTIME_FUNC void titan_stack_argument(lua_State *L, int index, int expected, int strict, TValue *out);
 TITAN_RUNTIME_FUNC void titan_cell_new(lua_State *L, ptrdiff_t root, const TValue *initial);

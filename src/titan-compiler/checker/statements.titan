@@ -91,7 +91,11 @@ local function Frame:bind(is_const: boolean, names: const {syntax.Binding},
   const annotations: {types.Type} = {}
   for i = 1, #names do
     const annotation? = names[i].annotation
-    if annotation then annotations[i] = self.state:storage_type(names[i].name, annotation) end
+    if annotation then
+      local ty? = self.state:storage_type(names[i].name, annotation)
+      if ty and names[i].preserve_option then ty = ty:optional() end
+      annotations[i] = ty
+    end
   end
   const values? = self:values(expressions, #names, annotations, true)
   const empty = #expressions == 0

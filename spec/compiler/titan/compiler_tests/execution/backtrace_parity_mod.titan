@@ -1,0 +1,51 @@
+foreign import "lauxlib.h"
+
+-- L78: public and private foreign Titan bodies show ordinary qualified names
+foreign function public_failure(state: *lua_State): int
+  return ffi.luaL_error(state, "public foreign body")
+end
+
+local foreign function private_failure(state: *lua_State): int
+  return ffi.luaL_error(state, "private foreign body")
+end
+
+function public_foreign_case()
+  public_failure(L)
+end
+
+function private_foreign_case()
+  private_failure(L)
+end
+
+-- L190: unified Lua<->Titan frame intermingling with 3 apply frames preserved even at -O2
+function apply_chain(f: function (integer): integer, n: integer): integer
+  return f(n)
+end
+
+function boom_chain(_: integer): integer
+  const x: value = {}
+  return x
+end
+
+-- L328: method frame shown as Module.Point:bad (colon, single logical frame, no separators)
+record Point
+  x: integer
+end
+
+function Point:bad(): integer
+  const v: value = {}
+  return v
+end
+
+function run_point_bad(p: Point): integer
+  return p:bad()
+end
+
+-- L363: anonymous function defined on line 46, throwing on line 48
+function run_anon_error(): integer
+  const f: function (): integer = function (): integer
+    const v: value = {}
+    return v
+  end
+  return f()
+end

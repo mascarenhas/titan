@@ -1294,3 +1294,154 @@ function exact(v: value): integer return skip<|integer|>(fl<|integer|>(v)) end
     expect_verify_error(build_proj_mod(arr_int:optional()), "Adjustment")
   end
 end
+
+function test_item58_void_literal_negative_prefix_and_typed_option_dots(_: test.Context)
+  const sem = semantic([[
+local hits: integer = 0
+local function zero(): () hits = hits + 1 end
+function arr_void(): {integer} return { 1, zero() } end
+function arr_only_void(): {integer} return { zero() } end
+function map_void(): {integer: integer} return { 1, zero() } end
+
+local function note() hits = hits + 1 end
+function defer_neg_prefix(f: function(): (integer, ...: integer)): (...: integer)
+  defer note()
+  return f()
+end
+
+function typed_opt_dots(...: integer): float?
+  const x?: float = ...
+  return x
+end
+function bare_opt_dots(...: integer): integer?
+  const x? = ...
+  return x
+end
+]])
+  const phys = ok(physical.lower(sem, active)).ir
+  ok(verifier.physical(phys, active))
+
+  -- Trailing 0-return calls in array/map literals emit exact element count and still invoke zero().
+  const find_fn = function(name: string): tir.Func
+    for i = 1, #phys.functions do
+      if phys.functions[i].symbol.name == name then return phys.functions[i] end
+    end
+    raise "missing function " .. name
+  end
+
+  const check_arr = function(name: string, expected_count: integer)
+    const fn = find_fn(name)
+    local saw_alloc, saw_zero = false, false
+    for i = 1, #fn.blocks do
+      const body = fn.blocks[i]:body()
+      case body.terminator
+      when invoke(op) then
+        case op
+        when alloc_array(_, n) then test.assert(n == expected_count); saw_alloc = true
+        when native_call(sym) then if sym.name == "zero" then saw_zero = true end
+        end
+      end
+    end
+    test.assert(saw_alloc and saw_zero)
+  end
+  check_arr("arr_void", 1)
+  check_arr("arr_only_void", 0)
+
+  do
+    const fn = find_fn("map_void")
+    local map_inits, saw_zero = 0, false
+    for i = 1, #fn.blocks do
+      const body = fn.blocks[i]:body()
+      for j = 1, #body.instructions do
+        case body.instructions[j].op when map_init() then map_inits = map_inits + 1 end
+      end
+      case body.terminator
+      when invoke(op) then
+        case op
+        when map_init() then map_inits = map_inits + 1
+        when native_call(sym) then if sym.name == "zero" then saw_zero = true end
+        end
+      end
+    end
+    test.assert(map_inits == 1 and saw_zero)
+  end
+
+  -- Inherited flexible budget prefix is -1 when callee fixed prefix exceeds caller remaining fixed slots.
+  do
+    const fn = find_fn("defer_neg_prefix")
+    local saw_prefix_neg1 = false
+    for i = 1, #fn.blocks do
+      case fn.blocks[i]:body().terminator
+      when invoke(op) then
+        case op
+        when indirect(_, _, _, _, _, flex) then
+          if flex and flex.inherit and flex.prefix == -1 then saw_prefix_neg1 = true end
+        end
+      end
+    end
+    test.assert(saw_prefix_neg1)
+  end
+
+  -- Forged negative prefix below -#sig.results is rejected by verifier.physical with ResultBudget.
+  do
+    const base_mod = ok(physical.lower(semantic([[
+function bad_prefix(f: function(): (integer, ...: integer)): (...: integer) return f() end
+]]), active)).ir
+    const orig = base_mod.functions[1]
+    const bmap: {tir.Block: tir.Block} = {}
+    const nblocks: {tir.Block} = {}
+    for i = 1, #orig.blocks do
+      const nb = tir.Block(orig.blocks[i].span)
+      bmap[orig.blocks[i]], nblocks[i] = nb, nb
+    end
+    const remap_edge = function(e: tir.Edge): tir.Edge return tir.Edge(bmap[e.target], e.arguments) end
+    const remap_exit = function(e: tir.ExitEdge): tir.ExitEdge
+      return tir.ExitEdge(e.produced, remap_edge(e.continuation))
+    end
+    for i = 1, #orig.blocks do
+      const body = orig.blocks[i]:body()
+      local term = body.terminator
+      case term
+      when invoke(op, normal, failure, abandoned, op_span) then
+        local new_op = op
+        case op
+        when indirect(callee, sig, args, req, inp, flex, raw_t) then
+          if flex then
+            const forged = tir.Flex(flex.home, flex.want, flex.inherit, -2)
+            new_op = tir.Op.indirect(callee, sig, args, req, inp, forged, raw_t)
+          end
+        end
+        term = tir.Term.invoke(new_op, remap_exit(normal), remap_exit(failure),
+                               abandoned and remap_edge(abandoned), op_span)
+      when jump(edge) then term = tir.Term.jump(remap_edge(edge))
+      when branch(cond, yes, no) then term = tir.Term.branch(cond, remap_edge(yes), remap_edge(no))
+      end
+      nblocks[i]:seal(tir.Body(body.parameters, body.instructions, term, body.scope, body.inline_frame, body.root_frame))
+    end
+    const forged_fn = tir.Func(orig.symbol, orig.role, orig.signature, bmap[orig.entry], nblocks as const {tir.Block},
+                               orig.homes, orig.regions)
+    const forged_mod = tir.TirModule(base_mod.name, base_mod.target, base_mod.phase, base_mod.declared,
+                                     base_mod.requirements, {forged_fn}, base_mod.environment, base_mod.adapters,
+                                     base_mod.local_entries, base_mod.imported_layouts, base_mod.local_layouts,
+                                     base_mod.c_declarations, base_mod.source_shapes, base_mod.witnesses,
+                                     base_mod.method_sites, base_mod.local_surface)
+    expect_verify_error(forged_mod, "ResultBudget")
+  end
+
+  -- const x?: float = ... sets fill = true; bare const x? = ... keeps fill = false.
+  const check_fill = function(name: string, want_fill: boolean)
+    const fn = find_fn(name)
+    local saw = false
+    for i = 1, #fn.blocks do
+      const body = fn.blocks[i]:body()
+      for j = 1, #body.instructions do
+        case body.instructions[j].op when run_read(_, _, fill) then test.assert(fill == want_fill); saw = true end
+      end
+      case body.terminator
+      when invoke(op) then case op when run_read(_, _, fill) then test.assert(fill == want_fill); saw = true end end
+    end
+    test.assert(saw)
+  end
+  check_fill("typed_opt_dots", true)
+  check_fill("bare_opt_dots", false)
+end
