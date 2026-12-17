@@ -54,8 +54,7 @@ local function scalar_shape(from: types.Type, to: types.Type, plan: types.Conver
   when identity() then return from:same(to)
   when present() then return from ~= from:required() and from:required():same(to)
   when strict(target) then
-    return (to:same(target) or to:same(value_type)) and
-           (from:same(value_type) or (from:same(float_type) and to:same(integer_type)))
+    return to:same(target) and (from:same(value_type) or (from:same(float_type) and to:same(integer_type)))
   when dynamic(target) then return from:same(value_type) and to:same(target)
   when test(target) then return target:same(boolean_type) and to:same(target)
   when int_to_float() then return from:same(integer_type) and to:same(float_type)
@@ -157,10 +156,20 @@ local function Module:adapter(plan: types.CallableAdapter, test_only: boolean, s
   self:adapter_slots(source_sig.results, source_sig.flex, target.results, target.flex, plan.outputs, true, test_only, span)
 end
 
-local function Module:adjustment(from: types.Type, to: types.Type, plan: types.Adjustment, test_only: boolean, span: source.Span?)
+local function Module:adjustment(from: types.Type, to: types.Type, plan: types.Adjustment, test_only: boolean,
+                                 span: source.Span?, projection: boolean?)
   case plan
   when scalar(step) then
     if scalar_shape(from, to, step) then return end
+    if projection and self.physical and not test_only and from:same(value_type) and to:same(value_type) then
+      case step
+      when strict(target) then
+        case target
+        when array() then return
+        when map() then return
+        end
+      end
+    end
     if test_only then
       case step
       when foreign(pointer) then

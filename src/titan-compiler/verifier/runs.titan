@@ -122,7 +122,7 @@ local function Graph:append(rest: tir.Append, target: types.Type, frame: tir.Inl
   const plan = rest.plan.element
   if rest.plan.first < 1 or plan.nil_fill ~= nil or not plan.source_type:same(rest.run.element) or
      not plan.target_type:same(target) then raise problem(span, "OpenRun", "invalid open result projection") end
-  self.module:adjustment(plan.source_type, target, plan.adjustment, false, span)
+  self.module:adjustment(plan.source_type, target, plan.adjustment, false, span, true)
 end
 
 local function Graph:run_operation(op: tir.Op, outputs: const {tir.Def}, span: source.Span, frame: tir.InlineFrame?)
@@ -161,7 +161,7 @@ local function Graph:run_operation(op: tir.Op, outputs: const {tir.Def}, span: s
     self:flex_home(home, frame, span); no_result(outputs, span)
     operand(plan.source_type, physical, value)
     if not home.ty:same(plan.target_type) then raise problem(span, "TailElement", "wrong flexible destination") end
-    self.module:adjustment(plan.source_type, plan.target_type, plan.adjustment, false, span)
+    self.module:adjustment(plan.source_type, plan.target_type, plan.adjustment, false, span, true)
   when flex_append(home, rest) then
     self:flex_home(home, frame, span); no_result(outputs, span)
     self:append(rest, home.ty, frame, span)

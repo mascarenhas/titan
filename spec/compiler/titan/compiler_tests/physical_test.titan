@@ -1108,3 +1108,189 @@ function open_proj(): integer return consume_open(spread_gen(42)) end
   end
   test.assert(saw_synth_roots and saw_array_guard and saw_raw_id)
 end
+
+function test_generic_finite_ingress_and_strict_convert_soundness(_: test.Context)
+  const source_text = [[
+local function skip<|T|>(_: T): integer return 11 end
+local function both<|T|>(_: T, _: T): integer return 12 end
+local function direct<|T|>(first: T, ...: T): integer return #... + 21 end
+local function fl<|T|>(v: T): (...: T) return v, v end
+local function any(v: value): (...: value) return v, v end
+local function pair(v: value): (value, value) return v, v end
+local function odd(v: value): (value, ...: value) return v, v end
+local function empty(): (...: value) return end
+function fixed2(v: value): integer return both<|integer|>(pair(v)) end
+function flex1(v: value): integer return skip<|integer|>(any(v)) end
+function flex2(v: value): integer return both<|integer|>(any(v)) end
+function dots(...: value): integer return skip<|integer|>(...) end
+function cut(...: value): integer return skip<|integer|>(...[1, 1]) end
+function box(v: value): integer local a: {value} = {v}; return skip<|integer|>(...a) end
+function mix(v: value): integer return direct<|integer|>(odd(v)) end
+function mixed(v: value): integer return direct<|integer|>(any(v)) end
+function no2(): integer return both<|integer|>(empty()) end
+function cast1(v: value): integer return skip<|integer|>(v as integer) end
+function midcast(v: value): integer return skip<|integer|>((any(v)) as integer) end
+function plain(v: value): integer local x: integer = v; return skip<|integer|>(x) end
+function exact(v: value): integer return skip<|integer|>(fl<|integer|>(v)) end
+]]
+  const ir = ok(physical.lower(semantic(source_text), active)).ir
+  const peeled_fns: {string: boolean} = {
+    ["fixed2"] = true, ["flex1"] = true, ["flex2"] = true, ["dots"] = true, ["cut"] = true,
+    ["box"] = true, ["mix"] = true, ["mixed"] = true, ["no2"] = true,
+  }
+  const strict_fns: {string: boolean} = {
+    ["cast1"] = true, ["midcast"] = true, ["plain"] = true, ["exact"] = true,
+  }
+  local checked_peeled, checked_strict = 0, 0
+  for i = 1, #ir.functions do
+    const fn = ir.functions[i]
+    local has_check = false
+    for j = 1, #fn.blocks do
+      case fn.blocks[j]:body().terminator
+      when invoke(op) then
+        case op
+        when convert(_, plan) then
+          case plan
+          when strict() then has_check = true
+          when dynamic() then has_check = true
+          when present() then has_check = true
+          end
+        end
+      end
+    end
+    if peeled_fns[fn.symbol.name] then
+      test.assert(not has_check, "unexpected strict check in " .. fn.symbol.name)
+      checked_peeled = checked_peeled + 1
+    elseif strict_fns[fn.symbol.name] then
+      test.assert(has_check, "missing strict check in " .. fn.symbol.name)
+      checked_strict = checked_strict + 1
+    end
+  end
+  test.assert(checked_peeled == 9 and checked_strict == 4)
+
+  -- Forged negative controls for B2: strict(T) -> value is NEVER valid in Op.convert
+  -- (semantic or physical), Op.adjust, or non-container physical projections.
+  const runtime = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf",
+      {target.Scalar("int", 32, 4, 3, true), target.Scalar("lua_Integer", 64, 8, 5, true)},
+      {target.RecordLayout("UValue", 16, 8, {}), target.RecordLayout("TValue", 16, 8, {})})
+  const spec = target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), runtime,
+      strings.rep("a", 32))
+  const file = source.SourceFile("bad.titan", "/src/bad.titan", "function f(x: value): value return x end", 1)
+  const span = source.Span(file, 1, 4)
+  const int_t = types.Type.integer()
+  const arr_int = types.Type.array(types.Qualifier.mutable(), int_t)
+  const val_t = types.Type.value()
+  const str_t = types.Type.string()
+  const col_r = abi.Rep.collectable()
+  const box_r = abi.Rep.boxed()
+  const sig = types.Signature({val_t}, nil, {val_t}, nil)
+  const sym = types.Callable("app", nil, "f", {"x"}, nil, sig, sig)
+  const view = types.InterfaceSnapshot("app", spec.abi_key, {types.Export.func(sym)}, {}, {}, {}, {})
+
+  -- (1) Semantic Op.convert(x: value, strict(integer)) -> value MUST reject with Conversion.
+  do
+    const entry, normal, handler = tir.Block(span), tir.Block(span), tir.Block(span)
+    const p, t = tir.Def(val_t, nil, span), tir.Def(str_t, nil, span)
+    const r, s = tir.Def(val_t, nil, span), tir.Def(str_t, nil, span)
+    const prod, res, x = tir.Def(val_t, nil, span), tir.Def(val_t, nil, span), tir.Def(val_t, nil, span)
+    handler:seal(tir.Body({r, s}, {}, tir.Term.propagate(r, s)))
+    normal:seal(tir.Body({res}, {}, tir.Term.ret({res})))
+    entry:seal(tir.Body({x}, {}, tir.Term.invoke(
+      tir.Op.convert(x, types.Conversion.strict(int_t)),
+      tir.ExitEdge({prod}, tir.Edge(normal, {prod})),
+      tir.ExitEdge({p, t}, tir.Edge(handler, {p, t})), nil, span)))
+    const fn = tir.Func(sym, tir.Role.body(), nil, entry, {entry, normal, handler}, {}, {})
+    const bad = tir.TirModule("app", spec, tir.Phase.semantic(), view, {}, {fn}, nil, {}, {}, {}, {})
+    case verifier.semantic(bad, active)
+    when failed(issues) then
+      test.assert(#issues >= 1)
+      case issues[1].reason
+      when located(problem) then test.assert(problem.label == "Conversion", problem.label)
+      when external(_, label) then test.assert(label == "Conversion", label)
+      end
+    else raise "expected semantic Conversion rejection"
+    end
+  end
+
+  -- (2) Physical Op.convert(x: value, strict({integer})) -> value MUST reject with Conversion.
+  -- (3) Physical Op.adjust(x: value, value, scalar(strict({integer}))) -> value MUST reject with Adjustment.
+  const phys_base = ok(physical.lower(semantic([[function f(x: value): value return x end]]), active)).ir
+  const phys_orig = phys_base.functions[1]
+  const phys_params = phys_orig.entry:body().parameters
+  const phys_x = phys_params[#phys_params]
+  const make_phys = function(use_adjust: boolean): tir.TirModule
+    const entry, normal, handler = tir.Block(span), tir.Block(span), tir.Block(span)
+    const p, t = tir.Def(val_t, box_r, span), tir.Def(str_t, col_r, span)
+    const r, s = tir.Def(val_t, box_r, span), tir.Def(str_t, col_r, span)
+    const prod, res = tir.Def(val_t, box_r, span), tir.Def(val_t, box_r, span)
+    handler:seal(tir.Body({r, s}, {}, tir.Term.propagate(r, s)))
+    normal:seal(tir.Body({res}, {}, tir.Term.ret({res})))
+    local op: tir.Op
+    if use_adjust then op = tir.Op.adjust(phys_x, val_t, types.Adjustment.scalar(types.Conversion.strict(arr_int)))
+    else op = tir.Op.convert(phys_x, types.Conversion.strict(arr_int)) end
+    entry:seal(tir.Body(phys_params, {}, tir.Term.invoke(
+      op,
+      tir.ExitEdge({prod}, tir.Edge(normal, {prod})),
+      tir.ExitEdge({p, t}, tir.Edge(handler, {p, t})), nil, span)))
+    const fn = tir.Func(phys_orig.symbol, phys_orig.role, phys_orig.signature, entry,
+                        {entry, normal, handler}, {}, {})
+    return tir.TirModule(phys_base.name, phys_base.target, phys_base.phase, phys_base.declared,
+                         phys_base.requirements, {fn}, phys_base.environment, phys_base.adapters,
+                         phys_base.local_entries, phys_base.imported_layouts, phys_base.local_layouts,
+                         phys_base.c_declarations, phys_base.source_shapes, phys_base.witnesses,
+                         phys_base.method_sites, phys_base.local_surface)
+  end
+  expect_verify_error(make_phys(false), "Conversion")
+  expect_verify_error(make_phys(true), "Adjustment")
+
+  -- (4) Physical projection (flex_push) with non-container strict(integer) -> value MUST reject with Adjustment,
+  --     while valid container strict({integer}) -> value passes verifier.physical.
+  do
+    const base_mod = ok(physical.lower(semantic([[function g(x: value): (...: value) return x end]]), active)).ir
+    const orig = base_mod.functions[1]
+    const build_proj_mod = function(guard_ty: types.Type): tir.TirModule
+      const bmap: {tir.Block: tir.Block} = {}
+      const nblocks: {tir.Block} = {}
+      for i = 1, #orig.blocks do
+        const nb = tir.Block(orig.blocks[i].span)
+        bmap[orig.blocks[i]], nblocks[i] = nb, nb
+      end
+      const remap_edge = function(e: tir.Edge): tir.Edge return tir.Edge(bmap[e.target], e.arguments) end
+      const remap_exit = function(e: tir.ExitEdge): tir.ExitEdge
+        return tir.ExitEdge(e.produced, remap_edge(e.continuation))
+      end
+      local replaced = false
+      for i = 1, #orig.blocks do
+        const body = orig.blocks[i]:body()
+        local term = body.terminator
+        case term
+        when invoke(op, normal, failure, abandoned, op_span) then
+          local new_op = op
+          case op
+          when flex_push(home, val, _) then
+            const adj = types.Adjustment.scalar(types.Conversion.strict(guard_ty))
+            new_op = tir.Op.flex_push(home, val, types.Projection(val_t, val_t, adj, nil))
+            replaced = true
+          end
+          term = tir.Term.invoke(new_op, remap_exit(normal), remap_exit(failure),
+                                 abandoned and remap_edge(abandoned), op_span)
+        when jump(edge) then term = tir.Term.jump(remap_edge(edge))
+        when branch(cond, yes, no) then term = tir.Term.branch(cond, remap_edge(yes), remap_edge(no))
+        end
+        nblocks[i]:seal(tir.Body(body.parameters, body.instructions, term, body.scope, body.inline_frame, body.root_frame))
+      end
+      test.assert(replaced)
+      const fn = tir.Func(orig.symbol, orig.role, orig.signature, bmap[orig.entry], nblocks as const {tir.Block},
+                          orig.homes, orig.regions)
+      return tir.TirModule(base_mod.name, base_mod.target, base_mod.phase, base_mod.declared,
+                           base_mod.requirements, {fn}, base_mod.environment, base_mod.adapters,
+                           base_mod.local_entries, base_mod.imported_layouts, base_mod.local_layouts,
+                           base_mod.c_declarations, base_mod.source_shapes, base_mod.witnesses,
+                           base_mod.method_sites, base_mod.local_surface)
+    end
+    ok(verifier.physical(build_proj_mod(arr_int), active))
+    expect_verify_error(build_proj_mod(int_t), "Adjustment")
+    expect_verify_error(build_proj_mod(arr_int:optional()), "Adjustment")
+  end
+end

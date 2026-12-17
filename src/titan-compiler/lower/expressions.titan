@@ -96,7 +96,7 @@ local function Builder:project(actuals: const {checker.Actual}, slots: const {ch
     if fresh then
       cursor, values[i] = fresh, fresh
     elseif i == #actuals then
-      projected, rest = self:flatten(actual.expr, nil, i, nil)
+      projected, rest = self:flatten(actual.expr, nil, i, nil, true)
       if projected[1] then values[i] = self:adjust(projected[1], actual.conversion, actual.expr.span, true) end
     else
       const value? = self:expression(actual.expr)

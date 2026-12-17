@@ -1,8 +1,9 @@
 -- Keep the setup tuple outside the close region. The optional fourth
 -- component closes an established iteration, not a failed setup expression.
-local function Builder:apply(input: tir.Def, ty: types.Type, plan: types.Adjustment, span: source.Span): tir.Def
+local function Builder:apply(input: tir.Def, ty: types.Type, plan: types.Adjustment, span: source.Span,
+                             implicit: boolean?): tir.Def
   case plan
-  when scalar(step) then return self:adjust(input, step, span)
+  when scalar(step) then return self:adjust(input, step, span, implicit)
   when from_foreign(target) then return self:define(tir.Op.from_foreign(input, target), ty, span)
   else return self:define(tir.Op.adjust(input, ty, plan), ty, span) end
 end

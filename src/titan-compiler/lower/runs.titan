@@ -69,7 +69,8 @@ local function Builder:projection(run: tir.Run, index: integer, fill: boolean, s
 end
 
 local function Builder:apply_projection(input: tir.Def, projection: types.Projection,
-                                         anchor: checker.Binding?, span: source.Span): tir.Def
+                                         anchor: checker.Binding?, span: source.Span,
+                                         implicit: boolean?): tir.Def
   local plan = projection.adjustment
   case plan
   when optional(absence, _, inner) then
@@ -80,7 +81,7 @@ local function Builder:apply_projection(input: tir.Def, projection: types.Projec
   end
   case plan
   when borrow(target) then return self:borrowed_value(input, target, anchor, span)
-  else return self:apply(input, projection.target_type, plan, span) end
+  else return self:apply(input, projection.target_type, plan, span, implicit) end
 end
 
 -- Exactly one call or spread supplies the finite prefix and optional rest.
@@ -88,7 +89,7 @@ end
 -- first as-yet-unconsumed dynamic position, never at the first fixed result.
 local function Builder:expand(expr: checker.Expression, input: checker.Expression, slots: const {types.Projection},
                                open: types.OpenRun?, bindings: (const {checker.Binding})?, offset: integer,
-                               inherit: tir.Home?): (const {tir.Def}, tir.Append?)
+                               inherit: tir.Home?, implicit: boolean?): (const {tir.Def}, tir.Append?)
   local fixed: const {tir.Def} = {}
   local run: tir.Run?
   case input.kind
@@ -108,7 +109,7 @@ local function Builder:expand(expr: checker.Expression, input: checker.Expressio
       self:emit(tir.Op.flex_push(inherit, value, projection), {}, expr.span)
     else
       const binding? = bindings and bindings[destination]
-      values[i] = self:apply_projection(value, projection, binding and binding.borrow, expr.span)
+      values[i] = self:apply_projection(value, projection, binding and binding.borrow, expr.span, implicit)
     end
   end
   const rest? = open and tir.Append(run, open)
@@ -116,9 +117,9 @@ local function Builder:expand(expr: checker.Expression, input: checker.Expressio
 end
 
 local function Builder:flatten(expr: checker.Expression, bindings: (const {checker.Binding})?, offset: integer,
-                                inherit: tir.Home?): (const {tir.Def}, tir.Append?)
+                                inherit: tir.Home?, implicit: boolean?): (const {tir.Def}, tir.Append?)
   case expr.kind
-  when expand(input, slots, open) then return self:expand(expr, input, slots, open, bindings, offset, inherit)
+  when expand(input, slots, open) then return self:expand(expr, input, slots, open, bindings, offset, inherit, implicit)
   when tail_value(input, plan) then
     const value = self:expression(input)
     self:emit(tir.Op.flex_push(inherit, value, plan), {}, expr.span)

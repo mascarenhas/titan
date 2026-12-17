@@ -1103,6 +1103,24 @@ local function gen_sum_arr(...: {integer}): integer return ...[1][1] + ...[2][1]
 function gen_via_args(present: boolean): integer return gen_sum_arr(gen_opt<|integer|>(present, 20, 22)) end
 function gen_via_ctor(): {{integer}} return {gen_opt<|integer|>(true, 20, 22)} end
 
+local function gen_skip<|T|>(_: T): integer return 11 end
+local function gen_both<|T|>(_: T, _: T): integer return 12 end
+local function gen_direct<|T|>(first: T, ...: T): integer return #... + 21 end
+local function gen_any(v: value): (...: value) return v, v end
+local function gen_pair(v: value): (value, value) return v, v end
+local function gen_odd(v: value): (value, ...: value) return v, v end
+local function gen_empty(): (...: value) return end
+local function gen_typed_fl<|T|>(v: T): (...: T) return v, v end
+function gen_finite_pair(v: value): integer return gen_both<|integer|>(gen_pair(v)) end
+function gen_finite_flex(v: value): integer return gen_both<|integer|>(gen_any(v)) end
+function gen_finite_dots(...: value): integer return gen_skip<|integer|>(...) end
+function gen_finite_box(v: value): integer local a: {value} = {v}; return gen_skip<|integer|>(...a) end
+function gen_finite_mix(v: value): integer return gen_direct<|integer|>(gen_odd(v)) end
+function gen_finite_mixed(v: value): integer return gen_direct<|integer|>(gen_any(v)) end
+function gen_finite_empty(): integer return gen_both<|integer|>(gen_empty()) end
+function gen_finite_cast(v: value): integer return gen_skip<|integer|>((gen_any(v)) as integer) end
+function gen_finite_exact(v: value): integer return gen_skip<|integer|>(gen_typed_fl<|integer|>(v)) end
+
 function main(args: {string}): integer
   return 63
 end
