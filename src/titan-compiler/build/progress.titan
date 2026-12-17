@@ -48,11 +48,13 @@ interface Progress
   function plan(total: integer)
   function module_begin(name: string)
   function module_phase(name: string, phase: string, detail: string?)
+  function module_checked(name: string)
   function module_done(name: string, check_only: boolean?)
   function module_failed(name: string)
   function up_to_date()
   function up_to_date_drained()
   function link_begin(name: string)
+  function link_phase(name: string, phase: string)
   function link_done(name: string)
   function link_failed(name: string)
   function link_up_to_date(name: string)
@@ -275,6 +277,8 @@ record ProgressReporter
   local const order: {string}
   local const links: {string}
   local const link_hits: {string}
+  local const queue: {string}
+  local const drain_waiters: {function()}
   local total: integer?
   local completed: integer
   local compiled: integer
@@ -285,6 +289,8 @@ record ProgressReporter
   local events: integer
   local drawn: boolean
   local closed: boolean
+  local flushing: boolean
+  local broken: boolean
 end
 
 local function default_stderr_writer(text: string)
@@ -315,6 +321,8 @@ function progress_reporter(mode: ProgressMode, policy: ProgressPolicy,
     order = {},
     links = {},
     link_hits = {},
+    queue = {},
+    drain_waiters = {},
     total = nil,
     completed = 0,
     compiled = 0,
@@ -325,6 +333,8 @@ function progress_reporter(mode: ProgressMode, policy: ProgressPolicy,
     events = 0,
     drawn = false,
     closed = false,
+    flushing = false,
+    broken = false,
   }
 end
 
@@ -371,14 +381,53 @@ function ProgressReporter:has_events(): boolean
   return self.events > 0
 end
 
-local function ProgressReporter:out(text: string)
-  if #text > 0 then self.writer(text) end
+-- Serialize every composed frame strictly in FIFO order across concurrent
+-- worker Tasks and the animation ticker so a suspending sink (os.stderr:write)
+-- can never interleave erase, permanent scrollback, and redraw sequences.
+local function ProgressReporter:emit(text: string)
+  if #text == 0 or self.broken then return end
+  const q = self.queue
+  q[#q + 1] = text
+  if self.flushing then return end
+  self.flushing = true
+  defer do
+    self.flushing = false
+    for k = #q, 1, -1 do q[k] = nil end
+    const waiters = self.drain_waiters
+    if #waiters > 0 then
+      const pending: {function()} = {}
+      for i = 1, #waiters do pending[i] = waiters[i]; waiters[i] = nil end
+      for i = 1, #pending do pending[i]() end
+    end
+  end
+  local idx = 1
+  while idx <= #q do
+    const chunk = q[idx]
+    idx = idx + 1
+    if not self.broken then
+      self.writer(chunk)
+    catch
+      if error is async.OperationError then
+        -- Advisory progress errors (such as stderr -> /dev/full ENOSPC) must
+        -- never abort an otherwise clean build or swallow real diagnostics.
+        self.broken = true
+      else raise end
+    end
+  end
+end
+
+local function ProgressReporter:wait_flush()
+  if not self.flushing then return end
+  async.await_cleanup<|nil, nil|>(function(resolve, _, _)
+    if not self.flushing then resolve(nil); return end
+    self.drain_waiters[#self.drain_waiters + 1] = function() resolve(nil) end
+  end)
 end
 
 local function ProgressReporter:line(name: string, state: string)
   local dots = progress_line_column - 1 - display_width(name)
   if dots < 3 then dots = 3 end
-  self:out(name .. " " .. strings.rep(".", dots) .. " " .. state .. "\n")
+  self:emit(name .. " " .. strings.rep(".", dots) .. " " .. state .. "\n")
 end
 
 local function ProgressReporter:activate(name: string, phase: string?)
@@ -404,12 +453,6 @@ local function ProgressReporter:deactivate(name: string): ActiveEntry?
     end
   end
   return entry
-end
-
-local function ProgressReporter:erase()
-  if not is_live(self.mode) or not self.drawn then return end
-  self:out("\r" .. progress_esc .. "J")
-  self.drawn = false
 end
 
 local function ProgressReporter:region(): const {string}
@@ -452,20 +495,24 @@ local function ProgressReporter:region(): const {string}
   return lines as const {string}
 end
 
-local function ProgressReporter:redraw()
-  if not is_live(self.mode) or self.closed then return end
-  const lines = self:region()
-  self:erase()
-  const buf = strings.writer()
-  defer buf:close()
+local function append_region(buf: strings.StringWriter, lines: const {string})
   for i = 1, #lines do
     if i > 1 then buf:write("\r\n") end
     buf:write(lines[i])
   end
   if #lines > 1 then buf:write("\r" .. progress_esc .. (#lines - 1) .. "A")
   else buf:write("\r") end
-  self:out(buf:drain())
+end
+
+local function ProgressReporter:redraw()
+  if not is_live(self.mode) or self.closed then return end
+  const lines = self:region()
+  const buf = strings.writer()
+  defer buf:close()
+  if self.drawn then buf:write("\r" .. progress_esc .. "J") end
+  append_region(buf, lines)
   self.drawn = true
+  self:emit(buf:drain())
 end
 
 function ProgressReporter:tick()
@@ -484,9 +531,16 @@ local function ProgressReporter:scrollback(name: string, succeeded: boolean, not
     StyledPiece(column_padding(name, progress_name_column), nil),
     StyledPiece(note, "dim"),
   }
-  self:erase()
-  self:out(render_pieces(pieces, self:width(), self.colour) .. "\r\n")
-  self:redraw()
+  const row = render_pieces(pieces, self:width(), self.colour)
+  const lines = self:region()
+  const buf = strings.writer()
+  defer buf:close()
+  if self.drawn then buf:write("\r" .. progress_esc .. "J") end
+  buf:write(row)
+  buf:write("\r\n")
+  append_region(buf, lines)
+  self.drawn = true
+  self:emit(buf:drain())
 end
 
 function ProgressReporter:plan(total: integer)
@@ -514,6 +568,11 @@ function ProgressReporter:module_phase(name: string, phase: string, detail: stri
   entry.phase = phase
   entry.detail = detail
   self:redraw()
+end
+
+function ProgressReporter:module_checked(name: string)
+  if not is_live(self.mode) then return end
+  if self:deactivate(name) then self:redraw() end
 end
 
 function ProgressReporter:module_done(name: string, check_only: boolean?)
@@ -555,7 +614,7 @@ function ProgressReporter:up_to_date_drained()
   const n = self.up_to_date_count
   if n == 0 or n == self.up_to_date_printed then return end
   self.up_to_date_printed = n
-  self:out(n .. (n == 1 and " module up to date\n" or " modules up to date\n"))
+  self:emit(n .. (n == 1 and " module up to date\n" or " modules up to date\n"))
 end
 
 local function ProgressReporter:begin_step(name: string, phase: string)
@@ -586,6 +645,20 @@ end
 
 function ProgressReporter:link_begin(name: string)
   self:begin_step(name, "linking")
+end
+
+function ProgressReporter:link_phase(name: string, phase: string)
+  if is_quiet(self.mode) then return end
+  self.events = self.events + 1
+  if is_plain(self.mode) then
+    self:line(name, phase)
+    return
+  end
+  const entry? = self.active[name]
+  if not entry then return end
+  entry.phase = phase
+  entry.detail = nil
+  self:redraw()
 end
 
 function ProgressReporter:link_done(name: string)
@@ -630,12 +703,18 @@ end
 function ProgressReporter:write(text: string)
   if is_quiet(self.mode) or #text == 0 then return end
   if is_live(self.mode) and self.drawn and not self.closed then
-    self:erase()
-    self:out(text)
-    if strings.byte(text, #text) ~= 10 then self:out("\r\n") end
-    self:redraw()
+    const lines = self:region()
+    const buf = strings.writer()
+    defer buf:close()
+    buf:write("\r" .. progress_esc .. "J")
+    buf:write(text)
+    if strings.byte(text, #text) ~= 10 then buf:write("\r\n") end
+    append_region(buf, lines)
+    self.drawn = true
+    self:emit(buf:drain())
   else
-    self:out(text)
+    if strings.byte(text, #text) ~= 10 then self:emit(text .. "\n")
+    else self:emit(text) end
   end
 end
 
@@ -678,20 +757,33 @@ local function ProgressReporter:summary(): string
   return out:drain()
 end
 
+local function ProgressReporter:complete(summary: string?)
+  const buf = strings.writer()
+  defer buf:close()
+  if is_live(self.mode) and self.drawn then
+    buf:write("\r" .. progress_esc .. "J")
+    self.drawn = false
+  end
+  if summary then
+    buf:write(summary)
+    buf:write("\n")
+  end
+  const final_frame = buf:drain()
+  self:close()
+  if #final_frame > 0 then self:emit(final_frame) end
+  self:wait_flush()
+end
+
 function ProgressReporter:finish()
   if is_quiet(self.mode) or self.closed then return end
   local text: string? = nil
   if self.events > 0 then text = self:summary() end
-  self:erase()
-  self:close()
-  if text then self:out(text .. "\n") end
+  self:complete(text)
 end
 
 function ProgressReporter:fail()
   if is_quiet(self.mode) or self.closed then return end
   local text: string? = nil
   if self.events > 0 then text = "Failed after " .. format_duration(self:elapsed()) end
-  self:erase()
-  self:close()
-  if text then self:out(text .. "\n") end
+  self:complete(text)
 end

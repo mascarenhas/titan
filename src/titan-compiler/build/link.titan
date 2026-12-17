@@ -89,6 +89,7 @@ local function Transaction:program(name: string, inputs: const {string}, cancel:
     const dir = self:scratch(self.root)
     const raw, optimized = path.join(dir, "image.wasm.in"), path.join(dir, "image.wasm")
     self:execute(Command.program(exported, native_links, providers), inputs, raw, cancel, progress)
+    if progress then progress:link_phase(link_basename(filename), "optimizing") end
     self:execute(Command.optimize(preserve_frames), {raw}, optimized, cancel, progress)
     self:browser(filename, optimized, image_key, cancel)
     return

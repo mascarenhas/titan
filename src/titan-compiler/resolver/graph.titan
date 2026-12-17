@@ -13,6 +13,11 @@ record Binding
   const provider: Provider?
 end
 
+interface Observer
+  function checking(name: string)
+  function checked(name: string, ok: boolean)
+end
+
 record Graph
   const ordered: const {SourceModule}
   const bindings: const {Binding}
@@ -105,6 +110,7 @@ local record Job
   const catalog: Catalog
   const probe: Probe?
   const reserved: string?
+  const observer: Observer?
 end
 
 -- Source-only jobs and disposable completions need no binary planning pass.
@@ -253,7 +259,11 @@ local function Job:finish(frame: Frame)
       end
       return
     end
+    const obs? = self.observer
+    const observe = obs ~= nil and #frame.issues == 0
+    if observe then (obs as Observer):checking(name) end
     const result = self:check(frame, tree)
+    if observe then (obs as Observer):checked(name, result.checked ~= nil) end
     self.modules[#self.modules + 1] = analysis.Module(tree, result)
     const checked? = result.checked
     if checked then
@@ -279,11 +289,12 @@ local function Job:visit(root: string)
 end
 
 local function job(inputs: Sources, catalog: Catalog, cancel: diagnostic.Cancel, queries: cmodel.Queries?,
-                   probe: Probe?, reserved: string?): Job
+                   probe: Probe?, reserved: string?, observer: Observer?): Job
   return {
     sources = inputs, target = catalog.target, queries = queries, cancel = cancel,
     selected = {}, stack = {}, ordered = {}, bindings = {}, plan = {}, previous = {},
     modules = {}, other_issues = {}, catalog = catalog, probe = probe, reserved = reserved,
+    observer = observer,
   }
 end
 
@@ -291,13 +302,13 @@ end
 -- typed facts. Editor mode also retains a closed file journal for completion.
 function resolve(files: Files, roots: const {string}, destination: target.TargetSpec,
                  request: analysis.Request, queries: cmodel.Queries?, cancel: diagnostic.Cancel,
-                 providers: Providers?, options: Options?): diagnostic.Result<|Graph|>
+                 providers: Providers?, options: Options?, observer: Observer?): diagnostic.Result<|Graph|>
   checkpoint(cancel)
   const policy = options or Options(nil, nil, false)
   const catalog = Catalog(roots, destination, request.overlays, {}, Captured({}, {}, {}), policy)
   const inputs = take(sources(Recording(files, catalog.files), roots, destination.source_label, request.overlays,
                               policy.installed_source), cancel)
-  const current = job(inputs, catalog, cancel, queries, nil)
+  const current = job(inputs, catalog, cancel, queries, nil, nil, observer)
   if providers then current:plan_imports(request.roots, providers) end
   for i = 1, #request.roots do current:visit(request.roots[i]) end
   if providers then providers:validate(current.bindings, cancel) end

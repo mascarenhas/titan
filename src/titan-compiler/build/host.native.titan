@@ -249,24 +249,62 @@ local function check_binaryen_version(program: string, cancel: diagnostic.Cancel
     "browser target requires Binaryen 133 ('wasm-opt version 133'), found '" .. found .. "'")})
 end
 
-local const tool_output_limit = 1024 * 1024
+local const tool_head_limit = 256 * 1024
+local const tool_tail_limit = 768 * 1024
+local const tool_total_limit = tool_head_limit + tool_tail_limit
 
-local function drain_stream(stream: os.InputStream, out: strings.StringWriter)
+-- Drain a child stream completely to EOF while retaining a bounded head and
+-- tail so large tool floods never drop diagnostics near EOF and never hide
+-- truncation.
+local function drain_stream(stream: os.InputStream): string
+  const head = strings.writer()
+  defer head:close()
   local total = 0
+  local head_text = ""
+  local tail = ""
+  local truncated = false
   for chunk in stream:read do
-    if total < tool_output_limit then
-      const room = tool_output_limit - total
-      if #chunk <= room then out:write(chunk); total = total + #chunk
-      else out:write(strings.sub(chunk, 1, room)); total = tool_output_limit end
+    const n = #chunk
+    total = total + n
+    if not truncated then
+      if total <= tool_total_limit then
+        head:write(chunk)
+      else
+        const prior = head:drain()
+        if #prior >= tool_head_limit then
+          head_text = strings.sub(prior, 1, tool_head_limit)
+          tail = strings.sub(prior, tool_head_limit + 1) .. chunk
+        else
+          const need = tool_head_limit - #prior
+          head_text = prior .. strings.sub(chunk, 1, need)
+          tail = strings.sub(chunk, need + 1)
+        end
+        if #tail > tool_tail_limit then tail = strings.sub(tail, #tail - tool_tail_limit + 1) end
+        truncated = true
+      end
+    else
+      if n >= tool_tail_limit then
+        tail = strings.sub(chunk, n - tool_tail_limit + 1)
+      else
+        tail = tail .. chunk
+        if #tail > tool_tail_limit * 2 then tail = strings.sub(tail, #tail - tool_tail_limit + 1) end
+      end
     end
   end
+  if not truncated then return head:drain() end
+  if #tail > tool_tail_limit then tail = strings.sub(tail, #tail - tool_tail_limit + 1) end
+  const omitted = total - #head_text - #tail
+  if omitted <= 0 then return head_text .. tail end
+  return head_text .. "\n... [" .. omitted .. " bytes omitted] ...\n" .. tail
 end
 
 local function execute(program: string, args: {string}, cancel: diagnostic.Cancel, scrub: boolean?,
                        progress: Progress?)
   checkpoint(cancel)
-  const capture = progress ~= nil
-  const child = spawn_tool(program, args, not capture, cancel, scrub)
+  -- Always capture child stdout and stderr off titanc's stdout so noisy C/link
+  -- tools can never corrupt machine-readable stdout (e.g. --print-c-objects)
+  -- even in -q mode, while preserving all diagnostics on stderr.
+  const child = spawn_tool(program, args, false, cancel, scrub)
   child.stdin:close()
   defer do if child:is_running() then child:kill("kill"); child:wait() end end
   const watcher = async.run<|nil, nil|>(function(): nil
@@ -280,31 +318,29 @@ local function execute(program: string, args: {string}, cancel: diagnostic.Cance
     watcher:cancel()
     drain_task(watcher)
   end
-  local captured = ""
-  if capture then
-    const stdout, stderr = child.stdout, child.stderr
-    defer stdout:close()
-    defer stderr:close()
-    const out_buf, err_buf = strings.writer(), strings.writer()
-    defer out_buf:close()
-    defer err_buf:close()
-    const read_err = async.run<|nil, nil|>(function(): nil
-      drain_stream(stderr, err_buf)
-      return nil
-    end)
-    defer do
-      read_err:cancel()
-      drain_task(read_err)
-    end
-    drain_stream(stdout, out_buf)
+  const stdout, stderr = child.stdout, child.stderr
+  defer stdout:close()
+  defer stderr:close()
+  local err_text = ""
+  const read_err = async.run<|nil, nil|>(function(): nil
+    err_text = drain_stream(stderr)
+    return nil
+  end)
+  defer do
+    read_err:cancel()
     drain_task(read_err)
-    const out_text, err_text = out_buf:drain(), err_buf:drain()
-    if #out_text > 0 and #err_text > 0 then
-      if strings.byte(out_text, #out_text) ~= 10 then captured = out_text .. "\n" .. err_text
-      else captured = out_text .. err_text end
-    else
-      captured = #err_text > 0 and err_text or out_text
-    end
+  end
+  const out_text = drain_stream(stdout)
+  case async.join(read_err)
+  when failed(err) then err:raise()
+  when cancelled() then checkpoint(cancel)
+  end
+  local captured = ""
+  if #out_text > 0 and #err_text > 0 then
+    if strings.byte(out_text, #out_text) ~= 10 then captured = out_text .. "\n" .. err_text
+    else captured = out_text .. err_text end
+  else
+    captured = #err_text > 0 and err_text or out_text
   end
   const status = child:wait()
   checkpoint(cancel)
@@ -317,7 +353,14 @@ local function execute(program: string, args: {string}, cancel: diagnostic.Cance
       "tool failed (status " .. status.code .. ", signal " .. status.signal_number .. ")")
     raise Stop.failed(issues as const {diagnostic.Issue})
   end
-  if progress and #captured > 0 then progress:write(captured) end
+  if #captured > 0 then
+    if progress then
+      progress:write(captured)
+    else
+      if strings.byte(captured, #captured) ~= 10 then os.stderr:write(captured .. "\n")
+      else os.stderr:write(captured) end
+    end
+  end
 end
 
 local function link_flags(args: {string}, exports: const {types.LinkInput})

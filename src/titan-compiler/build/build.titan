@@ -301,15 +301,17 @@ end
 -- draining every worker with cancellation-immune cleanup before unwinding.
 local function Job:build_objects()
   const progress? = self.request.progress
-  local planned = 0
-  for i = 1, #self.graph.ordered do
-    const item = self.graph.ordered[i]
-    if not self.obligations:check_only(item.unit.name) and
-       not (self.request.test_build and item.checked.name == test_runner_module) then
-      planned = planned + 1
+  if progress then
+    local planned = 0
+    for i = 1, #self.graph.ordered do
+      const item = self.graph.ordered[i]
+      if not self.obligations:check_only(item.unit.name) and
+         not (self.request.test_build and item.checked.name == test_runner_module) then
+        planned = planned + 1
+      end
     end
+    progress:plan(planned)
   end
-  if progress then progress:plan(planned) end
   const limit = worker_limit(self.request.jobs)
   if limit <= 1 then
     for i = 1, #self.graph.ordered do
@@ -538,6 +540,20 @@ local function Job:finish(): Report
                 outputs, {}, c_objects as const {string})
 end
 
+local record CheckObserver
+  const progress: Progress
+end
+
+function CheckObserver:checking(name: string)
+  self.progress:module_begin(name)
+  self.progress:module_phase(name, "checking", nil)
+end
+
+function CheckObserver:checked(name: string, ok: boolean)
+  if ok then self.progress:module_checked(name)
+  else self.progress:module_failed(name) end
+end
+
 function run(files: resolver.Files, source_roots: const {string}, binary_roots: const {string}, queries: cmodel.Queries?,
              services: Services, request: Request, cancel: diagnostic.Cancel,
              options: resolver.Options?): diagnostic.Result<|Report|>
@@ -600,23 +616,12 @@ function run(files: resolver.Files, source_roots: const {string}, binary_roots: 
   if request.test_build then
     effective = resolver.Options(options and options.foreign_config, options and options.installed_source, true)
   end
+  local observer: resolver.Observer? = nil
+  if request.progress then observer = CheckObserver(request.progress as Progress) end
   local graph = take(resolver.resolve(files, source_roots, target, analysis.Request(roots, {}), queries, cancel, providers,
-                                      effective))
+                                      effective, observer))
   const problems = graph:diagnostics()
-  if #problems > 0 then
-    const progress? = request.progress
-    if progress then
-      for i = 1, #graph.modules do
-        const item = graph.modules[i]
-        if #item.result.issues > 0 then
-          progress:module_begin(item.syntax.name)
-          progress:module_phase(item.syntax.name, "checking", nil)
-          progress:module_failed(item.syntax.name)
-        end
-      end
-    end
-    return diagnostic.Result.failed(problems)
-  end
+  if #problems > 0 then return diagnostic.Result.failed(problems) end
   local runner_source: string?
   if request.test_build then
     for i = 1, #graph.bindings do

@@ -117,7 +117,11 @@ function renderScreen(transcript) {
   return rows;
 }
 
-function runPty(args, extraEnv = {}) {
+function stripAnsi(s) {
+  return s.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+}
+
+function runPty(args, extraEnv = {}, sttySpec = null) {
   const tsFile = join(root, `pty-${Math.random().toString(36).slice(2)}.ts`);
   const env = cleanEnv(extraEnv);
   const envAssign = [];
@@ -128,7 +132,8 @@ function runPty(args, extraEnv = {}) {
   ]) {
     if (env[k] !== undefined) envAssign.push(`${k}=${shQuote(env[k])}`);
   }
-  const cmd = `env -u NO_COLOR -u MAKEFLAGS -u MFLAGS -u MAKELEVEL ${envAssign.join(' ')} ${shQuote(driver)} ${args.map(shQuote).join(' ')}`;
+  const sttyPrefix = sttySpec ? `stty ${sttySpec}; ` : '';
+  const cmd = `${sttyPrefix}env -u NO_COLOR -u MAKEFLAGS -u MFLAGS -u MAKELEVEL ${envAssign.join(' ')} ${shQuote(driver)} ${args.map(shQuote).join(' ')}`;
   const res = spawnSync('script', ['-qfec', cmd, tsFile], { cwd: root, env, encoding: 'utf8' });
   const transcript = existsSync(tsFile) ? readFileSync(tsFile, 'utf8') : (res.stdout || '');
   try { rmSync(tsFile, { force: true }); } catch {}
@@ -150,18 +155,20 @@ writeFiles(root, {
 
 const cases = [
   ['cli.progress.test_plain_phases_incremental_hits_quiet_and_conflicts', () => {
-    // L275: cold build reports module phases and link step on stderr
+    // L275: cold build reports truthful checking, lowering, compiling, done, and link phases on stderr
     const coldOut = join(root, 'out-cold');
     const cold = runTitanc(['--target-pack', sdkPack, '-t', src, '-o', coldOut, 'app.one', 'app.two']);
     assert.equal(cold.status, 0, cold.stderr);
     assert.equal(cold.stdout, '');
     for (const mod of ['app.one', 'app.two']) {
       const esc = mod.replace(/\./g, '\\.');
+      const chkM = cold.stderr.match(new RegExp(`^${esc} \\.+ checking$`, 'm'));
       const lowM = cold.stderr.match(new RegExp(`^${esc} \\.+ lowering$`, 'm'));
       const cmpM = cold.stderr.match(new RegExp(`^${esc} \\.+ compiling$`, 'm'));
       const doneM = cold.stderr.match(new RegExp(`^${esc} \\.+ done \\d+\\.\\ds$`, 'm'));
-      assert(lowM && cmpM && doneM, `missing phases for ${mod}:\n${cold.stderr}`);
-      assert(lowM.index < cmpM.index && cmpM.index < doneM.index, `wrong phase order for ${mod}:\n${cold.stderr}`);
+      assert(chkM && lowM && cmpM && doneM, `missing phases for ${mod}:\n${cold.stderr}`);
+      assert(chkM.index < lowM.index && lowM.index < cmpM.index && cmpM.index < doneM.index,
+        `wrong phase order for ${mod}:\n${cold.stderr}`);
     }
     const linkM = cold.stderr.match(/^app\.so \.+ linking$/m);
     const linkDoneM = cold.stderr.match(/^app\.so \.+ done \d+\.\ds$/m);
@@ -266,11 +273,91 @@ const cases = [
     assert.equal(c2.stdout, c1.stdout);
     assert(!c2.stderr.includes('compiling C source'), c2.stderr);
     assert.match(c2.stderr, /^Finished in .*: 1 C source up to date$/m);
+
+    // B2 output-channel matrix across BOTH default and -q modes:
+    //   msgs: noisy stdout must NEVER prefix --print-c-objects stdout;
+    //   note: non-newline stderr must be delimited before "helper.c ... done";
+    //   fail: noisy stdout on failure leaves stdout completely empty;
+    //   dual: 240 KiB stdout + 240 KiB stderr drained cleanly without stdout leakage;
+    //   flood: 1,100,000-byte flood + REAL_ERROR_NEAR_EOF preserves EOF error with explicit omission marker.
+    const ccWrap = join(root, 'cc_channels.sh');
+    writeFileSync(ccWrap, `#!/bin/sh
+is_compile=0
+for a in "$@"; do
+  if [ "$a" = "-c" ]; then is_compile=1; break; fi
+done
+if [ "$is_compile" = "1" ]; then
+  case "$SAMPLE" in
+    msgs) printf 'TOOL-STDOUT' ;;
+    note) printf 'TOOL-WARNING' >&2 ;;
+    fail) printf 'TOOL-STDOUT'; printf 'REAL-FAIL-DIAG\\n' >&2; exit 1 ;;
+    dual)
+      head -c 245760 /dev/zero | tr '\\0' 'O'
+      head -c 245760 /dev/zero | tr '\\0' 'E' >&2
+      ;;
+    flood)
+      head -c 1100000 /dev/zero | tr '\\0' 'X' >&2
+      printf '\\nREAL_ERROR_NEAR_EOF\\n' >&2
+      exit 1
+      ;;
+  esac
+fi
+exec clang "$@"
+`);
+    chmodSync(ccWrap, 0o755);
+
+    for (const mode of ['plain', 'quiet']) {
+      const qFlag = mode === 'quiet' ? ['-q'] : [];
+      const base = (tag) => [
+        ...qFlag, '--target-pack', sdkPack, '-c', '-o', join(root, `out-ch-${tag}-${mode}`),
+        '--c-source', join(root, 'helper.c'), '--print-c-objects',
+      ];
+      const rMsgs = runTitanc(base('msgs'), { TITAN_CLANG: ccWrap, SAMPLE: 'msgs' });
+      assert.equal(rMsgs.status, 0, rMsgs.stderr);
+      assert(!rMsgs.stdout.includes('TOOL-STDOUT'), `stdout polluted in ${mode}: ${rMsgs.stdout}`);
+      assert(rMsgs.stdout.trim().startsWith('/') && rMsgs.stdout.trim().endsWith('.o'), rMsgs.stdout);
+      assert(rMsgs.stderr.includes('TOOL-STDOUT'), rMsgs.stderr);
+
+      const rNote = runTitanc(base('note'), { TITAN_CLANG: ccWrap, SAMPLE: 'note' });
+      assert.equal(rNote.status, 0, rNote.stderr);
+      if (mode === 'plain') {
+        assert(rNote.stderr.includes('TOOL-WARNING\n'), `missing newline after TOOL-WARNING:\n${rNote.stderr}`);
+        assert(!rNote.stderr.includes('TOOL-WARNINGhelper.c'), rNote.stderr);
+      } else {
+        assert(rNote.stderr.includes('TOOL-WARNING'), rNote.stderr);
+      }
+
+      const rFail = runTitanc(base('fail'), { TITAN_CLANG: ccWrap, SAMPLE: 'fail' });
+      assert.notEqual(rFail.status, 0);
+      assert.equal(rFail.stdout, '', `failed compile must keep stdout empty in ${mode}: ${rFail.stdout}`);
+      assert(rFail.stderr.includes('REAL-FAIL-DIAG'), rFail.stderr);
+
+      const rDual = runTitanc(base('dual'), { TITAN_CLANG: ccWrap, SAMPLE: 'dual' });
+      assert.equal(rDual.status, 0, rDual.stderr);
+      assert(!rDual.stdout.includes('OOOO'), `dual stdout leaked in ${mode}`);
+      assert(rDual.stdout.trim().startsWith('/') && rDual.stdout.trim().endsWith('.o'), rDual.stdout);
+
+      const rFlood = runTitanc(base('flood'), { TITAN_CLANG: ccWrap, SAMPLE: 'flood' });
+      assert.notEqual(rFlood.status, 0);
+      assert.equal(rFlood.stdout, '');
+      assert(rFlood.stderr.includes('REAL_ERROR_NEAR_EOF'), `EOF error dropped in ${mode}`);
+      assert.match(rFlood.stderr, /\.\.\. \[\d+ bytes omitted\] \.\.\./, `missing omission marker in ${mode}`);
+    }
+
+    // /dev/full advisory progress survival: redirecting stderr to /dev/full must not abort a clean default build.
+    if (existsSync('/dev/full')) {
+      const fullOut = join(root, 'out-dev-full');
+      const fullRes = spawnSync('sh', ['-c', `${shQuote(driver)} --target-pack ${shQuote(sdkPack)} -t ${shQuote(src)} -c -o ${shQuote(fullOut)} app.one 2>/dev/full`], {
+        cwd: root, env: cleanEnv(), encoding: 'utf8',
+      });
+      assert.equal(fullRes.status, 0, `build with stderr -> /dev/full must still succeed (rc=${fullRes.status})`);
+      assert(existsSync(join(fullOut, 'app/one.o')), 'expected compiled object under /dev/full stderr');
+    }
   }],
   ['cli.progress.test_live_pty_spinner_program_link_and_failure_diagnostics', () => {
     assert(scriptSupportsCommandForm(), 'util-linux script -qfec is required on Linux');
 
-    // L551: slow provider link draws multiple spinner frames in live TTY region
+    // L551 & L821: slow provider link draws >=2 distinct spinner frames SPECIFICALLY on app.so linking rows!
     const slowLink = join(root, 'slow_clang.sh');
     writeFileSync(slowLink, '#!/bin/sh\nfor a in "$@"; do\n  if [ "$a" = "-shared" ]; then sleep 0.35; break; fi\ndone\nexec clang "$@"\n');
     chmodSync(slowLink, 0o755);
@@ -280,17 +367,59 @@ const cases = [
     });
     assert.equal(slowRes.status, 0, slowRes.screen.join('\n'));
     assert(slowRes.transcript.includes('\x1b[J'), 'missing live erase escape \\27[J');
-    // At least two distinct ASCII spinner characters drawn during the 350ms slow link!
-    const framesSeen = ['-', '\\', '|', '/'].filter((ch) => slowRes.transcript.includes(`  \x1b[36m${ch}\x1b[0m `));
-    assert(framesSeen.length >= 2, `expected >=2 spinner frames, saw ${JSON.stringify(framesSeen)}`);
+    const linkSpinners = new Set();
+    for (const rawLine of stripAnsi(slowRes.transcript).split(/\r\n|\r|\n/)) {
+      const m = rawLine.match(/^\s+([-\\|/])\s+app\.so\s+linking\s+/);
+      if (m) linkSpinners.add(m[1]);
+    }
+    assert(linkSpinners.size >= 2, `expected >=2 distinct spinner frames on app.so linking rows, saw ${JSON.stringify([...linkSpinners])}`);
     const slowScreen = slowRes.screen.join('\n');
     assert(slowScreen.includes('ok app.so'), slowScreen);
     assert(slowScreen.includes('Finished in') && slowScreen.includes('2 compiled, linked app.so'), slowScreen);
     assert(!slowScreen.includes('running'), `stale footer on final screen:\n${slowScreen}`);
 
-    // L481: failed provider link diagnostic (no trailing newline) survives live redraw
+    // L655: real private /dev/tty winsize (stty cols 16 rows 40) overrides COLUMNS=37 on transient rows!
+    const sttyNarrow = runPty(['--target-pack', sdkPack, '-t', src, '-o', join(root, 'out-stty-16'), 'app.one'], {
+      TERM: 'xterm-256color', LC_ALL: 'C', LANG: 'C', NO_COLOR: '1', COLUMNS: '37',
+    }, 'cols 16 rows 40');
+    assert.equal(sttyNarrow.status, 0, sttyNarrow.screen.join('\n'));
+    let maxTransient16 = 0;
+    for (const seg of sttyNarrow.transcript.split('\x1b[J').slice(1, -1)) {
+      for (const row of stripAnsi(seg).split(/\r\n|\r|\n/)) {
+        if (row.includes('running') || row.includes('app.one')) {
+          if (row.length > maxTransient16) maxTransient16 = row.length;
+        }
+      }
+    }
+    assert(maxTransient16 > 0 && maxTransient16 <= 16, `expected transient live width <= 16 under stty cols 16 (COLUMNS=37), got ${maxTransient16}`);
+
+    // B1 live PTY -j8 stress: 10 modules compiled in parallel across 3 runs with zero corrupted rows/stale suffixes!
+    const parSrc = join(root, 'par-src');
+    const parFiles = {};
+    const parMods = [];
+    for (let i = 1; i <= 10; i++) {
+      parFiles[`mod${i}.titan`] = `function f(): integer return ${i} end\n`;
+      parMods.push(`mod${i}`);
+    }
+    writeFiles(parSrc, parFiles);
+    for (let runIdx = 1; runIdx <= 3; runIdx++) {
+      const parOut = join(root, `out-par-${runIdx}`);
+      const par = runPty(['-j8', '--target-pack', sdkPack, '-t', parSrc, '-c', '-o', parOut, ...parMods], {
+        TERM: 'xterm-256color', LC_ALL: 'C', LANG: 'C', NO_COLOR: '1',
+      }, 'cols 95 rows 40');
+      assert.equal(par.status, 0, par.screen.join('\n'));
+      const okRows = par.screen.filter((l) => /^\s+ok\s+/.test(l));
+      assert.equal(okRows.length, 10, `run ${runIdx}: expected 10 ok rows:\n${par.screen.join('\n')}`);
+      for (const row of okRows) {
+        assert.match(row, /^\s+ok mod\d+\s+\d+\.\ds$/, `run ${runIdx}: corrupt completed row: ${JSON.stringify(row)}`);
+      }
+      assert(par.screen.some((l) => /^Finished in .*: 10 compiled$/.test(l)), par.screen.join('\n'));
+      assert(!par.screen.join('\n').includes('running'), par.screen.join('\n'));
+    }
+
+    // L481: failed provider link emits BOTH stdout and stderr without trailing newlines; both survive live redraw!
     const denyShared = join(root, 'deny_shared.sh');
-    writeFileSync(denyShared, '#!/bin/sh\nfor a in "$@"; do\n  if [ "$a" = "-shared" ]; then printf "provider link denied" >&2; exit 1; fi\ndone\nexec clang "$@"\n');
+    writeFileSync(denyShared, '#!/bin/sh\nfor a in "$@"; do\n  if [ "$a" = "-shared" ]; then printf "provider link out"; printf "provider link denied" >&2; exit 1; fi\ndone\nexec clang "$@"\n');
     chmodSync(denyShared, 0o755);
     const failLib = runPty(['--target-pack', sdkPack, '-t', src, '-o', join(root, 'out-fail-lib'), 'app.one', 'app.two'], {
       TERM: 'xterm-256color', LC_ALL: 'C', LANG: 'C', TITAN_CLANG: denyShared,
@@ -298,6 +427,7 @@ const cases = [
     assert.notEqual(failLib.status, 0);
     assert(failLib.transcript.includes('\x1b[J'));
     const failLibScreen = failLib.screen.join('\n');
+    assert(failLibScreen.includes('provider link out'), failLibScreen);
     assert(failLibScreen.includes('provider link denied'), failLibScreen);
     assert(failLibScreen.includes('FAILED app.so'), failLibScreen);
     assert(failLibScreen.includes('Failed after'), failLibScreen);
