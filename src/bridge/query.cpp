@@ -262,6 +262,30 @@ class Facts {
         append(s.data(), s.size());
     }
 
+    size_t matchRoots(llvm::StringRef candidate, llvm::SmallString<128> &relStorage) const {
+        llvm::StringRef rel;
+        // Prefer exact raw root match first so a physical symlink/../dir root
+        // is never misattributed to a distinct lexical root after dot-folding.
+        for (size_t i = 0; i < request.batch->root_count; ++i) {
+            if (below(candidate, request.batch->roots[i], rel)) {
+                relStorage = rel;
+                llvm::sys::path::remove_dots(relStorage, true);
+                if (relStorage == ".." || relStorage.starts_with("../") || relStorage.starts_with("..\\"))
+                    continue;
+                return i + 1;
+            }
+        }
+        llvm::SmallString<128> normPath(candidate);
+        llvm::sys::path::remove_dots(normPath, true);
+        for (size_t i = 0; i < roots.size(); ++i) {
+            if (below(normPath, roots[i], rel)) {
+                relStorage = rel;
+                return i + 1;
+            }
+        }
+        return 0;
+    }
+
     void origin(SourceLocation location, titan_clang_namespace space, llvm::StringRef name,
                 llvm::StringRef scope = "file") {
         auto &sm = ctx.getSourceManager();
@@ -269,35 +293,22 @@ class Facts {
         llvm::SmallString<128> rawPath(sm.getFilename(loc));
         const bool special = sm.isWrittenInMainFile(loc) || sm.isWrittenInBuiltinFile(loc) ||
                              sm.isWrittenInCommandLineFile(loc);
-        if (!rawPath.empty() && !llvm::sys::path::is_absolute(rawPath) && !special)
-            sm.getFileManager().makeAbsolutePath(rawPath);
-        llvm::StringRef relative;
         llvm::SmallString<128> relStorage;
-        size_t root = 0;
-        // Prefer exact raw root match first so a physical symlink/../dir root
-        // is never misattributed to a distinct lexical root after dot-folding.
-        for (size_t i = 0; i < request.batch->root_count; ++i) {
-            if (below(rawPath, request.batch->roots[i], relative)) {
-                relStorage = relative;
-                llvm::sys::path::remove_dots(relStorage, true);
-                if (relStorage == ".." || relStorage.starts_with("../") || relStorage.starts_with("..\\"))
-                    continue;
-                root = i + 1;
-                relative = relStorage;
-                break;
-            }
+        // Match Clang's reported spelling first so ordinary relative -I roots
+        // (e.g. -I inc, -I ./inc) match directly before absolutizing env roots.
+        size_t root = matchRoots(rawPath, relStorage);
+        if (!root && !rawPath.empty() && !llvm::sys::path::is_absolute(rawPath) && !special) {
+            sm.getFileManager().makeAbsolutePath(rawPath);
+            root = matchRoots(rawPath, relStorage);
         }
+        llvm::StringRef relative = relStorage;
         if (!root) {
-            llvm::SmallString<128> normPath = rawPath;
-            llvm::sys::path::remove_dots(normPath, true);
-            for (size_t i = 0; i < roots.size(); ++i) {
-                if (below(normPath, roots[i], relative)) { root = i + 1; break; }
-            }
-            if (!root) {
-                if (sm.isWrittenInMainFile(loc)) relative = request.filename;
-                else if (sm.isWrittenInBuiltinFile(loc)) relative = "<built-in>";
-                else if (sm.isWrittenInCommandLineFile(loc)) relative = "<command-line>";
-                else error = "unmapped C declaration origin: " + normPath.str().str();
+            if (sm.isWrittenInMainFile(loc)) relative = request.filename;
+            else if (sm.isWrittenInBuiltinFile(loc)) relative = "<built-in>";
+            else if (sm.isWrittenInCommandLineFile(loc)) relative = "<command-line>";
+            else {
+                llvm::sys::path::remove_dots(rawPath, true);
+                error = "unmapped C declaration origin: " + rawPath.str().str();
             }
         }
         number(root);

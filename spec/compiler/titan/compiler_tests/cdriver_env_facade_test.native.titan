@@ -490,6 +490,8 @@ end
   run_cpath("rel_cpath", {}, {["CPATH"] = "rel cpath"}, 31)
   run_cpath("ext_cinc", {}, {["C_INCLUDE_PATH"] = cp_cinc}, 23)
   run_cpath("i_beats_cpath", {"-I", cp_expl}, {["CPATH"] = cp_ext}, 55)
+  run_cpath("rel_i_plain", {"-I", "explicit inc"}, {}, 55)
+  run_cpath("rel_i_dot", {"-I", "./explicit inc"}, {}, 55)
   run_cpath("cpath_beats_cinc", {}, {["CPATH"] = cp_ext, ["C_INCLUDE_PATH"] = cp_cinc}, 42)
 
   -- B1 physical symlink/.. traversal & lexical decoy refusal:
