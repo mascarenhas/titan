@@ -783,7 +783,7 @@ end
     {"AGG_SCALAR", "C macro 'AGG_SCALAR' is a compound literal that Titan does not import: scalar compound literal"},
     {"AGG_ARRAY", "C macro 'AGG_ARRAY' is a compound literal that Titan does not import: array compound literal"},
     {"AGG_ARRAY_TYPEDEF", "C macro 'AGG_ARRAY_TYPEDEF' is a compound literal that Titan does not import: array compound literal"},
-    {"AGG_INCOMPLETE", "incomplete type"},
+    {"AGG_INCOMPLETE", "C macro 'AGG_INCOMPLETE' is a compound literal that Titan does not import: incomplete type"},
     {"AGG_FLEXIBLE", "C macro 'AGG_FLEXIBLE' is a compound literal that Titan does not import: flexible array member"},
     {"AGG_POINTER", "C macro 'AGG_POINTER' is a compound literal that Titan does not import: contains a pointer"},
     {"AGG_NESTED_POINTER", "C macro 'AGG_NESTED_POINTER' is a compound literal that Titan does not import: contains a pointer"},
@@ -793,6 +793,74 @@ end
   }
   for i = 1, #rej_agg do
     resolve_fail(client, p, agg_env, {q_val(rej_agg[i][1])}, rej_agg[i][2])
+  end
+
+  -- Item 60: incomplete-type compound-literal macros (struct/union/typedef/alias/helper,
+  -- mixed batch, duplicate-param coexistence, end-to-end checker) plus fail-closed negative
+  -- controls (broken header declaration, GNU statement-expr, bare void, member-of-temporary).
+  const agg_inc_check = ok(checker.check(
+    parse_mod("agg_inc_chk", path.join(work, "agg_inc_chk.titan"),
+      'foreign import "' .. agg_hdr .. '"\nfunction f() local x = ffi.AGG_INCOMPLETE end\n'),
+    {}, p.spec, client, running, agg_cfg))
+  test.assert(agg_inc_check.checked == nil and #agg_inc_check.issues > 0, "expected AGG_INCOMPLETE checker failure")
+  test.assert(strings.find(issue_msg(agg_inc_check.issues[1]),
+    "C macro 'AGG_INCOMPLETE' is a compound literal that Titan does not import: incomplete type") ~= nil,
+    "unexpected AGG_INCOMPLETE checker diagnostic: " .. issue_msg(agg_inc_check.issues[1]))
+  resolve_fail(client, p, agg_env, {q_val("AGG_PLAIN"), q_val("AGG_INCOMPLETE")},
+    "C macro 'AGG_INCOMPLETE' is a compound literal that Titan does not import: incomplete type")
+
+  fs.write_file(path.join(work, "item60_incomplete.h"), [[
+struct inc_s;
+union inc_u;
+typedef struct inc_s inc_td;
+int inc_dup_proto(int a, int a);
+#define INC_LITERAL(type) (type)
+#define INC_MY_VOID void
+#define INC_UNION ((union inc_u){ 0 })
+#define INC_TYPEDEF ((inc_td){ 0 })
+#define INC_ALIAS INC_TYPEDEF
+#define INC_HELPER INC_LITERAL(struct inc_s){ 0 }
+#define INC_VOID_CL ((void){ 0 })
+#define INC_VOID_MACRO ((INC_MY_VOID){ 0 })
+#define INC_GNU_STMT ({ struct inc_s v; v; })
+#define INC_MEMBER ((struct inc_s){ 0 }).x
+]])
+  const inc_env = header_env(work, "item60_inc", "item60_incomplete.h")
+  const inc_pos: const {const {string}} = {
+    {"INC_UNION", "C macro 'INC_UNION' is a compound literal that Titan does not import: incomplete type"},
+    {"INC_TYPEDEF", "C macro 'INC_TYPEDEF' is a compound literal that Titan does not import: incomplete type"},
+    {"INC_ALIAS", "C macro 'INC_ALIAS' is a compound literal that Titan does not import: incomplete type"},
+    {"INC_HELPER", "C macro 'INC_HELPER' is a compound literal that Titan does not import: incomplete type"},
+  }
+  for i = 1, #inc_pos do
+    resolve_fail(client, p, inc_env, {q_val(inc_pos[i][1])}, inc_pos[i][2])
+  end
+  const inc_neg: const {string} = {"INC_VOID_CL", "INC_VOID_MACRO", "INC_GNU_STMT", "INC_MEMBER"}
+  for i = 1, #inc_neg do
+    case client:resolve(p.spec, inc_env, {q_val(inc_neg[i])}, running)
+    when ok(_) then raise "expected failure for " .. inc_neg[i]
+    when cancelled() then raise "unexpected cancellation"
+    when failed(issues) then
+      const msg = issue_msg(issues[1])
+      test.assert(strings.find(msg, "variable has incomplete type") ~= nil, inc_neg[i] .. " got: " .. msg)
+      test.assert(strings.find(msg, "compound literal that Titan does not import") == nil,
+        inc_neg[i] .. " falsely classified as compound literal: " .. msg)
+    end
+  end
+  fs.write_file(path.join(work, "item60_broken_hdr.h"), [[
+struct inc_s;
+static void bad_fn(void) { struct inc_s broken_header_var; }
+#define INC_IN_BROKEN ((struct inc_s){ 0 })
+]])
+  const broken_env = header_env(work, "item60_broken", "item60_broken_hdr.h")
+  case client:resolve(p.spec, broken_env, {q_val("INC_IN_BROKEN")}, running)
+  when ok(_) then raise "expected broken header failure"
+  when cancelled() then raise "unexpected cancellation"
+  when failed(issues) then
+    const broken_msg = issue_msg(issues[1])
+    test.assert(strings.find(broken_msg, "variable has incomplete type") ~= nil, "broken header got: " .. broken_msg)
+    test.assert(strings.find(broken_msg, "compound literal that Titan does not import") == nil,
+      "broken header falsely classified as compound literal: " .. broken_msg)
   end
 
   -- B2 (cdefines_spec.lua L870): full initializer verdict matrix against header's enumerators & typedefs,

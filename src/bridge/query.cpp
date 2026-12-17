@@ -98,6 +98,7 @@ class Facts {
     CompilerInstance &ci;
     ASTContext &ctx;
     const titan_clang_request &request;
+    const std::unordered_map<size_t, std::string> &incompleteProbes;
     std::string &data;
     std::string &error;
     std::vector<llvm::SmallString<128>> roots;
@@ -957,6 +958,49 @@ class Facts {
         }
     }
 
+    bool isIncompleteCompoundLiteral(const IdentifierInfo *id, const MacroInfo *info) const {
+        auto &pp = ci.getPreprocessor();
+        llvm::SmallVector<Token, 16> expanded;
+        llvm::SmallPtrSet<const IdentifierInfo *, 8> active;
+        active.insert(id);
+        unsigned steps = 0;
+        llvm::ArrayRef<Token> toks = expandAnyMacroTokens(pp, info, expanded, active, 0, steps, false)
+            ? llvm::ArrayRef<Token>(expanded) : info->tokens();
+        size_t lo = 0, hi = toks.size();
+        auto matchingClose = [&](size_t openIdx, tok::TokenKind openKind, tok::TokenKind closeKind) -> size_t {
+            unsigned depth = 0;
+            for (size_t i = openIdx; i < hi; ++i) {
+                if (toks[i].is(openKind)) ++depth;
+                else if (toks[i].is(closeKind)) {
+                    if (--depth == 0) return i;
+                }
+            }
+            return hi;
+        };
+        while (lo + 1 < hi && toks[lo].is(tok::l_paren) &&
+               matchingClose(lo, tok::l_paren, tok::r_paren) == hi - 1) {
+            ++lo;
+            --hi;
+        }
+        if (lo >= hi) return false;
+        if (toks[lo].is(tok::identifier) && lo + 1 < hi && toks[lo + 1].is(tok::l_paren)) {
+            const auto *fnId = toks[lo].getIdentifierInfo();
+            if (auto *sub = fnId ? pp.getMacroInfo(fnId) : nullptr; sub && sub->isFunctionLike()) ++lo;
+        }
+        if (lo >= hi || !toks[lo].is(tok::l_paren)) return false;
+        size_t rparen = matchingClose(lo, tok::l_paren, tok::r_paren);
+        if (rparen <= lo + 1 || rparen + 1 >= hi) return false;
+        bool hasNonVoidTypeToken = false;
+        for (size_t i = lo + 1; i < rparen; ++i) {
+            if (toks[i].isOneOf(tok::l_brace, tok::semi)) return false;
+            if (!toks[i].isOneOf(tok::kw_void, tok::kw_const, tok::kw_volatile, tok::kw_restrict, tok::kw__Atomic))
+                hasNonVoidTypeToken = true;
+        }
+        if (!hasNonVoidTypeToken) return false;
+        if (!toks[rparen + 1].is(tok::l_brace)) return false;
+        return matchingClose(rparen + 1, tok::l_brace, tok::r_brace) == hi - 1;
+    }
+
     static bool isUnsupportedCallOrAddressMacro(const Expr *expr) {
         expr = expr->IgnoreParens();
         if (auto *u = llvm::dyn_cast<UnaryOperator>(expr)) {
@@ -977,9 +1021,21 @@ class Facts {
     }
 
     void macro(const titan_clang_question &question, size_t index) {
-        auto *info = ci.getPreprocessor().getMacroInfo(&ctx.Idents.get(question.name));
+        auto *id = &ctx.Idents.get(question.name);
+        auto *info = ci.getPreprocessor().getMacroInfo(id);
         if (!info || info->isFunctionLike()) {
             error = std::string("expected an object-like C macro: ") + question.name;
+            return;
+        }
+        if (auto inc = incompleteProbes.find(index); inc != incompleteProbes.end()) {
+            auto *alias = findQueryProbe(index);
+            const bool probeHasExpr = alias && llvm::isa<TypeOfExprType>(alias->getUnderlyingType().getTypePtr());
+            if (!probeHasExpr && isIncompleteCompoundLiteral(id, info)) {
+                error = std::string("C macro '") + question.name +
+                        "' is a compound literal that Titan does not import: incomplete type";
+            } else {
+                error = inc->second;
+            }
             return;
         }
         if (auto *alias = findQueryProbe(index)) {
@@ -1096,8 +1152,11 @@ class Facts {
     }
 
 public:
-    Facts(CompilerInstance &ci, const titan_clang_request &request, std::string &data, std::string &error)
-        : ci(ci), ctx(ci.getASTContext()), request(request), data(data), error(error) {
+    Facts(CompilerInstance &ci, const titan_clang_request &request,
+          const std::unordered_map<size_t, std::string> &incompleteProbes,
+          std::string &data, std::string &error)
+        : ci(ci), ctx(ci.getASTContext()), request(request),
+          incompleteProbes(incompleteProbes), data(data), error(error) {
         roots.reserve(request.batch->root_count);
         for (size_t i = 0; i < request.batch->root_count; ++i) {
             roots.emplace_back(request.batch->roots[i]);
@@ -1159,5 +1218,5 @@ void QueryState::enter(CompilerInstance &ci) {
 
 bool QueryState::answer(CompilerInstance &ci, const titan_clang_request &request,
                         titan_clang_result &out, std::string &error) {
-    return Facts(ci, request, bytes, error).encode(observations, out);
+    return Facts(ci, request, incomplete_probes, bytes, error).encode(observations, out);
 }

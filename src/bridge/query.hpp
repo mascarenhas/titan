@@ -5,6 +5,7 @@
 #include <llvm/Support/VirtualFileSystem.h>
 #include <array>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace clang { class CompilerInstance; }
@@ -21,6 +22,7 @@ struct Observation {
 struct QueryState {
     static constexpr size_t limit = 16 * 1024 * 1024;
     std::vector<Observation> observations;
+    std::unordered_map<size_t, std::string> incomplete_probes;
     std::string bytes;
 
     llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> watch(

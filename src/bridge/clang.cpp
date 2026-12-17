@@ -4,6 +4,7 @@
 #include <clang/AST/ASTContext.h>
 #include <clang/AST/Decl.h>
 #include <clang/AST/RecordLayout.h>
+#include <clang/AST/Stmt.h>
 #include <clang/Basic/CharInfo.h>
 #include <clang/Basic/Diagnostic.h>
 #include <clang/Basic/FileManager.h>
@@ -34,6 +35,8 @@ struct titan_clang_storage {
     std::string error;
     llvm::DenseSet<unsigned> duplicate_parameters;
     std::string duplicate_diagnostic;
+    std::vector<std::pair<SourceLocation, std::string>> incomplete_errors;
+    std::string incomplete_diagnostic;
     bool recovered_prototypes = false;
 
     template<class T> T *array(size_t count) {
@@ -54,19 +57,28 @@ public:
         DiagnosticConsumer::HandleDiagnostic(level, info);
         if (level < DiagnosticsEngine::Error || !storage.error.empty()) return;
         const bool duplicate = info.getID() == diag::err_param_redefinition;
+        const bool incomplete = info.getID() == diag::err_typecheck_decl_incomplete_type;
         if (duplicate) storage.duplicate_parameters.insert(info.getLocation().getRawEncoding());
-        auto &error = duplicate ? storage.duplicate_diagnostic : storage.error;
-        if (!error.empty()) return;
+        if (!incomplete && (duplicate ? !storage.duplicate_diagnostic.empty() : !storage.error.empty())) return;
+        std::string formatted;
         if (info.hasSourceManager()) {
             auto loc = info.getSourceManager().getPresumedLoc(info.getLocation());
             if (loc.isValid()) {
-                error = std::string(loc.getFilename()) + ":" + std::to_string(loc.getLine())
-                      + ":" + std::to_string(loc.getColumn()) + ": ";
+                formatted = std::string(loc.getFilename()) + ":" + std::to_string(loc.getLine())
+                          + ":" + std::to_string(loc.getColumn()) + ": ";
             }
         }
         llvm::SmallString<128> message;
         info.FormatDiagnostic(message);
-        error.append(message.data(), message.size());
+        formatted.append(message.data(), message.size());
+        if (incomplete) {
+            if (storage.incomplete_diagnostic.empty()) storage.incomplete_diagnostic = formatted;
+            storage.incomplete_errors.emplace_back(info.getLocation(), std::move(formatted));
+        } else if (duplicate) {
+            storage.duplicate_diagnostic = std::move(formatted);
+        } else {
+            storage.error = std::move(formatted);
+        }
     }
 };
 
@@ -437,17 +449,65 @@ public:
         auto &storage = *out.storage;
         if (ctx.getDiagnostics().hasErrorOccurred()) {
             // Name discovery only: Sema cleared a duplicate prototype label
-            // but retained its type. Never recover a definition, a nested
-            // declarator, a different error, or an adapter compilation.
-            auto &pending = storage.duplicate_parameters;
-            if (!request.batch || request.type_count || request.adapter_count || pending.empty() || !storage.error.empty()) return;
-            for (auto *item : ctx.getTranslationUnitDecl()->decls()) {
-                auto *fn = llvm::dyn_cast<FunctionDecl>(item);
-                if (!fn || fn->isThisDeclarationADefinition()) continue;
-                for (auto *param : fn->parameters())
-                    if (param->isInvalidDecl()) pending.erase(param->getLocation().getRawEncoding());
+            // or rejected an incomplete-type macro inside __titan_query_probe.
+            // Never recover a broken header declaration, a different error, or
+            // an adapter/layout compilation.
+            if (!request.batch || request.type_count || request.adapter_count || !storage.error.empty()) return;
+            if (storage.duplicate_parameters.empty() && storage.incomplete_errors.empty()) return;
+            if (!storage.duplicate_parameters.empty()) {
+                auto &pending = storage.duplicate_parameters;
+                for (auto *item : ctx.getTranslationUnitDecl()->decls()) {
+                    auto *fn = llvm::dyn_cast<FunctionDecl>(item);
+                    if (!fn || fn->isThisDeclarationADefinition()) continue;
+                    for (auto *param : fn->parameters())
+                        if (param->isInvalidDecl()) pending.erase(param->getLocation().getRawEncoding());
+                }
+                if (!pending.empty()) {
+                    storage.error = std::move(storage.duplicate_diagnostic);
+                    return;
+                }
             }
-            if (!pending.empty()) return;
+            if (!storage.incomplete_errors.empty()) {
+                const FunctionDecl *probeFn = nullptr;
+                for (const auto *d : ctx.getTranslationUnitDecl()->lookup(&ctx.Idents.get("__titan_query_probe"))) {
+                    if (const auto *fn = llvm::dyn_cast<FunctionDecl>(d)) { probeFn = fn; break; }
+                }
+                const auto *body = probeFn ? llvm::dyn_cast_or_null<CompoundStmt>(probeFn->getBody()) : nullptr;
+                if (!body) {
+                    storage.error = std::move(storage.incomplete_diagnostic);
+                    return;
+                }
+                const auto &sm = ctx.getSourceManager();
+                for (const auto &[loc, message] : storage.incomplete_errors) {
+                    SourceLocation expLoc = sm.getExpansionLoc(loc);
+                    size_t matched = 0;
+                    if (expLoc.isValid()) {
+                        for (const Stmt *stmt : body->body()) {
+                            const auto *ds = llvm::dyn_cast<DeclStmt>(stmt);
+                            if (!ds || !ds->isSingleDecl()) continue;
+                            const auto *td = llvm::dyn_cast<TypedefNameDecl>(ds->getSingleDecl());
+                            if (!td) continue;
+                            llvm::StringRef name = td->getName();
+                            size_t idx = 0;
+                            if (!name.consume_front("__titan_query_") || name.getAsInteger(10, idx) || idx == 0)
+                                continue;
+                            SourceLocation begin = sm.getExpansionLoc(ds->getBeginLoc());
+                            SourceLocation end = sm.getExpansionLoc(ds->getEndLoc());
+                            if (begin.isValid() && end.isValid() &&
+                                !sm.isBeforeInTranslationUnit(expLoc, begin) &&
+                                !sm.isBeforeInTranslationUnit(end, expLoc)) {
+                                matched = idx;
+                                break;
+                            }
+                        }
+                    }
+                    if (matched == 0) {
+                        storage.error = message;
+                        return;
+                    }
+                    storage.queries.incomplete_probes.emplace(matched, message);
+                }
+            }
             storage.recovered_prototypes = true;
         }
         const auto &target = ctx.getTargetInfo();
@@ -598,7 +658,10 @@ bool run(const titan_clang_request &request, titan_clang_result &out) {
     invocation.setDiagnosticConsumer(&diagnostics);
     const bool ok = invocation.run();
     auto &storage = *out.storage;
-    if (!storage.recovered_prototypes && storage.error.empty()) storage.error = std::move(storage.duplicate_diagnostic);
+    if (!storage.recovered_prototypes && storage.error.empty()) {
+        if (!storage.duplicate_diagnostic.empty()) storage.error = std::move(storage.duplicate_diagnostic);
+        else if (!storage.incomplete_diagnostic.empty()) storage.error = std::move(storage.incomplete_diagnostic);
+    }
     return (ok || storage.recovered_prototypes) && out.data_layout && storage.error.empty();
 }
 } // namespace
