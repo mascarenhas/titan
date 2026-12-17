@@ -569,14 +569,213 @@ struct Top { struct Mid mid; };
   test.assert(ans[40].ty:same(i32) and ans[40].constant_bits == strings.pack("<i4", 1))
   case ans[41].ty when typedef(orig) then test.assert(orig.name == "ffi_handler") else raise "CL_CAST" end
 
-  -- Negative rejections: bad builtins, bad casts, bad postfix, unknown leaf (CAST_VOID held pending Item 45)
+  -- Negative rejections: bad builtins, CAST_VOID (Item 45 #7), bad casts, bad postfix, unknown leaf
   resolve_fail(client, p, env, {q_val("B_BAD_UNKNOWN")}, "unknown builtin '__builtin_unknown'")
   resolve_fail(client, p, env, {q_val("B_BAD_ARITY")}, "too many arguments")
   resolve_fail(client, p, env, {q_val("B_BAD_NAN")}, "too few arguments")
+  resolve_fail(client, p, env, {q_val("CAST_VOID")}, "C macro 'CAST_VOID' has void type")
   resolve_fail(client, p, env, {q_val("CAST_BAD_MISSING")}, "undeclared")
   resolve_fail(client, p, env, {q_val("CAST_BAD_TRAIL")}, "expected ')'")
   resolve_fail(client, p, env, {q_val("BAD_POSTFIX")}, "not a structure or union")
   resolve_fail(client, p, env, {q_val("UNKNOWN_LEAF")}, "undeclared identifier 'nonexistent_c_ident'")
+  const cfg = checker.ForeignConfig({work}, {}, p.spec.abi_key)
+  const void_tree = parse_mod("bad_cast_void", path.join(work, "bad_cast_void.titan"), [[
+foreign import "cd_macros.h"
+function bad() local _ = ffi.CAST_VOID end
+]])
+  case checker.check(void_tree, {}, p.spec, client, running, cfg)
+  when ok(res) then
+    test.assert(res.checked == nil and #res.issues > 0, "CAST_VOID must fail checker")
+    test.assert(strings.find(issue_msg(res.issues[1]), "has void type") ~= nil, issue_msg(res.issues[1]))
+  when failed(issues) then
+    test.assert(strings.find(issue_msg(issues[1]), "has void type") ~= nil, issue_msg(issues[1]))
+  when cancelled() then raise "unexpected cancellation"
+  end
+
+  -- Item 45 #1 (cdriver L2959 / cdefines L599): active object-like type macro shadowing
+  fs.write_file(path.join(work, "type_macro.h"), [[
+typedef double cdriver_replacement_type;
+typedef int cdriver_public_type;
+typedef int cdriver_chain_type;
+typedef signed char cdriver_self_type;
+typedef short cdriver_cyc_a;
+typedef long cdriver_cyc_b;
+typedef unsigned int cdriver_non_td;
+#define cdriver_public_type cdriver_replacement_type
+#define cdriver_mid_alias cdriver_replacement_type
+#define cdriver_chain_type cdriver_mid_alias
+#define cdriver_macro_only_type cdriver_replacement_type
+#define cdriver_self_type cdriver_self_type
+#define cdriver_cyc_a cdriver_cyc_b
+#define cdriver_cyc_b cdriver_cyc_a
+#define cdriver_non_td 42
+]])
+  const tm_env = header_env(work, "type_macro", "type_macro.h")
+  const tm = ok(client:resolve(p.spec, tm_env, {
+    q_type("cdriver_replacement_type"), q_type("cdriver_public_type"), q_type("cdriver_chain_type"),
+    q_type("cdriver_self_type"), q_type("cdriver_cyc_a"), q_type("cdriver_non_td"),
+  }, running)).declarations
+  test.assert(c.normalized(tm[1].ty):same(f64))
+  test.assert(c.normalized(tm[2].ty):same(f64), "shadowed typedef cdriver_public_type must resolve to double")
+  test.assert(c.normalized(tm[3].ty):same(f64), "transitive shadowed typedef must resolve to double")
+  test.assert(c.normalized(tm[4].ty):same(c.CType.integer(1, 8, true)), "self-ref typedef must stay signed char")
+  test.assert(c.normalized(tm[5].ty):same(c.CType.integer(2, 16, true)), "2-cycle typedef must stay short")
+  test.assert(c.normalized(tm[6].ty):same(u32), "non-typedef macro replacement must leave typedef intact")
+  resolve_fail(client, p, tm_env, {q_type("cdriver_macro_only_type")}, "unknown C declaration: cdriver_macro_only_type")
+
+  -- Item 45 #2 (cdriver L2905 / ctypes L582): composite C99 array bounds in BOTH orders
+  fs.write_file(path.join(work, "comp_arr.h"), [[
+typedef int ta[];
+extern ta a_alias_first;
+extern int a_alias_first[7];
+extern int a_direct_first[7];
+extern ta a_direct_first;
+extern ta *p_alias_first;
+extern int (*p_alias_first)[7];
+extern int (*p_direct_first)[7];
+extern ta *p_direct_first;
+extern void f_alias_first(ta *values);
+extern void f_alias_first(int (*values)[7]);
+extern void f_direct_first(int (*values)[7]);
+extern void f_direct_first(ta *values);
+extern ta untouched_arr;
+]])
+  const ca_env = header_env(work, "comp_arr", "comp_arr.h")
+  const ca = ok(client:resolve(p.spec, ca_env, {
+    q_ord("a_alias_first"), q_ord("a_direct_first"),
+    q_ord("p_alias_first"), q_ord("p_direct_first"),
+    q_ord("f_alias_first"), q_ord("f_direct_first"),
+    q_ord("untouched_arr"),
+  }, running)).declarations
+  const arr7 = c.CType.array(i32, 7)
+  const parr7 = c.CType.pointer(arr7)
+  test.assert(c.normalized(ca[1].ty):same(arr7), "a_alias_first must composite to int[7]")
+  test.assert(c.normalized(ca[2].ty):same(arr7), "a_direct_first must composite to int[7]")
+  test.assert(c.normalized(ca[3].ty):same(parr7), "p_alias_first must composite to int(*)[7]")
+  test.assert(c.normalized(ca[4].ty):same(parr7), "p_direct_first must composite to int(*)[7]")
+  for idx = 5, 6 do
+    case ca[idx].ty
+    when function_type(pr) then
+      test.assert(#pr.inputs == 1 and c.normalized(pr.inputs[1]):same(parr7),
+        "function redeclaration #" .. idx .. " must composite param to int(*)[7]")
+    else raise "expected function_type for composite param" end
+  end
+  test.assert(c.normalized(ca[7].ty):same(c.CType.array(i32, nil)), "untouched_arr must remain incomplete")
+
+  -- Item 45 #4 (cdefines L441): transitive field-macro expansion & redefinition digest change
+  fs.write_file(path.join(work, "trans_field1.h"), [[
+struct Leaf { int leaf; int self; };
+struct Holder { struct Leaf nested; struct Leaf other; };
+#define alias nested
+#define projected alias.leaf
+#define mid_step alias
+#define deep_proj mid_step.leaf
+#define self self
+#define self_proj nested.self
+#define bad_num 42
+#define bad_proj bad_num.leaf
+]])
+  fs.write_file(path.join(work, "trans_field2.h"), [[
+struct Leaf { int leaf; int self; };
+struct Holder { struct Leaf nested; struct Leaf other; };
+#define alias other
+#define projected alias.leaf
+]])
+  const tf1_lay? = ok(client:resolve(p.spec, header_env(work, "tf1", "trans_field1.h"), {q_tag("Holder")}, running)).declarations[1].layout
+  const tf2_lay? = ok(client:resolve(p.spec, header_env(work, "tf2", "trans_field2.h"), {q_tag("Holder")}, running)).declarations[1].layout
+  test.assert(tf1_lay ~= nil and tf2_lay ~= nil)
+  const p1? = tf1_lay:lookup("projected")
+  const p2? = tf2_lay:lookup("projected")
+  const dp? = tf1_lay:lookup("deep_proj")
+  const sp? = tf1_lay:lookup("self_proj")
+  test.assert(p1 ~= nil and p2 ~= nil and dp ~= nil and sp ~= nil)
+  test.assert(tf1_lay:lookup("bad_proj") == nil, "non-identifier expanded field macro must be excluded")
+  test.assert(p1.bit_offset == 0 and p2.bit_offset == 64, "redefined alias must move projected from nested to other")
+  test.assert(p1.alias ~= nil and p2.alias ~= nil and p1.alias.digest ~= p2.alias.digest,
+    "expanded field-macro digest must change when transitive alias changes")
+
+  -- Item 45 #5 (ffi_macro_aggregate_spec / cdefines L836,L870 / foreigntypes L1003,L1032):
+  -- Full spec/fixtures/ffi_065/macro_aggregates.h published + rejected compound-literal matrix!
+  const agg_hdr = path.join(os.cwd(), "spec", "fixtures", "ffi_065", "macro_aggregates.h")
+  const agg_env = c.Environment("agg_mod", {c.Header(path.join(work, "agg.titan"), agg_hdr, true)}, {}, {work}, strings.rep("A", 32))
+  const pub_names: const {string} = {
+    "AGG_PLAIN", "AGG_PARENTHESIZED", "AGG_DESIGNATED", "AGG_ENUMERATOR_DESIGNATOR",
+    "AGG_RED", "AGG_UNION", "AGG_HOLDER", "AGG_OPERATORS", "AGG_SIZES", "AGG_CAST",
+    "AGG_TAG", "AGG_REDEFINED",
+  }
+  const pub_qs: {c.Query} = {}
+  for i = 1, #pub_names do pub_qs[i] = q_val(pub_names[i]) end
+  const pub_ans = ok(client:resolve(p.spec, agg_env, pub_qs as const {c.Query}, running)).declarations
+  for i = 1, #pub_ans do
+    const cat? = pub_ans[i].category
+    test.assert(cat ~= nil, pub_names[i] .. " missing category")
+    case cat when rvalue() then else raise pub_names[i] .. " must be Category::RValue, not lvalue" end
+  end
+  -- Checker accepts reads/copies/const-ref of compound-literal macros and rejects writes, mutable out-arg, & escape
+  const agg_cfg = checker.ForeignConfig({work}, {}, p.spec.abi_key)
+  const _ = check_ok(p.spec, client, agg_cfg, "agg_reads", path.join(work, "agg_reads.titan"),
+    'foreign import "' .. agg_hdr .. '"\n' .. [[
+local foreign function by_const(s: const *agg_size): int
+  return s[0].kind
+end
+local function sink_by_value(s: foreign agg_size): integer
+  return s.kind as integer
+end
+function reads(): integer
+  local w = ffi.AGG_PLAIN
+  w.kind = 2
+  local color: foreign agg_color = ffi.AGG_RED
+  local kind = ffi.AGG_DESIGNATED.kind
+  local held = ffi.AGG_HOLDER.values[1]
+  local fraction = ffi.AGG_UNION.fraction
+  return w.kind as integer + color.r as integer + kind as integer + held as integer +
+         sink_by_value(ffi.AGG_PARENTHESIZED) + by_const(ffi.AGG_PLAIN) as integer
+end
+]], {})
+  const bad_uses: const {const {string}} = {
+    {"function f() ffi.AGG_RED.r = 3 end\n", "temporary"},
+    {"function f() ffi.AGG_HOLDER.values[1] = 3 end\n", "temporary"},
+    {"function f(v: foreign agg_color) ffi.AGG_RED = v end\n", "cannot assign"},
+    {"local foreign function by_mut(s: *agg_size): int return s[0].kind end\nfunction f(): integer return by_mut(ffi.AGG_PLAIN) as integer end\n", "expected foreign *agg_size"},
+    {"function f() local q: foreign const *int = ffi.AGG_HOLDER.values end\n", "points into a temporary"},
+    {"function f() local q: foreign const *agg_size = ffi.AGG_PLAIN end\n", "points into a temporary"},
+  }
+  for i = 1, #bad_uses do
+    const t = parse_mod("agg_bad_" .. i, path.join(work, "agg_bad_" .. i .. ".titan"),
+      'foreign import "' .. agg_hdr .. '"\n' .. bad_uses[i][1])
+    const r = ok(checker.check(t, {}, p.spec, client, running, agg_cfg))
+    test.assert(r.checked == nil and #r.issues > 0, "expected checker rejection for agg_bad_" .. i)
+    test.assert(strings.find(issue_msg(r.issues[1]), bad_uses[i][2]) ~= nil,
+      "agg_bad_" .. i .. " got: " .. issue_msg(r.issues[1]))
+  end
+  -- Every single rejected compound literal macro in macro_aggregates.h with exact S0 reason!
+  const rej_agg: const {const {string}} = {
+    {"AGG_CALL", "C macro 'AGG_CALL' is a compound literal that Titan does not import: calls a function"},
+    {"AGG_ADDRESS", "C macro 'AGG_ADDRESS' is a compound literal that Titan does not import: takes an address"},
+    {"AGG_STRING", "C macro 'AGG_STRING' is a compound literal that Titan does not import: contains a string"},
+    {"AGG_STRING_VALUE", "C macro 'AGG_STRING_VALUE' is a compound literal that Titan does not import: contains a string"},
+    {"AGG_OBJECT", "C macro 'AGG_OBJECT' is a compound literal that Titan does not import: names 'agg_global', which is not a C enumerator"},
+    {"AGG_INCREMENT", "C macro 'AGG_INCREMENT' is a compound literal that Titan does not import: has a side effect"},
+    {"AGG_ASSIGNMENT", "C macro 'AGG_ASSIGNMENT' is a compound literal that Titan does not import: has a side effect"},
+    {"AGG_COMMA", "C macro 'AGG_COMMA' is a compound literal that Titan does not import: uses the comma operator"},
+    {"AGG_SIZEOF_EXPRESSION", "C macro 'AGG_SIZEOF_EXPRESSION' is a compound literal that Titan does not import: takes the size of an expression"},
+    {"AGG_SIZEOF_VARIABLE", "C macro 'AGG_SIZEOF_VARIABLE' is a compound literal that Titan does not import: takes the size of a type whose size is not constant"},
+    {"AGG_POINTER_CAST", "C macro 'AGG_POINTER_CAST' is a compound literal that Titan does not import: casts to a non-arithmetic type"},
+    {"AGG_NESTED_CALL", "C macro 'AGG_NESTED_CALL' is a compound literal that Titan does not import: calls a function"},
+    {"AGG_SCALAR", "C macro 'AGG_SCALAR' is a compound literal that Titan does not import: scalar compound literal"},
+    {"AGG_ARRAY", "C macro 'AGG_ARRAY' is a compound literal that Titan does not import: array compound literal"},
+    {"AGG_ARRAY_TYPEDEF", "C macro 'AGG_ARRAY_TYPEDEF' is a compound literal that Titan does not import: array compound literal"},
+    {"AGG_INCOMPLETE", "incomplete type"},
+    {"AGG_FLEXIBLE", "C macro 'AGG_FLEXIBLE' is a compound literal that Titan does not import: flexible array member"},
+    {"AGG_POINTER", "C macro 'AGG_POINTER' is a compound literal that Titan does not import: contains a pointer"},
+    {"AGG_NESTED_POINTER", "C macro 'AGG_NESTED_POINTER' is a compound literal that Titan does not import: contains a pointer"},
+    {"AGG_FUNCTION_POINTER", "C macro 'AGG_FUNCTION_POINTER' is a compound literal that Titan does not import: contains a pointer"},
+    {"AGG_MEMBER", "member 'AGG_MEMBER' not found inside module 'ffi'"},
+    {"AGG_MEMBER_UNPARENTHESIZED", "member 'AGG_MEMBER_UNPARENTHESIZED' not found inside module 'ffi'"},
+  }
+  for i = 1, #rej_agg do
+    resolve_fail(client, p, agg_env, {q_val(rej_agg[i][1])}, rej_agg[i][2])
+  end
 end
 
 -- 3. spec/foreigntypes_spec.lua (per-header origins, canonical spellings, qualifiers, _Complex double

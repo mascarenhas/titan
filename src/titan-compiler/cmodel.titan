@@ -71,6 +71,7 @@ end
 local function declarator(ty: CType, name: string, qualifiers: string, depth: integer): string
   if depth > 48 then raise InvalidUnit("C typedef nesting exceeds 48") end
   local head = ""
+  local shield = false
   case ty
   when void_type() then head = "void"
   when c_bool() then head = "_Bool"
@@ -84,13 +85,16 @@ local function declarator(ty: CType, name: string, qualifiers: string, depth: in
     when f32() then head = "float"
     when f64() then head = "double"
     when long_double() then head = "long double" end
-  when typedef(origin) then head = identifier(origin.name)
+  when typedef(origin) then
+    head = identifier(origin.name)
+    shield = true
   when tag(origin, kind) then
     case kind
     when c_struct() then head = "struct "
     when c_union() then head = "union "
     when c_enum() then head = "enum " end
     head = head .. identifier(origin.name)
+    shield = true
   when qualified(inner, immutable, volatile) then
     if immutable then qualifiers = qualifiers .. "const " end
     if volatile then qualifiers = qualifiers .. "volatile " end
@@ -116,6 +120,9 @@ local function declarator(ty: CType, name: string, qualifiers: string, depth: in
     if proto.variadic and #proto.inputs > 0 then params:write(", ...") end
     const fn = convention_prefix(proto.convention) .. name .. "(" .. params:drain() .. ")"
     return declarator(proto.result, fn, qualifiers, depth + 1)
+  end
+  if shield and #name > 0 and strings.byte(name, 1) == 40 then
+    head = "__typeof__(" .. head .. ")"
   end
   return qualifiers .. head .. " " .. name
 end

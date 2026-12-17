@@ -469,20 +469,55 @@ local function logical_roots(out: strings.StringWriter, role: string, roots: con
   end
 end
 
+local function append_env_include_paths(roots: {string}, seen: {string: boolean}, name: string)
+  const raw? = variable(name)
+  if not raw then return end
+  const sep = path.separator == "\\" and ";" or ":"
+  const cwd = os.cwd()
+  for entry in strings.split(raw, sep) do
+    const dir = #entry == 0 and path.normalize(cwd)
+      or path.is_absolute(entry) and path.normalize(entry)
+      or path.normalize(path.join(cwd, entry))
+    if not seen[dir] then
+      seen[dir] = true
+      roots[#roots + 1] = dir
+    end
+  end
+end
+
 -- Only a native pack without a sysroot may use host libc headers. Never pass
 -- the running machine's default search to a cross-target Clang job.
 local function system_roots(pack: target.TargetPack, files: resolver.Files): (const {string})?
   if pack.sysroot ~= "" or label(pack.spec) == "browser" then return nil end
+  const roots: {string} = {}
+  const seen: {string: boolean} = {}
+  append_env_include_paths(roots, seen, "CPATH")
+  append_env_include_paths(roots, seen, "C_INCLUDE_PATH")
   const setting? = variable("TITAN_SYSTEM_INCLUDES")
   if not setting then
-    if label(pack.spec) == "linux" then return installation.default_system_includes(files) end
-    return nil
+    if label(pack.spec) == "linux" then
+      const defaults? = installation.default_system_includes(files)
+      if defaults then
+        for i = 1, #defaults do
+          const dir = defaults[i]
+          if not seen[dir] then
+            seen[dir] = true
+            roots[#roots + 1] = dir
+          end
+        end
+      end
+    end
+  else
+    for directory in strings.split(setting, ";") do
+      if not path.is_absolute(directory) then raise Usage("TITAN_SYSTEM_INCLUDES expects absolute directories") end
+      const dir = path.normalize(directory)
+      if not seen[dir] then
+        seen[dir] = true
+        roots[#roots + 1] = dir
+      end
+    end
   end
-  const roots: {string} = {}
-  for directory in strings.split(setting, ";") do
-    if not path.is_absolute(directory) then raise Usage("TITAN_SYSTEM_INCLUDES expects absolute directories") end
-    roots[#roots + 1] = path.normalize(directory)
-  end
+  if #roots == 0 then return nil end
   return roots as const {string}
 end
 

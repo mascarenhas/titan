@@ -1,13 +1,16 @@
 #include "query.hpp"
 #include <clang/AST/ASTContext.h>
 #include <clang/AST/Decl.h>
+#include <clang/AST/Expr.h>
 #include <clang/AST/RecordLayout.h>
+#include <clang/Basic/FileManager.h>
 #include <clang/Basic/SourceManager.h>
 #include <clang/Frontend/CompilerInstance.h>
 #include <clang/Lex/PPCallbacks.h>
 #include <clang/Lex/Preprocessor.h>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
+#include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/StringSet.h>
 #include <llvm/Support/Endian.h>
 #include <llvm/Support/Path.h>
@@ -97,26 +100,91 @@ class Facts {
     std::vector<llvm::SmallString<128>> roots;
     llvm::DenseSet<const RecordDecl *> emitted, queued;
     std::vector<const RecordDecl *> pending;
-    struct Dotted { llvm::StringRef name; const MacroInfo *info; };
+    struct Dotted {
+        llvm::StringRef name;
+        const MacroInfo *info;
+        llvm::SmallVector<Token, 8> expanded;
+        llvm::SmallVector<const IdentifierInfo *, 4> fields;
+    };
     llvm::DenseMap<const IdentifierInfo *, llvm::SmallVector<Dotted, 1>> byFirst;
+    llvm::DenseMap<const IdentifierInfo *, const TypedefNameDecl *> queryProbes;
     bool indexed = false;
+    bool probesIndexed = false;
 
-    // Macros are looked up at the end of this ordered TU. No expression or
+    const TypedefNameDecl *findQueryProbe(size_t index) {
+        if (!probesIndexed) {
+            probesIndexed = true;
+            auto *probeId = &ctx.Idents.get("__titan_query_probe");
+            for (auto *d : ctx.getTranslationUnitDecl()->lookup(probeId)) {
+                auto *fn = llvm::dyn_cast<FunctionDecl>(d);
+                if (!fn || !fn->hasBody()) continue;
+                if (auto *body = llvm::dyn_cast<CompoundStmt>(fn->getBody())) {
+                    for (const Stmt *stmt : body->body()) {
+                        auto *ds = llvm::dyn_cast<DeclStmt>(stmt);
+                        if (!ds) continue;
+                        for (const Decl *decl : ds->decls()) {
+                            if (auto *td = llvm::dyn_cast<TypedefNameDecl>(decl); td && td->getIdentifier())
+                                queryProbes[td->getIdentifier()] = td;
+                        }
+                    }
+                }
+            }
+        }
+        auto *id = &ctx.Idents.get("__titan_query_" + std::to_string(index));
+        if (auto it = queryProbes.find(id); it != queryProbes.end()) return it->second;
+        for (auto *d : ctx.getTranslationUnitDecl()->lookup(id)) {
+            if (auto *td = llvm::dyn_cast<TypedefNameDecl>(d)) return td;
+        }
+        return nullptr;
+    }
+
+    static bool expandFieldTokens(Preprocessor &pp, const MacroInfo *info,
+                                  llvm::SmallVectorImpl<Token> &out,
+                                  llvm::SmallPtrSetImpl<const IdentifierInfo *> &active) {
+        for (const Token &tok : info->tokens()) {
+            if (out.size() > 95) return false;
+            if (tok.is(tok::identifier)) {
+                const auto *id = tok.getIdentifierInfo();
+                if (auto *sub = id ? pp.getMacroInfo(id) : nullptr;
+                    sub && !sub->isFunctionLike() && !active.contains(id)) {
+                    active.insert(id);
+                    bool ok = expandFieldTokens(pp, sub, out, active);
+                    active.erase(id);
+                    if (!ok) return false;
+                    continue;
+                }
+            }
+            out.push_back(tok);
+        }
+        return true;
+    }
+
+    // Macros are looked up at the end of this ordered TU, expanding transitive
+    // object-like macro chains with C99 cycle protection. No expression or
     // guessed field text enters the layout: require IDENT(.IDENT)+ tokens.
     void fieldMacros() {
         indexed = true;
         auto &pp = ci.getPreprocessor();
         for (const auto &entry : pp.macros(false)) {
             auto *info = pp.getMacroInfo(entry.first);
-            if (!info || info->isFunctionLike()) continue;
-            auto tokens = info->tokens();
-            if (tokens.size() < 3 || tokens.size() > 95 || tokens.size() % 2 == 0) continue;
+            if (!info || info->isFunctionLike() || info->tokens().empty()) continue;
+            llvm::SmallVector<Token, 8> expanded;
+            llvm::SmallPtrSet<const IdentifierInfo *, 8> active;
+            active.insert(entry.first);
+            if (!expandFieldTokens(pp, info, expanded, active)) continue;
+            if (expanded.size() < 3 || expanded.size() > 95 || expanded.size() % 2 == 0) continue;
+            llvm::SmallVector<const IdentifierInfo *, 4> fields;
             size_t i = 0;
-            for (; i < tokens.size(); ++i) {
-                if (!(i & 1 ? tokens[i].is(tok::period) : tokens[i].is(tok::identifier))) break;
+            for (; i < expanded.size(); ++i) {
+                if (i & 1) {
+                    if (!expanded[i].is(tok::period)) break;
+                } else {
+                    if (!expanded[i].is(tok::identifier) || !expanded[i].getIdentifierInfo()) break;
+                    fields.push_back(expanded[i].getIdentifierInfo());
+                }
             }
-            if (i == tokens.size())
-                byFirst[tokens.front().getIdentifierInfo()].push_back({entry.first->getName(), info});
+            if (i == expanded.size())
+                byFirst[fields.front()].push_back({entry.first->getName(), info, std::move(expanded), std::move(fields)});
         }
     }
 
@@ -126,10 +194,9 @@ class Facts {
     };
 
     bool resolve(RecordDecl *root, Projection &projection) {
-        auto tokens = projection.macro.info->tokens();
-        for (size_t i = 0; i < tokens.size(); i += 2) {
+        for (const IdentifierInfo *id : projection.macro.fields) {
             if (!root) return false;
-            auto lookup = root->lookup(tokens[i].getIdentifierInfo());
+            auto lookup = root->lookup(id);
             if (!lookup.isSingleResult()) return false;
             auto *decl = lookup.front();
             if (auto *indirect = llvm::dyn_cast<IndirectFieldDecl>(decl))
@@ -177,6 +244,14 @@ class Facts {
         size_t root = 0;
         for (size_t i = 0; i < roots.size(); ++i) {
             if (below(path, roots[i], relative)) { root = i + 1; break; }
+        }
+        if (!root && !path.empty() && !llvm::sys::path::is_absolute(path) &&
+            !sm.isWrittenInMainFile(loc) && !sm.isWrittenInBuiltinFile(loc) && !sm.isWrittenInCommandLineFile(loc)) {
+            sm.getFileManager().makeAbsolutePath(path);
+            llvm::sys::path::remove_dots(path, true);
+            for (size_t i = 0; i < roots.size(); ++i) {
+                if (below(path, roots[i], relative)) { root = i + 1; break; }
+            }
         }
         if (!root) {
             if (sm.isWrittenInMainFile(loc)) relative = request.filename;
@@ -280,8 +355,9 @@ class Facts {
         type(fn->getReturnType(), depth + 1);
         number(count);
         const auto *names = namedPrototype(decl, count);
+        const bool hasRedecls = decl && (decl->getFirstDecl() != decl->getMostRecentDecl());
         for (unsigned i = 0; i < count; i++) {
-            auto *param = decl && i < decl->getNumParams() ? decl->getParamDecl(i) : nullptr;
+            auto *param = !hasRedecls && decl && i < decl->getNumParams() ? decl->getParamDecl(i) : nullptr;
             text(names ? names->getParamDecl(i)->getName() : "");
             type(param ? param->getType() : proto->getParamType(i), depth + 1);
         }
@@ -423,7 +499,7 @@ class Facts {
             byte(alias != nullptr);
             if (alias) {
                 origin(alias->info->getDefinitionLoc(), TITAN_CLANG_MACRO, alias->name);
-                macroDigest(*alias->info);
+                macroDigest(alias->expanded);
             }
         };
         for (auto *d : record->decls()) {
@@ -448,10 +524,10 @@ class Facts {
             byte(bits.extractBitsAsZExtValue(std::min(8u, bits.getBitWidth() - offset), offset));
     }
 
-    void macroDigest(const MacroInfo &info) {
+    void macroDigest(llvm::ArrayRef<Token> tokens) {
         llvm::SHA256 hash;
         auto &pp = ci.getPreprocessor();
-        for (const Token &token : info.tokens()) {
+        for (const Token &token : tokens) {
             auto spelling = pp.getSpelling(token);
             char header[8];
             llvm::support::endian::write32le(header, token.getKind());
@@ -463,23 +539,223 @@ class Facts {
         append(reinterpret_cast<const char *>(bytes.data()), bytes.size());
     }
 
+    QualType mergedType(const ValueDecl *decl) {
+        QualType q = decl->getType();
+        if (auto *fn = llvm::dyn_cast<FunctionDecl>(decl)) {
+            if (fn->getFirstDecl() == fn->getMostRecentDecl()) return q;
+            q = fn->getMostRecentDecl()->getType();
+            for (const auto *r : fn->redecls()) {
+                QualType m = ctx.mergeTypes(q, r->getType());
+                if (!m.isNull()) q = m;
+            }
+        } else if (auto *var = llvm::dyn_cast<VarDecl>(decl)) {
+            if (var->getFirstDecl() == var->getMostRecentDecl()) return q;
+            q = var->getMostRecentDecl()->getType();
+            for (const auto *r : var->redecls()) {
+                QualType m = ctx.mergeTypes(q, r->getType());
+                if (!m.isNull()) q = m;
+            }
+        }
+        return q;
+    }
+
+    const TypedefNameDecl *resolveShadowedTypedef(const TypedefNameDecl *decl) {
+        auto &pp = ci.getPreprocessor();
+        const IdentifierInfo *cur = decl->getIdentifier();
+        if (!cur) return decl;
+        llvm::SmallPtrSet<const IdentifierInfo *, 8> seen;
+        seen.insert(cur);
+        while (auto *info = pp.getMacroInfo(cur)) {
+            if (info->isFunctionLike() || info->getNumTokens() != 1) break;
+            const Token &tok = info->getReplacementToken(0);
+            if (!tok.is(tok::identifier)) break;
+            const IdentifierInfo *next = tok.getIdentifierInfo();
+            if (!next || !seen.insert(next).second) return decl;
+            cur = next;
+        }
+        if (cur == decl->getIdentifier()) return decl;
+        for (auto *d : ctx.getTranslationUnitDecl()->lookup(cur)) {
+            if (auto *target = llvm::dyn_cast<TypedefNameDecl>(d)) return target;
+        }
+        return decl;
+    }
+
+    std::string aggregateMemberRejection(QualType q, llvm::DenseSet<const RecordDecl *> &seen) {
+        while (auto *at = ctx.getAsArrayType(q)) {
+            if (llvm::isa<IncompleteArrayType>(at)) return "flexible array member";
+            q = at->getElementType();
+        }
+        if (q->isPointerType() || q->isFunctionPointerType() || q->isBlockPointerType())
+            return "contains a pointer";
+        if (auto *rd = q->getAsRecordDecl()) {
+            auto *def = rd->getDefinition();
+            if (!def) return "incomplete type";
+            if (!seen.insert(def).second) return {};
+            if (def->hasFlexibleArrayMember()) return "flexible array member";
+            for (const auto *field : def->fields()) {
+                auto reason = aggregateMemberRejection(field->getType(), seen);
+                if (!reason.empty()) return reason;
+            }
+        }
+        return {};
+    }
+
+    std::string aggregateTypeRejection(QualType q) {
+        if (q->isArrayType()) return "array compound literal";
+        if (!q->isRecordType()) return "scalar compound literal";
+        llvm::DenseSet<const RecordDecl *> seen;
+        return aggregateMemberRejection(q, seen);
+    }
+
+    std::string compoundInitRejection(const Expr *expr, unsigned depth = 0) {
+        if (!expr) return "has an unsupported initializer";
+        if (depth > 64) return "has an unsupported initializer";
+        while (true) {
+            if (auto *p = llvm::dyn_cast<ParenExpr>(expr)) { expr = p->getSubExpr(); continue; }
+            if (auto *c = llvm::dyn_cast<ConstantExpr>(expr)) { expr = c->getSubExpr(); continue; }
+            if (auto *ic = llvm::dyn_cast<ImplicitCastExpr>(expr)) { expr = ic->getSubExpr(); continue; }
+            break;
+        }
+        if (llvm::isa<ImplicitValueInitExpr>(expr) ||
+            llvm::isa<IntegerLiteral>(expr) ||
+            llvm::isa<FloatingLiteral>(expr) ||
+            llvm::isa<CharacterLiteral>(expr) ||
+            llvm::isa<CXXBoolLiteralExpr>(expr))
+            return {};
+        if (llvm::isa<StringLiteral>(expr)) return "contains a string";
+        if (llvm::isa<CallExpr>(expr)) return "calls a function";
+        if (auto *il = llvm::dyn_cast<InitListExpr>(expr)) {
+            if (auto *syn = il->getSyntacticForm()) il = syn;
+            for (const Expr *item : il->inits()) {
+                auto r = compoundInitRejection(item, depth + 1);
+                if (!r.empty()) return r;
+            }
+            return {};
+        }
+        if (auto *die = llvm::dyn_cast<DesignatedInitExpr>(expr)) {
+            for (unsigned i = 1; i < die->getNumSubExprs(); ++i) {
+                auto r = compoundInitRejection(die->getSubExpr(i), depth + 1);
+                if (!r.empty()) return r;
+            }
+            return compoundInitRejection(die->getInit(), depth + 1);
+        }
+        if (auto *nested = llvm::dyn_cast<CompoundLiteralExpr>(expr)) {
+            auto r = aggregateTypeRejection(nested->getType());
+            if (!r.empty()) return r;
+            return compoundInitRejection(nested->getInitializer(), depth + 1);
+        }
+        if (auto *cast = llvm::dyn_cast<ExplicitCastExpr>(expr)) {
+            if (!cast->getType()->isArithmeticType()) return "casts to a non-arithmetic type";
+            return compoundInitRejection(cast->getSubExpr(), depth + 1);
+        }
+        if (auto *u = llvm::dyn_cast<UnaryExprOrTypeTraitExpr>(expr)) {
+            if (!u->isArgumentType()) return "takes the size of an expression";
+            if (u->getArgumentType()->isVariablyModifiedType())
+                return "takes the size of a type whose size is not constant";
+            return {};
+        }
+        if (auto *u = llvm::dyn_cast<UnaryOperator>(expr)) {
+            switch (u->getOpcode()) {
+            case UO_AddrOf: return "takes an address";
+            case UO_Deref: return "reads an object";
+            case UO_PreInc: case UO_PostInc: case UO_PreDec: case UO_PostDec:
+                return "has a side effect";
+            case UO_Plus: case UO_Minus: case UO_Not: case UO_LNot:
+                return compoundInitRejection(u->getSubExpr(), depth + 1);
+            default: return "has an unsupported initializer";
+            }
+        }
+        if (auto *bo = llvm::dyn_cast<BinaryOperator>(expr)) {
+            if (bo->isAssignmentOp()) return "has a side effect";
+            if (bo->getOpcode() == BO_Comma) return "uses the comma operator";
+            switch (bo->getOpcode()) {
+            case BO_Mul: case BO_Div: case BO_Rem: case BO_Add: case BO_Sub:
+            case BO_Shl: case BO_Shr: case BO_LT: case BO_GT: case BO_LE:
+            case BO_GE: case BO_EQ: case BO_NE: case BO_And: case BO_Xor:
+            case BO_Or: case BO_LAnd: case BO_LOr: {
+                auto l = compoundInitRejection(bo->getLHS(), depth + 1);
+                if (!l.empty()) return l;
+                return compoundInitRejection(bo->getRHS(), depth + 1);
+            }
+            default: return "has an unsupported initializer";
+            }
+        }
+        if (auto *cond = llvm::dyn_cast<ConditionalOperator>(expr)) {
+            auto r = compoundInitRejection(cond->getCond(), depth + 1);
+            if (!r.empty()) return r;
+            r = compoundInitRejection(cond->getTrueExpr(), depth + 1);
+            if (!r.empty()) return r;
+            return compoundInitRejection(cond->getFalseExpr(), depth + 1);
+        }
+        if (auto *dr = llvm::dyn_cast<DeclRefExpr>(expr)) {
+            if (llvm::isa<EnumConstantDecl>(dr->getDecl())) return {};
+            return "names '" + dr->getDecl()->getNameAsString() + "', which is not a C enumerator";
+        }
+        if (auto *ase = llvm::dyn_cast<ArraySubscriptExpr>(expr)) {
+            if (llvm::isa<StringLiteral>(ase->getBase()->IgnoreParenImpCasts()) ||
+                llvm::isa<StringLiteral>(ase->getIdx()->IgnoreParenImpCasts()))
+                return "contains a string";
+            return "reads an object";
+        }
+        if (llvm::isa<MemberExpr>(expr)) return "reads an object";
+        return "has an unsupported initializer";
+    }
+
+    static bool isTemporaryCompoundMember(const Expr *expr) {
+        bool stepped = false;
+        while (expr) {
+            expr = expr->IgnoreParenImpCasts();
+            if (auto *m = llvm::dyn_cast<MemberExpr>(expr)) { expr = m->getBase(); stepped = true; }
+            else if (auto *a = llvm::dyn_cast<ArraySubscriptExpr>(expr)) { expr = a->getBase(); stepped = true; }
+            else return stepped && llvm::isa<CompoundLiteralExpr>(expr);
+        }
+        return false;
+    }
+
     void macro(const titan_clang_question &question, size_t index) {
         auto *info = ci.getPreprocessor().getMacroInfo(&ctx.Idents.get(question.name));
         if (!info || info->isFunctionLike()) {
             error = std::string("expected an object-like C macro: ") + question.name;
             return;
         }
-        auto *id = &ctx.Idents.get("__titan_query_" + std::to_string(index));
-        for (auto *d : ctx.getTranslationUnitDecl()->lookup(id)) {
-            auto *alias = llvm::dyn_cast<TypedefNameDecl>(d);
-            if (!alias) continue;
+        if (auto *alias = findQueryProbe(index)) {
             auto *expression = llvm::dyn_cast<TypeOfExprType>(alias->getUnderlyingType().getTypePtr());
-            if (!expression) continue;
+            if (!expression) {
+                error = std::string("missing macro expression: ") + question.name;
+                return;
+            }
             auto *value = expression->getUnderlyingExpr()->IgnoreParens();
-            origin(info->getDefinitionLoc(), TITAN_CLANG_MACRO, question.name);
             QualType q = value->getType();
+            if (q->isVoidType()) {
+                error = std::string("C macro '") + question.name + "' has void type";
+                return;
+            }
+            if (auto *cl = llvm::dyn_cast<CompoundLiteralExpr>(value)) {
+                auto reason = compoundInitRejection(cl->getInitializer());
+                if (reason.empty()) reason = aggregateTypeRejection(q);
+                if (!reason.empty()) {
+                    error = std::string("C macro '") + question.name +
+                            "' is a compound literal that Titan does not import: " + reason;
+                    return;
+                }
+                origin(info->getDefinitionLoc(), TITAN_CLANG_MACRO, question.name);
+                type(q, 0, nullptr);
+                layout(q);
+                byte(0);
+                byte(RValue);
+                macroDigest(info->tokens());
+                enumOwner(nullptr);
+                return;
+            }
+            if (isTemporaryCompoundMember(value)) {
+                error = std::string("member '") + question.name + "' not found inside module 'ffi'";
+                return;
+            }
+            origin(info->getDefinitionLoc(), TITAN_CLANG_MACRO, question.name);
             const auto *ref = llvm::dyn_cast<DeclRefExpr>(value->IgnoreParenImpCasts());
-            type(q, 0, ref ? llvm::dyn_cast<FunctionDecl>(ref->getDecl()) : nullptr);
+            const auto *fnRef = ref ? llvm::dyn_cast<FunctionDecl>(ref->getDecl()) : nullptr;
+            if (fnRef) q = mergedType(fnRef);
+            type(q, 0, fnRef);
             layout(q);
             Category kind = RValue;
             if (q->isFunctionType()) kind = FunctionName;
@@ -497,7 +773,7 @@ class Facts {
             }
             if (kind != Constant) byte(0);
             byte(kind);
-            macroDigest(*info);
+            macroDigest(info->tokens());
             enumOwner(ref ? ref->getDecl() : nullptr);
             return;
         }
@@ -532,8 +808,9 @@ class Facts {
                 if (!tag) continue;
                 q = ctx.getCanonicalTagType(tag);
             } else if (auto *alias = llvm::dyn_cast<TypedefNameDecl>(decl)) {
-                q = ctx.getTypedefType(ElaboratedTypeKeyword::None, {}, alias);
-            } else if (auto *value = llvm::dyn_cast<ValueDecl>(decl)) q = value->getType();
+                const auto *resolved = resolveShadowedTypedef(alias);
+                q = ctx.getTypedefType(ElaboratedTypeKeyword::None, {}, resolved);
+            } else if (auto *value = llvm::dyn_cast<ValueDecl>(decl)) q = mergedType(value);
             else continue;
             origin(decl->getLocation(), space, question.name);
             type(q, 0, llvm::dyn_cast<FunctionDecl>(decl));

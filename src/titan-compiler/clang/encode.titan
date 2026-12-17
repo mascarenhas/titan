@@ -14,10 +14,14 @@ end
 
 -- Unevaluated typeof preserves the lvalue category and all original C
 -- qualifiers, including for macros that refer to a function-local cell.
+-- Emit probes inside an unemitted block scope so C99 compound literals with
+-- non-constant initializers reach AST validation instead of failing file-scope
+-- constant-initializer rules before exact diagnosis.
 local function probes(unit: cmodel.Unit, questions: const {cmodel.Query}): string
   const out = strings.writer()
   defer out:close()
   out:write(unit.source)
+  local opened = false
   for i = 1, #questions do
     const question = questions[i]
     local expand = question.value_only
@@ -25,9 +29,11 @@ local function probes(unit: cmodel.Unit, questions: const {cmodel.Query}): strin
     if expand then
       const name = question.name
       if not identifier:match(name) then raise Failure("ClangInput", "invalid C macro name") end
+      if not opened then out:write("\nstatic void __titan_query_probe(void) {\n"); opened = true end
       out:write("#ifdef " .. name .. "\ntypedef __typeof__((" .. name .. ")) __titan_query_" .. i .. ";\n#endif\n")
     end
   end
+  if opened then out:write("}\n") end
   return out:drain()
 end
 

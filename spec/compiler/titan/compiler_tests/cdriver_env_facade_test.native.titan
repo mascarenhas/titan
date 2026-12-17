@@ -107,9 +107,15 @@ local function abi3_compile_env(sdk: string, extra: {string: string}): {string: 
     ["TITAN_LLD"] = lld_bin,
     ["TITAN_PATH_0_7"] = path.join(sdk, "lib", "titan", "0.7"),
   })
+  const t06? = os.getenv("TITAN_PATH_0_6")
+  if t06 and #t06 > 0 then env["TITAN_PATH_0_6"] = t06 end
   -- Avoid pairs(); copy only known explicit keys
-  const cpath? = extra["CPATH"]
-  if cpath then env["CPATH"] = cpath end
+  const extra_keys: const {string} = {"CPATH", "C_INCLUDE_PATH", "WASI_SDK_PATH", "WASM_OPT"}
+  for i = 1, #extra_keys do
+    const k = extra_keys[i]
+    const v? = extra[k]
+    if v then env[k] = v end
+  end
   return env
 end
 
@@ -446,6 +452,61 @@ end
     "expected recompile on preserved-mtime transitive header edit:\n" .. i3.stderr)
   const r3 = proc.spawn_capture(path.join(inc_out, "inc_app"), {}, proc.clean_env({}), work)
   test.assert(r3.code == 25, "expected exit 25 after preserved-mtime transitive edit, got " .. r3.code)
+
+  -- Item 45 #3 (spec/cdriver_spec.lua L3677): external CPATH (abs + rel + spaces),
+  -- C_INCLUDE_PATH, -I beating CPATH, CPATH beating C_INCLUDE_PATH, and -T browser isolation!
+  const cp_src = path.join(work, "cp_src")
+  const cp_ext = path.join(work, "cpath includes")
+  const cp_rel = path.join(work, "rel cpath")
+  const cp_cinc = path.join(work, "c inc dir")
+  const cp_expl = path.join(work, "explicit inc")
+  proc.mkdir_p(cp_src)
+  proc.mkdir_p(cp_ext)
+  proc.mkdir_p(cp_rel)
+  proc.mkdir_p(cp_cinc)
+  proc.mkdir_p(cp_expl)
+  fs.write_file(path.join(cp_ext, "cpath_only.h"), "#define CPATH_VAL 42\n")
+  fs.write_file(path.join(cp_rel, "cpath_only.h"), "#define CPATH_VAL 31\n")
+  fs.write_file(path.join(cp_cinc, "cpath_only.h"), "#define CPATH_VAL 23\n")
+  fs.write_file(path.join(cp_expl, "cpath_only.h"), "#define CPATH_VAL 55\n")
+  fs.write_file(path.join(cp_src, "cp_app.titan"), [[
+foreign import "cpath_only.h"
+function main(_: {string}): integer
+  return ffi.CPATH_VAL as integer
+end
+]])
+  const run_cpath = function(tag: string, args: {string}, extra: {string: string}, want: integer)
+    const out_d = path.join(work, "out_" .. tag)
+    const exe = path.join(out_d, "cp_app")
+    const full_args: {string} = {"-q", "-t", cp_src, "-o", out_d, "--exe", exe}
+    for i = 1, #args do full_args[#full_args + 1] = args[i] end
+    full_args[#full_args + 1] = "cp_app"
+    const b = proc.spawn_capture(titanc, full_args, abi3_compile_env(sdk, extra), work)
+    test.assert(b.code == 0, "CPATH build " .. tag .. " failed:\n" .. b.stderr)
+    const x = proc.spawn_capture(exe, {}, proc.clean_env({}), work)
+    test.assert(x.code == want, "CPATH run " .. tag .. " expected " .. want .. ", got " .. x.code)
+  end
+  run_cpath("ext_cpath", {}, {["CPATH"] = cp_ext}, 42)
+  run_cpath("rel_cpath", {}, {["CPATH"] = "rel cpath"}, 31)
+  run_cpath("ext_cinc", {}, {["C_INCLUDE_PATH"] = cp_cinc}, 23)
+  run_cpath("i_beats_cpath", {"-I", cp_expl}, {["CPATH"] = cp_ext}, 55)
+  run_cpath("cpath_beats_cinc", {}, {["CPATH"] = cp_ext, ["C_INCLUDE_PATH"] = cp_cinc}, 42)
+
+  const wasi? = os.getenv("WASI_SDK_PATH")
+  if wasi and #wasi > 0 then
+    const b_out = path.join(work, "out_browser_iso")
+    const b_extra: {string: string} = {
+      ["CPATH"] = cp_ext,
+      ["C_INCLUDE_PATH"] = cp_cinc,
+      ["WASI_SDK_PATH"] = wasi,
+    }
+    const wopt? = os.getenv("WASM_OPT")
+    if wopt and #wopt > 0 then b_extra["WASM_OPT"] = wopt end
+    const bb = proc.spawn_capture(titanc, {"-q", "-T", "browser", "-t", cp_src, "-o", b_out,
+      "--exe", path.join(b_out, "cp_app.mjs"), "cp_app"}, abi3_compile_env(sdk, b_extra), work)
+    test.assert(bb.code ~= 0 and strings.find(bb.stderr, "cpath_only.h") ~= nil,
+      "browser build must ignore CPATH/C_INCLUDE_PATH, got code=" .. bb.code .. " stderr:\n" .. bb.stderr)
+  end
 end
 
 local function restore_env(name: string, prev: string?)
@@ -469,9 +530,9 @@ function test_compiler_environment_and_module_facades(_: test.Context)
   const k_absent = "TITAN_ENV_ABSENT_TEST_NEVER_SET"
   const k_empty = "TITAN_ENV_EMPTY_TEST"
   const k_utf8 = "TITAN_ENV_UTF8_TEST"
-  const prev_absent = os.getenv(k_absent)
-  const prev_empty = os.getenv(k_empty)
-  const prev_utf8 = os.getenv(k_utf8)
+  const prev_absent? = os.getenv(k_absent)
+  const prev_empty? = os.getenv(k_empty)
+  const prev_utf8? = os.getenv(k_utf8)
   defer restore_env(k_absent, prev_absent)
   defer restore_env(k_empty, prev_empty)
   defer restore_env(k_utf8, prev_utf8)

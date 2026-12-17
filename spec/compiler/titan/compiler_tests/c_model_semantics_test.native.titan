@@ -822,4 +822,38 @@ foreign type StateCallback = function (*lua_State): int
     "expected #include <lua.h> before StateCallback typedef:\n" .. lua_unit.source)
   const cb_ans = ok(client:resolve(linux.spec, m_lua.environment, {q_type("StateCallback")}, running))
   test.assert(#cb_ans.declarations == 1)
+
+  -- Item 45 #6 (cdeclarator_spec.lua L487-L650): live libclang TCQ5 re-parse of __typeof__-shielded
+  -- typedefs and tags beside active function-like shadowing macros!
+  fs.write_file(path.join(work, "shadow_macro.h"), [[
+typedef struct cui_box { int width; } cui_box;
+struct shadow_stat { int code; };
+union shadow_cell { int tag; };
+enum shadow_color { SC_RED = 1 };
+#define cui_box(x) (invalid_cui_box_macro_expansion + (x))
+#define shadow_stat(x) (invalid_shadow_stat_macro_expansion + (x))
+#define shadow_cell(x) (invalid_shadow_cell_macro_expansion + (x))
+#define shadow_color(x) (invalid_shadow_color_macro_expansion + (x))
+]])
+  const m_shadow = check_ok(linux.spec, client, cfg, "shadow_decl_mod", path.join(work, "shadow_decl.titan"), [[
+foreign import "shadow_macro.h"
+foreign type Maker = function (int, int): cui_box
+foreign type StatReader = function (): shadow_stat
+foreign type CellReader = function (): shadow_cell
+foreign type ColorReader = function (): shadow_color
+foreign type Relay = function (Maker): cui_box
+foreign type Factory = function (): function (int): cui_box
+]], {})
+  test.assert(m_shadow.environment ~= nil)
+  const sh_unit = m_shadow.environment:unit(linux, tools)
+  test.assert(strings.find(sh_unit.source, "typedef __typeof__(cui_box) (*Maker)(int , int );") ~= nil, sh_unit.source)
+  test.assert(strings.find(sh_unit.source, "typedef __typeof__(struct shadow_stat) (*StatReader)(void);") ~= nil, sh_unit.source)
+  test.assert(strings.find(sh_unit.source, "typedef __typeof__(union shadow_cell) (*CellReader)(void);") ~= nil, sh_unit.source)
+  test.assert(strings.find(sh_unit.source, "typedef __typeof__(enum shadow_color) (*ColorReader)(void);") ~= nil, sh_unit.source)
+  test.assert(strings.find(sh_unit.source, "typedef __typeof__(cui_box) (*(*Factory)(void))(int );") ~= nil, sh_unit.source)
+  const sh_ans = ok(client:resolve(linux.spec, m_shadow.environment, {
+    q_type("Maker"), q_type("StatReader"), q_type("CellReader"),
+    q_type("ColorReader"), q_type("Relay"), q_type("Factory"),
+  }, running)).declarations
+  test.assert(#sh_ans == 6)
 end
