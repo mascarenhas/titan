@@ -1063,6 +1063,46 @@ function nested_defer_gc_probe(make: function(string): value, poll: function(), 
   return true
 end
 
+local function gen_many<|T|>(item: T): (T, ...: T) return item, item end
+function gen_open_ints(): (integer, ...: integer) return gen_many(41) end
+
+local function gen_raw<|T|>(item: T): (...: T?) return item end
+local function gen_unforced<|T|>(item: T): (...: T) return item end
+local function gen_count<|T|>(...: T): integer return #... end
+function gen_polluted(): {value} return {"wrong element"} end
+function gen_from_value_array(item: value): integer
+  return gen_count<|{integer}|>(gen_raw<|{integer}|>(item))
+end
+function gen_raw_flow(item: value): integer
+  return gen_count<|{integer}|>(gen_unforced<|{integer}|>(item))
+end
+function gen_raw_int(item: value): integer
+  return gen_count<|integer|>(gen_raw<|integer|>(item))
+end
+local function gen_opt_int_src(present: boolean): (...: integer?)
+  if present then return 7 end
+  return nil
+end
+function gen_opt_int(present: boolean): integer
+  return gen_count<|integer|>(gen_opt_int_src(present))
+end
+function gen_try_many(): integer
+  do
+    const a, b = gen_many(41)
+    return a + (b or 0) + gen_count<|integer|>()
+  catch
+    return -1
+  end
+end
+
+local function gen_opt<|T|>(present: boolean, a: T, b: T): (...: {T}?)
+  if not present then return {a}, nil end
+  return {a}, {b}
+end
+local function gen_sum_arr(...: {integer}): integer return ...[1][1] + ...[2][1] end
+function gen_via_args(present: boolean): integer return gen_sum_arr(gen_opt<|integer|>(present, 20, 22)) end
+function gen_via_ctor(): {{integer}} return {gen_opt<|integer|>(true, 20, 22)} end
+
 function main(args: {string}): integer
   return 63
 end

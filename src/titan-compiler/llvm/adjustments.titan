@@ -21,7 +21,25 @@ local function Image:component(fn: Function, state: integer, module: integer, fr
         self:position(missing)
         case absent
         when require_present() then
-          self:helper(abi.Helper.value_error(), {state, self:c_string("expected a present value")})
+          const from_req, to_req = from:required(), to:required()
+          local expected = from_req
+          case from_req
+          when value() then expected = to_req
+          when array(_, item) then
+            case item when value() then
+              case to_req when value() then else expected = to_req end
+            end
+          end
+          const nil_box = self:boxed(state, types.Type.nil_type(), self:int(0))
+          if span then
+            const line, column = span:line_column()
+            self:helper(abi.Helper.value_failure(),
+                        {state, nil_box, self:c_string(expected:display()),
+                         self:c_string(span.file.display_path), self:int(line), self:int(column)})
+          else
+            self:helper(abi.Helper.value_error(),
+                        {state, self:c_string("expected " .. expected:display() .. " but found nil")})
+          end
           self:command(25, "")
         when keep_nil() then self:absent_slot(result,to); self:jump(done)
         when map_absent(step) then
@@ -55,7 +73,14 @@ local function Image:component(fn: Function, state: integer, module: integer, fr
       when wrap() then return self:wrap(state,from,to,input)
       when test() then return self:truth(state,from,input)
       when present() then return self:require_item(fn,state,module,from,input,span)
-      when strict(ty) then return self:strict(fn, state, module, from, ty, input, span)
+      when strict(ty) then
+        if to:same(types.Type.value()) and not ty:same(to) then
+          const kind = self:external("titan_value_kind", i32, {ptr}, {input})
+          self:require(fn, self:binary(ne, kind, self:int(1)), state, input, ty:display(), span)
+          const checked = self:strict(fn, state, module, from, ty, input, span)
+          return self:boxed(state, ty, checked)
+        end
+        return self:strict(fn, state, module, from, ty, input, span)
       when dynamic(ty) then return self:dynamic(fn, state, module, ty, input, span)
       when foreign(ct) then return Numeric(self, fn, state, nil, false):to_c(from, input, ct, span)
       when identity() then

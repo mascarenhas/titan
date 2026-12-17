@@ -1020,3 +1020,91 @@ end
   end
   test.assert(saw_deep_five and saw_deep_six_regions and catch_six_clears >= 3)
 end
+
+function test_generic_tail_erasure(_: test.Context)
+  const source_text = [[
+local function many<|T|>(item: T): (T, ...: T) return item, item end
+function open_int(): (integer, ...: integer) return many(41) end
+
+local function flex<|T|>(items: {T}?): (...: {T}?) return items end
+function finite_opt(items: {integer}?): integer
+  const first = flex<|integer|>(items)
+  return first[1]
+end
+
+local function optional_gen<|T|>(n: integer, a: T, b: T): (...: {T}?)
+  if n == 0 then return end
+  if n == 1 then return {a}, nil end
+  return {a}, {b}
+end
+local function sum_arr(...: {integer}): integer
+  if #... == 0 then return 0 end
+  return ...[1][1] + ...[2][1]
+end
+function via_args(n: integer): integer return sum_arr(optional_gen<|integer|>(n, 20, 22)) end
+function via_return(): (...: {integer}) return optional_gen<|integer|>(2, 20, 22) end
+function via_ctor(): {{integer}} return {optional_gen<|integer|>(2, 20, 22)} end
+
+local function raw<|T|>(item: T): (...: T?) return item end
+local function unforced<|T|>(item: T): (...: T) return item end
+local function count_gen<|T|>(...: T): integer return #... end
+function from_value_array(item: value): integer
+  return count_gen<|{integer}|>(raw<|{integer}|>(item))
+end
+function raw_flow(item: value): integer
+  return count_gen<|{integer}|>(unforced<|{integer}|>(item))
+end
+function raw_int_flow(item: value): integer
+  return count_gen<|integer|>(raw<|integer|>(item))
+end
+function try_many_in_region(): integer
+  do
+    const a, b = many(41)
+    return a + (b or 0) + count_gen<|integer|>()
+  catch
+    return -1
+  end
+end
+
+local function spread_gen<|T|>(x: T): (integer, ...: {T}) return 1, {x}, {x} end
+local function consume_open<|T|>(first: T, ...: {T}): integer
+  const left: {T} = ...[1]
+  const right: {T} = ...[2]
+  return #left + #right
+end
+function open_proj(): integer return consume_open(spread_gen(42)) end
+]]
+  const ir = ok(physical.lower(semantic(source_text), active)).ir
+  local saw_synth_roots, saw_array_guard, saw_raw_id = false, false, false
+  for i = 1, #ir.functions do
+    const fn = ir.functions[i]
+    if fn.symbol.name == "open_int" then
+      for j = 1, #fn.homes do
+        case fn.homes[j].kind
+        when tail_roots(n) then if n == 200 then saw_synth_roots = true end
+        end
+      end
+    elseif fn.symbol.name == "from_value_array" or fn.symbol.name == "raw_flow" then
+      for j = 1, #fn.blocks do
+        case fn.blocks[j]:body().terminator
+        when invoke(op) then
+          case op
+          when pack(_, _, rest) then
+            if rest then
+              case rest.plan.element.adjustment
+              when scalar(step) then
+                case step
+                when strict(ty) then
+                  case ty when array() then if fn.symbol.name == "from_value_array" then saw_array_guard = true end end
+                when identity() then
+                  if fn.symbol.name == "raw_flow" then saw_raw_id = true end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  test.assert(saw_synth_roots and saw_array_guard and saw_raw_id)
+end

@@ -350,7 +350,7 @@ union Op
   number_text(input: Def)
   concat(parts: const {Def})
   string_length(input: Def)
-  convert(input: Def, plan: types.Conversion)
+  convert(input: Def, plan: types.Conversion, implicit: boolean?)
   load(home: Home)
   store(home: Home, input: Def)
   address(home: Home)

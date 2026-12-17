@@ -37,7 +37,7 @@ local function adjustment_borrows(plan: types.Adjustment): boolean
   end
 end
 
-local function Builder:adjust(input: tir.Def, plan: types.Conversion, span: source.Span): tir.Def
+local function Builder:adjust(input: tir.Def, plan: types.Conversion, span: source.Span, implicit: boolean?): tir.Def
   case plan
   when identity() then return input
   when foreign(target) then
@@ -51,7 +51,7 @@ local function Builder:adjust(input: tir.Def, plan: types.Conversion, span: sour
       end
     end
   end
-  const output = self:define(tir.Op.convert(input, plan), conversion_type(input, plan), span)
+  const output = self:define(tir.Op.convert(input, plan, implicit), conversion_type(input, plan), span)
   if self.borrows and self.borrows[input] then self:companion(output, self.borrows[input]) end
   return output
 end
@@ -97,10 +97,10 @@ local function Builder:project(actuals: const {checker.Actual}, slots: const {ch
       cursor, values[i] = fresh, fresh
     elseif i == #actuals then
       projected, rest = self:flatten(actual.expr, nil, i, nil)
-      if projected[1] then values[i] = self:adjust(projected[1], actual.conversion, actual.expr.span) end
+      if projected[1] then values[i] = self:adjust(projected[1], actual.conversion, actual.expr.span, true) end
     else
       const value? = self:expression(actual.expr)
-      if value then values[i] = self:adjust(value, actual.conversion, actual.expr.span) end
+      if value then values[i] = self:adjust(value, actual.conversion, actual.expr.span, true) end
     end
   end
   const args = self:select_slots(slots, values, projected, span)

@@ -76,8 +76,14 @@ end
 
 local function Image:require_item(fn: Function, state: integer, module: integer, ty: types.Type,
                                  value: integer, span: source.Span?, scope: integer?): integer
-  if not self:native_option(ty) then return self:checked(fn,state,module,ty:required(),value,span,scope) end
-  Numeric(self,fn,state,scope,false):c_guard(self:present(ty,value),span,"expected a present value")
+  const req = ty:required()
+  if not self:native_option(ty) then
+    const kind = self:external("titan_value_kind", i32, {ptr}, {value})
+    self:require(fn, self:binary(ne, kind, self:int(1)), state, value, req:display(), span, scope)
+    return self:checked(fn, state, module, req, value, span, scope)
+  end
+  Numeric(self,fn,state,scope,false):c_guard(self:present(ty,value),span,
+    "type error, expected " .. req:display() .. " but found nil")
   return self:present_item(ty,value)
 end
 

@@ -20,6 +20,11 @@ local record Shape
   const fields: const {types.Field}
 end
 
+local record DirectTail
+  const symbol: types.Callable
+  const application: types.Application?
+end
+
 local record Owners
   const declarations: {string: Shape}
   const calls: {string: types.Callable}
@@ -118,6 +123,8 @@ local record Graph
   const inlines: {tir.InlineFrame: tir.InlineFrame}
   const pending: {Pending}?
   const ssa_roots: {tir.Def: tir.Home}
+  const tail_calls: {tir.Home: DirectTail}
+  const peeled: {tir.Def: tir.Def}
   propagate: tir.Block?
 end
 
@@ -134,6 +141,7 @@ local function Graph:erase(ty: types.Type): types.Type
 end
 
 local function Graph:definition(def: tir.Def, rep: abi.Rep?): tir.Def
+  if self.peeled[def] then return tir.Def(object, abi.parameter(object), def.span) end
   const ty = self:erase(def.ty)
   return tir.Def(ty, rep or abi.parameter(ty), def.span)
 end
@@ -339,15 +347,141 @@ end
 
 local function Graph:home_list(homes: const {tir.Home}): const {tir.Home}
   const result: {tir.Home} = {}
-  for i = 1, #homes do result[i] = self.storage[homes[i]] end
+  const seen: {tir.Home: boolean} = {}
+  const add = function(home: tir.Home)
+    if not seen[home] then seen[home], result[#result + 1] = true, home end
+  end
+  for i = 1, #homes do
+    const mapped = self.storage[homes[i]]
+    add(mapped)
+    case mapped.kind
+    when tail_backing(roots) then if roots then add(roots) end
+    end
+  end
   return result as const {tir.Home}
 end
 
+local function is_parameter_leaf(ty: types.Type): boolean
+  case ty when parameter() then return true end
+  return false
+end
+
+local function Graph:find_peeled(fn: tir.Func)
+  const cand_input: {tir.Def: tir.Def} = {}
+  const cand_prod: {tir.Def: tir.Def} = {}
+  const pred_count: {tir.Block: integer} = {}
+  const pack_symbol: {tir.Home: types.Callable} = {}
+  for i = 1, #fn.blocks do
+    const body = fn.blocks[i]:body()
+    body.terminator:each_edge(function(edge: tir.Edge, _: tir.ExitEdge?)
+      pred_count[edge.target] = (pred_count[edge.target] or 0) + 1
+    end)
+    case body.terminator
+    when invoke(op) then
+      case op when direct(symbol, _, _, _, input) then if input then pack_symbol[input] = symbol end end
+    end
+  end
+  for i = 1, #fn.blocks do
+    case fn.blocks[i]:body().terminator
+    when invoke(op, normal) then
+      case op
+      when convert(input, plan, implicit) then
+        if implicit == true and input.ty:same(object) and #normal.produced == 1 and
+           #normal.continuation.arguments == 1 and normal.continuation.arguments[1] == normal.produced[1] and
+           pred_count[normal.continuation.target] == 1 then
+          case plan
+          when strict() then
+            const param = normal.continuation.target:body().parameters[1]
+            cand_input[param], cand_prod[param] = input, normal.produced[1]
+          end
+        end
+      end
+    end
+  end
+  const uses: {tir.Def: integer} = {}
+  const ok_ingress: {tir.Def: boolean} = {}
+  const count_use = function(d: tir.Def)
+    if cand_input[d] then uses[d] = (uses[d] or 0) + 1 end
+  end
+  for i = 1, #fn.blocks do
+    const body = fn.blocks[i]:body()
+    for j = 1, #body.instructions do body.instructions[j].op:each_input(count_use) end
+    body.terminator:each_input(count_use)
+    body.terminator:each_edge(function(edge: tir.Edge, _: tir.ExitEdge?)
+      for j = 1, #edge.arguments do count_use(edge.arguments[j]) end
+    end)
+    case body.terminator
+    when invoke(op) then
+      case op
+      when direct(symbol, _, arguments) then
+        for j = 1, #arguments do
+          if is_parameter_leaf(symbol.declared.inputs[j]) then ok_ingress[arguments[j]] = true end
+        end
+      when pack(home, values) then
+        const sym? = pack_symbol[home]
+        if sym and sym.declared.vararg and is_parameter_leaf(sym.declared.vararg) then
+          for j = 1, #values do ok_ingress[values[j]] = true end
+        end
+      when alloc_record(owner, fields) then
+        const decls = self.owners.declarations[coordinate(owner)].declared
+        for j = 1, #fields do
+          if is_parameter_leaf(decls[j].ty) then ok_ingress[fields[j]] = true end
+        end
+      when alloc_variant(_, variant, parts) then
+        for j = 1, #parts do
+          if is_parameter_leaf(variant.constructor.declared.inputs[j]) then ok_ingress[parts[j]] = true end
+        end
+      end
+    end
+  end
+  for i = 1, #fn.blocks do
+    const params = fn.blocks[i]:body().parameters
+    for j = 1, #params do
+      const param = params[j]
+      const raw? = cand_input[param]
+      if raw and uses[param] == 1 and ok_ingress[param] then
+        self.peeled[param] = raw
+        self.peeled[cand_prod[param]] = raw
+      end
+    end
+  end
+end
+
 local function Graph:prepare(fn: tir.Func): const {tir.Region}
+  const tail_types: {tir.Home: types.Type} = {}
+  const tail_caps: {tir.Home: integer} = {}
+  const grow_cap = function(home: tir.Home, cap: integer)
+    const prev? = tail_caps[home]
+    if not prev or cap > prev then tail_caps[home] = cap end
+  end
+  for i = 1, #fn.blocks do
+    case fn.blocks[i]:body().terminator
+    when invoke(op) then
+      case op
+      when direct(symbol, _, _, app, input, output) then
+        if input and symbol.erased.vararg then
+          tail_types[input] = symbol.erased.vararg
+          self.tail_calls[input] = DirectTail(symbol, app)
+        end
+        if output and symbol.erased.flex then
+          tail_types[output.home] = symbol.erased.flex
+          grow_cap(output.home, output.want < 0 and 200 or output.want)
+        end
+      when pack(home, fixed, rest) then grow_cap(home, rest and 200 or #fixed)
+      end
+    end
+  end
+  for i = 1, #fn.homes do
+    const old = fn.homes[i]
+    case old.kind
+    when tail_backing(roots) then
+      if roots and tail_types[old] then tail_types[roots] = tail_types[old] end
+    end
+  end
   for i = 1, #fn.homes do
     const old = fn.homes[i]
     local kind = old.kind
-    const ty = self:erase(old.ty)
+    const ty = tail_types[old] or self:erase(old.ty)
     case old.kind
     when recovery_field() then
       case abi.parameter(ty)
@@ -362,8 +496,22 @@ local function Graph:prepare(fn: tir.Func): const {tir.Region}
     const old = fn.homes[i]
     case old.kind
     when tail_backing(roots) then
+      local mapped_roots: tir.Home?
       if roots then
-        const mapped = tir.Home(self.homes[i].ty, tir.HomeKind.tail_backing(self.storage[roots]), old.span)
+        mapped_roots = self.storage[roots]
+      else
+        const ty = self.homes[i].ty
+        const cap = tail_caps[old] or 0
+        if cap > 0 then
+          case abi.parameter(ty)
+          when collectable() then mapped_roots = tir.Home(ty, tir.HomeKind.tail_roots(cap), old.span)
+          when boxed() then mapped_roots = tir.Home(ty, tir.HomeKind.tail_roots(cap), old.span)
+          end
+          if mapped_roots then self.homes[#self.homes + 1] = mapped_roots end
+        end
+      end
+      if mapped_roots then
+        const mapped = tir.Home(self.homes[i].ty, tir.HomeKind.tail_backing(mapped_roots), old.span)
         self.storage[old], self.homes[i] = mapped, mapped
       end
     end
@@ -438,8 +586,17 @@ local function Graph:source_run(origin: tir.RunSource): tir.RunSource
   end
 end
 
+local function Graph:source_element(origin: tir.RunSource, fallback: types.Type): types.Type
+  case origin
+  when buffer(home) then return self.storage[home].ty
+  when dots(home) then if home then return self.storage[home].ty end
+  end
+  return self:erase(fallback)
+end
+
 local function Graph:run(run: tir.Run): tir.Run
-  return tir.Run(self:source_run(run.source),self:erase(run.element),self.defs[run.first],self.defs[run.count])
+  return tir.Run(self:source_run(run.source),self:source_element(run.source,run.element),
+                 self.defs[run.first],self.defs[run.count])
 end
 
 -- Erasure changes the endpoint types, not the checker's arity schedule.
@@ -481,6 +638,64 @@ local function Graph:adapter_actions(actions: const {types.AdapterAction}, sourc
   return actions
 end
 
+local function Graph:erased_step(from: types.Type, to: types.Type): types.Adjustment
+  if from:same(to) then return types.Adjustment.scalar(types.Conversion.identity()) end
+  case to when value() then return types.Adjustment.scalar(types.Conversion.wrap(object)) end
+  case from
+  when value() then return types.Adjustment.scalar(types.Conversion.strict(to))
+  when callable(source_sig) then
+    case to
+    when callable(target_sig) then return types.Adjustment.callable(relay_plan(source_sig, target_sig))
+    end
+  end
+  if from == from:required() and to ~= to:required() then
+    if to:same(from:optional()) then return types.Adjustment.scalar(types.Conversion.wrap(to)) end
+    return types.Adjustment.optional(types.Absence.keep_nil(), true, self:erased_step(from, to:required()))
+  end
+  if from ~= from:required() and to == to:required() then
+    if from:required():same(to) then return types.Adjustment.scalar(types.Conversion.present()) end
+    return types.Adjustment.optional(types.Absence.require_present(), false, self:erased_step(from:required(), to))
+  end
+  return types.Adjustment.view(to)
+end
+
+local function requires_presence(plan: types.Adjustment): boolean
+  case plan
+  when optional(absent) then case absent when require_present() then return true end
+  when scalar(step) then case step when present() then return true end
+  end
+  return false
+end
+
+local function is_container(ty: types.Type): boolean
+  case ty:required()
+  when array() then return true
+  when map() then return true
+  else return false end
+end
+
+local function Graph:bound_interface(declared: types.Type, owner_scheme: types.Scheme?,
+                                     owner_args: (const {types.Type})?, fn_scheme: types.Scheme?,
+                                     fn_args: (const {types.Type})?): types.Type?
+  case declared:required()
+  when parameter(binder, ordinal) then
+    local declaration? = fn_scheme
+    if not declaration or not binder:same(declaration.binder) then declaration = owner_scheme end
+    const bound? = declaration and declaration.parameters[ordinal + 1].constraint
+    if bound then
+      local target_type = bound
+      if owner_scheme and owner_args and #owner_args == #owner_scheme.parameters then
+        target_type = types.instantiate(owner_scheme, owner_args):rewrite(target_type)
+      end
+      if fn_scheme and fn_args and #fn_args == #fn_scheme.parameters then
+        target_type = types.instantiate(fn_scheme, fn_args):rewrite(target_type)
+      end
+      return target_type
+    end
+  end
+  return nil
+end
+
 local function Graph:adjustment(plan: types.Adjustment, from: types.Type, to: types.Type): types.Adjustment
   case plan
   when callable(adapter) then
@@ -494,32 +709,85 @@ local function Graph:adjustment(plan: types.Adjustment, from: types.Type, to: ty
                                            target_sig.results,target_sig.flex)
       return types.Adjustment.callable(types.CallableAdapter(source_sig,target_sig,incoming,outgoing))
     end
-  when view() then
-    if from:same(to) then return types.Adjustment.scalar(types.Conversion.identity()) end
-    return types.Adjustment.view(to)
+  when view() then return self:erased_step(from, to)
   when optional(absent, _, inner) then
     if from == from:required() and to == to:required() then return self:adjustment(inner,from,to) end
     return types.Adjustment.optional(absent,to ~= to:required(),self:adjustment(inner,from:required(),to:required()))
   when scalar(step) then
     case step
+    when identity() then return self:erased_step(from, to)
+    when present() then
+      if from ~= from:required() and from:required():same(to) then return plan end
+      if from ~= from:required() then
+        return types.Adjustment.optional(types.Absence.require_present(), to ~= to:required(),
+                                         self:erased_step(from:required(), to:required()))
+      end
+      return self:erased_step(from, to)
     when strict() then return types.Adjustment.scalar(types.Conversion.strict(to))
     when dynamic() then return types.Adjustment.scalar(types.Conversion.dynamic(to))
-    when wrap() then return types.Adjustment.scalar(types.Conversion.wrap(to))
+    when wrap() then
+      if to:same(object) or to:same(from:optional()) or (from:same(types.Type.nil_type()) and to:accepts_nil()) then
+        return types.Adjustment.scalar(types.Conversion.wrap(to))
+      end
+      return self:erased_step(from, to)
     end
   end
   return plan
 end
 
-local function Graph:projected(p: types.Projection): types.Projection
-  const from, to = self:erase(p.source_type), self:erase(p.target_type)
+local function Graph:projected(p: types.Projection, source_override: types.Type?,
+                               target_override: types.Type?, direct: DirectTail?): types.Projection
+  const from = source_override or self:erase(p.source_type)
+  const to = target_override or self:erase(p.target_type)
   if p.source_type == from and p.target_type == to then return p end
-  return types.Projection(from,to,self:adjustment(p.adjustment,from,to),p.nil_fill)
+  if direct and direct.application and direct.symbol.declared.vararg then
+    const app = direct.application
+    local scope: types.Scheme?
+    if direct.symbol.owner then scope = self.owners.declarations[coordinate(direct.symbol.owner)].scheme end
+    const target_iface? = self:bound_interface(direct.symbol.declared.vararg, scope, app.owner_args,
+                                               direct.symbol.scheme, app.function_args)
+    if target_iface then
+      const src_req = from:required()
+      case src_req
+      when nominal(id) then
+        case id.kind
+        when interface_type() then
+        else
+          local step = types.Adjustment.wrapper(p.source_type:required(), target_iface)
+          if src_req ~= from or to ~= to:required() then
+            const wrap = to ~= to:required()
+            const absent = wrap and types.Absence.keep_nil() or types.Absence.require_present()
+            step = types.Adjustment.optional(absent, wrap, step)
+          end
+          return types.Projection(from, to, step, p.nil_fill)
+        end
+      end
+    end
+  end
+  if from:same(object) and to:same(object) then
+    if requires_presence(p.adjustment) then
+      const guarded = self:erase(p.target_type)
+      if is_container(guarded) then
+        return types.Projection(from, to, types.Adjustment.scalar(types.Conversion.strict(guarded)), p.nil_fill)
+      end
+    end
+    return types.Projection(from, to, types.Adjustment.scalar(types.Conversion.identity()), p.nil_fill)
+  end
+  if not from:same(object) and to:same(object) and
+     not is_container(from) and not is_container(self:erase(p.target_type)) then
+    return types.Projection(from, to, types.Adjustment.scalar(types.Conversion.wrap(object)), p.nil_fill)
+  end
+  if from:same(object) and not to:same(object) then
+    return types.Projection(from, to, types.Adjustment.scalar(types.Conversion.strict(to)), p.nil_fill)
+  end
+  return types.Projection(from, to, self:adjustment(p.adjustment, from, to), p.nil_fill)
 end
 
-local function Graph:suffix(rest: tir.Append?): tir.Append?
+local function Graph:suffix(rest: tir.Append?, target_override: types.Type?, direct: DirectTail?): tir.Append?
   if not rest then return nil end
   const plan = rest.plan
-  return tir.Append(self:run(rest.run), types.OpenRun(self:projected(plan.element),plan.first))
+  const run = self:run(rest.run)
+  return tir.Append(run, types.OpenRun(self:projected(plan.element, run.element, target_override, direct), plan.first))
 end
 
 local function Graph:budget(result: tir.Flex?): tir.Flex?
@@ -541,7 +809,8 @@ local function Graph:operation(op: tir.Op): tir.Op
   when global_read() then return op
   when dots_count(home) then return tir.Op.dots_count(home and self.storage[home])
   when run_range(origin, item, first, last) then
-    return tir.Op.run_range(self:source_run(origin),self:erase(item),first and self.defs[first],last and self.defs[last])
+    return tir.Op.run_range(self:source_run(origin),self:source_element(origin,item),
+                            first and self.defs[first],last and self.defs[last])
   when run_read(run, index, fill) then return tir.Op.run_read(self:run(run), self.defs[index], fill)
   when flex_begin(home) then return tir.Op.flex_begin(self.storage[home])
   when flex_finish(home) then return tir.Op.flex_finish(self.storage[home])
@@ -784,34 +1053,22 @@ local function Graph:constrain(segment: Segment, actual: tir.Def, semantic_actua
                                fn_scheme: types.Scheme?, fn_args: (const {types.Type})?,
                                span: source.Span): tir.Def
   if actual.ty:same(expected) then return actual end
-  case declared:required()
-  when parameter(binder, ordinal) then
-    local declaration? = fn_scheme
-    if not declaration or not binder:same(declaration.binder) then declaration = owner_scheme end
-    const bound? = declaration and declaration.parameters[ordinal + 1].constraint
-    if bound then
-      local target_type = bound
-      if owner_scheme and owner_args and #owner_args == #owner_scheme.parameters then
-        target_type = types.instantiate(owner_scheme, owner_args):rewrite(target_type)
-      end
-      if fn_scheme and fn_args and #fn_args == #fn_scheme.parameters then
-        target_type = types.instantiate(fn_scheme, fn_args):rewrite(target_type)
-      end
-      const source_type = actual.ty:required()
-      case source_type
-      when nominal(id) then
-        case id.kind
-        when interface_type() then
-        else
-          local step = types.Adjustment.wrapper(semantic_actual:required(), target_type)
-          if source_type ~= actual.ty or expected ~= expected:required() then
-            const wrap = expected ~= expected:required()
-            const absent = wrap and types.Absence.keep_nil() or types.Absence.require_present()
-            step = types.Adjustment.optional(absent, wrap, step)
-          end
-          return self:project(segment, actual, physical_def(expected, span), span,
-                              tir.Op.adjust(actual, expected, step))
+  const target_type? = self:bound_interface(declared, owner_scheme, owner_args, fn_scheme, fn_args)
+  if target_type then
+    const source_type = actual.ty:required()
+    case source_type
+    when nominal(id) then
+      case id.kind
+      when interface_type() then
+      else
+        local step = types.Adjustment.wrapper(semantic_actual:required(), target_type)
+        if source_type ~= actual.ty or expected ~= expected:required() then
+          const wrap = expected ~= expected:required()
+          const absent = wrap and types.Absence.keep_nil() or types.Absence.require_present()
+          step = types.Adjustment.optional(absent, wrap, step)
         end
+        return self:project(segment, actual, physical_def(expected, span), span,
+                            tir.Op.adjust(actual, expected, step))
       end
     end
   end
@@ -858,16 +1115,40 @@ local function Graph:invoke(op: tir.Op, normal: tir.ExitEdge, segment: Segment, 
     if pointer then callee = self.defs[pointer] end
     return tir.Op.foreign(adapter, callee, self:transfer(actuals, instructions))
   when pack(home, values, rest) then
-    return tir.Op.pack(self.storage[home], self:transfer(values, instructions), self:suffix(rest))
+    const dest = self.storage[home]
+    const direct? = self.tail_calls[home]
+    const items: {tir.Def} = {}
+    for i = 1, #values do
+      const actual = self:pass(values[i], segment.code)
+      if actual.ty:same(dest.ty) then items[i] = actual
+      elseif direct and direct.application and direct.symbol.declared.vararg then
+        const app = direct.application
+        local scope: types.Scheme?
+        if direct.symbol.owner then scope = self.owners.declarations[coordinate(direct.symbol.owner)].scheme end
+        items[i] = self:constrain(segment, actual, values[i].ty, direct.symbol.declared.vararg, dest.ty,
+                                  scope, app.owner_args, direct.symbol.scheme, app.function_args, values[i].span)
+      else items[i] = self:adapt(segment, actual, dest.ty, values[i].span) end
+    end
+    return tir.Op.pack(dest, items as const {tir.Def}, self:suffix(rest, dest.ty, direct))
   when collect(ty, prefix, rest) then
-    return tir.Op.collect(self:erase(ty), self:transfer(prefix, instructions), self:suffix(rest))
+    const erased = self:erase(ty)
+    local elem: types.Type?
+    case erased
+    when array(_, item) then elem = item
+    when map(_, item) then elem = item
+    end
+    return tir.Op.collect(erased, self:transfer(prefix, instructions), self:suffix(rest, elem, nil))
   when flex_push(home, input, plan) then
-    return tir.Op.flex_push(self.storage[home], self:pass(input, instructions), self:projected(plan))
-  when flex_append(home, rest) then return tir.Op.flex_append(self.storage[home], self:suffix(rest))
+    const dest = self.storage[home]
+    const actual = self:pass(input, instructions)
+    return tir.Op.flex_push(dest, actual, self:projected(plan, actual.ty, dest.ty, nil))
+  when flex_append(home, rest) then
+    const dest = self.storage[home]
+    return tir.Op.flex_append(dest, self:suffix(rest, dest.ty, nil))
   when indirect(callee, signature, inputs, request, input, output, raw_tail) then
     const erased = types.erase_signature(signature, self.scheme, self.member_scheme)
     return tir.Op.indirect(self.defs[callee], erased, self:transfer(inputs, instructions), request,
-                           input and self.storage[input], self:budget(output), self:suffix(raw_tail))
+                           input and self.storage[input], self:budget(output), self:suffix(raw_tail, erased.vararg, nil))
   when direct(symbol, receiver, arguments, application, input, output) then
     const values: {tir.Def} = {}
     for i = 1, #arguments do
@@ -935,7 +1216,10 @@ end
 
 local function Graph:normal(op: tir.Op, exit: tir.ExitEdge, segment: Segment, span: source.Span): tir.ExitEdge
   local expected: (const {types.Type})?
-  case op when native_call(symbol) then expected = symbol.erased.results end
+  case op
+  when native_call(symbol) then expected = symbol.erased.results
+  when run_read(run, _, fill) then expected = {fill and run.element:optional() or run.element}
+  end
   if not expected then return self:exit(exit, segment.code) end
   -- The native ABI always produces every fixed result. Only the semantic
   -- demand prefix is observed through the applied generic result types.
@@ -979,6 +1263,10 @@ local function Graph:terminator(term: tir.Term, segment: Segment): tir.Term
     const negative = self:edge(no, instructions)
     return tir.Term.branch(self.defs[input], positive, negative)
   when invoke(op, normal, failure, abandon, span) then
+    if #normal.produced == 1 and self.peeled[normal.produced[1]] then
+      const raw = self.peeled[normal.produced[1]]
+      return tir.Term.jump(tir.Edge(self.blocks[normal.continuation.target], {self:pass(raw, instructions)}))
+    end
     const lowered = self:invoke(op, normal, segment, span)
     instructions = segment.code
     local errors: tir.ExitEdge?, unwind: tir.Edge?
@@ -1053,6 +1341,17 @@ local function Graph:append(inst: tir.Inst, segment: Segment)
   when field_read(owner, field) then
     op = self:operation(inst.op)
     const ty = self:stored_type(owner, field)
+    if not outputs[1].ty:same(ty) then
+      const raw = physical_def(ty, inst.span)
+      instructions[#instructions + 1] = tir.Inst({raw}, op, inst.span)
+      self:publish(raw, instructions)
+      self:project(segment, raw, outputs[1], inst.span)
+      return
+    end
+  when run_read(run, _, fill) then
+    op = self:operation(inst.op)
+    const phys = self:source_element(run.source, run.element)
+    const ty = fill and phys:optional() or phys
     if not outputs[1].ty:same(ty) then
       const raw = physical_def(ty, inst.span)
       instructions[#instructions + 1] = tir.Inst({raw}, op, inst.span)
@@ -2057,8 +2356,9 @@ local function lower_function(fn: tir.Func, destination: target.TargetSpec, owne
     end
   end
   const graph = Graph({}, {}, destination, fn.symbol.module, state, owner, {}, {}, {}, {}, owners, scheme,
-                      method_scheme, {}, {}, {}, {}, pending, {}, nil)
+                      method_scheme, {}, {}, {}, {}, pending, {}, {}, {}, nil)
   const blocks: {tir.Block} = {}
+  graph:find_peeled(fn)
   for i = 1, #fn.blocks do graph:bound_edge(fn.blocks[i]:body()) end
   for i = 1, #fn.blocks do
     if cancel:cancelled() then return nil end

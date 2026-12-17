@@ -54,7 +54,8 @@ local function scalar_shape(from: types.Type, to: types.Type, plan: types.Conver
   when identity() then return from:same(to)
   when present() then return from ~= from:required() and from:required():same(to)
   when strict(target) then
-    return to:same(target) and (from:same(value_type) or (from:same(float_type) and to:same(integer_type)))
+    return (to:same(target) or to:same(value_type)) and
+           (from:same(value_type) or (from:same(float_type) and to:same(integer_type)))
   when dynamic(target) then return from:same(value_type) and to:same(target)
   when test(target) then return target:same(boolean_type) and to:same(target)
   when int_to_float() then return from:same(integer_type) and to:same(float_type)
