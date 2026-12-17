@@ -67,14 +67,12 @@ end
 
 local function Builder:borrowed_value(owner: tir.Def, target: cmodel.CType, anchor: checker.Binding?,
                                        span: source.Span): tir.Def
-  if anchor then self:anchor(owner, anchor, span) end
+  local retained: tir.Def? = owner
+  case owner.ty
+  when foreign() then retained = self.borrows and self.borrows[owner] end
+  if anchor and retained then self:anchor(retained, anchor, span) end
   const view = self:define(tir.Op.borrow(owner, target), types.Type.foreign(target), span)
-  if not anchor then
-    case owner.ty
-    when foreign() then
-      if self.borrows and self.borrows[owner] then self:companion(view, self.borrows[owner]) end
-    else self:companion(view, owner) end
-  end
+  if not anchor and retained then self:companion(view, retained) end
   return view
 end
 

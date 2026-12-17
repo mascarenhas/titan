@@ -94,6 +94,14 @@ local function Graph:c_arithmetic(kind: tir.Arithmetic, a: tir.Def, b: tir.Def, 
   raise problem(span, "COperator", "inconsistent promoted C operands or result")
 end
 
+local function is_void_type(ty: cmodel.CType): boolean
+  case ty when void_type() then return true else return false end
+end
+
+local function is_function_type(ty: cmodel.CType): boolean
+  case ty when function_type() then return true else return false end
+end
+
 local function Graph:c_compare(kind: tir.Predicate, a: tir.Def, b: tir.Def, out: const {tir.Def}, span: source.Span)
   const x, y = foreign_type(a.ty, span), foreign_type(b.ty, span)
   if self.module.physical then ordinary_carrier(a); ordinary_carrier(b) end
@@ -101,9 +109,11 @@ local function Graph:c_compare(kind: tir.Predicate, a: tir.Def, b: tir.Def, out:
   const p?, q? = element_of(x), element_of(y)
   if p and q then
     const left, right = cmodel.normalized(p), (cmodel.normalized(q))
-    valid = left:same(right)
-    case left when void_type() then valid = equality(kind) when function_type() then valid = valid and equality(kind) end
-    case right when void_type() then valid = equality(kind) end
+    if is_function_type(left) or is_function_type(right) then
+      valid = equality(kind) and left:same(right)
+    else
+      valid = equality(kind) or (not is_void_type(left) and not is_void_type(right) and left:same(right))
+    end
   end
   if not valid then raise problem(span, "CComparison", "comparison needs compatible C operands") end
   if raw(self.fn) then

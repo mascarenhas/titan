@@ -21,6 +21,14 @@ local function Unit:closed(ty: types.Type): boolean
   return false
 end
 
+local function trailing_c_array(ty: types.Type): boolean
+  case ty
+  when foreign(ct) then
+    case cmodel.normalized(ct) when array(_, count) then return count == nil end
+  end
+  return false
+end
+
 local function Builder:select_variant(expr: checker.Expression, arms: const {checker.CaseArm},
                                        otherwise: checker.Block?, exhaustive: boolean, span: source.Span)
   const subject = self:expression(expr)
@@ -60,6 +68,12 @@ local function Builder:select_variant(expr: checker.Expression, arms: const {che
           self.borrowed_cases[binding] = BorrowedCase(ct, raw_ptr, nil, hold)
         end
       else
+        if trailing_c_array(binding.ty) and not anchored_subject then
+          const hold = self:home(subject.ty, tir.HomeKind.root_slot(), arm.span)
+          self:store(hold, subject, arm.span)
+          self.anchors = Anchor(hold, self.anchors)
+          anchored_subject = hold
+        end
         self:storage(binding)
         const extracted = self:define(op, binding.ty, binding.span)
         self:declare(binding, extracted)

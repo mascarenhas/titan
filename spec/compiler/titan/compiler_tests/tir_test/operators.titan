@@ -212,3 +212,69 @@ function test_option_map_equality_uses_raw_comparison(_: test.Context)
   rejected(compare_graph(opt_map, int, map_eq), "Comparison")
   ok(compare_graph(opt_map, types.Type.nil_type(), raw))
 end
+
+local function c_compare_graph(left: cmodel.CType, right: cmodel.CType, kind: tir.Predicate): diagnostic.Result<|tir.TirModule|>
+  const span = location()
+  const a, b = tir.Def(types.Type.foreign(left), nil, span), tir.Def(types.Type.foreign(right), nil, span)
+  const out = tir.Def(bool, nil, span)
+  const entry = tir.Block(span)
+  entry:seal(tir.Body({a, b}, {tir.Inst({out}, tir.Op.c_compare(kind, a, b), span)}, tir.Term.ret({out})))
+  return semantic(scalar_symbol({a.ty, b.ty}, {bool}), {entry})
+end
+
+function test_c_pointer_comparison_matrix(_: test.Context)
+  const cint = cmodel.CType.integer(3, 32, true)
+  const cdbl = cmodel.CType.floating(cmodel.FloatKind.f64())
+  const cvoid = cmodel.CType.void_type()
+  const p_int = cmodel.CType.pointer(cint)
+  const p_cint = cmodel.CType.pointer(cmodel.CType.qualified(cint, true, false))
+  const p_dbl = cmodel.CType.pointer(cdbl)
+  const p_void = cmodel.CType.pointer(cvoid)
+  const p_cvoid = cmodel.CType.pointer(cmodel.CType.qualified(cvoid, true, false))
+  const s_a = cmodel.CType.pointer(cmodel.CType.tag(cmodel.Origin("r", "a.h", cmodel.Namespace.tag(), "file", "A"), cmodel.TagKind.c_struct(), true))
+  const s_b = cmodel.CType.pointer(cmodel.CType.tag(cmodel.Origin("r", "a.h", cmodel.Namespace.tag(), "file", "B"), cmodel.TagKind.c_struct(), true))
+  const fn_a = cmodel.CType.pointer(cmodel.CType.function_type(cmodel.Prototype({cint}, {"x"}, cint, false, cmodel.CallConv.c(), {})))
+  const fn_b = cmodel.CType.pointer(cmodel.CType.function_type(cmodel.Prototype({cdbl}, {"x"}, cint, false, cmodel.CallConv.c(), {})))
+  const eq, ne, lt = tir.Predicate.eq(), tir.Predicate.ne(), tir.Predicate.lt()
+
+  -- Same object pointer (ignoring top-level pointee qualifiers): equality and ordering both valid.
+  ok(c_compare_graph(p_int, p_int, eq))
+  ok(c_compare_graph(p_int, p_int, lt))
+  ok(c_compare_graph(p_cint, p_int, eq))
+  ok(c_compare_graph(p_cint, p_int, lt))
+
+  -- Unrelated object pointers & void pointers: equality valid, ordering rejected.
+  const eq_only: const {{cmodel.CType}} = {
+    {p_int, p_dbl},
+    {p_dbl, p_int},
+    {s_a, s_b},
+    {p_void, p_void},
+    {p_cvoid, p_void},
+    {p_int, p_void},
+    {p_void, p_int},
+    {fn_a, fn_a},
+  }
+  for i = 1, #eq_only do
+    const pair = eq_only[i]
+    ok(c_compare_graph(pair[1], pair[2], eq))
+    ok(c_compare_graph(pair[1], pair[2], ne))
+    rejected(c_compare_graph(pair[1], pair[2], lt), "CComparison")
+  end
+
+  -- Function pointers vs mismatched function, object, or void pointers: always rejected (both eq and lt).
+  const always_bad: const {{cmodel.CType}} = {
+    {fn_a, fn_b},
+    {fn_a, p_void},
+    {p_void, fn_a},
+    {fn_a, p_cvoid},
+    {p_cvoid, fn_a},
+    {fn_a, p_int},
+    {p_int, fn_a},
+  }
+  for i = 1, #always_bad do
+    const pair = always_bad[i]
+    rejected(c_compare_graph(pair[1], pair[2], eq), "CComparison")
+    rejected(c_compare_graph(pair[1], pair[2], ne), "CComparison")
+    rejected(c_compare_graph(pair[1], pair[2], lt), "CComparison")
+  end
+end

@@ -542,6 +542,10 @@ end
 
 function test_borrowed_call_owners(_: test.Context)
   const ir = verified(graph([[foreign import "invoke.h"
+foreign import "string.h"
+record Holder box: foreign InlineBox end
+record TailHolder const data: foreign char[] end
+union TailChoice blob(data: foreign char[]) end
 function bytes(text:string,n:integer):integer
   do
     const p, q = text as foreign const *unsigned char, n
@@ -550,8 +554,33 @@ function bytes(text:string,n:integer):integer
     if q > 0 then return p[0] as integer end
   end
   return 0
+end
+function embedded_const(h: Holder)
+  ffi.inspect_box(h.box)
+end
+function void_cast_arg(h: Holder): integer
+  return ffi.memcmp(h as foreign *void, h as foreign *void, 0) as integer
+end
+function tail_arg(h: TailHolder): integer
+  return ffi.memcmp(h.data, h.data, 0) as integer
+end
+function tail_case(u: TailChoice): integer
+  local out = 0
+  case u
+  when blob(data) then out = ffi.memcmp(data, data, 0) as integer
+  end
+  return out
 end]]).ordered[1])
-  const fn = ir.functions[1]
+  local fn: tir.Func?, emb_fn: tir.Func?, void_fn: tir.Func?, tail_fn: tir.Func?, case_fn: tir.Func?
+  for i = 1, #ir.functions do
+    const f = ir.functions[i]
+    if f.symbol.name == "bytes" then fn = f
+    elseif f.symbol.name == "embedded_const" then emb_fn = f
+    elseif f.symbol.name == "void_cast_arg" then void_fn = f
+    elseif f.symbol.name == "tail_arg" then tail_fn = f
+    elseif f.symbol.name == "tail_case" then case_fn = f end
+  end
+  test.assert(fn ~= nil and emb_fn ~= nil and void_fn ~= nil and tail_fn ~= nil and case_fn ~= nil)
   const entry = fn.entry:body()
   const op, block = forward(fn, "take_bytes")
   const _, after = invoked(block)
@@ -586,6 +615,52 @@ end]]).ordered[1])
     end
   end
   test.assert(released)
+  -- Item 52: embedded C field widened to const *InlineBox via Builder:adjust keeps owner alive past foreign call.
+  const emb_op, emb_block = forward(emb_fn, "inspect_box")
+  const _, emb_after = invoked(emb_block)
+  case emb_op
+  when foreign(_, _, args) then
+    test.assert(#args == 1)
+    case emb_after:body().instructions[1].op
+    when keep_alive(which) then test.assert(which == emb_fn.entry:body().parameters[1])
+    else raise "const-widened embedded C argument lost keep_alive on owner" end
+  else raise "missing inspect_box call" end
+  -- Item 50 + 52: GC identity cast to *void (then widened to const *void) keeps owner alive past foreign call.
+  const void_op, void_block = forward(void_fn, "memcmp")
+  const _, void_after = invoked(void_block)
+  case void_op
+  when foreign(_, _, args) then
+    test.assert(#args == 3)
+    case void_after:body().instructions[1].op
+    when keep_alive(which) then test.assert(which == void_fn.entry:body().parameters[1])
+    else raise "GC-to-void* argument lost keep_alive on owner" end
+  else raise "missing memcmp call" end
+  -- Item 52b: fused trailing C array field keeps owning record alive past foreign call.
+  const tail_op, tail_block = forward(tail_fn, "memcmp")
+  const _, tail_after = invoked(tail_block)
+  case tail_op
+  when foreign(_, _, args) then
+    test.assert(#args == 3)
+    case tail_after:body().instructions[1].op
+    when keep_alive(which) then test.assert(which == tail_fn.entry:body().parameters[1])
+    else raise "fused trailing C array argument lost keep_alive on owner" end
+  else raise "missing tail memcmp call" end
+  -- Item 52b: fused trailing C array union part pins subject in arm root_slot and releases on arm exit.
+  local case_anchor: tir.Home?, case_cleared = nil, false
+  for i = 1, #case_fn.blocks do
+    const code = case_fn.blocks[i]:body().instructions
+    for j = 1, #code do
+      case code[j].op
+      when store(slot, value) then
+        if value == case_fn.entry:body().parameters[1] then
+          case slot.kind when root_slot() then case_anchor = slot end
+        end
+      when root_clear(slot) then
+        if slot == case_anchor then case_cleared = true end
+      end
+    end
+  end
+  test.assert(case_anchor ~= nil and case_cleared, "union trailing C array case arm must anchor and release subject")
 end
 
 function test_automatic_and_counted_storage(_: test.Context)

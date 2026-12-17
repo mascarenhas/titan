@@ -19,6 +19,24 @@ local function conversion_type(input: tir.Def, plan: types.Conversion): types.Ty
   end
 end
 
+local function gc_identity(ty: types.Type): boolean
+  case ty
+  when nominal() then return true
+  when array() then return true
+  when map() then return true
+  when callable() then return true
+  else return false
+  end
+end
+
+local function adjustment_borrows(plan: types.Adjustment): boolean
+  case plan
+  when borrow() then return true
+  when optional(_, _, inner) then return adjustment_borrows(inner)
+  else return false
+  end
+end
+
 local function Builder:adjust(input: tir.Def, plan: types.Conversion, span: source.Span): tir.Def
   case plan
   when identity() then return input
@@ -26,11 +44,16 @@ local function Builder:adjust(input: tir.Def, plan: types.Conversion, span: sour
     case self.role
     when raw() then
       case input.ty
-      when foreign() then return self:define(tir.Op.c_cast(input, target), types.Type.foreign(target), span)
+      when foreign() then
+        const output = self:define(tir.Op.c_cast(input, target), types.Type.foreign(target), span)
+        if self.borrows and self.borrows[input] then self:companion(output, self.borrows[input]) end
+        return output
       end
     end
   end
-  return self:define(tir.Op.convert(input, plan), conversion_type(input, plan), span)
+  const output = self:define(tir.Op.convert(input, plan), conversion_type(input, plan), span)
+  if self.borrows and self.borrows[input] then self:companion(output, self.borrows[input]) end
+  return output
 end
 
 local function Builder:select_slots(slots: const {checker.Slot}, values: {tir.Def}, projected: (const {tir.Def})?,
@@ -300,11 +323,21 @@ local function Builder:expression(expr: checker.Expression, anchor: checker.Bind
     end
     return array, nil
   when adjust(inner, plan) then
-    const input, run? = self:expression(inner)
+    const borrows = adjustment_borrows(plan)
+    local inner_anchor? = anchor
+    if borrows then inner_anchor = nil end
+    const input, run? = self:expression(inner, inner_anchor)
     case plan
     when array_freeze() then plan = types.Adjustment.array_freeze(self.unit.checked:consumes_array(plan))
     end
-    return self:define(tir.Op.adjust(input, ty, plan), ty, span), run
+    const output = self:define(tir.Op.adjust(input, ty, plan), ty, span)
+    if borrows then
+      if anchor then self:anchor(input, anchor, span)
+      else self:companion(output, input) end
+    elseif self.borrows and self.borrows[input] then
+      self:companion(output, self.borrows[input])
+    end
+    return output, run
   when type_test(inner, target, plan) then
     return self:define(tir.Op.type_test(self:expression(inner), target, plan), boolean_type, span), nil
   when borrow(owner, target) then return self:borrow(owner, target, anchor, span), nil
@@ -379,15 +412,26 @@ local function Builder:expression(expr: checker.Expression, anchor: checker.Bind
           case cmodel.normalized(target) when pointer() then
             const input = self:c_base(inner)
             const converted = self:adjust(input, plan, span)
-            if self.borrows and self.borrows[input] then self:companion(converted, self.borrows[input]) end
+            if anchor and self.borrows and self.borrows[converted] then
+              self:anchor(self.borrows[converted], anchor, span)
+            end
             return converted, nil
           end
         end
       end
     end
-    const input, run? = self:expression(inner, anchor)
+    local gc_void = false
+    case plan
+    when foreign() then gc_void = gc_identity(inner.ty)
+    end
+    local inner_anchor? = anchor
+    if gc_void then inner_anchor = nil end
+    const input, run? = self:expression(inner, inner_anchor)
     const output = self:adjust(input, plan, span)
-    if self.borrows and self.borrows[input] then self.borrows[output] = self.borrows[input] end
+    if gc_void then
+      if anchor then self:anchor(input, anchor, span)
+      else self:companion(output, input) end
+    end
     return output, run
   when call(plan) then
     const outputs = self:call(plan, span)

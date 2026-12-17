@@ -83,12 +83,17 @@ local function Builder:read(plan: checker.PlacePlan, ty: types.Type, span: sourc
     return self.current:read(binding)
   when global(module, name) then return self:define(tir.Op.global_read(module, name), ty, span)
   when field(owner, field) then
-    if not field.ty:same(ty) and pointer_type(ty) then
-      case field.ty
-      when foreign(raw) then
-        case cmodel.normalized(raw)
-        when tag() then return self:embedded(owner, field, ty, span)
-        when array() then return self:embedded(owner, field, ty, span)
+    case field.ty
+    when foreign(raw) then
+      case cmodel.normalized(raw)
+      when tag() then
+        if not field.ty:same(ty) and pointer_type(ty) then return self:embedded(owner, field, ty, span) end
+      when array(_, count) then
+        if not field.ty:same(ty) and pointer_type(ty) then return self:embedded(owner, field, ty, span) end
+        if count == nil then
+          const view = self:define(tir.Op.field_read(owner, field), ty, span)
+          self:companion(view, owner)
+          return view
         end
       end
     end
