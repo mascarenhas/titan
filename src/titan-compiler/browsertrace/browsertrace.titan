@@ -3,6 +3,7 @@ local strings = import "string"
 local json = import "json"
 local peg = import "peg"
 local diagnostic = import "titan-compiler.diagnostic"
+local sha256 = import "titan-compiler.sha256"
 
 union Storage
   none()

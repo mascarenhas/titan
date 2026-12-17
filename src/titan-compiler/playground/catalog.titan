@@ -196,8 +196,44 @@ local function read_u32(bytes: string, offset: integer): (integer?, integer)
   return b1 + b2 * 256 + b3 * 65536 + b4 * 16777216, offset + 4
 end
 
+local record NoCancel end
+function NoCancel:cancelled(): boolean return false end
+local const no_cancel = NoCancel()
+
+local function is_browser_wasm_target(spec: target.TargetSpec): boolean
+  if spec.abi_revision ~= 3 or #spec.abi_key ~= 32 then return false end
+  case spec.source_label
+  when browser() then
+    case spec.object_format
+    when wasm() then return true
+    end
+  end
+  return false
+end
+
+--- Compute the deterministic authenticated `members_sha256` digest over a
+-- catalog's sorted `(module_name, sha256(envelope))` pairs.
+function members_sha256(names: const {string}, envelopes: {string: string}): string
+  const h = sha256.Context()
+  const hdr = "titan.playground.members.3\0" .. strings.pack("<I4", #names)
+  h:write(hdr, 1, #hdr)
+  for i = 1, #names do
+    const name = names[i]
+    const nlen = strings.pack("<I4", #name)
+    h:write(nlen, 1, 4)
+    h:write(name, 1, #name)
+    const env = envelopes[name] or ""
+    const edig = sha256.digest(env)
+    h:write(edig, 1, #edig)
+  end
+  return hex_bytes(h:finish())
+end
+
 --- Decode and authenticate a `TPG\1` binary catalog, verifying its integrity checksum and target ABI.
 function decode_catalog(bytes: string, spec: target.TargetSpec): diagnostic.Result<|DecodedCatalog|>
+  if not is_browser_wasm_target(spec) then
+    return pg_failed("TargetABI", "expected an ABI 3 browser target")
+  end
   if #bytes < 4 + 4 + 32 + 64 + 4 + 32 or #bytes > max_catalog_bytes then
     return pg_failed("InvalidCatalog", "malformed catalog: invalid catalog size")
   end
@@ -295,7 +331,7 @@ end
 function open_bundle(spec: target.TargetSpec, sdk_catalog_bytes: string, expected_sdk_sha256: string,
                      absent_modules: const {string},
                      extra_providers: (const {ProviderAsset})?): diagnostic.Result<|Bundle|>
-  if spec.abi_revision ~= 3 or #spec.abi_key ~= 32 then
+  if not is_browser_wasm_target(spec) then
     return pg_failed("TargetABI", "expected an ABI 3 browser target")
   end
   if not is_hex(expected_sdk_sha256, 64) then
@@ -311,7 +347,8 @@ function open_bundle(spec: target.TargetSpec, sdk_catalog_bytes: string, expecte
   if sdk_cat.provider_sha256 ~= expected_sdk_sha256 then
     return pg_failed("InvalidCatalog", "SDK catalog provider_sha256 does not match analysis-target")
   end
-  const sdk_idx_res = objects.index_from_envelopes(sdk_cat.names, sdk_cat.envelopes)
+  const reader = metadata.reader()
+  const sdk_idx_res = objects.index_from_envelopes(sdk_cat.names, sdk_cat.envelopes, spec, reader, no_cancel)
   local sdk_idx: objects.Index
   case sdk_idx_res
   when ok(idx) then sdk_idx = idx
@@ -369,6 +406,9 @@ function open_bundle(spec: target.TargetSpec, sdk_catalog_bytes: string, expecte
       if cat.provider_sha256 ~= lock.archive_sha256 then
         return pg_failed("ProviderLock", "provider '" .. lock.name .. "' archive_sha256 does not match its catalog")
       end
+      if members_sha256(cat.names, cat.envelopes) ~= lock.members_sha256 then
+        return pg_failed("ProviderLock", "provider '" .. lock.name .. "' members_sha256 does not match its catalog")
+      end
       for j = 1, #cat.names do
         const modname = cat.names[j]
         if not module_matches_prefix(modname, prefix) then
@@ -384,7 +424,7 @@ function open_bundle(spec: target.TargetSpec, sdk_catalog_bytes: string, expecte
         end
         owner_of[modname] = lock.name
       end
-      const idx_res = objects.index_from_envelopes(cat.names, cat.envelopes)
+      const idx_res = objects.index_from_envelopes(cat.names, cat.envelopes, spec, reader, no_cancel)
       local idx: objects.Index
       case idx_res
       when ok(built) then idx = built

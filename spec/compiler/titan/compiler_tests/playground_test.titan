@@ -162,22 +162,32 @@ local function make_provider(spec: target.TargetSpec, sdk_sha: string, name: str
       if strings.sub(k, 1, 6) == "titan." then sdk_e[k] = v; sdk_n[#sdk_n + 1] = k
       else ext_e[k] = v; ext_n[#ext_n + 1] = k end
     end
-    if #sdk_n > 0 then p:preload("deps/titan.a", expect_ok(objects.index_from_envelopes(sdk_n as const {string}, sdk_e), "sdk"), sdk_sha, false) end
-    if #ext_n > 0 then p:preload("deps/za.a", expect_ok(objects.index_from_envelopes(ext_n as const {string}, ext_e), "ext"), strings.rep("2", 64), false) end
+    const rd = metadata.reader()
+    if #sdk_n > 0 then p:preload("deps/titan.a", expect_ok(objects.index_from_envelopes(sdk_n as const {string}, sdk_e, spec, rd, never), "sdk"), sdk_sha, false) end
+    if #ext_n > 0 then p:preload("deps/za.a", expect_ok(objects.index_from_envelopes(ext_n as const {string}, ext_e, spec, rd, never), "ext"), strings.rep("2", 64), false) end
     prov = p
   end
   const files = resolver.memory(store)
   const graph = expect_ok(resolver.resolve(files, {"src"}, spec, analysis.Request(roots, {}), nil, never, prov), "resolve " .. name)
   test.assert(#graph:diagnostics() == 0, format_issues("prov " .. name, graph:diagnostics()))
   const envs: {string: string} = {}
+  const sorted_names: {string} = {}
   for i = 1, #graph.ordered do
     const item = graph.ordered[i]
     const enc = expect_ok(metadata.encode_public(item.checked:declared_interface(), spec), "enc " .. item.checked.name)
     envs[item.checked.name] = enc
+    sorted_names[#sorted_names + 1] = item.checked.name
+  end
+  for i = 2, #sorted_names do
+    const cur = sorted_names[i]
+    local j = i - 1
+    while j >= 1 and cur < sorted_names[j] do sorted_names[j + 1] = sorted_names[j]; j = j - 1 end
+    sorted_names[j + 1] = cur
   end
   const cat = expect_ok(playground.encode_catalog(spec, archive_sha, envs), "cat " .. name)
+  const mem_sha = playground.members_sha256(sorted_names as const {string}, envs)
   const lock = playground.ProviderLock("2", name, archive_sha, sha256_hex(cat), sdk_sha,
-                                       hex_bytes(spec.abi_key), sha256_hex(name))
+                                       hex_bytes(spec.abi_key), mem_sha)
   return playground.ProviderAsset(lock, cat), envs
 end
 
@@ -206,9 +216,20 @@ function test_provider_archive_names_and_lock_authentication(_: test.Context)
   const sdk_sha = strings.rep("a", 64)
   const sdk_cat, sdk_envs = make_sdk_catalog(spec, sdk_sha)
 
-  -- Damaged catalog fails open.
+  -- Damaged catalog, non-browser target, corrupt TTMD, and mismatched owner name fail open upfront.
   const damaged_cat = strings.sub(sdk_cat, 1, -2) .. (strings.sub(sdk_cat, -1) == "x" and "y" or "x")
   expect_err(playground.open_bundle(spec, damaged_cat, sdk_sha, {}), "catalog checksum mismatch", "damaged sdk")
+
+  const linux_spec = target.TargetSpec(
+      target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {}, spec.data_layout,
+      target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), spec.runtime_layout, spec.abi_key)
+  expect_err(playground.open_bundle(linux_spec, sdk_cat, sdk_sha, {}), "expected an ABI 3 browser target", "linux target")
+
+  const junk_cat = expect_ok(playground.encode_catalog(spec, sdk_sha, {["titan.io"] = strings.rep("\0", 48)}), "junk cat")
+  expect_err(playground.open_bundle(spec, junk_cat, sdk_sha, {}), "metadata", "junk 48-zero TTMD")
+
+  const wrong_name_cat = expect_ok(playground.encode_catalog(spec, sdk_sha, {["titan.fake"] = sdk_envs["titan.io"]}), "wrong name")
+  expect_err(playground.open_bundle(spec, wrong_name_cat, sdk_sha, {}), "titan.fake", "mismatched TTMD owner")
 
   const za, za_envs = make_provider(spec, sdk_sha, "za.a", strings.rep("1", 64), {
     ["za.titan"] = "function base(): integer\n  return 40\nend\n",
@@ -249,6 +270,10 @@ function test_provider_archive_names_and_lock_authentication(_: test.Context)
                                                 sdk_sha, za.lock.abi_key, za.lock.members_sha256)
   expect_err(playground.open_bundle(spec, sdk_cat, sdk_sha, {}, {playground.ProviderAsset(bad_arch_lock, za.catalog)}),
              "archive_sha256 does not match", "bad archive sha")
+  const bad_mem_lock = playground.ProviderLock("2", "za.a", za.lock.archive_sha256, za.lock.catalog_sha256,
+                                               sdk_sha, za.lock.abi_key, strings.rep("0", 64))
+  expect_err(playground.open_bundle(spec, sdk_cat, sdk_sha, {}, {playground.ProviderAsset(bad_mem_lock, za.catalog)}),
+             "members_sha256 does not match", "bad members sha")
   -- Duplicate provider name and overlapping modules across providers.
   expect_err(playground.open_bundle(spec, sdk_cat, sdk_sha, {}, {za, za}),
              "browser providers name 'za.a' twice", "dup provider")
@@ -349,7 +374,8 @@ function test_compiler_check_hover_completion_target_selection_and_imports(_: te
   test.assert(comp ~= nil, "comp nil")
   const c_res = comp as playground.CompletionResult
   test.assert(c_res.replace.from == caret0 - 2 and c_res.replace.to == caret0, "creplace " .. c_res.replace.from .. ".." .. c_res.replace.to)
-  test.assert(#c_res.items >= 1 and c_res.items[1].label == "count" and c_res.items[1].kind == "function", "citems=" .. #c_res.items)
+  test.assert(#c_res.items >= 1 and c_res.items[1].label == "count" and c_res.items[1].kind == "function" and
+              c_res.items[1].detail == "function (): integer", "citems=" .. #c_res.items)
 
   -- L596: folder modules, .browser.titan precedence, inactive .native.titan ignored, mis-cased error.
   const variant_proj = {
@@ -376,20 +402,71 @@ function test_compiler_check_hover_completion_target_selection_and_imports(_: te
   test.assert(h_sev ~= nil and (h_sev as playground.HoverResult).signature == "ink.seven(): integer",
               "h_sev=" .. (h_sev and (h_sev as playground.HoverResult).signature or "nil"))
   test.assert(expect_ok(svc:hover(variant_proj, "extra.native.titan", 0, never), "hover inactive") == nil, "inactive")
+  -- L596: edited folder completion (`sev()` -> `seven`) and exact emit units (`a.b`, `ink`, `main`, `v`).
+  const edited_var: {string: string} = {}
+  for k, v in iteration.pairs(variant_proj) do edited_var[k] = v end
+  edited_var["ink/ink.titan"] = "function digit(): integer\n  return sev()\nend\n"
+  const sev_pos2? = strings.find(edited_var["ink/ink.titan"], "sev")
+  test.assert(sev_pos2 ~= nil)
+  const folder_comp? = expect_ok(svc:complete(edited_var, "ink/ink.titan", (sev_pos2 as integer) + 2, never), "folder comp")
+  test.assert(folder_comp ~= nil, "folder_comp nil")
+  local saw_seven = false
+  for i = 1, #(folder_comp as playground.CompletionResult).items do
+    if (folder_comp as playground.CompletionResult).items[i].label == "seven" then saw_seven = true end
+  end
+  test.assert(saw_seven, "expected local contributor function 'seven' in folder completion")
+  const em_var = expect_ok(svc:emit(variant_proj, strings.rep("0", 64), never), "emit variant")
+  assert_clean(em_var.diagnostics, "em_var")
+  test.assert(#em_var.units == 4 and em_var.units[1].name == "a.b" and em_var.units[2].name == "ink" and
+              em_var.units[3].name == "main" and em_var.units[4].name == "v", "variant emit units")
 
-  -- L631: invalid requests, folder contributor error, missing main, wrong main signature.
-  expect_err(svc:hover({["main.titan"] = main_src}, "main.titan", -1, never), "non-negative", "neg hover")
+  -- Inactive folder main with sibling constituent produces zero spurious root errors.
+  const inactive_folder = expect_ok(svc:check({["simple/simple.native.titan"] = "", ["simple/f.titan"] = "bad"}, never), "inactive folder")
+  test.assert(#inactive_folder == 0, "inactive folder sibling should not emit root error")
+
+  -- L631 + B4/B5: invalid cursors, folder vs non-folder mis-cased errors, merged main error, main-only emit isolation, browser main path.
+  expect_err(svc:hover({["main.titan"] = main_src}, "main.titan", -1, never), "invalid cursor", "neg hover")
+  expect_err(svc:hover({["main.titan"] = main_src}, "gone.titan", 0, never), "invalid cursor", "gone hover")
+  expect_err(svc:hover({["main.titan"] = main_src}, "main.titan", #main_src + 1, never), "invalid cursor", "eof hover")
+  expect_err(svc:complete({["main.titan"] = main_src}, "gone.titan", 0, never), "invalid cursor", "gone complete")
+  expect_err(svc:complete({["main.titan"] = main_src}, "main.titan", #main_src + 1, never), "invalid cursor", "eof complete")
   expect_err(svc:emit({["main.titan"] = main_src}, "not an identity", never), "64 lowercase hex", "bad id")
+
+  -- Comment hover over an imported alias returns nil (never a module hover).
+  const comment_src = 'local io = import "io"\nfunction main(args: {string}): integer\n  io.print("hi")\n  return #args\nend\n-- io\n'
+  test.assert(expect_ok(svc:hover({["main.titan"] = comment_src}, "main.titan", #comment_src - 3, never), "comment hover") == nil,
+              "comment hover must return nil")
+
   const odd = expect_ok(svc:check({
     ["main.titan"] = main_src, ["moons.titan"] = moons_src,
     ["ink/ink.titan"] = "function digit(): integer\n  return 7\nend\n", ["ink/Odd.Browser.titan"] = "",
   }, never), "odd")
   test.assert(#odd == 2 and odd[1].path == nil and odd[2].path == "ink/Odd.Browser.titan", "odd len=" .. #odd)
+
+  -- Nested mis-cased file without a folder main gets 1 diagnostic and does NOT mask main.titan type errors.
+  const nested_clean = expect_ok(svc:check({["nested/Odd.Browser.titan"] = "", ["main.titan"] = ""}, never), "nested clean")
+  test.assert(#nested_clean == 1 and nested_clean[1].path == "nested/Odd.Browser.titan", "nested clean len=" .. #nested_clean)
+  const nested_both = expect_ok(svc:check({
+    ["nested/Odd.Browser.titan"] = "",
+    ["main.titan"] = 'function other(): integer\n  return "x"\nend\n',
+  }, never), "nested both")
+  test.assert(#nested_both == 2 and nested_both[1].path == "main.titan" and nested_both[2].path == "nested/Odd.Browser.titan",
+              "nested both len=" .. #nested_both)
+
+  -- Main-only emit ignores unrelated mis-cased sibling files.
+  const em_unrel = expect_ok(svc:emit({
+    ["main.titan"] = comment_src, ["other.Browser.titan"] = "",
+  }, strings.rep("2", 64), never), "emit unrelated")
+  assert_clean(em_unrel.diagnostics, "em_unrel")
+  test.assert(#em_unrel.units == 1 and em_unrel.units[1].name == "main", "em_unrel units")
+
   const missing_main = expect_ok(svc:emit({["moons.titan"] = moons_src}, strings.rep("2", 64), never), "no main")
   test.assert(#missing_main.diagnostics == 1 and missing_main.diagnostics[1].path == nil, "missing_main")
   const bad_main = expect_ok(svc:emit({["main.titan"] = moons_src}, strings.rep("2", 64), never), "bad main")
   test.assert(#bad_main.diagnostics == 1 and bad_main.diagnostics[1].path == "main.titan", "bad_main")
   test.assert(bad_main.diagnostics[1].message == "the main module must declare function main(args: {string}): integer", "bad_main_msg")
+  const bad_bmain = expect_ok(svc:emit({["main.browser.titan"] = moons_src}, strings.rep("2", 64), never), "bad browser main")
+  test.assert(#bad_bmain.diagnostics == 1 and bad_bmain.diagnostics[1].path == "main.browser.titan", "bad_bmain path")
 
   -- L653: methods and declaration span.
   const meth_src = "record Moon\n  name: string\nend\n\nfunction Moon:describe(): string\n  return self.name\nend\n\n" ..
@@ -437,15 +514,31 @@ function test_compiler_check_hover_completion_target_selection_and_imports(_: te
   test.assert(labels["json.titan"] == nil and labels["main"] == nil and labels["main.titan"] == nil, "lbl excl")
   test.assert(labels["net"] == nil and labels["titan.net"] == nil, "lbl absent")
 
-  const pref_src = 'local j = import "titan.br"\n'
-  const pref_comp? = expect_ok(svc:complete({["main.titan"] = pref_src, ["data/sets.titan"] = moons_src},
-                                            "main.titan", 18 + 8, never), "pref comp")
-  test.assert(pref_comp ~= nil, "pref_comp nil")
-  const seen_br: {string: boolean} = {}
-  for i = 1, #(pref_comp as playground.CompletionResult).items do
-    seen_br[(pref_comp as playground.CompletionResult).items[i].label] = true
+  -- L670 + B4: single/double quotes, tab separator, full client-filtered inventory (both data.sets and browser),
+  -- comment exclusion, and inactive target variant exclusion.
+  const import_queries: const {string} = {
+    'local a = import "data.se"',
+    "local a = import 'data.se'",
+    'local a = import\t"data.se"',
+    'local a = import "titan.br"',
+  }
+  for q = 1, #import_queries do
+    const src_q = import_queries[q]
+    const qc? = expect_ok(svc:complete({["main.titan"] = src_q, ["data/sets.titan"] = ""},
+                                       "main.titan", #src_q - 1, never), "imp q " .. q)
+    test.assert(qc ~= nil, "imp q nil " .. q)
+    const qcr = qc as playground.CompletionResult
+    test.assert(qcr.replace.from == 18 and qcr.replace.to == #src_q - 1, "imp range " .. q)
+    const qseen: {string: boolean} = {}
+    for i = 1, #qcr.items do qseen[qcr.items[i].label] = true end
+    test.assert(qseen["data.sets"] and qseen["browser"] and qseen["titan.browser"], "imp inventory " .. q)
   end
-  test.assert(seen_br["titan.browser"] and seen_br["browser"], "seen_br")
+  const cmt_q = '-- local a = import "data.se"'
+  test.assert(expect_ok(svc:complete({["main.titan"] = cmt_q, ["data/sets.titan"] = ""},
+                                     "main.titan", #cmt_q - 1, never), "comment imp") == nil, "comment imp must be nil")
+  const inact_q = 'local a = import "data.se"'
+  test.assert(expect_ok(svc:complete({["main.native.titan"] = inact_q, ["data/sets.titan"] = ""},
+                                     "main.native.titan", #inact_q - 1, never), "inactive imp") == nil, "inactive imp must be nil")
 end
 
 -- L739, L759, L1296: emit-only LLVM TLB command streams without a C toolchain,
@@ -475,19 +568,24 @@ function test_emit_tlb_source_imports_private_storage_and_thread_launcher(_: tes
   test.assert(strings.sub(em_cross.launcher_payload, 1, 4) == "TLB\1")
   test.assert(strings.find(em_cross.launcher_payload, id_hex) ~= nil)
 
-  -- L759: private record storage stays out of ordinary importers; only owner and .titan importer see it.
-  const priv = {
-    ["a.titan"] = "record Box\n  const pub: integer\n  local const secret: float\nend\nfunction make(pub: integer): Box\n  return Box(pub, 0.5)\nend\n",
-    ["peek.titan"] = 'local a = import "a.titan"\nfunction secret(box: a.Box): float\n  return box.secret\nend\n',
-    ["main.titan"] = 'local a = import "a"\nlocal peek = import "peek"\nfunction main(args: {string}): integer\n' ..
-                     "  local box = a.make(7)\n  if peek.secret(box) ~= 0.5 then return 1 end\n  return box.pub - 7 + #args\nend\n",
-  }
-  const em_priv = expect_ok(svc:emit(priv, id_hex, never), "emit priv")
-  test.assert(#em_priv.diagnostics == 0 and #em_priv.units == 3)
-  test.assert(em_priv.units[1].name == "a" and em_priv.units[2].name == "main" and em_priv.units[3].name == "peek")
-  -- Ordinary importer `main` must not contain the private field name `secret` in its nominal metadata/TLB.
-  test.assert(strings.find(em_priv.units[1].payload, "secret") ~= nil)
-  test.assert(strings.find(em_priv.units[3].payload, "secret") ~= nil)
+  -- L759 + B6: private record field (`secret_sentinel`) vs distinct function name (`get`):
+  -- owner `a` contains it, explicit source importer `peek` emits cleanly without embedding the name,
+  -- ordinary importer `main` never sees it, and changing `peek` to ordinary `import "a"` rejects access.
+  const priv_a = "record Box\n  const pub: integer\n  local const secret_sentinel: float\nend\nfunction make(pub: integer): Box\n  return Box(pub, 0.5)\nend\n"
+  const priv_peek_src = 'local a = import "a.titan"\nfunction get(box: a.Box): float\n  return box.secret_sentinel\nend\n'
+  const priv_peek_ord = 'local a = import "a"\nfunction get(box: a.Box): float\n  return box.secret_sentinel\nend\n'
+  const priv_main = 'local a = import "a"\nlocal peek = import "peek"\nfunction main(args: {string}): integer\n' ..
+                    "  local box = a.make(7)\n  if peek.get(box) ~= 0.5 then return 1 end\n  return box.pub - 7 + #args\nend\n"
+  const em_priv = expect_ok(svc:emit({["a.titan"] = priv_a, ["peek.titan"] = priv_peek_src, ["main.titan"] = priv_main}, id_hex, never), "emit priv")
+  assert_clean(em_priv.diagnostics, "em_priv")
+  test.assert(#em_priv.units == 3 and em_priv.units[1].name == "a" and em_priv.units[2].name == "main" and em_priv.units[3].name == "peek")
+  test.assert(strings.find(em_priv.units[1].payload, "secret_sentinel") ~= nil, "owner `a` should carry private field")
+  test.assert(strings.find(em_priv.units[2].payload, "secret_sentinel") == nil, "ordinary `main` must not see private field")
+  test.assert(strings.find(em_priv.units[3].payload, "secret_sentinel") == nil, "explicit importer `peek` must not re-embed private field name")
+  const ord_denied = expect_ok(svc:check({["a.titan"] = priv_a, ["peek.titan"] = priv_peek_ord, ["main.titan"] = priv_main}, never), "ord denied")
+  test.assert(#ord_denied == 1 and ord_denied[1].path == "peek.titan" and
+              strings.find(ord_denied[1].message, "field 'secret_sentinel' not found in record 'a.Box'") ~= nil,
+              "ordinary importer must be refused private field access")
 
   -- L1296: thread launcher exports & reached preloads without dormant siblings.
   const threaded = expect_ok(svc:emit({
@@ -555,13 +653,20 @@ function test_incremental_invalidation_union_variants_and_rich_hover(_: test.Con
     ["lib.titan"] = lib_ok, ["main.titan"] = main_ok,
   }, never), "dts broken")
   test.assert(#broken_dts > 0 and broken_dts[1].path == "lib.titan")
+  -- B5: DtsHook diagnostics merge with independent Titan type errors rather than suppressing them.
   const bad_dts = expect_ok(dts_svc:check({
     ["api.d.ts"] = "interface Broken { fn(): unknown_bad_type; }\n",
-    ["lib.titan"] = lib_ok, ["main.titan"] = main_ok,
-  }, never), "dts bad")
-  test.assert(#bad_dts == 1 and bad_dts[1].path == "api.d.ts")
+    ["main.titan"] = 'function foo(): integer\n  return "bad"\nend\n',
+  }, never), "dts bad merged")
+  test.assert(#bad_dts == 2 and bad_dts[1].path == "api.d.ts" and bad_dts[2].path == "main.titan", "dts bad merged len=" .. #bad_dts)
   test.assert(#expect_ok(dts_svc:check(dts_proj, never), "dts recover") == 0)
+  -- Leaf edit hover + deletion/recovery + independent emit.
+  const h_scale_pos? = strings.find(lib_ok, "scale(")
+  test.assert(h_scale_pos ~= nil)
+  const h_scale? = expect_ok(dts_svc:hover(dts_proj, "lib.titan", (h_scale_pos as integer), never), "dts hover")
+  test.assert(h_scale ~= nil and (h_scale as playground.HoverResult).signature == "api.scale(x: float): float")
   test.assert(#expect_ok(dts_svc:check({["api.d.ts"] = base_dts, ["main.titan"] = main_ok}, never), "dts del") > 0)
+  test.assert(#expect_ok(dts_svc:check(dts_proj, never), "dts post-del recover") == 0)
   const em_dts = expect_ok(dts_svc:emit(dts_proj, strings.rep("a", 64), never), "dts emit")
   assert_clean(em_dts.diagnostics, "em_dts")
   test.assert(#em_dts.units == 3, "em_dts units=" .. #em_dts.units)
@@ -746,19 +851,25 @@ function test_wire_protocol_framing_canonical_locks_and_tagged_trace(_: test.Con
   -- Canonical JSON lock refusals never invoke backend:open.
   mock.fail_open = false
   mock.open_calls = 0
+  const good_lock = playground.ProviderLock("2", "za.a", strings.rep("1", 64), strings.rep("2", 64),
+                                            sdk_sha, hex_bytes(spec.abi_key), strings.rep("3", 64))
+  const good_lock_json = playground.canonical_lock_json(good_lock)
+  const extra_key_lock = strings.sub(good_lock_json, 1, -2) .. ',"zzz":"x"}'
   const bad_opens: const {const {string}} = {
     {"open", "c", sdk_sha},
-    {"open", "c", sdk_sha, "", '{"name":"za.a"}'},
+    {"open", "c", sdk_sha, "", good_lock_json},
     {"open", "c", sdk_sha, "", '{ "name":"za.a"}', "cat"},
     {"open", "c", sdk_sha, "", '{"release":"x","name":"za.a"}', "cat"},
     {"open", "c", sdk_sha, "", '{"name":"za.a","name":"zb.a"}', "cat"},
     {"open", "c", sdk_sha, "", '{"name":1}', "cat"},
     {"open", "c", sdk_sha, "", '{"name":"za.a"} ', "cat"},
+    {"open", "c", sdk_sha, "", extra_key_lock, "cat"},
+    {"open", "c", sdk_sha, "", '{"name":"za.a"}', "cat"},
   }
   const bad_msgs: const {string} = {
     "malformed open request", "malformed open request", "malformed provider lock",
     "provider lock is not canonical JSON", "malformed provider lock", "malformed provider lock",
-    "provider lock is not canonical JSON",
+    "provider lock is not canonical JSON", "malformed provider lock", "malformed provider lock",
   }
   for i = 1, #bad_opens do
     const br = call(bad_opens[i])
@@ -766,13 +877,36 @@ function test_wire_protocol_framing_canonical_locks_and_tagged_trace(_: test.Con
   end
   test.assert(mock.open_calls == 0)
 
-  -- Valid open + canonical provider lock succeeds.
-  const ro = call({"open", sdk_cat, sdk_sha, "", '{"name":"za.a","release":"0.7.0"}', "cat"})
+  -- Valid open + canonical 7-field format-2 provider lock succeeds.
+  const ro = call({"open", sdk_cat, sdk_sha, "", good_lock_json, "cat"})
   test.assert(ro[1] == "ok" and ro[2] == "true" and mock.open_calls == 1)
 
-  -- Check, hover, complete, generate_dts, and emit framing.
-  const rc = call({"check", "main.titan", "function main(args: {string}): integer\n  return #args\nend\n"})
+  -- Check, duplicate file refusal, hover, complete, emit, and generate_dts framing.
+  const wmain = 'local m = import "moons"\nfunction main(args: {string}): integer\n  return m.count() - 274 + #args\nend\n'
+  const wmoons = "function count(): integer\n  return 274\nend\n"
+  const rc = call({"check", "main.titan", wmain, "moons.titan", wmoons})
   test.assert(rc[1] == "ok" and rc[2] == "[]")
+  const rdup = call({"check", "main.titan", 'function f(): integer return "bad" end', "main.titan", wmain})
+  test.assert(rdup[1] == "error" and rdup[2] == "malformed project files")
+
+  const wh_pos? = strings.find(wmain, "count()")
+  test.assert(wh_pos ~= nil)
+  const rh = call({"hover", "main.titan", "" .. (wh_pos as integer), "main.titan", wmain, "moons.titan", wmoons})
+  test.assert(rh[1] == "ok" and strings.find(rh[2], '"signature":"moons.count(): integer"') ~= nil, "wire hover=" .. rh[2])
+  const rh_bad = call({"hover", "missing.titan", "0", "main.titan", wmain})
+  test.assert(rh_bad[1] == "error" and rh_bad[2] == "invalid cursor", "wire hover bad=" .. rh_bad[2])
+
+  const wpart = 'local m = import "moons"\nfunction main(args: {string}): integer\n  return m.co()\nend\n'
+  const wc_pos? = strings.find(wpart, "m.co")
+  test.assert(wc_pos ~= nil)
+  const rcomp = call({"complete", "main.titan", "" .. ((wc_pos as integer) + 3), "main.titan", wpart, "moons.titan", wmoons})
+  test.assert(rcomp[1] == "ok" and strings.find(rcomp[2], '"label":"count"') ~= nil, "wire comp=" .. rcomp[2])
+
+  const remit = call({"emit", strings.rep("0", 64), "main.titan", wmain, "moons.titan", wmoons})
+  test.assert(remit[1] == "ok" and #remit == 5 and strings.find(remit[2], '"units":["main","moons"]') ~= nil, "wire emit")
+  test.assert(strings.sub(remit[3], 1, 4) == "TLB\1" and strings.sub(remit[4], 1, 4) == "TLB\1" and
+              strings.sub(remit[5], 1, 4) == "TLB\1", "wire emit TLB frames")
+
   const rdts = call({"generate_dts", "main.titan", "x"})
   test.assert(rdts[1] == "ok" and strings.find(rdts[2], '"diagnostics":[]') ~= nil)
   const rbad_dts = call({"generate_dts", "dangling.d.ts"})
@@ -803,8 +937,40 @@ function test_wire_protocol_framing_canonical_locks_and_tagged_trace(_: test.Con
   test.assert(rb2[1] == "ok" and mock.last_vfs == "process" and mock.last_proc == "threads" and
               mock.last_thr == "storage" and mock.last_map == "process")
 
+  -- B3: duplicate and incomplete optional build_trace sections and unknown section errors.
+  const bid = strings.rep("0", 64)
+  test.assert(call({"build_trace", "wasm", bid, "f", "l", "vfs", "T"})[2] == 'unknown build_trace section "vfs"')
+  test.assert(call({"build_trace", "wasm", bid, "f", "l", "process"})[2] == "incomplete browser process source")
+  test.assert(call({"build_trace", "wasm", bid, "f", "l", "process", "A", "process", "B"})[2] == "duplicate browser process source")
+  test.assert(call({"build_trace", "wasm", bid, "f", "l", "threads"})[2] == "incomplete browser thread source")
+  test.assert(call({"build_trace", "wasm", bid, "f", "l", "threads", "A", "threads", "B"})[2] == "duplicate browser thread source")
+  test.assert(call({"build_trace", "wasm", bid, "f", "l", "map"})[2] == "incomplete precomputed source map")
+  test.assert(call({"build_trace", "wasm", bid, "f", "l", "map", "A", "map", "B"})[2] == "duplicate precomputed source map")
+  test.assert(call({"build_trace", "wasm", bid, "f", "l", "storage", "vfs", "sql", "worker", "sqlite",
+                    "storage", "vfs", "sql", "worker", "sqlite"})[2] == "incomplete browser storage sources")
+
+  -- B1: shared browsertrace.render_loader output carries both default `create` and named `compile`
+  -- with the real `titanCreate(instantiate, {...options, locateFile}, {identity, wasm, directory, ...})` call.
+  const stub_factory = "function instantiate() {}\nexport function a() {}\nexport function b() {}\nexport function compileBundle() {}\nexport default instantiate;\n"
+  const stub_browser = "export function create(inst, opts, img) { return {inst, opts, img}; }\n"
+  const stub_vfs = "export function titanBrowserStorage() {}\n"
+  const stub_sql = "export function titanBrowserSql() {}\n"
+  const stub_proc = "export function titanBrowserProcess() {}\n"
+  const stub_thr = "export function titanBrowserThreads() {}\n"
+  const loaded = expect_ok(browsertrace.render_loader("app", bid,
+      browsertrace.Capabilities(browsertrace.Storage.sql(), true, true),
+      browsertrace.LoaderSources(stub_factory, stub_browser, stub_vfs, stub_sql, "// worker", "SQLITE", stub_proc, stub_thr)),
+      "shared loader")
+  test.assert(strings.find(loaded.mjs, "export default function create(options = {})") ~= nil)
+  test.assert(strings.find(loaded.mjs, "export function compile(options = {})") ~= nil)
+  test.assert(strings.find(loaded.mjs, "return titanCreate(instantiate, {...options, locateFile}, {identity:") ~= nil)
+  test.assert(strings.find(loaded.mjs, "titanBrowserThreads.boot?.(create);") ~= nil)
+  test.assert(#loaded.companions == 2 and loaded.companions[1].name == "app.worker.mjs" and
+              loaded.companions[2].name == "app.sqlite3.wasm")
+
   -- Unknown op & truncated frame refusals.
-  test.assert(call({"bogus"})[1] == "error")
+  const rbad_op = call({"nope"})
+  test.assert(rbad_op[1] == "error" and rbad_op[2] == "unknown playground operation nope")
   const trunc?, err_t? = playground.decode_frame(h:handle("\1\0\0"))
   test.assert(trunc ~= nil and err_t == nil and (trunc as const {string})[1] == "error")
 end

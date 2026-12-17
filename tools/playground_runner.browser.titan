@@ -83,7 +83,19 @@ function main(_args: {string}): integer
   end
   local host: playground.WireHost?
   case target.load(pack_bytes, "/sdk")
-  when ok(pack) then host = playground.host(pack.spec, never)
+  when ok(pack) then
+    local is_browser = false
+    case pack.spec.source_label
+    when browser() then
+      case pack.spec.object_format
+      when wasm() then is_browser = true
+      end
+    end
+    if not is_browser then
+      write_frame(playground.encode_frame({"error", "expected an ABI 3 browser target pack"}))
+      return 1
+    end
+    host = playground.host(pack.spec, never)
   when failed(issues) then
     write_frame(playground.encode_frame({"error", first_error(issues)}))
     return 1

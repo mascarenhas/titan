@@ -244,14 +244,19 @@ local function scan(bytes: string, target: targets.TargetSpec, cancel: diagnosti
   return Index(search.names as const {string}, search.envelopes, search.stems, search.orphans)
 end
 
---- Construct an authenticated in-memory index directly from pre-verified
--- public TTMD envelopes (used by playground catalogs without raw archives).
-function index_from_envelopes(names: const {string}, envelopes: {string: string}): diagnostic.Result<|Index|>
+--- Construct an authenticated in-memory index directly from public TTMD
+-- envelopes (used by playground catalogs without raw archives), validating
+-- every entry's metadata framing, target ABI, and module owner upfront.
+function index_from_envelopes(names: const {string}, envelopes: {string: string}, target: targets.TargetSpec,
+                              reader: metadata.Reader, cancel: diagnostic.Cancel): diagnostic.Result<|Index|>
   return protect("compiled provider", function (): Index
     const stems: {string: boolean} = {}
     for i = 1, #names do
+      if cancel:cancelled() then raise Refusal.cancelled() end
       const name = names[i]
-      if not envelopes[name] then reject("missing catalog envelope for " .. name) end
+      const env? = envelopes[name]
+      if not env then reject("missing catalog envelope for " .. name) end
+      take(metadata.read_public(env, name, target, reader, cancel))
       const stem = mangle(name)
       if stems[stem] then reject("duplicate provider claim: " .. name) end
       stems[stem] = true

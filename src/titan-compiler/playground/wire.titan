@@ -360,7 +360,9 @@ local function parse_project_pairs(parts: const {string}, start: integer): ({str
   if rem < 0 or rem % 2 ~= 0 then return nil, "malformed project files" end
   const files: {string: string} = {}
   for i = start, #parts, 2 do
-    files[parts[i]] = parts[i + 1]
+    const name = parts[i]
+    if files[name] ~= nil then return nil, "malformed project files" end
+    files[name] = parts[i + 1]
   end
   return files, nil
 end
@@ -395,11 +397,20 @@ function WireHost:handle(request: string): string
     for i = 5, #parts, 2 do
       const lock_map?, lock_err? = parse_canonical_lock_map(parts[i])
       if not lock_map or lock_err then return wire_error(lock_err or "malformed provider lock") end
+      local count = 0
+      for k in iteration.pairs(lock_map) do
+        count = count + 1
+        if k ~= "abi_key" and k ~= "archive_sha256" and k ~= "catalog_sha256" and
+           k ~= "format" and k ~= "members_sha256" and k ~= "name" and k ~= "sdk_sha256" then
+          return wire_error("malformed provider lock")
+        end
+      end
+      if count ~= 7 then return wire_error("malformed provider lock") end
       const lock = ProviderLock(
-          lock_map["format"] or "", lock_map["name"] or "",
-          lock_map["archive_sha256"] or "", lock_map["catalog_sha256"] or "",
-          lock_map["sdk_sha256"] or "", lock_map["abi_key"] or "",
-          lock_map["members_sha256"] or "")
+          lock_map["format"] as string, lock_map["name"] as string,
+          lock_map["archive_sha256"] as string, lock_map["catalog_sha256"] as string,
+          lock_map["sdk_sha256"] as string, lock_map["abi_key"] as string,
+          lock_map["members_sha256"] as string)
       extras[#extras + 1] = ProviderAsset(lock, parts[i + 1])
     end
     case self.backend:open(catalog, sdk_sha, absent, extras as const {ProviderAsset})
@@ -426,27 +437,35 @@ function WireHost:handle(request: string): string
     const wasm_bytes, id_hex, factory_src, browser_src = parts[2], parts[3], parts[4], parts[5]
     local vfs_src: string?, sql_src: string?, worker_src: string?, sqlite_src: string?
     local proc_src: string?, thr_src: string?, post_map: string?
+    local seen_storage, seen_process, seen_threads, seen_map = false, false, false, false
     local i = 6
     while i <= #parts do
       const tag = parts[i]
       if tag == "storage" then
-        if i + 4 > #parts then return wire_error("incomplete browser storage sources") end
+        if seen_storage or i + 4 > #parts then return wire_error("incomplete browser storage sources") end
+        seen_storage = true
         vfs_src, sql_src, worker_src, sqlite_src = parts[i + 1], parts[i + 2], parts[i + 3], parts[i + 4]
         i = i + 5
       elseif tag == "process" then
+        if seen_process then return wire_error("duplicate browser process source") end
         if i + 1 > #parts then return wire_error("incomplete browser process source") end
+        seen_process = true
         proc_src = parts[i + 1]
         i = i + 2
       elseif tag == "threads" then
+        if seen_threads then return wire_error("duplicate browser thread source") end
         if i + 1 > #parts then return wire_error("incomplete browser thread source") end
+        seen_threads = true
         thr_src = parts[i + 1]
         i = i + 2
       elseif tag == "map" then
-        if i + 1 > #parts then return wire_error("incomplete browser source map") end
+        if seen_map then return wire_error("duplicate precomputed source map") end
+        if i + 1 > #parts then return wire_error("incomplete precomputed source map") end
+        seen_map = true
         post_map = parts[i + 1]
         i = i + 2
       else
-        return wire_error("unknown build_trace tag: " .. tag)
+        return wire_error("unknown build_trace section " .. json_quote(tag))
       end
     end
     const sources = TraceSources(factory_src, browser_src, vfs_src, sql_src, worker_src, sqlite_src, proc_src, thr_src)
@@ -524,6 +543,6 @@ function WireHost:handle(request: string): string
     when cancelled() then return wire_error("request cancelled")
     end
   else
-    return wire_error("unknown playground operation: " .. op)
+    return wire_error("unknown playground operation " .. op)
   end
 end
