@@ -692,6 +692,24 @@ function erased(...: value): integer
   const gi: function (...: integer): integer = v
   return gi(...)
 end
+function sliced(...: value): integer
+  const g: function (...: value): integer = h
+  const v: value = g
+  const gi: function (...: integer): integer = v
+  return gi(...[1, 3])
+end
+function lower_slice(...: value): integer
+  const g: function (...: value): integer = h
+  const v: value = g
+  const gi: function (...: integer): integer = v
+  return gi(...[1,])
+end
+function upper_slice(...: value): integer
+  const g: function (...: value): integer = h
+  const v: value = g
+  const gi: function (...: integer): integer = v
+  return gi(...[,3])
+end
 function consume(first: value, ...: value): integer
   return 1 + #...
 end
@@ -701,9 +719,21 @@ function release_open(make: function (string): value, check: function (): boolea
   end)())
   return count == 3 and check()
 end
+function loop_defer_release(make: function (string): value, poll: function (), check: function (): boolean): boolean
+  for j = 1, 3 do
+    const count = h((function (...: value): (...: value)
+      defer poll()
+      return ...
+    end)(make("a"), make("b")))
+    poll()
+    if count ~= 2 or not check() then return false end
+  end
+  return true
+end
 ]]
   const ir = ok(physical.lower(semantic(source_text), active)).ir
-  local saw_direct_raw, saw_erased_raw, cleared_tails = false, false, 0
+  local saw_direct_raw, saw_erased_raw, saw_sliced_raw = false, false, false
+  local cleared_tails, loop_cleared_tails = 0, 0
   for i = 1, #ir.functions do
     const fn = ir.functions[i]
     const tail_cleared: {tir.Home: boolean} = {}
@@ -715,11 +745,13 @@ end
         when indirect(_, _, _, _, _, _, raw_tail) then
           if raw_tail then
             if fn.symbol.name == "direct" then saw_direct_raw = true
-            elseif fn.symbol.name == "erased" then saw_erased_raw = true end
+            elseif fn.symbol.name == "erased" then saw_erased_raw = true
+            elseif fn.symbol.name == "sliced" or fn.symbol.name == "lower_slice" or
+                   fn.symbol.name == "upper_slice" then saw_sliced_raw = true end
           end
         end
       end
-      if fn.symbol.name == "release_open" then
+      if fn.symbol.name == "release_open" or fn.symbol.name == "loop_defer_release" then
         for k = 1, #body.instructions do
           case body.instructions[k].op
           when root_clear(home) then
@@ -732,7 +764,12 @@ end
       for j = 1, #fn.homes do
         if tail_cleared[fn.homes[j]] then cleared_tails = cleared_tails + 1 end
       end
+    elseif fn.symbol.name == "loop_defer_release" then
+      for j = 1, #fn.homes do
+        if tail_cleared[fn.homes[j]] then loop_cleared_tails = loop_cleared_tails + 1 end
+      end
     end
   end
-  test.assert(saw_direct_raw and saw_erased_raw and cleared_tails >= 2)
+  test.assert(saw_direct_raw and saw_erased_raw and not saw_sliced_raw and
+              cleared_tails >= 2 and loop_cleared_tails >= 3)
 end

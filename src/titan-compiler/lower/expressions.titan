@@ -46,6 +46,19 @@ local function Builder:select_slots(slots: const {checker.Slot}, values: {tir.De
   return args as const {tir.Def}
 end
 
+local function is_bare_dots(expr: checker.Expression): boolean
+  case expr.kind
+  when expand(input) then
+    case input.kind
+    when spread(origin, _, first, last) then
+      if not first and not last then
+        case origin when dots() then return true end
+      end
+    end
+  end
+  return false
+end
+
 local function Builder:project(actuals: const {checker.Actual}, slots: const {checker.Slot}, span: source.Span,
                                 varargs: checker.Varargs?, element: types.Type?,
                                 construction: checker.Construction?,
@@ -72,7 +85,7 @@ local function Builder:project(actuals: const {checker.Actual}, slots: const {ch
   const scalars = self:select_slots(varargs.fixed, values, projected, span)
   const storage = preset or self:backing(element, rest and 200 or #scalars, span)
   self:touch_backing(storage)
-  if defer_dots and rest then
+  if defer_dots and rest and #actuals > 0 and is_bare_dots(actuals[#actuals].expr) then
     case rest.run.source
     when dots() then
       self:emit(tir.Op.pack(storage, scalars, nil), {}, span)

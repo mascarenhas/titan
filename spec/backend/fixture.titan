@@ -1000,6 +1000,27 @@ function var_erased(...: value): integer
   return gi(...)
 end
 
+function var_erased_sliced(...: value): integer
+  const g: function(...: value): integer = var_count
+  const v: value = g
+  const gi: function(...: integer): integer = v
+  return gi(...[1, 3])
+end
+
+function var_erased_lower(...: value): integer
+  const g: function(...: value): integer = var_count
+  const v: value = g
+  const gi: function(...: integer): integer = v
+  return gi(...[2,])
+end
+
+function var_erased_upper(...: value): integer
+  const g: function(...: value): integer = var_count
+  const v: value = g
+  const gi: function(...: integer): integer = v
+  return gi(...[,2])
+end
+
 function var_consume(first: value, ...: value): integer
   return 1 + #...
 end
@@ -1009,6 +1030,18 @@ function open_suffix_gc_probe(make: function(string): value, check: function(): 
     return make("prefix"), make("middle"), make("last")
   end)())
   return count == 3 and check()
+end
+
+function loop_defer_gc_probe(make: function(string): value, poll: function(), check: function(): boolean): boolean
+  for j = 1, 4 do
+    const count = var_count((function(...: value): (...: value)
+      defer poll()
+      return ...
+    end)(make("a"), make("b")))
+    poll()
+    if count ~= 2 or not check() then return false end
+  end
+  return true
 end
 
 function main(args: {string}): integer

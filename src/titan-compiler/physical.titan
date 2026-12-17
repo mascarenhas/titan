@@ -1250,7 +1250,7 @@ local function is_escape_sink(term: tir.Term): boolean
   else return false end
 end
 
-local function seal_pending(pending: const {Pending}, homes: {tir.Home},
+local function seal_pending(pending: const {Pending}, entry: tir.Block, homes: {tir.Home},
                             ssa_roots: {tir.Def: tir.Home}, has_inlines: boolean)
   -- Phase 1: Backward SSA liveness over synthesized SSA root_slots so dead
   -- temporaries and overwritten values do not stay pinned until function exit.
@@ -1491,12 +1491,6 @@ local function seal_pending(pending: const {Pending}, homes: {tir.Home},
             if tail_roots_of[output.home] then td[output.home], tk[output.home] = true, true end
           end
         end
-      when dispatch(_, arms) then
-        for j = 1, #arms do
-          case arms[j].action
-          when return_saved(_, flex) then if flex and tail_roots_of[flex] then tu[flex] = true end
-          end
-        end
       when adopt(_, _, captures) then
         for j = 1, #captures do if tail_roots_of[captures[j]] then tu[captures[j]] = true end end
       end
@@ -1524,14 +1518,170 @@ local function seal_pending(pending: const {Pending}, homes: {tir.Home},
         end
       end
     end
+    const save_region: {integer: tir.Region} = {}
+    const save_action: {integer: tir.Action} = {}
+    const region_list: {tir.Region} = {}
+    const region_seen: {tir.Region: boolean} = {}
+    const cleanup_idx: {tir.Region: integer} = {}
+    const dispatch_idx: {tir.Region: integer} = {}
+    const dispatch_arms: {tir.Region: const {tir.Resume}} = {}
+    const register_region = function(region: tir.Region)
+      if not region_seen[region] then
+        region_seen[region] = true
+        region_list[#region_list + 1] = region
+        if region.cleanup then cleanup_idx[region] = index_of[region.cleanup] end
+      end
+    end
+    for i = 1, n do
+      const code = per_block_code[i]
+      for k = 1, #code do
+        case code[k].op
+        when save_exit(region, action) then
+          save_region[i], save_action[i] = region, action
+          register_region(region)
+        end
+      end
+      case pending[i].term
+      when dispatch(region, arms) then
+        dispatch_idx[region], dispatch_arms[region] = i, arms
+        register_region(region)
+      end
+    end
+    const entry_idx = index_of[entry]
+    const cleanup_nodes: {tir.Region: {integer}} = {}
+    const cleanup_set: {tir.Region: {integer: boolean}} = {}
+    const cleanup_own: {tir.Region: {tir.Home: boolean}} = {}
+    for r = 1, #region_list do
+      const region = region_list[r]
+      const c_idx? = cleanup_idx[region]
+      if c_idx then
+        const outside: {integer: boolean} = {}
+        if entry_idx ~= c_idx then
+          const queue: {integer} = {entry_idx}
+          outside[entry_idx] = true
+          local head = 1
+          while head <= #queue do
+            const cur_b = queue[head]
+            head = head + 1
+            const es = succs[cur_b]
+            for j = 1, #es do
+              const nxt = es[j]
+              if nxt ~= c_idx and not outside[nxt] then
+                outside[nxt] = true
+                queue[#queue + 1] = nxt
+              end
+            end
+          end
+        end
+        const d_idx? = dispatch_idx[region]
+        const nodes: {integer} = {c_idx}
+        const member: {integer: boolean} = {[c_idx] = true}
+        local head = 1
+        while head <= #nodes do
+          const cur_b = nodes[head]
+          head = head + 1
+          if cur_b ~= d_idx then
+            const es = succs[cur_b]
+            for j = 1, #es do
+              const nxt = es[j]
+              if not outside[nxt] and not member[nxt] then
+                member[nxt] = true
+                nodes[#nodes + 1] = nxt
+              end
+            end
+          end
+        end
+        cleanup_nodes[region], cleanup_set[region], cleanup_own[region] = nodes, member, {}
+      end
+    end
     local t_changed = true
     while t_changed do
       t_changed = false
+      for r = 1, #region_list do
+        const region = region_list[r]
+        const nodes? = cleanup_nodes[region]
+        if nodes then
+          const member = cleanup_set[region]
+          const d_idx? = dispatch_idx[region]
+          const c_idx = cleanup_idx[region]
+          const own_in: {integer: {tir.Home: boolean}} = {}
+          for j = 1, #nodes do own_in[nodes[j]] = {} end
+          const live_at = function(idx: integer): {tir.Home: boolean}
+            if member[idx] then return own_in[idx] end
+            return t_live_in[idx]
+          end
+          local local_changed = true
+          while local_changed do
+            local_changed = false
+            for j = #nodes, 1, -1 do
+              const b = nodes[j]
+              const cur: {tir.Home: boolean} = {}
+              if b ~= d_idx then
+                const sr? = save_region[b]
+                if sr and sr ~= region then
+                  const own_sr? = cleanup_own[sr]
+                  if own_sr then for h in iteration.pairs(own_sr) do cur[h] = true end end
+                  const arms? = dispatch_arms[sr]
+                  const act = save_action[b]
+                  const inner_c? = cleanup_idx[sr]
+                  if arms and inner_c then
+                    const inner_live = live_at(inner_c)
+                    for a = 1, #arms do
+                      if arms[a].action == act then
+                        const t_set = live_at(index_of[arms[a].target.target])
+                        for h in iteration.pairs(t_set) do
+                          if inner_live[h] then cur[h] = true end
+                        end
+                      end
+                    end
+                  end
+                else
+                  const es = succs[b]
+                  for e = 1, #es do
+                    for h in iteration.pairs(live_at(es[e])) do cur[h] = true end
+                  end
+                end
+              end
+              for h in iteration.pairs(t_term_kill[b]) do cur[h] = nil end
+              for h in iteration.pairs(t_term_use[b]) do cur[h] = true end
+              const code = per_block_code[b]
+              for k = #code, 1, -1 do step_back_tail(code[k].op, cur) end
+              const prev = own_in[b]
+              for h in iteration.pairs(cur) do
+                if not prev[h] then prev[h], local_changed = true, true end
+              end
+            end
+          end
+          const summary = cleanup_own[region]
+          for h in iteration.pairs(own_in[c_idx]) do
+            if not summary[h] then summary[h], t_changed = true, true end
+          end
+        end
+      end
       for i = n, 1, -1 do
         const out_set, in_set = t_live_out[i], t_live_in[i]
-        const edges = succs[i]
-        for j = 1, #edges do
-          for h in iteration.pairs(t_live_in[edges[j]]) do out_set[h] = true end
+        const sr? = save_region[i]
+        if sr and cleanup_idx[sr] then
+          const own_sr = cleanup_own[sr]
+          for h in iteration.pairs(own_sr) do out_set[h] = true end
+          const arms? = dispatch_arms[sr]
+          const act = save_action[i]
+          const c_live = t_live_in[cleanup_idx[sr]]
+          if arms then
+            for a = 1, #arms do
+              if arms[a].action == act then
+                const t_idx = index_of[arms[a].target.target]
+                for h in iteration.pairs(t_live_in[t_idx]) do
+                  if c_live[h] then out_set[h] = true end
+                end
+              end
+            end
+          end
+        else
+          const edges = succs[i]
+          for j = 1, #edges do
+            for h in iteration.pairs(t_live_in[edges[j]]) do out_set[h] = true end
+          end
         end
         const cur: {tir.Home: boolean} = {}
         for h in iteration.pairs(out_set) do cur[h] = true end
@@ -1579,7 +1729,7 @@ local function seal_pending(pending: const {Pending}, homes: {tir.Home},
         when tail_params(h) then if tail_roots_of[h] then live[h] = true end
         when save_exit(_, action) then
           case action
-          when return_saved(_, flex) then if flex and tail_roots_of[flex] then live[flex] = true end
+          when return_saved(_, flex) then if flex and tail_roots_of[flex] then record_use(flex) end
           end
         when root_clear(roots) then
           for j = 1, #tail_order do
@@ -1850,7 +2000,7 @@ local function lower_function(fn: tir.Func, destination: target.TargetSpec, owne
   end
   if pending then
     const sealed: {Pending} = pending
-    seal_pending(sealed as const {Pending}, graph.homes, graph.ssa_roots, has_inlines)
+    seal_pending(sealed as const {Pending}, graph.blocks[fn.entry], graph.homes, graph.ssa_roots, has_inlines)
   end
   for i = 1, #graph.added do blocks[#blocks + 1] = graph.added[i] end
   return tir.Func(fn.symbol, fn.role, sig, graph.blocks[fn.entry], blocks as const {tir.Block},
