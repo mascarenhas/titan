@@ -935,7 +935,7 @@ end
   expect_verify_error(forged_mod, "UninitializedTail")
 end
 
-function test_deep_nested_cleanup_liveness_scales_linearly(_: test.Context)
+function test_deep_nested_cleanup_liveness(_: test.Context)
   const source_text = [[
 local function ignore(...: value): integer return #... end
 local function noop() end

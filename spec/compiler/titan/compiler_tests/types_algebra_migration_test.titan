@@ -328,14 +328,23 @@ function ho(cb: function(integer): (function(): ())): (function(): ()) return cb
   test.assert(saw_flex_m and saw_flex_s and saw_ho, "missing recovered flex_m, flex_s, or ho")
 
   -- L2128: generic union variant payload rewrite & ordered part name comparison
-  const gu_owner = types.Owner("m", "GPair", types.OwnerKind.union_type())
-  const gu_binder = types.Binder("m", gu_owner, types.BinderKind.nominal(), "GPair", 1)
-  const gu_scheme = types.Scheme(gu_binder, {types.Parameter("T", nil)})
-  const gu_param = types.rigid_arguments(gu_scheme)[1]
-  const gu_part_ty = types.Type.array(types.Qualifier.mutable(), gu_param)
-  const gu_sub = types.instantiate(gu_scheme, {types.Type.string()})
-  test.assert(gu_sub:rewrite(gu_part_ty):same(types.Type.array(types.Qualifier.mutable(), types.Type.string())))
-  test.assert(types.erase(gu_part_ty, gu_scheme, nil):same(types.Type.array(types.Qualifier.mutable(), types.Type.value())))
+  const pair_mod = check_ok("union GPair<|T|> pair(first:integer, second:{T}) end")
+  const original = pair_mod:declared_interface()
+  const pair_bytes = ok(metadata.encode_public(original, spec))
+  const pair_dec = ok(metadata.read_public(pair_bytes, "m", spec, metadata.reader(), running))
+  case pair_dec.exports[1]
+  when union_type(owner, variants, total, scheme) then
+    const variant = variants[1]
+    const part = variant.parts[2]
+    test.assert(variant.parts[1].name == "first" and part.name == "second" and part.logical_index == 1)
+    const applied = types.instantiate(scheme, {types.Type.string()}):rewrite(part.ty)
+    test.assert(applied:same(types.Type.array(types.Qualifier.mutable(), types.Type.string())))
+    test.assert(types.erase(part.ty, scheme, nil):same(types.Type.array(types.Qualifier.mutable(), types.Type.value())))
+    const renamed = types.Field("renamed", part.ty, false, 1)
+    const other = types.Variant(variant.name, variant.tag, {variant.parts[1], renamed}, variant.constructor)
+    const changed = types.Export.union_type(owner, {other}, total, scheme)
+    test.assert(abi.declared_export_key(changed) ~= abi.declared_export_key(pair_dec.exports[1]))
+  else raise "missing GPair" end
 
   -- L686 + L2859-L2979: portable C FFI metadata round-trip (including portable C Interface method),
   -- exact abi.declared_export_key comparison, plain_char target signedness check, and non-exportable C refusals (L2873)
@@ -489,12 +498,13 @@ function test_separated_type_relations_and_callable_adjustments(_: test.Context)
   test.assert(not types.Type.owned(cmodel.CType.pointer(c_int)):accepts_nil())
 
   -- L1335: shared acyclic 16-deep type DAG completes linearly without exponential blowup
-  local dag_l, dag_r = types.Type.integer(), types.Type.value()
+  local dag_l, dag_r, dag_equal = types.Type.integer(), types.Type.value(), types.Type.integer()
   for _ = 1, 16 do
     dag_l = types.Type.map(dag_l, dag_l)
     dag_r = types.Type.map(dag_r, dag_r)
+    dag_equal = types.Type.map(dag_equal, dag_equal)
   end
-  test.assert(dag_l:same(dag_l) and not dag_l:same(dag_r))
+  test.assert(dag_l:same(dag_equal) and not dag_l:same(dag_r))
   test.assert(abi.storage_key(dag_l) ~= abi.storage_key(dag_r))
 
   -- Transparent alias normalization & cyclic alias rejection
