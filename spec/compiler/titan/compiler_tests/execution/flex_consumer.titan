@@ -1,0 +1,12 @@
+local provider = import "compiler_tests.execution.flex_provider"
+
+function direct(): integer
+  const a?: integer, b?: integer = provider.pair()
+  return (a as integer) * 10 + (b as integer)
+end
+
+function via_value(): integer
+  const f: function (): (...: integer) = provider.pair
+  const a?: integer, b?: integer = f()
+  return (a as integer) * 10 + (b as integer)
+end

@@ -1,0 +1,76 @@
+local test = import "test"
+local lua = import "lua"
+local _m = import "compiler_tests.execution.flex_accept_mod"
+local _s = import "compiler_tests.execution.flex_scale_mod"
+
+local const MOD = "compiler_tests.execution.flex_accept_mod"
+local const SCALE = "compiler_tests.execution.flex_scale_mod"
+
+local function run_lua(script: string)
+  const chunk = lua.load(script, "flex_accept_test")
+  const _ = chunk()
+end
+
+function test_flexible_returns_acceptance_surplus_ffi_and_compatibility(_: test.Context)
+  test.assert(_m.direct_module() == 1123)
+  test.assert(_m.direct_static() == 1123)
+  test.assert(_m.direct_method() == 1123)
+  test.assert(_m.bound_method() == 1123)
+  test.assert(_m.lambda_call() == 1123)
+  test.assert(_m.first_class_top() == 1123)
+  test.assert(_m.strict_sum() == 12)
+  test.assert(_m.call_short_input() == 41)
+  test.assert(_m.call_narrow_result() == 1)
+  test.assert(_m.optional_projection(false) == nil)
+  test.assert(_m.optional_projection(true) == 7)
+  test.assert(_m.required_projection(true) == 7)
+
+  run_lua([[
+    local m = require("]] .. MOD .. [[")
+    local ok, err = pcall(m.required_projection, false)
+    assert(not ok)
+    assert(tostring(err):find("missing flexible result", 1, true)
+        or tostring(err):find("expected result 1", 1, true), tostring(err))
+
+    local a, b, c = m.consume_fixed_suffix()
+    assert(select("#", m.consume_fixed_suffix()) == 3 and a == 1 and b == 2 and c == 3)
+    local d, e, f, g = m.consume_fixed_and_flexible()
+    assert(select("#", m.consume_fixed_and_flexible()) == 4 and d == 4 and e == 5 and f == 6 and g == 7)
+  ]])
+end
+
+function test_flexible_returns_acceptance_both_tails_and_200_201_boundaries(_: test.Context)
+  const values = _s.accept_array200()
+  test.assert(#values == 200 and values[1] == 1 and values[200] == 200)
+  test.assert(_s.accept_arguments200() == 200)
+  run_lua([[
+    local m = require("]] .. MOD .. [[")
+    local s = require("]] .. SCALE .. [[")
+
+    local function depth()
+      local n = 0
+      while debug.getinfo(n + 1, "n") do n = n + 1 end
+      return n
+    end
+    local function lua_bounce(probe, ...)
+      local result = probe()
+      return result, ...
+    end
+
+    local native_depth, x, y = m.contextual_bounce(m.bounce, depth, 11, 12)
+    assert(x == 11 and y == 12)
+    local generic_depth, p, q = m.contextual_bounce(lua_bounce, depth, 13, 14)
+    assert(p == 13 and q == 14)
+    assert(generic_depth > native_depth, "native=" .. native_depth .. " generic=" .. generic_depth)
+
+    local exact_depth, a, b = m.exact_bounce(depth, 21, 22)
+    assert(exact_depth == native_depth and a == 21 and b == 22)
+    local via_generic, c, d = m.generic_bounce(lua_bounce, depth, 31, 32)
+    assert(via_generic == generic_depth and c == 31 and d == 32)
+
+    local array_ok, array_err = pcall(s.accept_array201)
+    assert(not array_ok and tostring(array_err):find("too many flexible return values", 1, true), tostring(array_err))
+    local args_ok, args_err = pcall(s.accept_arguments201)
+    assert(not args_ok and tostring(args_err):find("too many flexible return values", 1, true), tostring(args_err))
+  ]])
+end

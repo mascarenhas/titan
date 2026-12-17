@@ -1,0 +1,185 @@
+local test = import "test"
+local lua = import "lua"
+local _m = import "compiler_tests.execution.flex_mod"
+local _s = import "compiler_tests.execution.flex_scale_mod"
+local _c = import "compiler_tests.execution.flex_consumer"
+
+local const MOD = "compiler_tests.execution.flex_mod"
+local const SCALE = "compiler_tests.execution.flex_scale_mod"
+
+local function run_lua(script: string)
+  const chunk = lua.load(script, "flex_test")
+  const _ = chunk()
+end
+
+function test_flexible_returns_demand_forwarding_and_exact_abi(_: test.Context)
+  test.assert(_s.internal200())
+  test.assert(_s.direct251())
+  test.assert(_m.first_open() == 1)
+  test.assert(_m.exact_args() == 49234)
+  test.assert(_m.top_value() == 34 and _m.discard_value() == 12 and _m.lambda_value() == 56)
+  test.assert(_m.method_direct() == 78 and _m.bound_value() == 100)
+  test.assert(_m.foreign_ordered() == 11)
+  test.assert(_c.direct() == 122 and _c.via_value() == 122)
+
+  run_lua([[
+    local m = require("]] .. MOD .. [[")
+    local s = require("]] .. SCALE .. [[")
+
+    assert(select("#", m.ints(false)) == 0 and select("#", m.ints(true)) == 3)
+    local a, b, c = m.ints(true)
+    assert(a == 10 and b == 20 and c == 30)
+    local x, y = m.projected(true)
+    assert(x == 10 and y == 20)
+    x, y = m.projected(false)
+    assert(x == nil and y == nil)
+
+    local names = {}
+    for i = 1, 200 do names[i] = "v" .. i end
+    _G.__flex_s = s
+    local fn200 = assert(load("local " .. table.concat(names, ",")
+      .. " = _G.__flex_s.one_42(); assert(v1 == 42 and v2 == nil and v200 == nil)"))
+    fn200()
+    _G.__flex_s = nil
+
+    assert(s.finite250(function() end))
+    local vals251 = {}
+    for i = 1, 251 do vals251[i] = i end
+    local got251 = table.pack(s.open251(function() return table.unpack(vals251, 1, 251) end))
+    assert(got251.n == 251 and got251[1] == 1 and got251[251] == 251)
+
+    local o1, o2 = m.outer_open()
+    assert(o1 == 1 and o2 == 2 and select("#", m.outer_open()) == 3)
+
+    assert(m.generic_args(function(...)
+      local total = select("#", ...)
+      for i = 1, select("#", ...) do total = total * 10 + select(i, ...) end
+      return total
+    end) == 49234)
+    local ea = m.exact_array()
+    assert(#ea == 4 and ea[1] == 9 and ea[2] == 2 and ea[3] == 3 and ea[4] == 4)
+    local ga = m.generic_array(function() return 2, 3, 4 end)
+    assert(#ga == 4 and ga[1] == 9 and ga[2] == 2 and ga[3] == 3 and ga[4] == 4)
+
+    local function depth()
+      local n = 0
+      while debug.getinfo(n + 1, "n") do n = n + 1 end
+      return n
+    end
+    local function slow_g(p) local r = p(); return r end
+    local native_depth = m.direct_top(depth)
+    assert(m.direct_static(depth) == native_depth)
+    assert(m.direct_method(depth) == native_depth)
+    assert(m.exact_top_value(depth) == native_depth)
+    assert(m.exact_bound_value(depth) == native_depth)
+    assert(m.exact_lambda_value(depth) == native_depth)
+    local slow_depth = m.slow_probe(slow_g, depth)
+    assert(slow_depth > native_depth, "native=" .. native_depth .. " slow=" .. slow_depth)
+  ]])
+end
+
+function test_flexible_returns_generic_cfuncs_stress_and_surplus(_: test.Context)
+  run_lua([[
+    local m = require("]] .. MOD .. [[")
+    local s = require("]] .. SCALE .. [[")
+
+    assert(select("#", m.forward_val(function() end)) == 0)
+    assert(select("#", m.forward_val(function() return nil end)) == 1)
+    local fn = function() return 1, nil, 3 end
+    local n, v1, v2, v3 = select("#", m.forward_val(fn)), m.forward_val(fn)
+    assert(n == 3 and v1 == 1 and v2 == nil and v3 == 3)
+    local exp_t, exp_m = coroutine.running()
+    local thread, ismain = m.forward_val(coroutine.running)
+    assert(thread == exp_t and ismain == exp_m)
+    local callable = setmetatable({}, { __call = function() return 4, nil, 6 end })
+    local x, y, z = m.forward_val(callable)
+    assert(x == 4 and y == nil and z == 6 and not pcall(m.forward_val, {}))
+
+    local many201 = {}
+    for i = 1, 201 do many201[i] = i end
+    local function too_many() return table.unpack(many201, 1, 201) end
+    local f1, f2 = m.forward_val(too_many)
+    assert(f1 == 1 and f2 == 2)
+    assert(not pcall(function() return m.forward_val(too_many) end))
+
+    local strs = {}
+    for i = 1, 200 do strs[i] = string.rep(string.char(64 + (i % 26)), 64) end
+    local function many_str() return table.unpack(strs, 1, 200) end
+    local got = { m.forward_str(many_str) }
+    assert(#got == 200 and got[1] == strs[1] and got[200] == strs[200])
+    got = { m.forward_str(setmetatable({}, { __call = many_str })) }
+    assert(#got == 200 and got[1] == strs[1] and got[200] == strs[200])
+
+    assert(m.forward_catch(error) == "caught")
+    assert(m.forward_catch(function() return "after" end) == "after")
+    assert(m.forward_catch(error) == "caught")
+
+    assert(m.recover_int(function() return nil end) == 77)
+    local r1, r2 = m.recover_int(function() return 4, 5 end)
+    assert(r1 == 4 and r2 == 5)
+    local caught = table.pack(m.recover_int(too_many))
+    assert(caught.n == 1 and caught[1] == 77)
+    r1, r2 = m.recover_int(function() return 8, 9 end)
+    assert(r1 == 8 and r2 == 9)
+
+    assert(m.open_floats(function(...)
+      assert(select("#", ...) == 3)
+      assert(math.type(select(1, ...)) == "float" and math.type(select(2, ...)) == "float"
+          and math.type(select(3, ...)) == "float")
+      return 123
+    end) == 123)
+    local invoked = false
+    assert(not pcall(m.open_narrowed, function(...) invoked = true; return 0 end) and not invoked)
+    local cargs = { function(...) return select("#", ...) end }
+    for i = 1, 200 do cargs[i + 1] = i end
+    assert(not pcall(m.open_capped, table.unpack(cargs, 1, 201)))
+
+    assert(select("#", m.mixed_exact(false)) == 1)
+    local m1, m2, m3 = m.mixed_exact(true)
+    assert(m1 == 1 and m2 == 2 and m3 == 3 and select("#", m.mixed_exact(true)) == 3)
+    assert(select("#", m.mixed_generic(function() end)) == 1 and select(1, m.mixed_generic(function() end)) == nil)
+    local g1, g2, g3 = m.mixed_generic(function() return 4, nil, 6 end)
+    assert(g1 == 4 and g2 == nil and g3 == 6 and select("#", m.mixed_generic(function() return 4, nil, 6 end)) == 3)
+
+    assert(select("#", m.exact_123()) == 3)
+    local e1, e2 = m.exact_123()
+    assert(e1 == 1 and e2 == 2 and m.finite_generic() == 9)
+    local c_zero, c_three, c_nil, c_201, req = m.cfunc(0), m.cfunc(1), m.cfunc(2), m.cfunc(3), m.cfunc(4)
+    assert(select("#", m.forward_val(c_zero)) == 0)
+    assert(select("#", m.forward_val(c_three)) == 3)
+    local c1, c2 = m.forward_val(c_three)
+    assert(c1 == 7 and c2 == 8)
+    assert(select("#", m.forward_val(c_nil)) == 1)
+    local cm1, cm2 = m.forward_val(c_201)
+    assert(cm1 == 1 and cm2 == 2 and not pcall(function() return m.forward_val(c_201) end))
+    assert(m.typed_maybe_nil(false) == nil)
+    assert(not pcall(function() local _ = m.typed_maybe_nil(true) end))
+
+    assert(select("#", s.exact200()) == 200)
+    local h1, h2 = s.huge201()
+    assert(h1 == 1 and h2 == 1 and not pcall(function() return s.huge201() end))
+    local ok, err = pcall(function() local a, b = s.nonexact(); return a, b end)
+    assert(not ok and tostring(err):find("too many flexible return values", 1, true), tostring(err))
+    assert(not pcall(s.finite_nonexact))
+    ok, err = pcall(req, s.nonexact, 200)
+    assert(not ok and tostring(err):find("too many flexible return values", 1, true), tostring(err))
+    ok, err = pcall(req, s.nonexact, 201)
+    assert(not ok and tostring(err):find("too many flexible results requested", 1, true), tostring(err))
+    assert(not pcall(function() return s.nonexact() end))
+
+    assert(m.dots_exact() == 0 and m.dots_exact(5) == 0 and m.dots_exact(5, 6, 7) == 2)
+    local count_tail = function(_, ...) return select("#", ...) end
+    assert(m.dots_generic(count_tail) == 0 and m.dots_generic(count_tail, 5) == 0 and m.dots_generic(count_tail, 5, 6, 7) == 2)
+
+    local fs = m.tail_floats()
+    assert(#fs == 4 and fs[1] == 0.5 and fs[2] == 1.0 and fs[3] == 2.0 and fs[4] == 3.0)
+    local gs = m.tail_generic(function() return 4, 5, 6 end)
+    assert(#gs == 4 and gs[1] == 0.25 and gs[2] == 4.0 and gs[3] == 5.0 and gs[4] == 6.0)
+    collectgarbage("generational")
+    local rooted = m.tail_rooted()
+    for _ = 1, 50 do collectgarbage("step") end
+    collectgarbage("collect")
+    assert(#rooted == 4 and #rooted[1] == 7 and #rooted[2] == 11 and #rooted[3] == 13 and #rooted[4] == 17)
+
+  ]])
+end

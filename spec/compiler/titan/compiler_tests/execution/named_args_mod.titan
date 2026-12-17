@@ -1,0 +1,192 @@
+foreign import "named_args_ffi_runtime.h"
+
+record Point
+  x: integer
+  y: integer
+end
+
+function encode(a: integer, b: integer, c: integer): integer
+  return a * 100 + b * 10 + c
+end
+
+function Point.make(x: integer, y: integer): Point
+  return Point { y = y, x = x }
+end
+
+function Point:encode(multiplier: integer, bias: integer): integer
+  return self.x * 1000 + self.y * 100 + multiplier * 10 + bias
+end
+
+function mapping(): integer
+  const direct = Point { y = 2, x = 1 }
+  const static = Point.make { y = 4, x = 3 }
+  return encode { c = 6, a = 5, b = 4 }
+    + direct:encode { bias = 8, multiplier = 7 }
+    + static:encode { multiplier = 9, bias = 0 }
+end
+
+local order_trace: integer = 0
+
+function mark_order(digit: integer): integer
+  order_trace = order_trace * 10 + digit
+  return digit
+end
+
+function pack3(first: integer, second: integer, third: integer): integer
+  return first * 100 + second * 10 + third
+end
+
+function lexical_order(): integer
+  order_trace = 0
+  const packed = pack3 {
+    third = mark_order(1),
+    first = mark_order(2),
+    second = mark_order(3),
+  }
+  return order_trace * 1000 + packed
+end
+
+record Receiver
+  tag: integer
+end
+
+local receiver_count: integer = 0
+local receiver_trace: integer = 0
+
+function mark_receiver(): Receiver?
+  receiver_count = receiver_count + 1
+  receiver_trace = receiver_trace * 10 + 1
+  return Receiver { tag = 7 }
+end
+
+function mark_field(digit: integer): integer
+  receiver_trace = receiver_trace * 10 + digit
+  return digit
+end
+
+function Receiver:pack(first: integer, second: integer): integer
+  return self.tag * 100 + first * 10 + second
+end
+
+function receiver_order(): integer
+  receiver_count = 0
+  receiver_trace = 0
+  const result = mark_receiver():pack {
+    second = mark_field(2),
+    first = mark_field(3),
+  }
+  return receiver_count * 1000000 + receiver_trace * 1000 + result
+end
+
+record Box
+  text: string
+end
+
+function increment(x: integer): integer return x + 1 end
+function make_text(n: integer): string return "alive" .. n end
+function make_box(): Box
+  ffi.na_ffi_collect(L)
+  return Box { text = "boxed" }
+end
+function make_callback(): function (integer): integer
+  ffi.na_ffi_collect(L)
+  return increment
+end
+function verify_gc(callback: function (integer): integer, text: string, box: Box): integer
+  ffi.na_ffi_collect(L)
+  if text ~= "alive42" or box.text ~= "boxed" then return -1 end
+  return callback(41)
+end
+function gc_arguments(): integer
+  return verify_gc {
+    text = make_text(42),
+    box = make_box(),
+    callback = make_callback(),
+  }
+end
+
+record Empty end
+
+record Defaults
+  maybe: integer?
+  enabled: boolean
+  payload: value
+end
+
+record Duplicate
+  note: string?
+  enabled: boolean
+end
+
+function zero_args(): integer return 5 end
+
+function score_omissions(maybe: integer?, enabled: boolean, payload: value): integer
+  local result = 0
+  if not maybe then result = result + 1 else result = result + (maybe as integer) end
+  if not enabled then result = result + 10 end
+  if payload == nil then result = result + 100 end
+  return result
+end
+
+function omissions(): integer
+  const _: Empty = {}
+  const _ = Empty {}
+  const defaults_literal: Defaults = {}
+  const defaults_new = Defaults {}
+  const duplicate: Duplicate = {
+    note = "first",
+    -- titan-lint: allow(duplicate-record-literal-field)
+    note = "last",
+  }
+  if defaults_literal.maybe or defaults_literal.enabled or defaults_literal.payload ~= nil or
+     defaults_new.maybe or defaults_new.enabled or defaults_new.payload ~= nil or
+     duplicate.note ~= "last" or duplicate.enabled then
+    return -1
+  end
+  return score_omissions {} * 1000 + score_omissions { maybe = 4 } + zero_args {}
+end
+
+function pair2(): (integer, integer) return 7, 99 end
+function pack2(first: integer, second: integer): integer return first * 10 + second end
+function first_result_only(): integer
+  return pack2 { second = 5, first = pair2() }
+end
+
+function ffi_order(): integer
+  ffi.na_ffi_reset {}
+  const packed: integer = ffi.na_ffi_pack {
+    third = ffi.na_ffi_mark { digit = 1 },
+    first = ffi.na_ffi_mark { digit = 2 },
+    second = ffi.na_ffi_mark { digit = 3 },
+  }
+  const trace: integer = ffi.na_ffi_trace {}
+  return trace * 1000 + packed
+end
+
+function ffi_conversion(): float
+  return ffi.na_ffi_convert { integral = 2, floating = 3 }
+end
+
+function ffi_defaults(): integer
+  const z: integer = ffi.na_ffi_zero {}
+  const nullable: integer = ffi.na_ffi_nullable { required = 9 }
+  const keyword: integer = ffi.na_ffi_when { when = 5 }
+  return z + nullable + keyword
+end
+
+function ffi_contextual_keywords(): integer
+  local holder = foreign ffi_keyword_holder.new()
+  holder.when = 5
+  const result: foreign type = ffi.when { when = holder.when }
+  return result + ffi.repeat
+end
+
+function ffi_copyback(): integer
+  local out: foreign ffi_int = 0 as foreign ffi_int
+  ffi.na_ffi_write { new_value = 42, out = out }
+  return out as integer
+end
+
+function echo_payload(payload: value): value
+  return payload
+end

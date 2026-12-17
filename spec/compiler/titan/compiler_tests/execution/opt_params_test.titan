@@ -1,0 +1,53 @@
+local test = import "test"
+local lua = import "lua"
+local _m = import "compiler_tests.execution.opt_params_mod"
+
+local const MOD = "compiler_tests.execution.opt_params_mod"
+
+local function run_lua(script: string)
+  const chunk = lua.load(script, "opt_params_test")
+  const _ = chunk()
+end
+
+function test_optional_parameters_direct_first_class_and_hidden_nil(_: test.Context)
+  test.assert(_m.run_direct_pad() == 37)
+  test.assert(_m.call_exact() == 42)
+  test.assert(_m.exercise_hidden_nil())
+  run_lua([[
+    local m = require("]] .. MOD .. [[")
+    assert(m.run_direct_pad() == 37)
+    assert(m.call_exact() == 42)
+    local function lua_target(a, b)
+      assert(a == nil)
+      assert(b == false)
+      return 13
+    end
+    assert(m.call_generic(lua_target) == 13)
+    assert(m.exercise_hidden_nil())
+  ]])
+end
+
+function test_optional_parameters_spread_forwarding_and_lua_entry(_: test.Context)
+  run_lua([[
+    local m = require("]] .. MOD .. [[")
+    assert(m.spread_short() == 11)
+    assert(m.spread_short(5) == 15)
+    assert(m.spread_short(5, 1) == 5)
+
+    assert(m.spread_borrowed() == 11)
+    assert(m.spread_borrowed(5) == 15)
+    assert(m.spread_borrowed(5, 1, 7, 8) == 212)
+
+    assert(m.spread_coerced(3) == 0)
+    assert(m.spread_coerced(3, 4, 5) == 2)
+
+    assert(m.entry_pad() == 11)
+    assert(m.entry_pad(4) == 14)
+    assert(m.entry_pad(nil, false, nil) == 11)
+    assert(m.entry_pad(4, true, 99, 100) == 4)
+
+    local ok_missing, err_missing = pcall(m.need_int)
+    assert(not ok_missing)
+    assert(err_missing:find("expected integer but found nil", 1, true), err_missing)
+  ]])
+end

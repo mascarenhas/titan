@@ -1,0 +1,141 @@
+local test = import "test"
+local lua = import "lua"
+local _m = import "compiler_tests.execution.ctx_calls_mod"
+
+local const MOD = "compiler_tests.execution.ctx_calls_mod"
+
+local function run_lua(script: string)
+  const chunk = lua.load(script, "ctx_calls_test")
+  const _ = chunk()
+end
+
+function test_contextual_widened_closures_and_demand_kinds(_: test.Context)
+  test.assert(_m.exact_present() == 17)
+  run_lua([[
+    local m = require("]] .. MOD .. [[")
+    assert(m.call_wide(m.Callables.add, 8) == 18)
+    assert(m.call_wide(m.Callables.identity, "generic") == "generic")
+    assert(m.call_wide(m.Callables.identity, false) == false)
+
+    local receiver = m.call_wide(m.Callables.new, 20)
+    assert(m.call_method(receiver.add_to, receiver, 7) == 27)
+    assert(m.call_method(receiver.echo, receiver, false) == false)
+
+    assert(m.choice_payload(m.call_wide(m.Choice.item, 31)) == 31)
+    assert(m.choice_payload(m.call_wide(m.Choice.empty)) == 0)
+
+    for _, fn in ipairs({ m.Callables.add, m.Callables.new, m.Choice.item }) do
+      local ok, err = pcall(m.call_wide, fn, 8.0)
+      assert(not ok)
+      assert(tostring(err):find("expected integer", 1, true), err)
+    end
+    assert(m.Callables.add(8.0) == 18)
+
+    local calls = 0
+    local function values()
+      calls = calls + 1
+      return 10, 20, 30
+    end
+    local callable = setmetatable({}, { __call = values })
+    for _, f in ipairs({ values, callable }) do
+      local a, b = m.demand_finite(f)
+      assert(a == 10 and b == 20)
+      local xs = m.demand_open(f)
+      assert(#xs == 3 and xs[1] == 10 and xs[2] == 20 and xs[3] == 30)
+      local before = calls
+      assert(m.demand_discard(f) == 42)
+      assert(calls == before + 1)
+    end
+    for _, invoke in ipairs({ m.demand_finite, m.demand_open, m.demand_discard }) do
+      assert(not pcall(invoke, {}))
+    end
+    assert(m.demand_cfunction(string.byte, "A") == 65)
+  ]])
+end
+
+function test_contextual_dependent_order_nested_depth_and_truncation(_: test.Context)
+  run_lua([[
+    local m = require("]] .. MOD .. [[")
+    for _, invoke in ipairs({
+      m.dep_scalar, m.dep_named, m.dep_fixed, m.dep_open,
+      m.dep_array, m.dep_map, m.dep_boxed,
+    }) do
+      local calls = 0
+      local got = invoke(function()
+        calls = calls + 1
+        local number = m.callback_result()
+        return number, number + 1
+      end)
+      assert(got == 42 and calls == 1 and m.dep_trace() == 1231, tostring(m.dep_trace()))
+    end
+
+    local calls = 0
+    assert(m.derived_parenthesized(function()
+      calls = calls + 1
+      return m.integer_result(2), 99
+    end) == 42)
+    assert(calls == 1 and m.derived_count() == 3 and m.derived_selected() == 1 and m.derived_ordered())
+
+    calls = 0
+    assert(m.derived_key(function()
+      calls = calls + 1
+      return m.string_result(2)
+    end) == "item")
+    assert(calls == 1 and m.derived_count() == 3 and m.derived_selected() == 1 and m.derived_ordered())
+
+    calls = 0
+    assert(m.derived_open_input(function(...)
+      calls = calls + 1
+      assert(select("#", ...) == 2)
+      local first, second = ...
+      assert(first == 40 and second == 41)
+      return m.integer_result(3), 99
+    end) == 42)
+    assert(calls == 1 and m.derived_count() == 4 and m.derived_selected() == 1 and m.derived_ordered())
+
+    local seen
+    local function count(...)
+      seen = select("#", ...)
+      return seen
+    end
+    assert(m.nested_finite(count, function() return 4, 5, 6 end) == 3 and seen == 3)
+    local function pass(...)
+      seen = select("#", ...)
+      return ...
+    end
+    local xs = m.nested_open(pass, function() return 7, 8, 9 end)
+    assert(seen == 3 and #xs == 3 and xs[1] == 7 and xs[2] == 8 and xs[3] == 9)
+    xs = m.nested_open(pass, function() end)
+    assert(seen == 0 and #xs == 0)
+
+    local function depth()
+      local n = 0
+      while debug.getinfo(n + 1, "n") do n = n + 1 end
+      return n
+    end
+    local function slow_g(p) local r = p(); return r end
+    local fast_depth = m.contextual_probe(m.original_probe, depth)
+    local slow_depth = m.contextual_probe(slow_g, depth)
+    assert(slow_depth > fast_depth, "contextual fast=" .. fast_depth .. " lua slow=" .. slow_depth)
+
+    local function check_fixed(f, expected)
+      local ys = m.fixed_array_sink(f)
+      assert(#ys == 1 and ys[1] == expected)
+      assert(m.fixed_arg_sink(f) == 1)
+      local n, first = select("#", m.fixed_return_sink(f)), m.fixed_return_sink(f)
+      assert(n == 1 and first == expected)
+    end
+    check_fixed(m.wide_three, 11)
+    check_fixed(function() return 44, 55, 66 end, 44)
+
+    local function expect_absent_slot_error(callable, ...)
+      local ok, err = pcall(callable, ...)
+      assert(not ok)
+      assert(tostring(err):find("expected integer but found nil", 1, true), err)
+    end
+    expect_absent_slot_error(m.exact_required)
+    assert(m.exact_present() == 17)
+    expect_absent_slot_error(m.generic_required, function() end)
+    assert(m.generic_required(function() return 23 end) == 23)
+  ]])
+end

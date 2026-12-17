@@ -1,0 +1,199 @@
+local log: integer = 0
+
+function reset_log() log = 0 end
+function get_log(): integer return log end
+
+local function mark(n: integer): integer
+  log = log * 10 + n
+  return n
+end
+
+local function effect(n: integer): ()
+  log = log * 10 + n
+end
+
+local function fail_body(): integer
+  raise "body"
+  return 0
+end
+
+function surplus_from_body(): integer
+  defer effect(3)
+  return mark(1), effect(2)
+end
+
+function surplus_from_catch(): integer
+  defer effect(6)
+  do
+    return fail_body()
+  catch
+    return mark(4), effect(5)
+  end
+end
+
+local hits: integer = 0
+function reset_hits() hits = 0 end
+function get_hits(): integer return hits end
+local function note() hits = hits + 1 end
+
+function zero_named_body(): (...: integer)
+  defer note()
+  return
+end
+
+function zero_named_catch(): (...: integer)
+  -- titan-lint: allow(extra-do-block-around-try)
+  do
+    defer note()
+    raise "x"
+  catch
+    return
+  end
+end
+
+function zero_named_fallthrough(): (...: integer) end
+
+function zero_lambda_body(): (...: integer)
+  const f: function (): (...: integer) = function (): (...: integer)
+    defer note()
+    return
+  end
+  return f()
+end
+
+function zero_lambda_catch(): (...: integer)
+  const f: function (): (...: integer) = function (): (...: integer)
+    -- titan-lint: allow(extra-do-block-around-try)
+    do
+      defer note()
+      raise "x"
+    catch
+      return
+    end
+  end
+  return f()
+end
+
+function zero_lambda_fallthrough(): (...: integer)
+  const f: function (): (...: integer) = function (): (...: integer) end
+  return f()
+end
+
+function nil_named_fallthrough(): (nil, ...: integer) end
+function nil_make_anonymous(): function (): (nil, ...: integer)
+  return function (): (nil, ...: integer) end
+end
+
+local function str_values(prefix: string): (...: string)
+  return prefix .. "1", prefix .. "2", prefix .. "3"
+end
+
+function carry_body(force: function (): ()): (integer, ...: string)
+  defer force()
+  return 9, str_values("b")
+end
+
+function carry_caught(force: function (): ()): (integer, ...: string)
+  -- titan-lint: allow(extra-do-block-around-try)
+  do
+    defer force()
+    raise "body"
+  catch
+    return 7, str_values("c")
+  end
+end
+
+function carry_nested(force: function (): ()): (integer, ...: string)
+  defer force()
+  defer force()
+  return 5, str_values("n")
+end
+
+function survive_open_values(f: function (): (...: value), force: function (): ()): (...: value)
+  defer force()
+  return f()
+end
+
+local type Narrow = function (integer): integer
+local type Wide = function (integer, value): value
+
+function survive_callables(produce: function (): (...: Narrow), force: function (): ()): (...: Wide)
+  defer force()
+  return produce()
+end
+
+record R
+  s: string
+end
+
+local made: integer = 0
+function reset_made() made = 0 end
+function made_count(): integer return made end
+
+local function pending_vals(prefix: string): (...: value)
+  made = made + 1
+  const arr: {string} = { prefix .. "-array" }
+  const item = R(prefix .. "-record")
+  const capture = prefix .. "-closure"
+  return prefix .. "-string", arr, item, function (): string return capture end
+end
+
+function raise_from_body(force: function (): ()): (...: value)
+  defer do
+    force()
+    raise "finally-body"
+  end
+  return pending_vals("body")
+end
+
+function raise_from_catch(force: function (): ()): (...: value)
+  defer do
+    force()
+    raise "finally-catch"
+  end
+  -- titan-lint: allow(extra-do-block-around-try)
+  do
+    raise "body-error"
+  catch
+    return pending_vals("catch")
+  end
+end
+
+local function mk_strings(): (...: string) return "left" .. "-string", "right" .. "-string" end
+local function mk_arrays(): (...: {string}) return { "array-left" }, { "array-right" } end
+local function mk_maps(): (...: {string: integer}) return { ["key"] = 11 }, { ["key"] = 22 } end
+local function mk_records(): (...: R) return R("record-left"), R("record-right") end
+local function mk_functions(): (...: function (integer): integer)
+  const left, right = 30, 40
+  return function (n: integer): integer return left + n end,
+         function (n: integer): integer return right + n end
+end
+local function mk_values(): (...: value) return R("value-record"), { "value-array" } end
+
+function root_strings(force: function (): ()): (...: string) defer force(); return mk_strings() end
+function root_arrays(force: function (): ()): (...: {string}) defer force(); return mk_arrays() end
+function root_maps(force: function (): ()): (...: {string: integer}) defer force(); return mk_maps() end
+function root_records(force: function (): ()): (...: R) defer force(); return mk_records() end
+function root_functions(force: function (): ()): (...: function (integer): integer)
+  defer force(); return mk_functions()
+end
+function root_values(force: function (): ()): (...: value) defer force(); return mk_values() end
+
+local function many_n(n: integer): (...: integer)
+  if n <= 0 then return end
+  if n >= 20 then
+    return n, n - 1, n - 2, n - 3, n - 4, n - 5, n - 6, n - 7, n - 8, n - 9,
+           n - 10, n - 11, n - 12, n - 13, n - 14, n - 15, n - 16, n - 17, n - 18, n - 19,
+           many_n(n - 20)
+  end
+  return n, many_n(n - 1)
+end
+
+function through_n(n: integer): (...: integer)
+  defer local _: integer = n
+  return many_n(n)
+end
+
+function first_two_n(n: integer): (integer?, integer?)
+  return through_n(n)
+end

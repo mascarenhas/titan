@@ -1,0 +1,18 @@
+record Pair
+  left: integer
+  right: integer
+end
+
+record Empty end
+
+function build(left: integer, right: integer): Pair
+  return Pair { right = right, left = left }
+end
+
+function Pair:code(multiplier: integer, bias: integer): integer
+  return self.left * 1000 + self.right * 100 + multiplier * 10 + bias
+end
+
+function zero(): integer
+  return 5
+end

@@ -1,0 +1,314 @@
+local test = import "test"
+local strings = import "string"
+local abi = import "titan-compiler.abi"
+local checker = import "titan-compiler.checker"
+local diagnostic = import "titan-compiler.diagnostic"
+local lower = import "titan-compiler.lower"
+local parser = import "titan-compiler.parser"
+local physical = import "titan-compiler.physical"
+local source = import "titan-compiler.source"
+local target = import "titan-compiler.target"
+local tir = import "titan-compiler.tir"
+local verifier = import "titan-compiler.verifier"
+
+local record Cancel
+  const stop: boolean
+end
+
+function Cancel:cancelled(): boolean return self.stop end
+
+local const active = Cancel(false)
+
+local function ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(item) then return item
+  when failed(issues) then
+    case issues[1].reason
+    when located(problem) then raise problem:format()
+    when external(_, _, message) then raise message
+    end
+  when cancelled() then raise "unexpected cancellation"
+  end
+end
+
+local function make_spec(): target.TargetSpec
+  const runtime = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf",
+      {target.Scalar("int", 32, 4, 3, true), target.Scalar("lua_Integer", 64, 8, 5, true)},
+      {target.RecordLayout("UValue", 16, 8, {}), target.RecordLayout("TValue", 16, 8, {})})
+  return target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), runtime,
+      strings.rep("a", 32))
+end
+
+local function compile_physical(text: string): (tir.TirModule, target.TargetSpec)
+  const spec = make_spec()
+  const file = source.SourceFile("runs_ir.titan", "/src/runs_ir.titan", text, 1)
+  const tree = ok(parser.parse_request(file, active))
+  const module = ok(checker.assemble("runs_ir", {tree}))
+  const result = ok(checker.check(module, {}, spec, nil, active))
+  test.assert(#result.issues == 0 and result.checked ~= nil)
+  const sem = ok(lower.build(result.checked, active))
+  const phys = ok(physical.lower(sem, active)).ir
+  ok(verifier.physical(phys, active))
+  return phys, spec
+end
+
+local function find_fn(ir: tir.TirModule, name: string): tir.Func
+  for i = 1, #ir.functions do
+    if ir.functions[i].symbol.name == name then return ir.functions[i] end
+  end
+  raise "missing function " .. name
+end
+
+-- Covers named_arguments@138, contextual_value_calls@463, spread_expressions@1054, variadic@486.
+function test_named_contextual_spread_and_vararg_ir_invariants(_: test.Context)
+  const ir = compile_physical([[
+local function sink_str(first: string, second: string): integer return #first + #second end
+function named_reorder(first: string, second: string): integer
+  return sink_str { second = second, first = first }
+end
+
+local function count_int(...: integer): integer return #... end
+function fixed_array_sink(f: function (): integer): {integer} return { f() } end
+function fixed_arg_sink(f: function (): integer): integer return count_int(f()) end
+function fixed_return_sink(f: function (): integer): (...: integer) return f() end
+
+function spread_audit(values: {integer}, ...: integer): {integer}
+  const left: {integer} = {...values[2,]}
+  const right: {integer} = {...[2,]}
+  return {#left, #right}
+end
+
+local function varg_sink(...: string): integer return #... end
+function varg_static(a: string, b: string): integer return varg_sink(a, b) end
+function varg_forward(prefix: string, ...: string): integer return varg_sink(prefix, ...) end
+]])
+
+  -- named_arguments@138: reordered named string params pass directly with 0 root_publishes.
+  do
+    const fn = find_fn(ir, "named_reorder")
+    const params = fn.entry:body().parameters
+    const first_p, second_p = params[#params - 1], params[#params]
+    local pub_count, saw_call = 0, false
+    for i = 1, #fn.blocks do
+      const body = fn.blocks[i]:body()
+      for j = 1, #body.instructions do
+        case body.instructions[j].op when root_publish() then pub_count = pub_count + 1 end
+      end
+      case body.terminator
+      when invoke(op) then
+        case op
+        when native_call(sym, _, args) then
+          if sym.name == "sink_str" then
+            test.assert(#args == 5 and args[4] == first_p and args[5] == second_p)
+            saw_call = true
+          end
+        end
+      end
+    end
+    test.assert(saw_call and pub_count == 0)
+  end
+
+  -- contextual_value_calls@463: fixed-only () -> integer Op.indirect never opens a flexible tail.
+  const fixed_sinks: {string} = {"fixed_array_sink", "fixed_arg_sink", "fixed_return_sink"}
+  for idx = 1, #fixed_sinks do
+    const fn = find_fn(ir, fixed_sinks[idx])
+    local saw_indirect = false
+    for i = 1, #fn.blocks do
+      case fn.blocks[i]:body().terminator
+      when invoke(op) then
+        case op
+        when indirect(_, _, _, _, _, flex) then
+          test.assert(flex == nil)
+          saw_indirect = true
+        end
+      end
+    end
+    test.assert(saw_indirect)
+  end
+
+  -- spread_expressions@1054: spread lowering stays inline with 2 run_range + 2 collect ops.
+  do
+    const fn = find_fn(ir, "spread_audit")
+    local ranges, collects = 0, 0
+    for i = 1, #fn.blocks do
+      const body = fn.blocks[i]:body()
+      for j = 1, #body.instructions do
+        case body.instructions[j].op when run_range() then ranges = ranges + 1 end
+      end
+      case body.terminator
+      when invoke(op) then
+        case op
+        when run_range() then ranges = ranges + 1
+        when collect() then collects = collects + 1
+        end
+      end
+    end
+    test.assert(ranges == 2 and collects == 2)
+    for i = 1, #ir.functions do
+      test.assert(ir.functions[i].symbol.name == "spread_audit" or
+                  not strings.find(ir.functions[i].symbol.name, "spread", 1, true))
+    end
+  end
+
+  -- variadic@486: static_list and forward keep native varargs in untraced tail_backing with 0 param root_publishes.
+  const varg_fns: {string} = {"varg_static", "varg_forward"}
+  for idx = 1, #varg_fns do
+    const fn = find_fn(ir, varg_fns[idx])
+    local saw_pack, saw_backing, pub_count = false, false, 0
+    for i = 1, #fn.homes do
+      case fn.homes[i].kind when tail_backing() then saw_backing = true end
+    end
+    for i = 1, #fn.blocks do
+      const body = fn.blocks[i]:body()
+      for j = 1, #body.instructions do
+        case body.instructions[j].op when root_publish() then pub_count = pub_count + 1 end
+      end
+      case body.terminator
+      when invoke(op) then case op when pack() then saw_pack = true end
+      end
+    end
+    test.assert(saw_pack and saw_backing and pub_count == 0)
+  end
+end
+
+-- Covers flexible_returns@47/@64/@84/@93/@179 and flexible_returns_finally@39.
+function test_flexible_returns_and_finally_ir_invariants(_: test.Context)
+  const ir, spec = compile_physical([[
+function fixed_sig(n: integer): (integer, string) return n, "fixed" end
+function flex_sig(n: integer): (integer, string, ...: boolean) return n, "flex", true end
+
+local function values(): (integer, ...: string) return 7, "a", "b" end
+function finite_proj(): string?
+  const _: integer, s?: string = values()
+  return s
+end
+
+function empty_flex(): (...: integer) end
+
+local function effect(): () end
+function surplus_one(): integer return 1, effect() end
+
+local function strs(): (...: string) return "left", "right" end
+function pending_fin(): (...: string)
+  defer local _: string = "finally"
+  return strs()
+end
+function nested_fin(): (...: string)
+  do
+    defer raise "outer"
+    defer local _: string = "inner"
+    return strs()
+  end
+end
+
+function open_generic(f: function (): (...: integer?)): (...: integer?) return f() end
+function finite_generic(f: function (): (...: integer?)): (integer?, integer?) return f() end
+]])
+
+  -- flexible_returns@47: fixed-only signature has 5 params; flexible appends trailing (pointer, i32) flex pair.
+  const fixed_abi = abi.signature(find_fn(ir, "fixed_sig").symbol, spec)
+  const flex_abi = abi.signature(find_fn(ir, "flex_sig").symbol, spec)
+  test.assert(#fixed_abi.parameters == 5 and #flex_abi.parameters == 7)
+  for i = 1, 5 do test.assert(fixed_abi.parameters[i]:same(flex_abi.parameters[i])) end
+  test.assert(flex_abi.parameters[6]:same(abi.Rep.pointer()) and flex_abi.parameters[7]:same(abi.Rep.i32()))
+
+  -- flexible_returns@64: finite exact projection reserves caller-owned Flex(want=1) + tail_roots(1).
+  do
+    const fn = find_fn(ir, "finite_proj")
+    local saw_want1, saw_roots1 = false, false
+    for i = 1, #fn.homes do
+      case fn.homes[i].kind when tail_roots(cap) then if cap == 1 then saw_roots1 = true end end
+    end
+    for i = 1, #fn.blocks do
+      const insts = fn.blocks[i]:body().instructions
+      for j = 1, #insts do
+        case insts[j].op
+        when tail_results(flex) then
+          if flex.want == 1 then saw_want1 = true end
+        end
+      end
+    end
+    test.assert(saw_want1 and saw_roots1)
+  end
+
+  -- flexible_returns@84: empty flexible fallthrough emits flex_begin + flex_finish.
+  do
+    const fn = find_fn(ir, "empty_flex")
+    local saw_begin, saw_finish = false, false
+    for i = 1, #fn.blocks do
+      const insts = fn.blocks[i]:body().instructions
+      for j = 1, #insts do
+        case insts[j].op
+        when flex_begin() then saw_begin = true
+        when flex_finish() then saw_finish = true
+        end
+      end
+    end
+    test.assert(saw_begin and saw_finish)
+  end
+
+  -- flexible_returns@93: surplus fixed return calls effect() with 0 outputs and returns 1 integer.
+  do
+    const fn = find_fn(ir, "surplus_one")
+    local saw_effect = false
+    for i = 1, #fn.blocks do
+      case fn.blocks[i]:body().terminator
+      when invoke(op, normal) then
+        case op
+        when native_call(sym) then
+          if sym.name == "effect" then
+            test.assert(#normal.produced == 0)
+            saw_effect = true
+          end
+        end
+      when ret(vals) then test.assert(#vals == 1)
+      end
+    end
+    test.assert(saw_effect)
+  end
+
+  -- flexible_returns_finally@39: pending and nested allocate rooted tail_backing(tail_roots(200)) + save_exit(return_saved).
+  const fin_fns: {string} = {"pending_fin", "nested_fin"}
+  for idx = 1, #fin_fns do
+    const fn = find_fn(ir, fin_fns[idx])
+    local saw_rooted_backing, saw_save_flex, saw_dispatch = false, false, false
+    for i = 1, #fn.homes do
+      case fn.homes[i].kind
+      when tail_backing(roots) then
+        if roots then
+          case roots.kind when tail_roots(cap) then if cap == 200 then saw_rooted_backing = true end end
+        end
+      end
+    end
+    for i = 1, #fn.blocks do
+      const body = fn.blocks[i]:body()
+      for j = 1, #body.instructions do
+        case body.instructions[j].op
+        when save_exit(_, action) then
+          case action when return_saved(_, flex) then if flex then saw_save_flex = true end end
+        end
+      end
+      case body.terminator when dispatch() then saw_dispatch = true end
+    end
+    test.assert(saw_rooted_backing and saw_save_flex and saw_dispatch)
+  end
+
+  -- flexible_returns@179: open_generic uses Flex(want=-1), finite_generic uses Flex(want=2).
+  do
+    const fn_open = find_fn(ir, "open_generic")
+    const fn_fin = find_fn(ir, "finite_generic")
+    local saw_open, saw_fin = false, false
+    for i = 1, #fn_open.blocks do
+      case fn_open.blocks[i]:body().terminator
+      when invoke(op) then case op when indirect(_, _, _, _, _, flex) then if flex and flex.want == -1 then saw_open = true end end
+      end
+    end
+    for i = 1, #fn_fin.blocks do
+      case fn_fin.blocks[i]:body().terminator
+      when invoke(op) then case op when indirect(_, _, _, _, _, flex) then if flex and flex.want == 2 then saw_fin = true end end
+      end
+    end
+    test.assert(saw_open and saw_fin)
+  end
+end

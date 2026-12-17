@@ -1,0 +1,230 @@
+local test = import "test"
+local lua = import "lua"
+local _m = import "compiler_tests.execution.variadic_mod"
+
+local const MOD = "compiler_tests.execution.variadic_mod"
+
+local function run_lua(script: string)
+  const chunk = lua.load(script, "variadic_test")
+  const _ = chunk()
+end
+
+function test_variadic_ffi_scalars_bounds_and_adjust_up(_: test.Context)
+  test.assert(_m.ffi_box_elem() and _m.ffi_box_fields())
+  test.assert(_m.static_int_caller() == 110 and _m.static_int_empty() == 50)
+  test.assert(_m.lambda_vararg_local() == 10)
+  test.assert(_m.infer_vararg_local() == 10 and _m.infer_vararg_param() == 180 and _m.infer_vararg_return() == 18)
+
+  run_lua([[
+    local m = require("]] .. MOD .. [[")
+    local function check3(a, b, c)
+      assert(a == 2 and b == 3 and c == 4)
+      assert(math.type(a) == "integer" and math.type(b) == "integer" and math.type(c) == "integer")
+    end
+    check3(m.ffi_direct3())
+    check3(m.ffi_invoke3(m.ffi_collect3))
+    check3(m.ffi_invoke3(function(a, b, c) return a, b, c end))
+    check3(m.ffi_forwarded3())
+    check3(m.ffi_spread3())
+
+    local ok, err = pcall(m.ffi_rejected_range)
+    assert(not ok and tostring(err):match("C scalar is outside its Titan carrier range")
+        and m.get_ffi_range_calls() == 0)
+    assert(m.ffi_wrapped_range() == 0 and math.type(m.ffi_wrapped_range()) == "integer")
+
+    assert(m.int_sum(0) == 0 and m.int_sum(0, 1, 2, 3) == 6
+        and m.int_sum(100, 1, 2, 3) == 106 and m.int_sum(10, 5) == 15)
+
+    assert(m.paren_first() == nil and m.paren_first(7) == 7 and m.paren_first(7, 8, 9) == 7)
+    assert(m.paren_sub_one(10, 20) == 9)
+    local ec, ev = m.paren_cardinality()
+    assert(ec == 1 and ev == nil)
+    local fc, fv = m.paren_cardinality(5, 6)
+    assert(fc == 1 and fv == 5)
+    assert(m.paren_gen_opt() == nil and m.paren_gen_opt(11, 12) == 11 and m.paren_gen_req(13, 14) == 13)
+    assert(not pcall(m.paren_sub_one) and not pcall(m.paren_gen_req))
+
+    assert(m.flt_sum() == 0.0 and math.abs(m.flt_sum(1.5, 2.25, 0.25) - 4.0) < 1e-9)
+    assert(math.abs(m.static_flt_caller() - 6.0) < 1e-9)
+    assert(m.bool_allset() == true and m.bool_allset(true, true, true) == true
+        and m.bool_allset(true, false, true) == false)
+
+    assert(m.int_count() == 0 and m.int_first(7) == 7)
+    ok, err = pcall(m.int_first); assert(not ok and tostring(err):find("out of range", 1, true))
+    ok, err = pcall(m.int_at, 0, 10, 20, 30); assert(not ok and tostring(err):find("out of range", 1, true))
+    ok, err = pcall(m.int_at, 4, 10, 20, 30); assert(not ok and tostring(err):find("out of range", 1, true))
+
+    local pa, pb = m.ret_pair(11, 22, 33)
+    assert(pa == 11 and pb == 22)
+    assert(m.hydrate_third(7, 8, 9) == 9)
+    assert(math.type(m.opt_decl_i2v(65)) == "integer" and m.opt_decl_i2v(65) == 65)
+  ]])
+end
+
+function test_variadic_collectables_forwarding_caps_and_array_builds(_: test.Context)
+  run_lua([[
+    local m = require("]] .. MOD .. [[")
+    collectgarbage("incremental")
+
+    assert(m.str_totallen() == 0)
+    local sa = ("x"):rep(5) .. "1"
+    local sb = ("y"):rep(7) .. "2"
+    local sc = ("z"):rep(3) .. "3"
+    assert(m.str_totallen(sa, sb, sc) == 18)
+    assert(m.str_static_caller(("a"):rep(4) .. "!", ("b"):rep(6) .. "!") == 16)
+
+    assert(m.arr_firstsum() == 0)
+    assert(m.arr_firstsum(m.arr_one(10), m.arr_two(20, 99), m.arr_one(30)) == 60)
+
+    local p1, p2, p3 = m.mk_p(3), m.mk_p(5), m.mk_p(7)
+    assert(m.rec_sumx(p1, p2, p3) == 15 and m.rec_callsumx(p1, p2, p3) == 15 and m.rec_sumx() == 0)
+
+    local ms = ("m"):rep(9) .. "?"
+    assert(m.val_pick(1, 42, ms, 3.5, true) == 42 and m.val_pick(2, 42, ms, 3.5, true) == ms)
+    assert(math.abs(m.val_pick(3, 42, ms, 3.5, true) - 3.5) < 1e-9 and m.val_pick(4, 42, ms, 3.5, true) == true)
+
+    m.reset_void_total(); m.void_str_drive("xy", "zzz"); assert(m.get_void_total() == 9)
+    m.reset_void_total(); m.void_str_sink("a", "bb", "ccc"); assert(m.get_void_total() == 6)
+    m.reset_void_total(); m.void_str_sink(); assert(m.get_void_total() == 0)
+
+    assert(m.fwd_case1() == 1000 and m.fwd_case1(1, 2, 3) == 1006 and m.fwd_case1(7) == 1007)
+    assert(m.fwd_case2(11, 22, 33) == 5 * 100000 + 11 * 1000 + 2 * 10 + 22)
+    assert(m.fwd_case2(11) == 5 * 100000 + 11 * 1000)
+    assert(m.fwd_case2_order(3, 4, 5) == 7003004)
+
+    assert(m.fwd_i2v_count() == 0 and m.fwd_i2v_count(10, 20, 30) == 3)
+    for _ = 1, 50 do
+      collectgarbage("step")
+      assert(m.fwd_i2v(1, 10, 20, 30) == 10 and m.fwd_i2v(2, 10, 20, 30) == 20 and m.fwd_i2v(3, 10, 20, 30) == 30)
+    end
+    assert(m.fwd_v2i() == 0 and m.fwd_v2i(1, 2, 3) == 6 and m.fwd_v2i(10, 20) == 30)
+    assert(not pcall(function() return m.fwd_v2i(1, "x") end))
+
+    assert(m.fwd_prefix_grow() == 301 and m.fwd_prefix_grow(3, 4) == 308)
+    local ma, mn, mb = m.fwd_prefix_multi("tail")
+    assert(ma == "prefix" and mn == 2 and mb == "tail")
+    local fa = ("a"):rep(4) .. "!"
+    local fb = ("b"):rep(6) .. "!"
+    assert(m.fwd_prefix_str(fa, fb) == 13 and m.fwd_prefix_str(fa) == 6)
+
+    assert(m.rec_summer(0, 0) == 0 and m.rec_summer(0, 1, 2, 3, 4, 5) == 15 and m.rec_summer(100, 10, 20) == 130)
+    local ok, err = pcall(m.grow_chain, 300)
+    assert(not ok and tostring(err):find("too many variadic arguments", 1, true), tostring(err))
+    for _ = 1, 100 do
+      collectgarbage("step")
+      assert(m.grow_chain(100) == 100)
+    end
+    assert(m.grow_chain(200) == 200)
+    ok, err = pcall(m.grow_chain, 201)
+    assert(not ok and tostring(err):find("too many variadic arguments", 1, true), tostring(err))
+
+    local t = m.arr_collect_int(10, 20, 30)
+    assert(#t == 3 and t[1] == 10 and t[2] == 20 and t[3] == 30 and #m.arr_collect_int() == 0)
+    local tf = m.arr_i2f(3, 4)
+    assert(math.type(tf[1]) == "float" and tf[1] == 3.0 and tf[2] == 4.0 and #m.arr_i2f() == 0)
+    local tv = m.arr_i2v(7, 8)
+    assert(math.type(tv[1]) == "integer" and tv[1] == 7 and tv[2] == 8)
+    local tpf = m.arr_prefix_i2f(2, 3)
+    assert(math.type(tpf[1]) == "float" and tpf[1] == 1.0 and tpf[2] == 2.0 and tpf[3] == 3.0)
+    local tp = m.arr_prefix_int(1, 2, 3)
+    assert(#tp == 5 and tp[1] == 100 and tp[2] == 200 and tp[3] == 1 and tp[5] == 3)
+    local tpe = m.arr_prefix_int()
+    assert(#tpe == 2 and tpe[1] == 100 and tpe[2] == 200)
+    assert(m.arr_internal_len() == 2 and m.arr_internal_len(1, 2, 3) == 5)
+
+    assert(m.str_arr_go() == 19 and m.str_arr_empty() == 4)
+    local sg = m.str_arr_gather(sa, sb, sc)
+    for _ = 1, 50 do collectgarbage("step") end
+    collectgarbage("collect")
+    assert(#sg == 4 and sg[1] == "pfx" and sg[2] == sa and sg[3] == sb and sg[4] == sc)
+    local sge = m.str_arr_gather()
+    assert(#sge == 1 and sge[1] == "pfx")
+
+    local r1, r2, r3 = m.mk_r(3, "a"), m.mk_r(5, "b"), m.mk_r(7, "c")
+    local rp = m.rec_arr_pack(r1, r2, r3)
+    for _ = 1, 50 do collectgarbage("step") end
+    assert(#rp == 3 and rp[1].v == 3 and rp[2].v == 5 and rp[3].v == 7)
+    assert(m.rec_arr_sumfields(r1, r2, r3) == 15 and m.rec_arr_sumfields() == 0)
+
+    local i1 = m.idx_first_arr(42, 99)
+    assert(#i1 == 1 and i1[1] == 42)
+    local i2 = m.idx_prefix_arr(10, 20, 30)
+    assert(#i2 == 2 and i2[1] == 99 and i2[2] == 20)
+  ]])
+end
+
+function test_variadic_generational_gc_and_functional_coverage(_: test.Context)
+  run_lua([[
+    local m = require("]] .. MOD .. [[")
+    collectgarbage("generational")
+
+    local longs = ("z"):rep(5000) .. "_tail"
+    local longlen = #longs
+    local t1, t2, rec = { 1, 2, 3 }, { a = "x" }, m.mk_p(77)
+    for i = 1, 4000 do local _ = { i, i + 1 } end
+    collectgarbage("step")
+    assert(m.gen_val_howmany(longs, t1, t2, rec, 42) == 5)
+    assert(m.gen_val_at(1, longs, t1, t2, rec, 42) == longs and #m.gen_val_at(1, longs, t1, t2, rec, 42) == longlen)
+    assert(m.gen_val_at(2, longs, t1, t2, rec, 42) == t1 and m.gen_val_at(4, longs, t1, t2, rec, 42) == rec
+        and m.gen_val_at(5, longs, t1, t2, rec, 42) == 42)
+
+    local ra = m.mk_r(3, ("a"):rep(4) .. "!")
+    local rb = m.mk_r(5, ("b"):rep(6) .. "!")
+    local rc = m.mk_r(7, ("c"):rep(2) .. "!")
+    for i = 1, 4000 do local _ = { i } end
+    collectgarbage("step")
+    assert(m.gen_rec_checksum(ra, rb, rc) == 30)
+
+    local gp = ("p"):rep(3) .. "?"
+    local ga = ("a"):rep(4) .. "1"
+    local gb = ("b"):rep(6) .. "2"
+    for i = 1, 3000 do local _ = { i } end
+    collectgarbage("step")
+    assert(m.gen_concat_fwd(gp, ga, gb) == (gp .. "|") .. ga .. gb and m.gen_concat_fwd(gp) == (gp .. "|"))
+
+    local xa, xb, xc = ("x"):rep(5) .. "1", ("y"):rep(7) .. "2", ("z"):rep(3) .. "3"
+    local aged = m.gen_str_gather(xa, xb, xc)
+    collectgarbage("collect"); collectgarbage("collect")
+    for i = 1, 5000 do local _ = { i } end
+    collectgarbage("step"); collectgarbage("step")
+    assert(#aged == 3 and m.gen_readlen(aged, 1) == 6 and m.gen_readlen(aged, 2) == 8 and m.gen_readlen(aged, 3) == 4)
+    assert(aged[1] == xa and aged[2] == xb and aged[3] == xc)
+
+    local sa, sb = ("a"):rep(4) .. "!", ("b"):rep(6) .. "!"
+    for i = 1, 3000 do local _ = { i } end
+    collectgarbage("step")
+    assert(m.gen_static_val_caller(sa, sb) == 16)
+
+    assert(m.nested_vararg_scope(7, 8) == 7099 and m.nested_vararg_scope(3, 100) == 3099)
+
+    collectgarbage("incremental")
+    local ma, mb = { a = 1, b = 2 }, { a = 10, b = 20 }
+    assert(m.map_vararg_lookup("a", ma, mb) == 11 and m.map_vararg_lookup("b", ma, mb) == 22)
+    assert(m.map_vararg_howmany(ma, mb, {}) == 3 and m.map_vararg_howmany() == 0)
+    assert(m.map_vararg_fwd("a", ma, mb) == 11)
+
+    collectgarbage("generational")
+    local acc = m.Acc.new(100)
+    local s1, s2 = ("p"):rep(5) .. "!", ("q"):rep(7) .. "!"
+    for i = 1, 2000 do local _ = { i } end
+    collectgarbage("step")
+    assert(acc:total(s1, s2) == 114 and m.acc_viastatic(acc, s1, s2) == 114
+        and acc:add(("z"):rep(3), s1, s2) == 114 and acc:total() == 100)
+    local acc2 = m.Acc.new(10)
+    assert(acc2:sumv(ra, rb, rc) == 25 and acc2:sumv() == 10)
+
+    m.reset_idx_calls()
+    assert(m.side_effect_pick(10, 20, 30) == 20 and m.get_idx_calls() == 1)
+    assert(m.side_effect_pick(40, 50, 60) == 50 and m.get_idx_calls() == 2)
+
+    assert(m.bool_count_true(true, false, true) == 2 and m.bool_count_true() == 0)
+    assert(m.bool_fwd(true, true, false, true) == 3 and m.bool_fwd_adjust(true, false, true) == 2)
+    assert(m.bool_static_call() == 3)
+
+    assert(m.generic_fwd_str_gc(sa, sb) == 12)
+
+    assert(m.val_dotslen(1, nil, 3) == 3 and m.gen_val_at(2, 1, nil, 3) == nil
+        and m.gen_val_at(1, 1, nil, 3) == 1 and m.gen_val_at(3, 1, nil, 3) == 3)
+    assert(m.val_tablelen(1, nil, 3) == 3 and m.val_tablelen(1, 2, nil) == 2)
+  ]])
+end

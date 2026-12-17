@@ -1,0 +1,148 @@
+local test = import "test"
+local lua = import "lua"
+local _m = import "compiler_tests.execution.flex_finally_mod"
+
+local const MOD = "compiler_tests.execution.flex_finally_mod"
+
+local function run_lua(script: string)
+  const chunk = lua.load(script, "flex_finally_test")
+  const _ = chunk()
+end
+
+function test_flexible_finally_surplus_zero_nil_and_boundaries(_: test.Context)
+  _m.reset_log()
+  test.assert(_m.surplus_from_body() == 1 and _m.get_log() == 123)
+  _m.reset_log()
+  test.assert(_m.surplus_from_catch() == 4 and _m.get_log() == 456)
+  run_lua([[
+    local m = require("]] .. MOD .. [[")
+    m.reset_hits()
+    assert(select("#", m.zero_named_body()) == 0)
+    assert(select("#", m.zero_named_catch()) == 0)
+    assert(select("#", m.zero_named_fallthrough()) == 0)
+    assert(select("#", m.zero_lambda_body()) == 0)
+    assert(select("#", m.zero_lambda_catch()) == 0)
+    assert(select("#", m.zero_lambda_fallthrough()) == 0)
+    assert(m.get_hits() == 4)
+
+    local named = table.pack(m.nil_named_fallthrough())
+    assert(named.n == 1 and named[1] == nil)
+    local anon = m.nil_make_anonymous()
+    local lam = table.pack(anon())
+    assert(lam.n == 1 and lam[1] == nil)
+
+    assert(select("#", m.through_n(0)) == 0)
+    assert(select("#", m.through_n(200)) == 200)
+    local a, b = m.first_two_n(201)
+    assert(a == 201 and b == 200)
+    local ok, err = pcall(function() return m.through_n(201) end)
+    assert(not ok and tostring(err):find("too many flexible return values", 1, true), tostring(err))
+  ]])
+end
+
+function test_flexible_finally_gc_rooting_callables_and_overrides(_: test.Context)
+  run_lua([[
+    local m = require("]] .. MOD .. [[")
+    collectgarbage("generational")
+
+    local calls = 0
+    local function force_grow()
+      calls = calls + 1
+      local function grow(n)
+        if n == 0 then collectgarbage("collect"); return end
+        return grow(n - 1)
+      end
+      grow(80)
+    end
+    local a, b, c, d = m.carry_body(force_grow)
+    assert(a == 9 and b == "b1" and c == "b2" and d == "b3")
+    a, b, c, d = m.carry_caught(force_grow)
+    assert(a == 7 and b == "c1" and c == "c2" and d == "c3")
+    a, b, c, d = m.carry_nested(force_grow)
+    assert(a == 5 and b == "n1" and c == "n2" and d == "n3")
+    assert(calls == 4)
+
+    local seen = setmetatable({}, { __mode = "k" })
+    local function produce_vals()
+      local first = { label = "first" }
+      local second = { label = "second" }
+      local closure = function() return "third" end
+      seen[first] = "first"
+      seen[second] = "second"
+      seen[closure] = "closure"
+      return first, second, closure
+    end
+    local function force_check()
+      local function grow(n)
+        if n == 0 then collectgarbage("collect"); return end
+        return grow(n - 1)
+      end
+      grow(80)
+      local alive = {}
+      for object, label in pairs(seen) do alive[label] = object end
+      assert(alive.first and alive.second and alive.closure)
+    end
+    local got = table.pack(m.survive_open_values(produce_vals, force_check))
+    assert(got.n == 3 and got[1].label == "first" and seen[got[1] ] == "first")
+    assert(got[2].label == "second" and seen[got[2] ] == "second")
+    assert(type(got[3]) == "function" and got[3]() == "third" and seen[got[3] ] == "closure")
+
+    for _, mode in ipairs({ "incremental", "generational" }) do
+      collectgarbage(mode)
+      local cseen = setmetatable({}, { __mode = "v" })
+      local function prod_c()
+        local f1 = function(x) return x + 10 end
+        local f2 = function(x) return x + 20 end
+        local f3 = function(x) return x + 30 end
+        cseen[1], cseen[2], cseen[3] = f1, f2, f3
+        return f1, f2, f3
+      end
+      local function gc_c()
+        collectgarbage("collect")
+        collectgarbage("collect")
+        assert(cseen[1] and cseen[2] and cseen[3])
+      end
+      local f1, f2, f3 = m.survive_callables(prod_c, gc_c)
+      assert(rawequal(f1, cseen[1]) and rawequal(f2, cseen[2]) and rawequal(f3, cseen[3]))
+      assert(f1(1, "ignored") == 11 and f2(2, "ignored") == 22 and f3(3, "ignored") == 33)
+    end
+
+    collectgarbage("generational")
+    m.reset_made()
+    local forced = 0
+    local function force_junk()
+      forced = forced + 1
+      local junk = {}
+      for i = 1, 600 do junk[i] = tostring(i):rep(30) end
+      collectgarbage("collect")
+      assert(#junk == 600)
+    end
+    local body = table.pack(pcall(m.raise_from_body, force_junk))
+    assert(body.n == 2 and body[1] == false and body[2] == "finally-body")
+    local caught = table.pack(pcall(m.raise_from_catch, force_junk))
+    assert(caught.n == 2 and caught[1] == false and caught[2] == "finally-catch")
+    assert(m.made_count() == 2 and forced == 2)
+
+    local function force_all()
+      local junk = {}
+      for i = 1, 500 do junk[i] = tostring(i):rep(20) end
+      local function grow(n)
+        if n == 0 then collectgarbage("collect"); return #junk end
+        return grow(n - 1)
+      end
+      assert(grow(80) == 500)
+    end
+    local s1, s2 = m.root_strings(force_all)
+    assert(s1 == "left-string" and s2 == "right-string")
+    local a1, a2 = m.root_arrays(force_all)
+    assert(a1[1] == "array-left" and a2[1] == "array-right")
+    local m1, m2 = m.root_maps(force_all)
+    assert(m1.key == 11 and m2.key == 22)
+    local r1, r2 = m.root_records(force_all)
+    assert(r1.s == "record-left" and r2.s == "record-right")
+    local fn1, fn2 = m.root_functions(force_all)
+    assert(fn1(2) == 32 and fn2(2) == 42)
+    local v1, v2 = m.root_values(force_all)
+    assert(v1.s == "value-record" and v2[1] == "value-array")
+  ]])
+end

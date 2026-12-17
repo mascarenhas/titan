@@ -1,0 +1,23 @@
+local test = import "test"
+local lua = import "lua"
+local _m = import "compiler_tests.execution.variadic_mod"
+
+local const MOD = "compiler_tests.execution.variadic_mod"
+
+function test_variadic_deep_200_frame_forwarding_chain(_: test.Context)
+  test.assert(_m.grow_one(200) == 200)
+  const chunk = lua.load([[
+    local m = require("]] .. MOD .. [[")
+    collectgarbage("incremental")
+    local ok, err = pcall(m.grow_two, 150)
+    assert(not ok and tostring(err):find("too many variadic arguments", 1, true), tostring(err))
+    for _ = 1, 100 do
+      collectgarbage("step")
+      assert(m.grow_two(50) == 100)
+    end
+    assert(m.grow_one(200) == 200)
+    ok, err = pcall(m.grow_one, 201)
+    assert(not ok and tostring(err):find("too many variadic arguments", 1, true), tostring(err))
+  ]], "variadic_deep_test")
+  const _ = chunk()
+end

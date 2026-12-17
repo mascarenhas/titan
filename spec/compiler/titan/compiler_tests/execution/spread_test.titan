@@ -1,0 +1,177 @@
+local test = import "test"
+local lua = import "lua"
+local _m = import "compiler_tests.execution.spread_mod"
+
+local const MOD = "compiler_tests.execution.spread_mod"
+
+local function run_lua(script: string)
+  const chunk = lua.load(script, "spread_test")
+  const _ = chunk()
+end
+
+function test_spread_arrays_varargs_order_finite_and_open(_: test.Context)
+  test.assert(_m.eval_ordered() == 1234 and _m.eval_zero_demand() == 234)
+  test.assert(_m.fin_called() and _m.map_sum() == 60)
+  test.assert(_m.gen_array_fixed() == 42 and _m.gen_array_open() == 42)
+  test.assert(_m.gen_map_fixed() == 42 and _m.gen_map_open() == 42)
+  test.assert(_m.gen_opt_array_fixed() == 42 and _m.gen_opt_array_open() == 42)
+  test.assert(_m.gen_opt_map_fixed() == 42 and _m.gen_opt_map_open() == 42)
+  test.assert(_m.for_iterate() == 6 and _m.for_generic_iterate() == 7)
+
+  run_lua([[
+    local m = require("]] .. MOD .. [[")
+    local function same(actual, expected)
+      assert(#actual == #expected)
+      for i = 1, #expected do assert(actual[i] == expected[i]) end
+    end
+
+    same(m.arr_whole(), {10, 20, 30, 40})
+    same(m.arr_through_upper(), {10, 20})
+    same(m.arr_through_lower(), {30, 40})
+    same(m.arr_between(), {20, 30})
+    same(m.arr_reversed(), {})
+    same(m.arr_indexed_subject(), {30, 40})
+    same(m.arr_const_whole(), {50, 60})
+    local ok, err = pcall(m.arr_missing_indexed)
+    assert(not ok and tostring(err):match("expected .* found nil"), tostring(err))
+
+    same(m.varg_whole(10, 20, 30, 40), {10, 20, 30, 40})
+    same(m.varg_through_upper(2, 10, 20, 30, 40), {10, 20})
+    same(m.varg_through_lower(3, 10, 20, 30, 40), {30, 40})
+    same(m.varg_between(2, 3, 10, 20, 30, 40), {20, 30})
+    same(m.varg_between(4, 2, 10, 20, 30, 40), {})
+
+    for _, fn in ipairs({ m.fin_declared, m.fin_assigned, m.fin_returned }) do
+      local a, b, c = fn()
+      assert(a == 5 and b == 6 and c == nil)
+    end
+
+    same(m.open_call_array(), {99, 20, 30})
+    same(m.open_call_vararg(2, 10, 20, 30, 40), {77, 20, 30, 40})
+    local ra = table.pack(m.open_ret_array())
+    assert(ra.n == 3 and ra[1] == 5 and ra[2] == 20 and ra[3] == 30)
+    local rb = table.pack(m.open_ret_vararg(10, 20, 30, 40))
+    assert(rb.n == 4 and rb[1] == 6 and rb[2] == 20 and rb[3] == 30 and rb[4] == 40)
+
+    ok, err = pcall(m.gen_missing_opt_array)
+    assert(not ok and tostring(err):match("found nil"), tostring(err))
+
+    same(m.gen_force_array(true), {20, 30})
+    assert(m.gen_evaluation_order() == 123)
+    ok, err = pcall(m.gen_force_array, false)
+    assert(not ok and tostring(err):find("expected { integer } but found nil", 1, true), tostring(err))
+    assert(m.gen_evaluation_order() == 1)
+    same(m.gen_force_map(true), {41, 42})
+    ok, err = pcall(m.gen_force_map, false)
+    assert(not ok and tostring(err):find("expected { integer : integer } but found nil", 1, true), tostring(err))
+  ]])
+end
+
+function test_spread_maps_interfaces_rooting_and_preflights(_: test.Context)
+  run_lua([[
+    local m = require("]] .. MOD .. [[")
+
+    local lengths, reads = 0, {}
+    local items = setmetatable({[2] = 20, [4] = 40}, {
+      __len = function() lengths = lengths + 1; return 4 end,
+      __index = function(_, key) reads[#reads + 1] = key; return key * 10 end,
+    })
+    local a, b, c = m.map_finite(items)
+    assert(a == 20 and b == 30 and c == 40 and lengths == 0 and #reads == 1 and reads[1] == 3)
+    reads = {}
+    local vals = m.map_collect(items)
+    assert(#vals == 4 and vals[1] == 99 and vals[2] == 20 and vals[3] == 30 and vals[4] == 40)
+    assert(lengths == 1 and #reads == 1 and reads[1] == 3)
+    reads = {}
+    local empty = m.map_reversed(items)
+    assert(#empty == 0 and #reads == 0 and lengths == 1)
+
+    local sparse = {[1] = 10, [3] = 30}
+    local s1, s2, s3 = m.map_optional(sparse)
+    assert(s1 == 10 and s2 == nil and s3 == 30)
+    local ok, err = pcall(m.map_strict, sparse)
+    assert(not ok and tostring(err):match("integer"), tostring(err))
+
+    local function map_source(label)
+      local seen = setmetatable({}, { __mode = "v" })
+      local next_key = 1
+      local t = setmetatable({}, {
+        __len = function() return 3 end,
+        __index = function(_, key)
+          assert(key == next_key)
+          collectgarbage("collect")
+          for i = 1, key - 1 do assert(seen[i] ~= nil, label .. ": lost root") end
+          local v = { [1] = "v" .. key }
+          seen[key] = v
+          next_key = next_key + 1
+          return v
+        end,
+      })
+      return t, seen
+    end
+
+    local ni, ns = map_source("native")
+    assert(m.map_through_native(ni) == "v1v2v3")
+    ni = nil; collectgarbage("collect")
+    assert(ns[1] == nil and ns[2] == nil and ns[3] == nil)
+
+    local function lua_sink(x, y, z) collectgarbage("collect"); return x[1] .. y[1] .. z[1] end
+    local vi, vs = map_source("value")
+    assert(m.map_through_value(lua_sink, vi) == "v1v2v3")
+    vi = nil; collectgarbage("collect")
+    assert(vs[1] == nil and vs[2] == nil and vs[3] == nil)
+
+    local fi, fs = map_source("value-fast")
+    assert(m.map_through_titan_value(fi) == "v1v2v3")
+    fi = nil; collectgarbage("collect")
+    assert(fs[1] == nil and fs[2] == nil and fs[3] == nil)
+
+    local ai = map_source("array")
+    local arr = m.map_through_array(ai)
+    assert(#arr == 3 and arr[1][1] == "v1" and arr[2][1] == "v2" and arr[3][1] == "v3")
+    local ri = map_source("results")
+    local res = table.pack(m.map_through_results(ri))
+    assert(res.n == 3 and res[1][1] == "v1" and res[2][1] == "v2" and res[3][1] == "v3")
+
+    local function check_views(v1, v2, v3)
+      collectgarbage("collect")
+      assert(v1:get() == 10 and v2:get() == 20 and v3:get() == 30)
+    end
+    local function force_gc() collectgarbage("collect"); collectgarbage("collect") end
+    for _, mode in ipairs({ "incremental", "generational" }) do
+      collectgarbage(mode)
+      assert(m.views_through_fixed() == 60)
+      assert(m.views_through_open() == 60)
+      check_views(m.views_finite_results())
+      check_views(m.views_flexible_results())
+      local viewed = m.views_through_constructor()
+      collectgarbage("collect")
+      assert(#viewed == 3 and viewed[1]:get() == 10 and viewed[2]:get() == 20 and viewed[3]:get() == 30)
+      assert(m.alloc_array_required(force_gc) == 60)
+      assert(m.alloc_map_required(force_gc) == 60)
+      assert(m.alloc_array_optional(force_gc) == 100)
+    end
+
+    local preads = 0
+    local function psource(length)
+      return setmetatable({}, {
+        __len = function() return length end,
+        __index = function(_, key) preads = preads + 1; return key end,
+      })
+    end
+    preads = 0; assert(m.preflight_call(psource(200)) == 200 and preads == 200)
+    preads = 0; ok, err = pcall(m.preflight_call, psource(201))
+    assert(not ok and tostring(err):match("too many variadic") and preads == 0)
+    preads = 0; assert(m.preflight_prefixed(psource(199)) == 200 and preads == 199)
+    preads = 0; ok, err = pcall(m.preflight_prefixed, psource(200))
+    assert(not ok and tostring(err):match("too many variadic") and preads == 0)
+    preads = 0; local packed = table.pack(m.preflight_flexible(psource(200)))
+    assert(packed.n == 200 and preads == 200)
+    preads = 0; ok, err = pcall(m.preflight_flexible, psource(201))
+    assert(not ok and tostring(err):match("flexible return") and preads == 0)
+    ok, err = pcall(m.impossible_array)
+    assert(not ok and tostring(err):find("too many constructor elements", 1, true), tostring(err))
+    ok, err = pcall(m.impossible_map, {})
+    assert(not ok and tostring(err):find("too many constructor elements", 1, true), tostring(err))
+  ]])
+end
