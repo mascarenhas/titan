@@ -367,6 +367,9 @@ local function Transaction:verify_link_cert(files: resolver.Files, cert_file: st
     const needs_worker = strings.find(mjs_data, "\nfunction titanBrowserStorage(") ~= nil
     const needs_sql = strings.find(mjs_data, "\nfunction titanBrowserSql(") ~= nil
     if needs_worker ~= (n >= 5) or needs_sql ~= (n == 6) then return nil end
+    const stem = strings.sub(mjs_path, 1, -5)
+    if not needs_worker and fs.lstat(stem .. ".worker.mjs") ~= nil then return nil end
+    if not needs_sql and fs.lstat(stem .. ".sqlite3.wasm") ~= nil then return nil end
   end
 
   for i = 1, #verified do

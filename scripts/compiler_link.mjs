@@ -69,7 +69,7 @@ const wasmFlags = ['-mexec-model=reactor', '-mexception-handling',
   '-Wl,--gc-sections,--stack-first,-z,stack-size=1048576,--export-table',
   '-Wl,--initial-heap=15728640,--max-memory=2147483648', '-Wl,--export=titan_browser_trace_identity',
   '-Wl,--export=titan_browser_initialize', '-Wl,--export=titan_browser_entry', '-Wl,--export=titan_browser_close',
-  '-Wl,--export=__stack_pointer,--export=__stack_low,--export=__stack_high,--export=malloc,--export=free'];
+  '-Wl,--export=__stack_pointer,--export=__stack_low,--export=__stack_high,--export=titan_browser_export_malloc,--export=titan_browser_export_free'];
 const optimize = ['--debuginfo', '--stack-check', '--enable-exception-handling', '--enable-multivalue',
   '--enable-bulk-memory', '--enable-mutable-globals', '--enable-sign-ext', '--enable-nontrapping-float-to-int',
   '--enable-reference-types'];

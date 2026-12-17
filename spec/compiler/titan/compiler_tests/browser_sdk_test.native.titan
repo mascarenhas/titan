@@ -679,16 +679,29 @@ end
   const app_worker = path.join(out_dir, "app.worker.mjs")
   const app_sql = path.join(out_dir, "app.sqlite3.wasm")
 
-  const compile_app = function(mod_name: string, c_src: string?)
+  const run_app_link = function(mod_name: string, c_src: string?): proc.RunResult
     const args: {string} = {
-      "-q", "-T", "browser", "--no-source-records", "-t", src_dir, "-o", out_dir, "--exe", app_mjs,
+      "-v", "-T", "browser", "--incremental", "-t", src_dir, "-o", out_dir, "--exe", app_mjs,
     }
     if c_src then
       args[#args + 1] = "--c-source"
       args[#args + 1] = path.join(src_dir, c_src)
     end
     args[#args + 1] = mod_name
-    run_checked(titanc, args, env, dir)
+    return proc.spawn_capture(titanc, args, env, dir)
+  end
+
+  const compile_app = function(mod_name: string, c_src: string?): boolean
+    const existed = fs.lstat(app_mjs) ~= nil
+    if existed then
+      run_checked("/usr/bin/touch", {"-t", "200801020304.05", app_mjs}, proc.clean_env(), dir)
+    end
+    const res = run_app_link(mod_name, c_src)
+    test.assert(res.code == 0 and res.signal_number == 0,
+                "titanc failed (" .. res.code .. "): " .. res.stdout .. res.stderr)
+    const st? = fs.lstat(app_mjs)
+    test.assert(st ~= nil)
+    return existed and st.modified_seconds < 1500000000
   end
 
   const inspect_caps = function(): browsertrace.Capabilities
@@ -697,8 +710,8 @@ end
     return prep.capabilities
   end
 
-  -- 1. Pure image: 0 companions, 0 storage/process/thread runtime, runs "pure\n" on Node 26 JSPI.
-  compile_app("pure", nil)
+  -- 1. Pure image: 0 companions, 0 storage/process/thread runtime, runs "pure\n" on Node 26 JSPI, warm hit on rebuild.
+  test.assert(not compile_app("pure", nil), "cold pure link should miss")
   const c_pure = inspect_caps()
   case c_pure.storage when none() then else raise "pure unexpectedly linked storage" end
   test.assert(not c_pure.process and not c_pure.threads)
@@ -710,9 +723,10 @@ end
               strings.find(mjs_pure, "titanBrowserThreads") == nil)
   const r_pure = run_checked(runner, {"--engine", "node", app_mjs}, env, dir)
   test.assert(r_pure.stdout == "pure\n", r_pure.stdout)
+  test.assert(compile_app("pure", nil), "second pure link should hit")
 
   -- 2. L1826: os.homedir/tmpdir/getenv + io.print stay unmarked (0 storage/process/thread).
-  compile_app("with_os_other", nil)
+  test.assert(not compile_app("with_os_other", nil))
   const c_other = inspect_caps()
   case c_other.storage when none() then else raise "with_os_other unexpectedly linked storage" end
   test.assert(not c_other.process and not c_other.threads)
@@ -720,15 +734,15 @@ end
   -- 3. L1811: os.cwd(), os.chdir(), and taking os.cwd as a value each mark unit with Storage.vfs().
   const vfs_mods: const {string} = {"with_cwd", "with_chdir", "with_cwd_ref"}
   for i = 1, #vfs_mods do
-    compile_app(vfs_mods[i], nil)
+    test.assert(not compile_app(vfs_mods[i], nil))
     const c_vfs = inspect_caps()
     case c_vfs.storage when vfs() then else raise vfs_mods[i] .. " failed to link VFS storage" end
     test.assert(not c_vfs.process and not c_vfs.threads)
     test.assert(fs.lstat(app_worker) ~= nil and fs.lstat(app_sql) == nil)
   end
 
-  -- 4. L1428: titan.lua links VFS + process + worker (no sqlite), runs "lua\n" on Node 26 JSPI.
-  compile_app("withlua", nil)
+  -- 4. L1428: titan.lua links VFS + process + worker (no sqlite), runs "lua\n", warm hit & deleted-worker recovery.
+  test.assert(not compile_app("withlua", nil))
   const c_lua = inspect_caps()
   case c_lua.storage when vfs() then else raise "withlua failed to link VFS" end
   test.assert(c_lua.process and not c_lua.threads)
@@ -737,17 +751,21 @@ end
   test.assert(strings.find(w_bytes, "// Titan-Generated-Browser-Worker: ") == 1, w_bytes)
   const r_lua = run_checked(runner, {"--engine", "node", app_mjs}, env, dir)
   test.assert(r_lua.stdout == "lua\n", r_lua.stdout)
+  test.assert(compile_app("withlua", nil), "second withlua link should hit")
+  fs.unlink(app_worker)
+  test.assert(not compile_app("withlua", nil), "deleted worker must invalidate link cert")
+  test.assert(fs.read_file(app_worker) == w_bytes)
 
   -- 5. L1428: SQLite import links VFS + SQL + worker + sqlite3.wasm matching SDK service, runs "sql\n".
-  compile_app("withsql", "sql_probe.c")
+  test.assert(not compile_app("withsql", "sql_probe.c"))
   const c_sql = inspect_caps()
   case c_sql.storage when sql() then else raise "withsql failed to link SQL" end
   test.assert(fs.lstat(app_worker) ~= nil and fs.lstat(app_sql) ~= nil)
-  test.assert(fs.read_file(app_sql) == fs.read_file(path.join(bsdk, "titan-sqlite3-service.wasm")))
+  const orig_svc = fs.read_file(path.join(bsdk, "titan-sqlite3-service.wasm"))
+  test.assert(fs.read_file(app_sql) == orig_svc)
   const r_sql = run_checked(runner, {"--engine", "node", app_mjs}, env, dir)
   test.assert(r_sql.stdout == "sql\n", r_sql.stdout)
   -- Corrupting app.sqlite3.wasm must be refused by the browser worker digest check.
-  const orig_svc = fs.read_file(app_sql)
   const last_b = (strings.byte(orig_svc, #orig_svc) + 1) & 255
   fs.write_file(app_sql, strings.sub(orig_svc, 1, #orig_svc - 1) .. strings.char(last_b))
   const r_bad_sql = proc.spawn_capture(runner, {"--engine", "node", app_mjs}, env, dir)
@@ -755,8 +773,86 @@ end
               r_bad_sql.stdout .. r_bad_sql.stderr)
   fs.write_file(app_sql, orig_svc)
 
-  -- 6. L1591: Thread import embeds titanBrowserThreads + moduleUrl + boot?.(create), 0 worker, passes node --check.
-  compile_app("withthread", "thread_probe.c")
+  -- 5b. L1428 / Item 34: dropping SQLite retires app.sqlite3.wasm; dropping VFS retires app.worker.mjs.
+  test.assert(not compile_app("withlua", nil))
+  test.assert(fs.lstat(app_sql) == nil, "dropping SQLite must retire Titan-owned sqlite3.wasm")
+  test.assert(fs.lstat(app_worker) ~= nil, "withlua keeps app.worker.mjs")
+  test.assert(not compile_app("pure", nil))
+  test.assert(fs.lstat(app_worker) == nil, "dropping VFS must retire Titan-owned worker.mjs")
+  test.assert(fs.lstat(app_sql) == nil)
+  test.assert(compile_app("pure", nil), "pure link after retirement should hit")
+
+  -- 5c. User-owned companion files stay untouched beside pure; a stale Titan worker is not up to date and retires.
+  fs.write_file(app_worker, "// the user's worker\n")
+  fs.write_file(app_sql, "the user's bytes")
+  test.assert(not compile_app("pure", nil), "unexpected companions must miss pure link cert")
+  test.assert(fs.read_file(app_worker) == "// the user's worker\n", "user worker must stay untouched")
+  test.assert(fs.read_file(app_sql) == "the user's bytes", "user sqlite file must stay untouched")
+  fs.unlink(app_sql)
+  fs.write_file(app_worker, w_bytes)
+  test.assert(not compile_app("pure", nil), "stale Titan worker must miss pure link cert")
+  test.assert(fs.lstat(app_worker) == nil, "stale Titan worker must be retired")
+  test.assert(fs.lstat(app_sql) == nil)
+  const r_pure2 = run_checked(runner, {"--engine", "node", app_mjs}, env, dir)
+  test.assert(r_pure2.stdout == "pure\n", r_pure2.stdout)
+
+  -- 5d. A link that would replace a non-Titan companion fails BEFORE touching any predecessor output.
+  const all_out: const {string} = {
+    app_mjs, app_wasm, app_wasm .. ".map", app_wasm .. ".trace.gz", app_worker, app_sql,
+  }
+  const snap_outputs = function(): {string}
+    const snap: {string} = {}
+    for i = 1, #all_out do
+      const st? = fs.lstat(all_out[i])
+      snap[i] = st and ("F:" .. fs.read_file(all_out[i])) or "ABSENT"
+    end
+    return snap
+  end
+  const assert_refused = function(mod_name: string, c_src: string?, conflict: string)
+    const before = snap_outputs()
+    const failed = run_app_link(mod_name, c_src)
+    test.assert(failed.code ~= 0, mod_name .. " unexpectedly succeeded over non-Titan " .. conflict)
+    const expected_msg = "browser output '" .. conflict ..
+      "' exists but Titan did not write it; move it away or link the image under another name"
+    test.assert(strings.find(failed.stdout .. failed.stderr, expected_msg) ~= nil,
+                "missing refusal message: " .. failed.stdout .. failed.stderr)
+    const after = snap_outputs()
+    for i = 1, #all_out do
+      test.assert(after[i] == before[i], "predecessor output changed on refusal: " .. all_out[i])
+    end
+  end
+
+  fs.write_file(app_worker, "// the user's worker\n")
+  assert_refused("withlua", nil, app_worker)
+  assert_refused("withsql", "sql_probe.c", app_worker)
+  fs.unlink(app_worker)
+  test.assert(not compile_app("withlua", nil))
+  fs.write_file(app_sql, "the user's bytes")
+  assert_refused("withsql", "sql_probe.c", app_sql)
+  -- Even bytes identical to the SDK SQLite service are refused unless predecessor app.mjs names their digest.
+  fs.write_file(app_sql, orig_svc)
+  assert_refused("withsql", "sql_probe.c", app_sql)
+  fs.unlink(app_sql)
+  test.assert(not compile_app("withsql", "sql_probe.c"))
+  -- A subsequent SQLite link replaces the service its predecessor app.mjs names.
+  fs.write_file(path.join(src_dir, "withsql.titan"), [[
+local io = import "io"
+foreign import "sql_probe.h"
+function main(args: {string}): integer
+  ffi.sql_probe(#args)
+  io.print("sql again")
+  return 0
+end
+]])
+  test.assert(not compile_app("withsql", "sql_probe.c"))
+  test.assert(fs.read_file(app_sql) == orig_svc)
+  const r_sql2 = run_checked(runner, {"--engine", "node", app_mjs}, env, dir)
+  test.assert(r_sql2.stdout == "sql again\n", r_sql2.stdout)
+
+  -- 6. L1591: Thread import embeds titanBrowserThreads + moduleUrl + boot?.(create), retires storage companions, passes node --check.
+  test.assert(not compile_app("withthread", "thread_probe.c"))
+  test.assert(fs.lstat(app_worker) == nil and fs.lstat(app_sql) == nil,
+              "switching from SQLite to thread-only must retire both storage companions")
   const c_thr = inspect_caps()
   test.assert(c_thr.threads)
   const mjs_thr = fs.read_file(app_mjs)

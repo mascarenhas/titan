@@ -6,6 +6,7 @@
 #include "lualib.h"
 #ifdef TITAN_TARGET_BROWSER
 #include <errno.h>
+#include <stdlib.h>
 #include <time.h>
 #include "titan/browser.h"
 
@@ -491,5 +492,19 @@ int titan_entry_close(uint64_t id) {
     }
     titan_browser_completion result = {.operation_id = id, .operation = TITAN_BROWSER_CLOSE};
     return complete(&result);
+}
+
+/* The factory allocates in linear memory through these exports. They call
+ * the program's own malloc and free, so a program linked with
+ * -Wl,--wrap=malloc,--wrap=free sees the host's blocks through its wrappers
+ * too (wasm-ld would export a wrapped symbol under its wrapper's name). */
+TITAN_WASM_EXPORT("malloc")
+void *titan_browser_export_malloc(size_t size) {
+    return malloc(size);
+}
+
+TITAN_WASM_EXPORT("free")
+void titan_browser_export_free(void *block) {
+    free(block);
 }
 #endif

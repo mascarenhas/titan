@@ -283,9 +283,68 @@ int browser_helper(void) { return 42; }
   -- L325: environment TITAN_TARGET=browser requires --output and writes nothing beside source.
   const r_env = proc.spawn_capture(titanc, {"-q", "-c", "-t", src, "object_fixture"},
                                    abi3_browser_env({["TITAN_TARGET"] = "browser"}))
-  test.assert(r_env.code ~= 0 and strings.find(r_env.stdout .. r_env.stderr, "browser builds require --output") ~= nil,
+  test.assert(r_env.code ~= 0 and strings.find(r_env.stdout .. r_env.stderr, "TITAN_TARGET=browser requires --output") ~= nil,
               "expected browser --output error: " .. r_env.stdout .. r_env.stderr)
   test.assert(fs.lstat(path.join(src, "object_fixture.o")) == nil)
+
+  -- L110: ambient CCC_OVERRIDE_OPTIONS and C_INCLUDE_PATH are scrubbed across browser FFI,
+  -- authored --c-source (setjmp/longjmp), and link; exnref try_table emitted with zero legacy EH or invoke_ imports.
+  const amb_src = path.join(dir, "ambient-src")
+  const poison_inc = path.join(dir, "poisoned-include")
+  proc.mkdir_p(amb_src)
+  proc.mkdir_p(poison_inc)
+  fs.write_file(path.join(amb_src, "ambient.h"), [[
+#ifdef TITAN_AMBIENT_OVERRIDE
+#error ambient CCC_OVERRIDE_OPTIONS reached the browser compiler
+#endif
+int ambient_helper(void);
+]])
+  fs.write_file(path.join(amb_src, "ambient.c"), [[
+#include <setjmp.h>
+#include "ambient.h"
+int ambient_helper(void) {
+  jmp_buf saved;
+  if (setjmp(saved) == 0) longjmp(saved, 7);
+  return 7;
+}
+]])
+  fs.write_file(path.join(amb_src, "ambient.titan"), [[
+foreign import "ambient.h"
+function main(_: {string}): integer
+  local result: integer = ffi.ambient_helper()
+  if result ~= 7 then return 1 end
+  raise "ambient caught"
+catch
+  return 0
+end
+]])
+  fs.write_file(path.join(poison_inc, "setjmp.h"), "#error ambient C_INCLUDE_PATH reached the browser compiler\n")
+  const objdump = path.join(wasi_sdk(), "bin", "llvm-objdump")
+  const runner = path.join(bsdk, "titan-browser-run")
+  const poisons: const {const {string}} = {
+    {"CCC_OVERRIDE_OPTIONS", "# +-DTITAN_AMBIENT_OVERRIDE=1"},
+    {"C_INCLUDE_PATH", poison_inc},
+  }
+  for i = 1, #poisons do
+    const amb_out = path.join(dir, "ambient-out-" .. i)
+    proc.mkdir_p(amb_out)
+    const amb_mjs = path.join(amb_out, "ambient.mjs")
+    const amb_wasm = path.join(amb_out, "ambient.wasm")
+    const penv = abi3_browser_env({[poisons[i][1]] = poisons[i][2]})
+    run_checked(titanc, {
+      "-q", "--target", "browser", "--incremental", "-j", "2", "-t", amb_src, "-o", amb_out,
+      "--c-source", path.join(amb_src, "ambient.c"), "--exe", amb_mjs, "ambient",
+    }, penv)
+    const dis = run_checked(objdump, {"-d", amb_wasm}, proc.clean_env())
+    test.assert(strings.find(dis.stdout, "try_table") ~= nil, "exnref try_table was not emitted")
+    const padded = "\n" .. dis.stdout .. "\n"
+    for _, legacy in iter.ipairs({"try", "delegate", "rethrow"}) do
+      test.assert(strings.match(padded, "[^A-Za-z0-9_]" .. legacy .. "[^A-Za-z0-9_]") == nil,
+                  "legacy Wasm EH emitted: " .. legacy)
+    end
+    const ran = run_checked(runner, {"--engine", "node", "--grace", "0", "--root", amb_out, amb_mjs}, abi3_browser_env())
+    test.assert(ran.code == 0)
+  end
 end
 
 -- ===========================================================================
@@ -513,6 +572,33 @@ function test_browser_incremental_four_file_cert_tamper_interrupted_and_parenthe
   else
     raise "expected oversize test body refusal"
   end
+
+  -- L272: --ldflag=-lwasi-emulated-signal resolves via wasi-sdk sysroot, keeps Titan object warm,
+  -- refuses to falsely certify opaque --ldflag links (cacheable=false in ABI 3 build.titan),
+  -- reproduces identical 64-hex x_titan_image bytes, and runs cleanly on Node 26 JSPI.
+  const sys_src = path.join(dir, "syslib-src")
+  const sys_out = path.join(dir, "syslib-out")
+  proc.mkdir_p(sys_src)
+  proc.mkdir_p(sys_out)
+  fs.write_file(path.join(sys_src, "system_main.titan"), "function main(_: {string}): integer return 0 end\n")
+  const sys_mjs = path.join(sys_out, "system_main.mjs")
+  const sys_map = path.join(sys_out, "system_main.wasm.map")
+  run_checked(titanc, {
+    "-v", "--target", "browser", "--incremental", "-t", sys_src, "-o", sys_out,
+    "--ldflag=-lwasi-emulated-signal", "--exe", sys_mjs, "system_main",
+  }, abi3_browser_env())
+  const sys_map_bytes = fs.read_file(sys_map)
+  const id_hit? = strings.match(sys_map_bytes, '"x_titan_image":"([0-9a-f]{64})"')
+  test.assert(id_hit ~= nil, "missing x_titan_image in system_main.wasm.map")
+  test.assert(fs.lstat(path.join(sys_out, ".titan-links")) == nil,
+              "opaque --ldflag links must stay uncertified in ABI 3")
+  const sys_warm = run_checked(titanc, {
+    "-v", "--target", "browser", "--incremental", "-t", sys_src, "-o", sys_out,
+    "--ldflag=-lwasi-emulated-signal", "--exe", sys_mjs, "system_main",
+  }, abi3_browser_env())
+  test.assert(strings.find(sys_warm.stdout .. sys_warm.stderr, "reused system_main") ~= nil)
+  test.assert(fs.read_file(sys_map) == sys_map_bytes)
+  run_checked(runner, {"--engine", "node", "--grace", "0", "--root", sys_out, sys_mjs}, abi3_browser_env())
 
   -- L295: selected archive members & direct objects with parentheses in every path.
   const paren_src = path.join(dir, "paren-src")

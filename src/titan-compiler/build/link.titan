@@ -13,7 +13,7 @@ local const wasm_flags: const {string} = {
   "-mexec-model=reactor", "-mexception-handling", "-Wl,--gc-sections,--stack-first,-z,stack-size=1048576,--export-table",
   "-Wl,--initial-heap=15728640,--max-memory=2147483648", "-Wl,--export=titan_browser_trace_identity",
   "-Wl,--export=titan_browser_initialize", "-Wl,--export=titan_browser_entry", "-Wl,--export=titan_browser_close",
-  "-Wl,--export=__stack_pointer,--export=__stack_low,--export=__stack_high,--export=malloc,--export=free",
+  "-Wl,--export=__stack_pointer,--export=__stack_low,--export=__stack_high,--export=titan_browser_export_malloc,--export=titan_browser_export_free",
 }
 
 local function program_flags(format: target.ObjectFormat): const {string}
@@ -122,7 +122,9 @@ function Transaction:link(product: Product, roots: const {string}, inputs: const
       self:program(filename, files, cancel, image_key, exported, extra, test_image == true, external, progress)
     else fail("InvalidProduct", "linking requires a program or provider") end
     for i = start, #self.pending do
-      self.link_outputs[#self.link_outputs + 1] = LinkOutput(self.pending[i].final, native_exec and i == start)
+      if self.pending[i].staged then
+        self.link_outputs[#self.link_outputs + 1] = LinkOutput(self.pending[i].final, native_exec and i == start)
+      end
     end
     checkpoint(cancel)
     return self.outputs as const {string}

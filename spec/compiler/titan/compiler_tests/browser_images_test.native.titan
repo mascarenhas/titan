@@ -137,17 +137,19 @@ end
 --    L929, L942, L953, L1033, L1063, L1084, L1095, L1856)
 -- ===========================================================================
 function test_browser_image_loader_surface_flags_and_stock_lua(_: test.Context)
-  -- L172: ABI 3 abi3_entry.c applies TITAN_LUA_BROWSER_PROFILE only under #ifdef TITAN_TARGET_BROWSER.
+  -- L172: ABI 3 abi3_entry.c installs browser tmp_io, searcher, TITAN_LUA_BROWSER_PROFILE, and
+  -- package.preload["titan"] strictly under #ifdef TITAN_TARGET_BROWSER before entry->install(L).
   const entry_c = fs.read_file("titan-runtime/abi3_entry.c")
   const p_open? = strings.find(entry_c, "luaL_openlibs(L);")
-  const p_ifdef? = strings.find(entry_c, "#ifdef TITAN_TARGET_BROWSER", p_open or 1)
+  const p_searcher? = strings.find(entry_c, "titan_install_searcher(L);", p_open or 1)
+  const p_ifdef? = strings.find(entry_c, "#ifdef TITAN_TARGET_BROWSER", p_searcher or 1)
   const p_prof? = strings.find(entry_c, "if (luaL_loadstring(L, TITAN_LUA_BROWSER_PROFILE) != LUA_OK) lua_error(L);", p_ifdef or 1)
   const p_call? = strings.find(entry_c, "lua_call(L, 0, 0);", p_prof or 1)
-  const p_endif? = strings.find(entry_c, "#endif", p_call or 1)
-  const p_searcher? = strings.find(entry_c, "titan_install_searcher(L);", p_endif or 1)
-  const p_install? = strings.find(entry_c, "entry->install(L);", p_searcher or 1)
-  test.assert(p_open ~= nil and p_ifdef ~= nil and p_prof ~= nil and p_call ~= nil and
-              p_endif ~= nil and p_searcher ~= nil and p_install ~= nil,
+  const p_preload? = strings.find(entry_c, "lua_pushcfunction(L, luaopen_titan);", p_call or 1)
+  const p_endif? = strings.find(entry_c, "#endif", p_preload or 1)
+  const p_install? = strings.find(entry_c, "entry->install(L);", p_endif or 1)
+  test.assert(p_open ~= nil and p_searcher ~= nil and p_ifdef ~= nil and p_prof ~= nil and
+              p_call ~= nil and p_preload ~= nil and p_endif ~= nil and p_install ~= nil,
               "abi3_entry.c browser stock-Lua initialization order drifted")
 
   -- L382, L929, L942, L953, L1033, L1063, L1084, L1095: verify ABI 3 reactor, stack-check, exnref,
@@ -160,7 +162,7 @@ function test_browser_image_loader_surface_flags_and_stock_lua(_: test.Context)
     "-Wl,--export=titan_browser_trace_identity",
     "-Wl,--export=titan_browser_initialize", "-Wl,--export=titan_browser_entry",
     "-Wl,--export=titan_browser_close",
-    "-Wl,--export=__stack_pointer,--export=__stack_low,--export=__stack_high,--export=malloc,--export=free",
+    "-Wl,--export=__stack_pointer,--export=__stack_low,--export=__stack_high,--export=titan_browser_export_malloc,--export=titan_browser_export_free",
     "--debuginfo", "--stack-check", "--enable-exception-handling",
     "--skip-pass=inlining-optimizing", "--skip-pass=duplicate-function-elimination",
   }

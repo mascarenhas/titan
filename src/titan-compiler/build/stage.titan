@@ -133,7 +133,7 @@ function Host:close()
 end
 
 local record Pending
-  const staged: string
+  const staged: string?
   const final: string
   const backup: string
   saved: boolean
@@ -343,10 +343,28 @@ local function Transaction:reserve(final: string): string
   const parent_real = try_realpath(parent_raw) or path.normalize(parent_raw)
   const destination = path.join(parent_real, leaf)
   const staged = path.join(dir, "new")
-  const index = #self.pending + 1
-  self.pending[index] = Pending(staged, destination, path.join(dir, "old"), false, false)
-  self.outputs[index] = destination
+  self.pending[#self.pending + 1] = Pending(staged, destination, path.join(dir, "old"), false, false)
+  self.outputs[#self.outputs + 1] = destination
   return staged
+end
+
+local function Transaction:retire(final: string)
+  const raw = absolute(final)
+  const parent_raw = raw_parent(raw)
+  const leaf = path.basename(raw)
+  const canon = canonical_output(raw)
+  if self.protected[canon] then
+    fail("OutputCollision", "output path overlaps a protected input: " .. raw)
+  end
+  const id? = stat_file_identity(raw)
+  if self.taken[canon] or leaf == lock_name or leaf == marker_name or (id and self.lock_ids[id]) then
+    fail("OutputCollision", "conflicting output path: " .. raw)
+  end
+  self.taken[canon] = true
+  const dir = self:scratch(parent_raw)
+  const parent_real = try_realpath(parent_raw) or path.normalize(parent_raw)
+  const destination = path.join(parent_real, leaf)
+  self.pending[#self.pending + 1] = Pending(nil, destination, path.join(dir, "old"), false, false)
 end
 
 local function remove_tree(dir: string)
@@ -421,8 +439,11 @@ function Transaction:publish(cancel: diagnostic.Cancel): diagnostic.Result<|cons
         fs.rename(item.final, item.backup)
         item.saved = true
       end
-      fs.rename(item.staged, item.final)
-      item.installed = true
+      const staged? = item.staged
+      if staged then
+        fs.rename(staged, item.final)
+        item.installed = true
+      end
     end
     if write_cert and target_id and cert_key then
       write_link_cert(self.root, target_id, cert_key, self.link_outputs, cancel)

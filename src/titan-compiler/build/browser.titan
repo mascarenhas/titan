@@ -40,6 +40,54 @@ local function Transaction:asset(name: string): string
   return bytes
 end
 
+local const worker_sentinel = "// Titan-Generated-Browser-Worker: "
+
+local function is_hex64(text: string): boolean
+  if #text ~= 64 then return false end
+  for i = 1, 64 do
+    const b = strings.byte(text, i)
+    if not ((b >= 48 and b <= 57) or (b >= 97 and b <= 102)) then return false end
+  end
+  return true
+end
+
+local function is_generated_worker(bytes: string): boolean
+  const nl? = strings.find(bytes, "\n")
+  if not nl then return false end
+  const line = strings.sub(bytes, 1, nl - 1)
+  return #line == #worker_sentinel + 64 and
+         strings.sub(line, 1, #worker_sentinel) == worker_sentinel and
+         is_hex64(strings.sub(line, #worker_sentinel + 1))
+end
+
+local function embedded_sqlite_digest(module_bytes: string): string?
+  const entry? = strings.find(module_bytes, "\nexport default function create(")
+  if not entry then return nil end
+  const marker = 'sqlite: {wasm: "'
+  const pos? = strings.find(module_bytes, marker, entry)
+  if not pos then return nil end
+  const sep = '", sha256: "'
+  const sha_pos? = strings.find(module_bytes, sep, pos + #marker)
+  if not sha_pos then return nil end
+  const mid = strings.sub(module_bytes, pos + #marker, sha_pos - 1)
+  if strings.find(mid, "\n") ~= nil or strings.find(mid, '"') ~= nil then return nil end
+  const start = sha_pos + #sep
+  if start + 65 > #module_bytes then return nil end
+  const digest = strings.sub(module_bytes, start, start + 63)
+  if strings.sub(module_bytes, start + 64, start + 65) ~= '"}' then return nil end
+  if not is_hex64(digest) then return nil end
+  return digest
+end
+
+local function existing_regular_file(filename: string): (boolean, string?)
+  const st? = fs.lstat(filename)
+  if not st or st.kind ~= "file" then return false, nil end
+  return true, fs.read_file(filename)
+catch
+  if not (error is async.OperationError) then raise end
+  return true, nil
+end
+
 local function Transaction:javascript(name: string, symbol: string): string
   const text = self:asset(name)
   return replace_once(text, "export function " .. symbol .. "(", "function " .. symbol .. "(")
@@ -63,7 +111,7 @@ local function Transaction:loader(stem: string, key: string, capabilities: brows
   if storage then
     runtime:write(self:javascript("titan-browser-vfs.mjs", "titanBrowserStorage"))
     const file = quote(basename .. ".worker.mjs")
-    const worker = "// Titan-Generated-Browser-Worker: " .. identity .. "\n" .. self:asset("titan-storage-worker.mjs")
+    const worker = worker_sentinel .. identity .. "\n" .. self:asset("titan-storage-worker.mjs")
     fs.write_file(self:reserve(stem .. ".worker.mjs"), worker)
     binding = ", storage: titanBrowserStorage, worker: " .. file
     located = "name === " .. file .. " ? new URL(" .. file .. ", import.meta.url).href : "
@@ -117,9 +165,45 @@ local function Transaction:browser(filename: string, optimized: string, key: str
   const bytes = take(resolver.filesystem():read(optimized, file_limit))
   const assets = take(browsertrace.build(bytes, key, cancel, path.basename(wasm)))
   checkpoint(cancel)
+  local want_worker, want_sql = false, false
+  case assets.capabilities.storage
+  when vfs() then want_worker = true
+  when sql() then want_worker, want_sql = true, true
+  end
+  const worker_path, sqlite_path = stem .. ".worker.mjs", stem .. ".sqlite3.wasm"
+  local retire_worker, retire_sql = false, false
+  const w_present, w_bytes? = existing_regular_file(worker_path)
+  if w_present then
+    const w_owned = w_bytes ~= nil and is_generated_worker(w_bytes)
+    if not w_owned then
+      if want_worker then
+        fail("BrowserOutput", "browser output '" .. worker_path ..
+             "' exists but Titan did not write it; move it away or link the image under another name")
+      end
+    elseif not want_worker then
+      retire_worker = true
+    end
+  end
+  const s_present, s_bytes? = existing_regular_file(sqlite_path)
+  if s_present then
+    const pred_present, pred_bytes? = existing_regular_file(filename)
+    local pred_sha: string? = nil
+    if pred_present and pred_bytes then pred_sha = embedded_sqlite_digest(pred_bytes) end
+    const s_owned = s_bytes ~= nil and pred_sha ~= nil and pred_sha == hex(sha256.digest(s_bytes))
+    if not s_owned then
+      if want_sql then
+        fail("BrowserOutput", "browser output '" .. sqlite_path ..
+             "' exists but Titan did not write it; move it away or link the image under another name")
+      end
+    elseif not want_sql then
+      retire_sql = true
+    end
+  end
   const loader = self:loader(stem, key, assets.capabilities)
   fs.write_file(self:reserve(wasm .. ".map"), assets.map)
   fs.write_file(self:reserve(wasm .. ".trace.gz"), assets.trace_gzip)
   fs.write_file(self:reserve(wasm), assets.wasm)
   fs.write_file(self:reserve(filename), loader)
+  if retire_worker then self:retire(worker_path) end
+  if retire_sql then self:retire(sqlite_path) end
 end
