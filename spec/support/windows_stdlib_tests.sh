@@ -18,7 +18,8 @@ requested_coverage=${TITAN_TEST_COVERAGE:-0}
 if [[ $mode == build ]]; then
   prefix=$(cd "$3" && pwd)
   [[ -f $prefix/bin/titanc.exe && -f $prefix/bin/lua.exe &&
-     -f $prefix/lib/titan/0.6/titan.dll && -f $prefix/lib/lua/5.5/titan.dll ]]
+     -f $prefix/lib/titan/0.7/target.tpk &&
+     -f $prefix/lib/titan/0.7/titan.dll && -f $prefix/lib/lua/5.5/titan.dll ]]
   export TITAN_BEHAVIOR_SOURCE_SDK=$(cygpath -aw "$prefix")
 fi
 export TITAN_BEHAVIOR_WORK=$(cygpath -aw "$workspace") TITAN_BEHAVIOR_MODE=$mode
@@ -189,14 +190,7 @@ if [[ $mode == build ]]; then
   winprefix=$(cygpath -m "$work/sdk")
   winnative=$(cygpath -m "$work/cwd/.titan-tests")
   export CC=${CC:-clang} AR=${AR:-llvm-ar} RANLIB=${RANLIB:-llvm-ranlib}
-  export TITAN_EXTRA_CFLAGS=${TITAN_EXTRA_CFLAGS-}
-  export TITAN_EXTRA_CPPFLAGS="${TITAN_EXTRA_CPPFLAGS:-} -DUSING_UV_SHARED=1 -I\"$winprefix/include\" -I\"$winnative\""
-  # Public fixture calls use the same DLL instances as the canonical provider;
-  # these import libraries are final-link inputs, never Titan -X providers.
   [[ -f $work/sdk/lib/libsqlite3.dll.a ]]
-  # Match the ordinary Unix main-thread budget for unchanged deep-recursion
-  # oracles at -O0; CLANG64 otherwise gives launchers only a 1 MiB reserve.
-  export TITAN_EXTRA_LDFLAGS="${TITAN_EXTRA_LDFLAGS:-} \"$winprefix/lib/libsqlite3.dll.a\" -luser32 -lws2_32 -Wl,--stack,8388608"
   # Parse configured tool/flag strings without evaluating command substitutions.
   for name in CC; do
     perl -MText::ParseWords=shellwords -e '
@@ -209,7 +203,7 @@ if [[ $mode == build ]]; then
   while IFS= read -r -d '' word; do compiler+=("$word"); done < "$work/CC.argv"
   titan_windows_raw_flags "$work" TEST
   [[ $("${compiler[@]}" -dumpmachine) == x86_64-w64-windows-gnu ]]
-  for name in TITAN_BUILD_PROFILE CC AR RANLIB TITAN_EXTRA_CFLAGS TITAN_EXTRA_CPPFLAGS TITAN_EXTRA_LDFLAGS TEST_CFLAGS TEST_CPPFLAGS TEST_LDFLAGS; do
+  for name in TITAN_BUILD_PROFILE CC AR RANLIB TEST_CFLAGS TEST_CPPFLAGS TEST_LDFLAGS; do
     printf 'export %s=%q\n' "$name" "${!name}"
   done > "$work/compiler.env"
   printf 'export TITAN_TEST_COVERAGE=%q\n' "$requested_coverage" >> "$work/compiler.env"
@@ -236,21 +230,19 @@ if [[ $mode == build ]]; then
     ( cd "$source_root"
       "${MAKE:-make}" --no-print-directory -f Makefile.win windows-stdlib-test-native \
         "TITAN_TEST_BUILD_DIR=$(cygpath -m "$work")" )
-    export TITAN_ROOT="$winprefix" TITAN_RUNTIME_PREBUILT=1 TITAN_JOBS="${TITAN_JOBS:-4}"
-    export TITAN_PROBE_CACHE_DISABLE=1 TITAN_PATH_0_6="$winprefix/lib/titan/0.6"
+    export TITAN_ROOT="$winprefix" TITAN_JOBS="${TITAN_JOBS:-4}"
+    export TITAN_PATH_0_7="$winprefix/lib/titan/0.7"
     unset LUA_PATH LUA_CPATH LUA_PATH_5_5 LUA_CPATH_5_5 LUA_INIT LUA_INIT_5_5 ROCKS_TREE TITAN_TARGET
     export PATH="$work/sdk/bin:$PATH"
     # Fresh child programs need fixed object paths, including the UV helper
     # also compiled into the aggregate. Certify each native source separately.
-    native_args=(--cflag=-std=c99 --cflag=-Wall --cflag=-Wextra --cflag=-Werror
-      -I "$winprefix/src/lua-5.5.1")
-    for flag in "${cppflags[@]}" "${cflags[@]}"; do native_args+=("--cflag=$flag"); done
     for fixture in uv_stdio_probe sqlite3_worker_fixture ssl_allocator_fixture ssl_error_strings os_descriptor_limit; do
       native_output="$work/native/$fixture"
-      object=$(TITAN_EXTRA_CPPFLAGS= TITAN_EXTRA_CFLAGS= TITAN_EXTRA_LDFLAGS= \
-        "$work/sdk/bin/titanc.exe" \
+      object=$("$work/sdk/bin/titanc.exe" \
           -c --incremental --print-c-objects -j "$TITAN_JOBS" --output "$(cygpath -m "$native_output")" \
-          "${native_args[@]}" --c-source "$(cygpath -m "$work/source/spec/fixtures/stdlib/native/$fixture.c")")
+          -I "$(cygpath -m "$work/source/spec/fixtures/stdlib/native")" \
+          -DUSING_UV_SHARED=1 \
+          --c-source "$(cygpath -m "$work/source/spec/fixtures/stdlib/native/$fixture.c")")
       object=${object%$'\r'}
       [[ -n $object && $object != *$'\n'* && $object != *$'\r'* && -f $object ]] || {
         echo 'Expected one reported native fixture object' >&2; exit 1;
@@ -259,48 +251,36 @@ if [[ $mode == build ]]; then
     done
     test_tree=$(cygpath -m "$work/source/spec/stdlib/titan")
     coverage_args=()
-    payload=()
+    extra_inc=(-I "$winnative" -DUSING_UV_SHARED=1)
+    extra_link=(--ldflag=-Wl,--disable-auto-import --ldflag=-Wl,--stack,8388608
+      -L "$winprefix/lib" -lsqlite3 -luser32 -lws2_32)
     output="$work/sdk"
     if [[ ${TITAN_TEST_COVERAGE:-0} == 1 ]]; then output="$work/coverage"; fi
     if [[ ${TITAN_TEST_COVERAGE:-0} == 1 ]]; then
-      # Use the same source graph and test runner. Only production source
-      # objects below .coverage carry instrumentation; child fixture builds
-      # retain the ordinary installed provider.
-      ( unset MSYS2_ARG_CONV_EXCL
-        bash "$source_root/scripts/build_windows_runtime.sh" "$work/native-payload" "$work/sdk" )
       winsource=$(cygpath -m "$source_root")
-      winpayload=$(cygpath -m "$work/native-payload/runtime")
       test_tree+=";$winsource"
       coverage_args=(--coverage --coverage-module 'titan.*'
-        --coverage-backend llvm-gcov
-        --coverage-gcov "${TITAN_COVERAGE_GCOV:-llvm-cov.exe gcov}"
         --coverage-root "$winsource"
         --coverage-output "$(cygpath -m "${TITAN_COVERAGE_REPORT_DIR:-$work/report}")")
-      for format in ${TITAN_COVERAGE_FORMATS:-}; do
+      for format in ${TITAN_COVERAGE_FORMATS:-lcov}; do
         coverage_args+=(--coverage-format "$format")
       done
-      if [[ -n ${TITAN_COVERAGE_GCOVR:-} ]]; then
-        coverage_args+=(--coverage-gcovr "$TITAN_COVERAGE_GCOVR")
-      fi
-      # The support object belongs to the runtime archive, not the provider payload.
-      payload+=("$winpayload/libtitan-lpeglabel.a")
-      export TITAN_EXTRA_CPPFLAGS="$TITAN_EXTRA_CPPFLAGS -I\"$winsource/vendor/lpeglabel\""
-      for library in libuv libllhttp libssl libcrypto; do
-        TITAN_EXTRA_LDFLAGS+=" \"$winprefix/lib/$library.dll.a\""
+      for unit in lplcap lplcode lplprint lpltree lplvm; do
+        coverage_args+=(--c-source "$winsource/vendor/lpeglabel/$unit.c")
       done
-      export TITAN_EXTRA_LDFLAGS="$TITAN_EXTRA_LDFLAGS -lws2_32"
+      extra_inc+=(-I "$winsource/vendor/lpeglabel")
+      extra_link+=(-luv -lllhttp -lssl -lcrypto)
     fi
-    if [[ ${payload[0]+present} ]]; then payload=(-X "${payload[@]}"); fi
     cd "$work/sdk"
     "$work/sdk/bin/titanc.exe" \
       --output "$(cygpath -m "$output")" --test --incremental --no-uv-bootstrap \
-      --ldflag=-Wl,--disable-auto-import -j "$TITAN_JOBS" \
+      -j "$TITAN_JOBS" "${extra_inc[@]}" "${extra_link[@]}" \
       --exe "$winprefix/bin/titan-stdlib-tests.exe" --tree "$test_tree" \
       --test-dir "$(cygpath -m "$work/source/spec/stdlib/titan")" ${coverage_args[@]+"${coverage_args[@]}"} \
       --c-source "$(cygpath -m "$work/source/spec/fixtures/stdlib/native/async_foreign_work.c")" \
       --c-source "$(cygpath -m "$work/source/spec/fixtures/stdlib/native/fs_fixture.c")" \
       --c-source "$(cygpath -m "$work/source/spec/fixtures/stdlib/native/uv_stdio_probe.c")" \
-      test.tests ${payload[@]+"${payload[@]}"}
+      test.tests
   ) 2>&1 | tee "$work/build.log"
   [[ -f $work/sdk/bin/titan-stdlib-tests.exe ]]
   printf '%s\n' "Windows x64 CLANG64/UCRT; shared native inventory; local NTFS; profile=$TITAN_BUILD_PROFILE" > "$work/build.complete"
@@ -325,7 +305,7 @@ winprefix=$(cygpath -m "$work/sdk")
 export TITAN_ROOT="$winprefix" TITAN_RUNTIME_PREBUILT=1 TITAN_JOBS=1
 # Preserve the controlled provider first and each child launcher's default
 # executable-relative provider directory for fresh-process fixture programs.
-export TITAN_PROBE_CACHE_DISABLE=1 TITAN_PATH_0_6="$winprefix/lib/titan/0.6;;"
+export TITAN_PATH_0_7="$winprefix/lib/titan/0.7;;"
 unset LUA_PATH LUA_CPATH LUA_PATH_5_5 LUA_CPATH_5_5 LUA_INIT LUA_INIT_5_5 ROCKS_TREE TITAN_TARGET
 export PATH="$work/sdk/bin:$PATH"
 export TITAN_TEST_ROOT=$(cygpath -w "$work/scratch")

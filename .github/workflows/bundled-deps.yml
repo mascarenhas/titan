@@ -31,7 +31,7 @@ jobs:
       - name: Run offline unit tests
         run: lua5.4 spec/check_bundled_deps_spec.lua
 
-      - name: Check bundled and rockspec dependencies
+      - name: Check bundled and rockspec dependencies (Titan 0.7.0 ABI 3)
         id: check
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

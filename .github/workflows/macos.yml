@@ -9,334 +9,123 @@ permissions:
   contents: read
 
 env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   TITAN_BUILD_PROFILE: validation
-  TITAN_ABI_VERSION: "2"
+  TITAN_ABI_VERSION: "3"
+  TITAN_VERSION: "0.7.0"
+  TITAN_ROCK_VERSION: "0.7.0-1"
+  TITAN_NODE_VERSION: "26.15.0"
 
 jobs:
   test-macos:
-    name: macOS arm64 (${{ matrix.suite }})
+    name: macOS arm64 ABI 3 (${{ matrix.suite }})
     runs-on: macos-15
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        suite: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["full"]' || '["native","compiler"]') }}
+        suite: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["full"]' || '["native-stdlib","compiler"]') }}
     defaults:
       run:
         shell: bash
 
     env:
-      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
       PREFIX: ${{ github.workspace }}/.lua
       TITAN_PREFIX: ${{ github.workspace }}/.lua
-      # Leave memory for Apple Clang on the three-CPU, 7 GB runner.
+      # Leave headroom for LLVM/Clang on the 3-CPU, 7 GB macOS runner.
       MAKEFLAGS: "-j3"
       TITAN_JOBS: "3"
       TITAN_TEST_JOBS: "3"
-      OPENSSL_MODE: bundled
       TITAN_LUA_PLATFORM: macosx
-      TITAN_LUA_HOST_FLAGS: "-O2 -fno-lto"
-      LIBUV_VERSION: "1.53.0"
-      # Bump when any CMake option that affects the cached archive changes.
-      LIBUV_BUILD_PROFILE: "static-pic-validation-tests-off-v3"
-      LLHTTP_VERSION: "9.4.4"
-      LLHTTP_SHA256: "5600adb1498f82a9c719b8eb19310021737388e0d92362a6d47be532710d3c96"
-      LLHTTP_BUILD_PROFILE: "static-pic-hidden-c99-v1"
-      SQLITE3_VERSION: "3.54.1"
-      SQLITE3_RELEASE: "3540100"
-      SQLITE3_SHA256: "926ef8d3eab93fbf6e06011901273eec076b25594a4e1cdadd50c987f4f6d64e"
-      SQLITE3_BUILD_PROFILE: "static-pic-hidden-c99-threadsafe1-v1"
-      OPENSSL_VERSION: "4.1.0"
-      OPENSSL_SHA256: "50c17baf54cb008f6ce42d50deb4b28050a1aad711636cabd4b241c7e90cc2fd"
-      OPENSSL_BUILD_PROFILE: "static-pic-hidden-minimal-v2"
 
     steps:
-      - name: Install macOS build tools
+      - name: Install macOS ABI 3 build tools (Homebrew LLVM, CMake, OpenSSL 3, GNU Make)
         run: |
-          brew install make cmake readline openssl@3 pkgconf clang-format
+          set -euo pipefail
+          brew install llvm make cmake readline openssl@3 pkgconf
+          llvm_bin="$(brew --prefix llvm)/bin"
           echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+          echo "$llvm_bin" >> "$GITHUB_PATH"
+          echo "LLVM_CONFIG=$llvm_bin/llvm-config" >> "$GITHUB_ENV"
+          echo "CC=$llvm_bin/clang" >> "$GITHUB_ENV"
+          echo "CXX=$llvm_bin/clang++" >> "$GITHUB_ENV"
+          echo "AR=$llvm_bin/llvm-ar" >> "$GITHUB_ENV"
+          echo "RANLIB=$llvm_bin/llvm-ranlib" >> "$GITHUB_ENV"
+          echo "TITAN_CLANG=$llvm_bin/clang" >> "$GITHUB_ENV"
+          echo "TITAN_AR=$llvm_bin/llvm-ar" >> "$GITHUB_ENV"
+          echo "OPENSSL_PREFIX=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
           echo "TMPDIR=$(mktemp -d /private/tmp/titan-ci.XXXXXX)" >> "$GITHUB_ENV"
           git config --global protocol.file.allow always
+          "$llvm_bin/clang" --version | head -n 1
+
+      - name: Install and qualify Node 26 (unflagged JSPI)
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.TITAN_NODE_VERSION }}
+
+      - name: Verify Node 26 JSPI
+        run: |
+          node_bin=$(command -v node)
+          test "$("$node_bin" --version)" = "v$TITAN_NODE_VERSION"
+          "$node_bin" -e 'if (typeof WebAssembly.promising !== "function" || typeof WebAssembly.Suspending !== "function") throw new Error("Node requires unflagged JSPI")'
+          echo "TITAN_NODE=$node_bin" >> "$GITHUB_ENV"
 
       - uses: actions/checkout@v6
         with:
           submodules: true
           persist-credentials: false
 
-      - name: Identify Lua and native toolchain inputs
-        id: toolchain
-        run: |
-          test "$(uname -m)" = arm64
-          gitlink=$(git rev-parse HEAD:lua-5.5.1)
-          libbacktrace=$(git ls-remote https://github.com/ianlancetaylor/libbacktrace.git HEAD)
-          libbacktrace=${libbacktrace%%[[:space:]]*}
-          [[ $libbacktrace =~ ^[0-9a-f]{40}$ ]]
-          {
-            pwd -P
-            printf '%s\n' "$PREFIX"
-            sw_vers
-            cc --version
-            xcrun --show-sdk-path
-            make --version
-            cmake --version
-            brew list --versions readline openssl@3
-          } | tee "$RUNNER_TEMP/titan-macos-toolchain"
-          digest=$(shasum -a 256 "$RUNNER_TEMP/titan-macos-toolchain" | cut -d' ' -f1)
-          lua_build=$(printf '%s\n' "$TITAN_LUA_PLATFORM" "$TITAN_LUA_HOST_FLAGS" \
-            "$(brew --prefix readline)" | shasum -a 256 | cut -d' ' -f1)
-          echo "identity=macos-15-${RUNNER_ARCH}-${TITAN_BUILD_PROFILE}-${digest}-${gitlink}" >> "$GITHUB_OUTPUT"
-          echo "lua-build=$lua_build" >> "$GITHUB_OUTPUT"
-          echo "libbacktrace=$libbacktrace" >> "$GITHUB_OUTPUT"
-
-      # Save only pre-Titan state. An exact key includes the recipes for both
-      # builds and the install path/toolchain used by their cached objects.
-      # Bump layout-v1 only when the cache path list changes.
-      - name: Restore the Lua SDK and libbacktrace build
-        id: core-cache
-        uses: actions/cache/restore@v4
+      - name: Restore Lua 5.5 + LuaRocks dependencies
+        uses: actions/cache@v4
         with:
-          path: &macos-core-paths |
+          path: |
             .lua/bin/lua
             .lua/bin/luac
+            .lua/bin/luarocks
+            .lua/etc/luarocks
             .lua/include
             .lua/lib/liblua.a
-            .lua/share/man
-            .lua/src/lua-5.5.1
-            lua-5.5.1/src/liblua.a
-            libbacktrace
-          key: ${{ steps.toolchain.outputs.identity }}-core-layout-v1-${{ steps.toolchain.outputs.lua-build }}-${{ steps.toolchain.outputs.libbacktrace }}-${{ hashFiles('Makefile') }}
-
-      # Bump layout-v1 only when the cache path list changes.
-      - name: Restore standalone-prefix LuaRocks dependencies
-        id: rocks-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: &macos-rocks-paths |
-            .lua/bin/busted
-            .lua/bin/cluacov
-            .lua/bin/luacov
-            .lua/bin/luarocks
-            .lua/bin/luarocks-admin
-            .lua/etc/luarocks
-            .lua/etc/titan
             .lua/lib/lua/5.5
             .lua/lib/luarocks
             .lua/share/lua/5.5
-          key: ${{ steps.toolchain.outputs.identity }}-rocks-layout-v1-${{ steps.toolchain.outputs.lua-build }}-abi-${{ env.TITAN_ABI_VERSION }}-3.13.0-${{ hashFiles('Makefile', 'titan-0.6.7-1.rockspec') }}
+            .lua/src/lua-5.5.1
+          key: macos-15-${{ runner.arch }}-abi3-lua55-rocks-${{ hashFiles('Makefile', 'titan-0.7.0-1.rockspec') }}
 
-      # Bump layout-v1 only when the cache path list changes.
-      - name: Restore bundled libuv source and static build
-        id: libuv-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: &macos-libuv-paths |
-            libuv-v${{ env.LIBUV_VERSION }}
-            libuv-v${{ env.LIBUV_VERSION }}.tar.gz
-            libuv-build
-          key: ${{ steps.toolchain.outputs.identity }}-libuv-layout-v1-${{ env.LIBUV_VERSION }}-${{ env.LIBUV_BUILD_PROFILE }}-${{ hashFiles('Makefile', 'vendor/libuv/*-spawn-close.patch') }}
-
-      # Bump layout-v1 only when the cache path list changes.
-      - name: Restore bundled llhttp source and static build
-        id: llhttp-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: &macos-llhttp-paths |
-            llhttp-release-v${{ env.LLHTTP_VERSION }}
-            llhttp-release-v${{ env.LLHTTP_VERSION }}.tar.gz
-            llhttp-build
-          key: ${{ steps.toolchain.outputs.identity }}-llhttp-layout-v1-${{ env.LLHTTP_VERSION }}-${{ env.LLHTTP_SHA256 }}-${{ env.LLHTTP_BUILD_PROFILE }}-${{ hashFiles('Makefile') }}
-
-      # Bump layout-v1 only when the cache path list changes.
-      - name: Restore bundled SQLite amalgamation and static build
-        id: sqlite-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: &macos-sqlite-paths |
-            sqlite-autoconf-${{ env.SQLITE3_RELEASE }}
-            sqlite-autoconf-${{ env.SQLITE3_RELEASE }}.tar.gz
-            sqlite3-build
-          key: ${{ steps.toolchain.outputs.identity }}-sqlite3-layout-v1-${{ env.SQLITE3_VERSION }}-${{ env.SQLITE3_RELEASE }}-${{ env.SQLITE3_SHA256 }}-${{ env.SQLITE3_BUILD_PROFILE }}-${{ hashFiles('Makefile') }}
-
-      # Bump layout-v1 only when the cache path list changes.
-      - name: Restore bundled OpenSSL source and static build
-        id: openssl-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: &macos-openssl-paths |
-            openssl-${{ env.OPENSSL_VERSION }}
-            openssl-${{ env.OPENSSL_VERSION }}.tar.gz
-            openssl-build
-          key: ${{ steps.toolchain.outputs.identity }}-openssl-layout-v1-${{ env.OPENSSL_VERSION }}-${{ env.OPENSSL_SHA256 }}-${{ env.OPENSSL_BUILD_PROFILE }}-${{ hashFiles('Makefile') }}
-
-      # Bump layout-v1 in both keys only when the cache path list changes.
-      - name: Restore macOS C-probe results
-        id: probe-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: &macos-probe-path .lua/var/cache/titan-probes/2
-          key: titan-probes-2-layout-v1-${{ steps.toolchain.outputs.identity }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: |
-            titan-probes-2-layout-v1-${{ steps.toolchain.outputs.identity }}-
-
-      - name: Report macOS cache hits
+      - name: Prepare standalone Lua 5.5 prefix and rock dependencies
         run: |
-          echo "Lua/libbacktrace: ${{ steps.core-cache.outputs.cache-hit || 'false' }}"
-          echo "LuaRocks: ${{ steps.rocks-cache.outputs.cache-hit || 'false' }}"
-          echo "libuv: ${{ steps.libuv-cache.outputs.cache-hit || 'false' }}"
-          echo "llhttp: ${{ steps.llhttp-cache.outputs.cache-hit || 'false' }}"
-          echo "SQLite: ${{ steps.sqlite-cache.outputs.cache-hit || 'false' }}"
-          echo "OpenSSL: ${{ steps.openssl-cache.outputs.cache-hit || 'false' }}"
-          echo "C-probe restore: ${{ steps.probe-cache.outputs.cache-matched-key != '' }}"
-
-      - name: Build the bundled Lua 5.5 source tree
-        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
           readline_prefix="$(brew --prefix readline)"
-          make lua LUA_PLATFORM="$TITAN_LUA_PLATFORM" \
-            LUA_MYCFLAGS="$TITAN_LUA_HOST_FLAGS -I$readline_prefix/include" \
-            LUA_MYLDFLAGS="$TITAN_LUA_HOST_FLAGS -L$readline_prefix/lib"
-          # Workers can bootstrap the checkout runtime, not just use the SDK.
-          test -f lua-5.5.1/src/liblua.a
-
-      - name: Build the pinned native dependencies
-        env:
-          LIBBACKTRACE_REV: ${{ steps.toolchain.outputs.libbacktrace }}
-        run: |
-          if [[ ! -d libbacktrace ]]; then
-            git clone --no-checkout https://github.com/ianlancetaylor/libbacktrace.git libbacktrace
-            git -C libbacktrace checkout --detach "$LIBBACKTRACE_REV"
-          fi
-          test "$(git -C libbacktrace rev-parse HEAD)" = "$LIBBACKTRACE_REV"
-          make libbacktrace libuv llhttp sqlite3 openssl
-
-      - name: Install LuaRocks into the Titan prefix
-        run: make luarocks
-
-      # The installed compiler keeps its own Lua, LuaRocks, native SDK, and
-      # standard library in one per-project prefix. This is the same
-      # system-tree workflow recommended to developers.
-      - name: Activate the standalone Titan prefix
-        run: |
+          make lua luarocks PREFIX="$PREFIX" LUA_PLATFORM="$TITAN_LUA_PLATFORM" \
+            LUA_MYCFLAGS="-O2 -fno-lto -I$readline_prefix/include" \
+            LUA_MYLDFLAGS="-O2 -fno-lto -L$readline_prefix/lib"
           echo "$PREFIX/bin" >> "$GITHUB_PATH"
-          "$PREFIX/bin/luarocks" --version
+          "$PREFIX/bin/luarocks" --lua-version=5.5 --tree="$PREFIX" make --only-deps "titan-${TITAN_ROCK_VERSION}.rockspec"
 
-      - name: Verify vendored Lua is on PATH
-        run: lua -v
-
-      - name: Prepare compiler and test dependencies
+      - name: Build and install macOS arm64 ABI 3 SDK
         run: |
-          bash spec/support/ci_retry_luarocks_dependencies.sh \
-            luarocks make --only-deps titan-0.6.7-1.rockspec
-          bash spec/support/ci_retry_luarocks_dependencies.sh \
-            luarocks test --prepare titan-0.6.7-1.rockspec
+          set -euo pipefail
+          SEED_SHA256=$("$PREFIX/bin/lua" -E scripts/seed_manifest.lua verify bootstrap/verified/bundle bootstrap/verified/manifest.json)
+          make all install PREFIX="$PREFIX" SEED_SHA256="$SEED_SHA256"
+          "$PREFIX/bin/titanc" --print-root
+          test -f "$PREFIX/lib/lua/5.5/titan.so"
+          test -f "$PREFIX/lib/titan/0.7/target.tpk"
+          test -f "$PREFIX/lib/titan/0.7/titan.a"
+          test -f "$PREFIX/lib/titan/0.7/titan.so"
 
-      - name: Save the Lua SDK and libbacktrace build
-        if: contains(fromJSON('["native","full"]'), matrix.suite) && steps.core-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: *macos-core-paths
-          key: ${{ steps.core-cache.outputs.cache-primary-key }}
-
-      - name: Save standalone-prefix LuaRocks dependencies
-        if: contains(fromJSON('["native","full"]'), matrix.suite) && steps.rocks-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: *macos-rocks-paths
-          key: ${{ steps.rocks-cache.outputs.cache-primary-key }}
-
-      - name: Save bundled libuv source and static build
-        if: contains(fromJSON('["native","full"]'), matrix.suite) && steps.libuv-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: *macos-libuv-paths
-          key: ${{ steps.libuv-cache.outputs.cache-primary-key }}
-
-      - name: Save bundled llhttp source and static build
-        if: contains(fromJSON('["native","full"]'), matrix.suite) && steps.llhttp-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: *macos-llhttp-paths
-          key: ${{ steps.llhttp-cache.outputs.cache-primary-key }}
-
-      - name: Save bundled SQLite amalgamation and static build
-        if: contains(fromJSON('["native","full"]'), matrix.suite) && steps.sqlite-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: *macos-sqlite-paths
-          key: ${{ steps.sqlite-cache.outputs.cache-primary-key }}
-
-      - name: Save bundled OpenSSL source and static build
-        if: contains(fromJSON('["native","full"]'), matrix.suite) && steps.openssl-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: *macos-openssl-paths
-          key: ${{ steps.openssl-cache.outputs.cache-primary-key }}
-
-      - name: Build and install the rock
+      - name: Run macOS ABI 3 stdlib lint and tests
+        if: contains(fromJSON('["native-stdlib","full"]'), matrix.suite)
         run: |
-          luarocks make --force titan-0.6.7-1.rockspec
-          provider="$PREFIX/lib/titan/0.6/titan.so"
-          static_archive="${provider%.so}.a"
-          runtime_archive="$PREFIX/lib/titan/0.6/libtitan.a"
-          test -f "$provider" && test ! -L "$provider"
-          test -f "$static_archive" && test ! -L "$static_archive"
-          test -f "$runtime_archive" && test ! -L "$runtime_archive"
-          test ! -e "$PREFIX/lib/libtitan.a"
-
-      - name: Save macOS C-probe results
-        if: contains(fromJSON('["native","full"]'), matrix.suite)
-        uses: actions/cache/save@v4
-        with:
-          path: *macos-probe-path
-          key: ${{ steps.probe-cache.outputs.cache-primary-key }}
-
-      # Exercise titanc through its real /usr/bin/env shebang. CI must provide
-      # the prefix's Lua and installed compiler dependencies through PATH.
-      - name: Verify titanc shebang environment
-        run: titanc --help
-
-      # Build one native argv/stdio child with the pinned bundled archive and
-      # reuse it while smoke-testing both standard-library link modes. The OS
-      # smoke invokes this executable directly through os.spawn and also
-      # exercises the shell-oriented os.popen convenience separately.
-      - name: Build child-process smoke fixture
-        if: contains(fromJSON('["native","full"]'), matrix.suite)
-        run: |
-          process_smoke_dir="$RUNNER_TEMP/titan-process-smoke"
-          mkdir -p "$process_smoke_dir"
-          TITAN_PROCESS_SMOKE_DIR="$process_smoke_dir" \
-            .lua/bin/lua -e 'require("spec.support.os_test_support").process_child(assert(os.getenv("TITAN_PROCESS_SMOKE_DIR")))'
-          echo "TITAN_PROCESS_SMOKE_CHILD=$process_smoke_dir/process_child" >> "$GITHUB_ENV"
-
-      - name: Run macOS stdlib tests without coverage
-        if: contains(fromJSON('["native","full"]'), matrix.suite)
-        run: |
-          make stdlib-test EXTRA_TEST_FLAGS="-o gtest -v"
-          luarocks make --force titan-0.6.7-1.rockspec
-          log="$RUNNER_TEMP/titan-native-identical-reinstall.log"
-          make titan-stdlib-test-build TITAN_VERBOSE=1 2>&1 | tee "$log"
-          grep -Eq '^Titan object hit ' "$log"
-          grep -Eq '^Titan native hit ' "$log"
-          grep -Eq '^Titan link hit ' "$log"
-          if grep -Eq '^Titan (object|native|link) miss |os_process_host_child[.]c' "$log"; then
-            echo "Identical SDK reinstall compiled or linked native artifacts" >&2
-            exit 1
-          fi
-          make titan-stdlib-test-run \
+          set -euo pipefail
+          make titan-stdlib-lint PREFIX="$PREFIX"
+          make titan-stdlib-test PREFIX="$PREFIX"
+          make titan-stdlib-test-run PREFIX="$PREFIX" \
             TITAN_FILTER='test_runtime_shutdown_closes_native_handles_but_not_files$' \
             TITAN_TEST_TIMEOUT=15
 
-      # On manual dispatch, the full cell also runs this step after the
-      # retained specs and native aggregate. Workers own private checkouts.
-      - name: Run compiler and language specs without coverage
-        if: matrix.suite != 'native'
-        env:
-          TITAN_ROCK_TEST_JOBS: "3"
-        run: bash spec/support/run_parallel_compiler_tests.sh compiler-uncovered
-
-      # Run this after the bundled test suite. The smoke first exercises the
-      # existing self-contained provider pair, then rebuilds titan.so/titan.a
-      # against the platform OpenSSL package; the job can end in
-      # system mode without another build.
-      - name: Smoke-test bundled and system OpenSSL modes
-        if: contains(fromJSON('["native","full"]'), matrix.suite)
-        run: bash spec/support/ci_dependency_mode_smoke.sh
+      - name: Run macOS ABI 3 compiler lint and self-hosted compiler tests
+        if: contains(fromJSON('["compiler","full"]'), matrix.suite)
+        run: |
+          set -euo pipefail
+          make compiler-lint PREFIX="$PREFIX"
+          make compiler-test PREFIX="$PREFIX"
