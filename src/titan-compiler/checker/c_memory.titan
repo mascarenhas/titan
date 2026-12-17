@@ -58,6 +58,15 @@ local function State:borrow(input: Expression, target: types.Type, explicit: boo
   const raw? = borrow_target(target)
   const owner_type = input.ty:required()
   if not raw or owner_type:same(target:required()) or not borrowable(owner_type, raw, explicit) then return nil end
+  -- Implicit sinks do not chain conversions: an absent owned buffer has no
+  -- storage to lend, and an absent string lends only to an Option, which stays
+  -- absent. A written cast asserts presence.
+  if input.ty ~= owner_type and not explicit then
+    case owner_type when owned() then return nil end
+    if target == target:required() then return nil end
+    const plan = types.Adjustment.optional(types.Absence.keep_nil(), true, types.Adjustment.borrow(raw))
+    return Expression(target, input.span, ExpressionKind.adjust(input, plan))
+  end
   case owner_type
   when foreign(storage) then
     if not self:check_temporary(input, raw, temporary_ok and not explicit) then return nil end
@@ -91,11 +100,18 @@ local function borrowed_projection(step: types.Adjustment): boolean
   end
 end
 
+-- An unsized C array field is fused into its record's own allocation.
+local function trailing_array(ty: types.Type): boolean
+  const raw? = as_foreign(ty)
+  if raw then case cmodel.normalized(raw) when array(_, size) then return size == nil end end
+  return false
+end
+
 local function place_owner(place: PlacePlan): types.Type?
   local receiver: Expression?
   case place
   when field(base, field) then
-    if embedded_type(field.ty) then return base.ty end
+    if embedded_type(field.ty) or trailing_array(field.ty) then return base.ty end
   when c_index(base) then receiver = base
   when c_field(base) then receiver = base
   end
@@ -110,7 +126,7 @@ local function anchor(expr: Expression?): Binding?
   if not expr then return nil end
   case expr.kind
   when borrow(owner) then
-    case owner.ty when foreign() then return nil end
+    case owner.ty when foreign() then return anchor(owner) end
     return Binding("", owner.ty, true, StorageClass.stable(), owner.span)
   when c_address(place) then
     const ty? = place_owner(place)
@@ -120,7 +136,15 @@ local function anchor(expr: Expression?): Binding?
       const ty? = place_owner(place)
       if ty then return Binding("", ty, true, StorageClass.stable(), expr.span) end
     end
-  when convert(inner) then return anchor(inner)
+  when adjust(inner, plan) then
+    if borrowed_projection(plan) then return Binding("", inner.ty, true, StorageClass.stable(), inner.span) end
+  when convert(inner, plan) then
+    -- A GC object cast to `void *` exposes its own address, so the local that
+    -- holds the pointer keeps the object alive.
+    case plan when foreign() then
+      if gc_identity(inner.ty) then return Binding("", inner.ty, true, StorageClass.stable(), inner.span) end
+    end
+    return anchor(inner)
   end
   return nil
 end
@@ -190,6 +214,16 @@ local function literal_extent(expr: syntax.Expr): integer?
   return nil
 end
 
+-- A positive integer literal or proven C integer constant fixes an automatic
+-- extent at compile time.
+local function constant_extent(written: syntax.Expr, count: Expression?): integer?
+  const extent? = literal_extent(written)
+  if extent or not count then return extent end
+  const proof? = c_proof(count)
+  if proof and not proof.negative and proof.bits > 0 then return proof.bits end
+  return nil
+end
+
 local function as_foreign(ty: types.Type?): cmodel.CType?
   if ty then case ty when foreign(raw) then return raw end end
   return nil
@@ -206,25 +240,32 @@ local function Frame:allocate_c(span: source.Span, annotation: syntax.TypeSyntax
     return nil
   end
   if c_void(payload) then
-    self.state:problem(operation.span, "CAllocation", "cannot allocate C storage here")
+    self.state:problem(operation.span, "CAllocation", "cannot allocate C void type in this FFI version")
     return nil
   end
+  const shown = types.Type.foreign(payload):display()
   local aggregate = false
   case cmodel.normalized(payload)
   when tag(_, kind, complete) then
     case kind when c_enum() then else aggregate = true end
-    if not complete then self.state:problem(annotation.span, "IncompleteCType", "cannot allocate an incomplete C type"); return nil end
+    if not complete then
+      self.state:problem(annotation.span, "IncompleteCType", "cannot allocate incomplete C " .. tag_kind(kind) .. " type '" ..
+                         shown .. "' in this FFI version because its definition is incomplete or not yet visible")
+      return nil
+    end
   end
   const layout? = aggregate and self.state:c_layout(payload, annotation.span)
   if aggregate and not layout then return nil end
   const flex = layout ~= nil and has_flexible_member(layout)
   if flex and array then
-    self.state:problem(operation.span, "FlexibleCArray", "cannot allocate an array of records with a flexible array member")
+    self.state:problem(operation.span, "FlexibleCArray", "C pseudo-member '.new_array' is unavailable for struct type '" ..
+                       shown .. "' because it has a flexible array member")
     return nil
   end
   const arity = (array or flex) and 1 or 0
   if #args ~= arity then
-    self.state:problem(span, "CAllocationArity", "C allocation '" .. operation.text .. "' expects " .. arity .. " argument(s)")
+    self.state:problem(span, "CAllocationArity", "function '" .. shown .. "." .. operation.text .. "' called with " .. #args ..
+                       " arguments but expects " .. arity .. ".")
     return nil
   end
   local count: Expression?
@@ -266,7 +307,7 @@ local function Frame:allocate_c(span: source.Span, annotation: syntax.TypeSyntax
     end
   end
   if direct and array and (not expected or raw) then
-    const extent? = literal_extent(args[1])
+    const extent? = constant_extent(args[1], count)
     if raw then
       -- A written typedef of an array isn't a direct fixed-array sink.
       -- Never classify that typedef as a pointer view merely by peeling it.

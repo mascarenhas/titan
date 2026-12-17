@@ -179,6 +179,7 @@ local function State:import_module(alias: syntax.Identifier, path: string, span:
       if #headers > 0 or #raw > 0 then self:foreign_unit():inherit(name, members, first, headers, raw) end
     end
   end
+  if not private then self.c_imports[#self.c_imports + 1] = CImport(name, view.exports, span) end
   self:include_layouts(view)
   self.registered[name] = true
   self.imports[#self.imports + 1] = types.Import(name, required)
@@ -254,6 +255,11 @@ local function State:variable(decl: syntax.Decl, order: integer, is_const: boole
     value_expr = self:adjust(literal(name.span, syntax.Literal.nil_value()), ty, "module initializer")
   end
   if ty == nil or value_expr == nil then return end
+  if not tvalue_representable(ty) then
+    self:problem(binding.annotation and binding.annotation.span or name.span, "SlotType", "module variable '" ..
+                 name.text .. "' in module '" .. self.module.name .. "' cannot have type '" .. ty:display() ..
+                 "' because it has no TValue representation")
+  end
   if init then
     const stored? = Initializer(self, init.span, false):visit(value_expr, false)
     if is_const and stored then self.callable_constants[name.text] = stored end
@@ -407,7 +413,7 @@ local function run(module: syntax.ModuleSyntax, imports: const {Imported}, desti
   const state: State = {
     module = module, destination = destination, cancel = cancel, top = scope(nil), first = {}, defs = definitions(),
     docs = documents(), member_order = {}, local_methods = {}, callable_constants = {},
-    issues = {}, facts = {}, imports = {}, layouts = {}, layout_owners = {},
+    issues = {}, facts = {}, imports = {}, c_imports = {}, layouts = {}, layout_owners = {},
     witnesses = {}, checking_pairs = {}, frontier = nil, capture = CaptureState({}, {}, {}, {}), linear = Linearity({}, {}, {}),
     requirements = {}, required = {}, nominals = {}, owners = {},
     private_owners = {}, imported_shapes = {}, source_orders = {}, source_calls = {}, source_variables = {},
@@ -422,7 +428,15 @@ local function run(module: syntax.ModuleSyntax, imports: const {Imported}, desti
   state:load_imports(imports)
   if state:cancelled() then return state, nil end
   state:headers(config, catalog, previous)
-  if #state.issues > 0 and not probe then return state, nil end
+  if not probe then
+    for i = 1, #state.c_imports do state:imported_declarations(state.c_imports[i]) end
+  end
+  if #state.issues > 0 and not probe then
+    -- The C questions asked so far are still answered, so a later round can
+    -- report what depends on them alongside these errors.
+    if state.c then state.c:finish(state) end
+    return state, nil
+  end
   state:prepare_types()
   state:signatures()
   state:finish_applications()

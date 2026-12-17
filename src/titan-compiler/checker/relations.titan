@@ -5,6 +5,44 @@ local const float_type = types.Type.float()
 local const string_type = types.Type.string()
 local const value_type = types.Type.value()
 
+-- A qualifier on an owned shape itself is outer: on the shape or its typedef,
+-- on an array's elements (C qualifies such an array), and on a pointee when
+-- Titan syntax or a foreign type alias spells `const *T`. A header typedef of
+-- `const T *` and a pointee typedef naming a const type are the payload's own.
+local function outer_qualified(ty: cmodel.CType, written: boolean): boolean
+  case ty
+  when typedef(origin, base) then
+    return outer_qualified(base, written and strings.sub(origin.root, 1, 7) == "module:")
+  when qualified() then return true
+  when pointer(item) then if written then case item when qualified() then return true end end
+  when array(item) then case item when qualified() then return true end
+  end
+  return false
+end
+
+-- Why an owned buffer's element cannot be allocated, if it cannot.
+local function owned_payload(ty: cmodel.CType): string?
+  local item: cmodel.CType? = nil
+  case cmodel.normalized(ty)
+  when pointer(p) then item = p
+  when array(p) then item = p
+  end
+  if not item then return nil end
+  case cmodel.normalized(item)
+  when void_type() then return "cannot allocate C void type in this FFI version"
+  when array() then
+    case item when typedef() then return "cannot allocate C array typedefs as owned storage in this FFI version" end
+  when tag(_, kind, complete) then
+    if not complete then
+      local kind_name = "struct"
+      case kind when c_union() then kind_name = "union" end
+      return "cannot allocate incomplete C " .. kind_name .. " type '" .. types.Type.foreign(item):display() ..
+             "' in this FFI version because its definition is incomplete or not yet visible"
+    end
+  end
+  return nil
+end
+
 -- A declared local names its own storage in `object`.
 local function State:resolve(annotation: syntax.TypeSyntax, object: syntax.Identifier?): types.Type?
   case annotation.kind
@@ -21,11 +59,21 @@ local function State:resolve(annotation: syntax.TypeSyntax, object: syntax.Ident
   when owned(storage) then
     const ty? = self:c_type(storage)
     if ty then
+      local shape = false
       case cmodel.normalized(ty)
-      when pointer() then return types.Type.owned(ty)
-      when array() then return types.Type.owned(ty)
+      when pointer() then shape = true
+      when array() then shape = true
       end
-      self:problem(storage.span, "OwnedShape", "expected a pointer or array type after 'owned'")
+      if not shape then
+        self:problem(annotation.span, "OwnedShape", "owned type requires a foreign pointer or array, not '" ..
+                     types.Type.foreign(ty):display() .. "'")
+      elseif outer_qualified(ty, true) then
+        self:problem(annotation.span, "OwnedShape", "owned type cannot have outer foreign pointer or array qualifiers")
+      else
+        const unallocatable? = owned_payload(ty)
+        if not unallocatable then return types.Type.owned(ty) end
+        self:problem(annotation.span, "OwnedShape", unallocatable)
+      end
     end
   when grouped(inner) then return self:resolve(inner)
   when callable(inputs, results) then return self:function_type(inputs, results)
@@ -40,7 +88,10 @@ local function State:resolve(annotation: syntax.TypeSyntax, object: syntax.Ident
     end
   when option(inner) then
     const ty? = self:resolve(inner)
-    if ty then return ty:optional() end
+    if ty and not tvalue_representable(ty) then
+      self:problem(annotation.span, "OptionType", "option type cannot contain '" .. ty:display() ..
+                   "' because it has no TValue representation")
+    elseif ty then return ty:optional() end
   when array(element) then
     const item? = self:resolve(element)
     if item then return types.Type.array(types.Qualifier.mutable(), item:required()) end
@@ -167,13 +218,50 @@ local function State:constraint(ty: types.Type): types.Type?
   return nil
 end
 
+-- Advice for a rejected sink whose fix is a different spelling rather than a
+-- different value.
+local function sink_hint(from: types.Type, to: types.Type): string
+  const source? = as_foreign(from)
+  if not source then return "" end
+  const integral = c_integral((cmodel.normalized(source)))
+  const target? = as_foreign(to)
+  if target and integral and c_integral((cmodel.normalized(target))) then
+    return " (only compile-time C constants convert implicitly; write 'as " .. to:display() .. "')"
+  end
+  if to:same(boolean_type) and integral then
+    case cmodel.normalized(source) when c_bool() then return "" end
+    return " (a C integer is not a boolean; compare with '~= 0')"
+  end
+  return ""
+end
+
+-- The qualifier a C pointer conversion would drop from its pointee.
+local function discarded(from: types.Type, to: types.Type): string?
+  const p?, q? = pointer_item(as_foreign(from)), pointer_item(as_foreign(to))
+  if not p or not q then return nil end
+  const _, source_const, source_volatile = cmodel.normalized(p)
+  const _, target_const, target_volatile = cmodel.normalized(q)
+  if source_const and not target_const then return "const" end
+  if source_volatile and not target_volatile then return "volatile" end
+  return nil
+end
+
+local function mismatch_text(context: string, from: types.Type, to: types.Type): string
+  const qualifier? = discarded(from, to)
+  if qualifier then
+    return "unsafe C conversion from '" .. from:display() .. "' to '" .. to:display() .. "' would discard " ..
+           qualifier .. " in " .. context
+  end
+  return "types in " .. context .. " do not match, expected " .. to:display() .. " but found " .. from:display() ..
+         sink_hint(from, to)
+end
+
 local function State:match(span: source.Span, from: types.Type, to: types.Type,
                            context: string, mismatch: string?): types.Adjustment?
   const before = #self.issues
   const plan? = self:assignment(from, to, span, true)
   if not plan and before == #self.issues then
-    self:problem(span, "TypeMismatch", mismatch or ("types in " .. context .. " do not match, expected " ..
-                 to:display() .. " but found " .. from:display()))
+    self:problem(span, "TypeMismatch", mismatch or mismatch_text(context, from, to))
   end
   return plan
 end
@@ -191,10 +279,7 @@ end
 local function State:adjustment(span: source.Span, from: types.Type, to: types.Type,
                                 context: string): types.Conversion?
   const plan? = conversion(from, to)
-  if plan == nil then
-    self:problem(span, "TypeMismatch", "types in " .. context .. " do not match, expected " ..
-                 to:display() .. " but found " .. from:display())
-  end
+  if plan == nil then self:problem(span, "TypeMismatch", mismatch_text(context, from, to)) end
   return plan
 end
 
@@ -206,9 +291,10 @@ local function State:adjust(expr: Expression, to: types.Type, context: string, t
   if freeze then return freeze end
   const pointer? = borrow_target(to)
   if pointer then
-    const address? = self:c_address(expr, pointer)
-    if address then return address end
     const before = #self.issues
+    const address? = self:c_address(expr, pointer, context)
+    if address then return address end
+    if #self.issues > before then return nil end
     const borrowed? = self:borrow(expr, to, false, temporary_ok == true, context)
     if borrowed then return borrowed end
     if #self.issues > before then return nil end

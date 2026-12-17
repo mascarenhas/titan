@@ -1,0 +1,269 @@
+-- Foreign type aliases: the 0.6 foreign_type_aliases_spec.lua checks over the fixture
+-- headers in checker_ffi/foreign_type_aliases/.
+function test_foreign_type_alias_cases(_: test.Context)
+  const out = Mismatches("")
+  -- S0 foreign_type_aliases_spec.lua@26: keeps foreign and Titan aliases in separate namespaces
+  out:module([[type Number = integer
+foreign type Number = long
+local function consume(x: Number, y: foreign Number): integer
+    return x + (y as integer)
+end
+]],
+    [[]])
+  -- S0 foreign_type_aliases_spec.lua@41: retains defining C scopes through owned pointer aliases
+  out:module([[foreign import "foreign_type_aliases/2.h"
+foreign type ItemPointer = *scoped_item
+foreign type ItemPointerPointer = *(*scoped_item)
+foreign type ItemCallback = function(*scoped_item): void
+local type DirectOwner = owned *scoped_item
+local type PointerOwner = owned ItemPointer
+local type PointerCell = owned ItemPointerPointer
+local type CallbackCell = owned *ItemCallback
+local type PlainOwner = owned *int
+local type BuiltinCallback = owned *(function(*lua_State): void)
+]],
+    [[]])
+  -- S0 foreign_type_aliases_spec.lua@73: distinguishes anonymous declaration sites while sharing one typedef base
+  out:module([[foreign import "foreign_type_aliases/3.h"
+local type FirstOwner = owned First
+local type SameOwner = owned Same
+local type OtherOwner = owned Different
+]],
+    [[]])
+  -- S0 foreign_type_aliases_spec.lua@94: uses a complete tag's definition origin rather than an earlier forward header
+  out:module([[local first = import "scope_with_forward"
+local second = import "scope_definition_only"
+]],
+    [[]],
+    {Provider("scope_with_forward", [[foreign import "foreign_type_aliases/5.h"
+foreign import "foreign_type_aliases/4.h"
+local type Owner = owned *completed_item
+]]),
+     Provider("scope_definition_only", [[foreign import "foreign_type_aliases/4.h"
+local type Owner = owned *completed_item
+]])})
+  -- S0 foreign_type_aliases_spec.lua@120: resolves forward dependencies and emits real ordered typedefs
+  out:module([[foreign type Pointer = *Word
+foreign type Word = unsigned long
+local function use(p: foreign Pointer): integer
+    return p[0] as integer
+end
+]],
+    [[]])
+  -- S0 foreign_type_aliases_spec.lua@137: diagnoses cycles and duplicates in the foreign namespace
+  out:module([[foreign type A = B
+foreign type B = A
+]],
+    [[test.titan:1:14: type error: cyclic foreign type alias involving 'A'
+]])
+  out:module([[foreign type A = int
+foreign type A = long
+]],
+    [[test.titan:2:1: type error: duplicate foreign type alias for A, previous one at test.titan:1:14
+]])
+  -- S0 foreign_type_aliases_spec.lua@148: diagnoses an undeclared type inside a pointer, array or function type once
+  out:module([[foreign type Callback = function (*missing_t): void
+]],
+    [[test.titan:1:36: type error: foreign type 'missing_t' is not declared
+]])
+  out:module([[foreign type Callback = function (missing_t, int): void
+]],
+    [[test.titan:1:35: type error: foreign type 'missing_t' is not declared
+]])
+  out:module([[foreign type Callback = function (int): missing_t
+]],
+    [[test.titan:1:41: type error: foreign type 'missing_t' is not declared
+]])
+  out:module([[foreign type Items = missing_t[]
+]],
+    [[test.titan:1:22: type error: foreign type 'missing_t' is not declared
+]])
+  out:module([[foreign type Nested = *(function (missing_t[]): void)
+]],
+    [[test.titan:1:35: type error: foreign type 'missing_t' is not declared
+]])
+  out:module([[local function same(a: foreign *(missing_t[]), b: foreign *(int[])): boolean
+    return a == b
+end
+]],
+    [[test.titan:1:34: type error: foreign type 'missing_t' is not declared
+]])
+  out:module([[local function qualify(a: foreign *(missing_t[])): foreign const *(int[])
+    return a
+end
+]],
+    [[test.titan:1:37: type error: foreign type 'missing_t' is not declared
+]])
+  out:module([[local function same(a: foreign *(function (missing_t): void),
+                      b: foreign *(function (int): void)): boolean
+    return a == b
+end
+]],
+    [[test.titan:1:44: type error: foreign type 'missing_t' is not declared
+]])
+  out:module([[local function qualify(a: foreign *(function (int): missing_t)):
+        foreign const *(function (int): void)
+    return a
+end
+]],
+    [[test.titan:1:53: type error: foreign type 'missing_t' is not declared
+]])
+  -- S0 foreign_type_aliases_spec.lua@183: retains function-pointer and grouped pointer structure in C typedefs
+  out:module([[foreign type Callback = function(int): int
+foreign type PointerPointer = *(*int)
+]],
+    [[]])
+  -- S0 foreign_type_aliases_spec.lua@202: admits owned Titan aliases over resolved foreign pointer and array aliases
+  out:module([[foreign type IntPointer = *int
+foreign type IntArray = int[]
+type Object = owned IntPointer
+type Buffer = owned IntArray
+]],
+    [[]])
+  out:module([[type Bad = owned int
+]],
+    [[test.titan:1:12: type error: owned type requires a foreign pointer or array, not 'foreign int'
+]])
+  -- S0 foreign_type_aliases_spec.lua@219: rejects outer const on directly written owned pointer and array types
+  out:module([[type InvalidOwner = owned const *int
+]],
+    [[test.titan:1:21: type error: owned type cannot have outer foreign pointer or array qualifiers
+]])
+  out:module([[type InvalidOwner = owned const int[]
+]],
+    [[test.titan:1:21: type error: owned type cannot have outer foreign pointer or array qualifiers
+]])
+  -- S0 foreign_type_aliases_spec.lua@228: rejects outer const reached through foreign alias chains
+  out:module([[foreign type Qualified = const *int                foreign type Alias = Qualified
+type InvalidOwner = owned Alias
+]],
+    [[test.titan:2:21: type error: owned type cannot have outer foreign pointer or array qualifiers
+]])
+  out:module([[foreign type Qualified = const int[]                foreign type Alias = Qualified
+type InvalidOwner = owned Alias
+]],
+    [[test.titan:2:21: type error: owned type cannot have outer foreign pointer or array qualifiers
+]])
+  -- S0 foreign_type_aliases_spec.lua@240: retains outer qualification when resolving imported typedef operands
+  out:module([[foreign import "foreign_type_aliases/1.h"
+local type InvalidOwner = owned ConstPointer
+]],
+    [[test.titan:2:27: type error: owned type cannot have outer foreign pointer or array qualifiers
+]])
+  out:module([[foreign import "foreign_type_aliases/1.h"
+local type InvalidOwner = owned ConstArray
+]],
+    [[test.titan:2:27: type error: owned type cannot have outer foreign pointer or array qualifiers
+]])
+  -- S0 foreign_type_aliases_spec.lua@255: preserves nested pointee constness in owned pointer cells and arrays
+  out:module([[foreign type ReadPointer = const *int
+local type PointerCell = owned *(const *int)
+local type PointerArray = owned (const *int)[]
+local type AliasCell = owned *ReadPointer
+]],
+    [[]])
+  -- S0 foreign_type_aliases_spec.lua@273: rejects parenthesized ordinary aliases of direct foreign types
+  out:module([[type Native = (foreign int)
+]],
+    [[test.titan:1:6: type error: type alias 'Native' cannot name a direct foreign type; use 'foreign type'
+]])
+  out:module([[type Native = ((foreign int))
+]],
+    [[test.titan:1:6: type error: type alias 'Native' cannot name a direct foreign type; use 'foreign type'
+]])
+  out:module([[type NativeOption = (foreign int)?
+type NativeArray = {foreign int}
+]],
+    [[]])
+  -- S0 foreign_type_aliases_spec.lua@286: does not resolve Titan names as foreign names
+  out:module([[record Item end
+foreign type Native = Item
+]],
+    [[test.titan:2:23: type error: foreign type 'Item' is not declared
+]])
+  -- S0 foreign_type_aliases_spec.lua@295: keeps the builtin ffi visible before a later module shadow declaration
+  out:module([[foreign import "limits.h"
+local bits: function(): integer = function(): integer
+    return ffi.CHAR_BIT as integer
+end
+local ffi: integer = 7
+function total(): integer return bits() + ffi end
+]],
+    [[]])
+  -- S0 foreign_type_aliases_spec.lua@307: uses M for keyword-named module types and bypasses generic type binders
+  out:module([[record nil value: integer end
+record T value: integer end
+local function inspect<|T|>(input: T): integer
+    local n: M.nil = M.nil.new(20)
+    local t: M.T = M.T.new(22)
+    return n.value + t.value
+end
+]],
+    [[]])
+  -- S0 foreign_type_aliases_spec.lua@320: keeps a legitimate imported module M usable in signatures
+  out:module([[local M = import "foreign_alias_m_provider"
+function read(item: M.Item): integer return item.value end
+]],
+    [[]],
+    {Provider("foreign_alias_m_provider", [[record Item value: integer end
+]])})
+  -- S0 foreign_type_aliases_spec.lua@331: allows Titan nominal names that are contextual C words
+  out:module([[record int value: integer end
+local function read(v: int): integer return v.value end
+]],
+    [[]])
+  -- S0 foreign_type_aliases_spec.lua@339: imports raw typedefs through direct and transitive source headers
+  out:module([[local middle = import "foreign_alias_middle.titan"
+local function read(v: foreign NativeWord): integer
+    return v as integer
+end
+]],
+    [[]],
+    {Provider("foreign_alias_origin", [[foreign type NativeWord = unsigned long
+]]),
+     Provider("foreign_alias_middle", [[local origin = import "foreign_alias_origin.titan"
+]])})
+  -- S0 foreign_type_aliases_spec.lua@355: preserves header guards through source-import diamonds
+  out:module([[local left = import "foreign_alias_diamond_left.titan"
+local right = import "foreign_alias_diamond_right.titan"
+local function read(v: foreign Word): integer return v as integer end
+]],
+    [[]],
+    {Provider("foreign_alias_diamond_origin", [[foreign type Word = int
+]]),
+     Provider("foreign_alias_diamond_left", [[local origin = import "foreign_alias_diamond_origin.titan"
+]]),
+     Provider("foreign_alias_diamond_right", [[local origin = import "foreign_alias_diamond_origin.titan"
+]])})
+  -- S0 foreign_type_aliases_spec.lua@373: diagnoses conflicting typedefs in combined source environments
+  out:module([[local left = import "foreign_alias_conflict_left.titan"
+local right = import "foreign_alias_conflict_right.titan"
+]],
+    [[test.ffi.h:2:16: typedef redefinition with different types ('double' vs 'int')
+]],
+    {Provider("foreign_alias_conflict_right", [[foreign type Word = double
+]]),
+     Provider("foreign_alias_conflict_left", [[foreign type Word = int
+]])})
+  -- S0 foreign_type_aliases_spec.lua@385: does not import typedefs through ordinary Titan imports
+  out:module([[local provider = import "foreign_alias_private"
+local function read(v: foreign NativeWord): integer
+    return v as integer
+end
+]],
+    [[test.titan:2:32: type error: foreign type 'NativeWord' is not declared
+]],
+    {Provider("foreign_alias_private", [[foreign type NativeWord = unsigned long
+]])})
+  -- S0 foreign_type_aliases_spec.lua@399: leaves C keyword and ordinary-identifier conflicts to the C environment
+  out:module([[foreign type int = long
+]],
+    [[test.titan:1:14: unknown C declaration: int
+]])
+  out:module([[foreign import "stdio.h"
+foreign type puts = int
+]],
+    [[test.ffi.h:6:13: redefinition of 'puts' as different kind of symbol
+]])
+  if out.text ~= "" then raise out.text end
+end

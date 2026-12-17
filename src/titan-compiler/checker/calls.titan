@@ -170,13 +170,14 @@ local function State:actual(expr: Expression, target: types.Type, span: source.S
   if freeze then return Actual(freeze, types.Conversion.identity()) end
   const pointer? = borrow_target(target)
   if pointer then
-    const address? = self:c_address(expr, pointer)
+    const before = #self.issues
+    const address? = self:c_address(expr, pointer, context)
     if address then return Actual(address, types.Conversion.identity()) end
+    if #self.issues > before then return nil end
     if temporary_ok == true then
       const temporary? = self:c_reference(expr, pointer)
       if temporary then return Actual(temporary, types.Conversion.identity()) end
     end
-    const before = #self.issues
     const borrowed? = self:borrow(expr, target, false, temporary_ok == true, context)
     if borrowed then return Actual(borrowed, types.Conversion.identity()) end
     if #self.issues > before then return nil end

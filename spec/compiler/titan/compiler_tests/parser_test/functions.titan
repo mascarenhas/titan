@@ -37,6 +37,8 @@ local foreign function private_callback(input: int): int return input end]]).dec
   case decls[5].kind when raw_func(name) then test.assert(decls[5].is_local and name.text == "private_callback")
   else raise "missing local callback" end
   reject("local foreign type X = int", "TopLevelDecl")
+  -- An owned buffer is Titan storage; a C typedef cannot erase its ownership.
+  reject("foreign type Buffer = owned char[]", "fail")
 end
 
 function test_method_declarations(_: test.Context)

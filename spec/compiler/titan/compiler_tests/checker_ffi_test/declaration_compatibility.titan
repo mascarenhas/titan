@@ -1,0 +1,286 @@
+-- Compatibility of C declarations across ordered headers: the 0.6 c_ffi_declaration_compatibility_spec.lua checks over the fixture
+-- headers in checker_ffi/c_ffi_declaration_compatibility/.
+function test_declaration_compatibility_cases(_: test.Context)
+  const out = Mismatches("")
+  -- S0 c_ffi_declaration_compatibility_spec.lua@95: retains consistent complete parameter names
+  out:module([[foreign import "c_ffi_declaration_compatibility/1/header1.h"
+foreign import "c_ffi_declaration_compatibility/1/header2.h"
+            function run(): integer
+                return ffi.ffi_named { value = 1 }
+            end
+]],
+    [[]])
+  -- S0 c_ffi_declaration_compatibility_spec.lua@107: retains complete names across unnamed declarations in either order
+  out:module([[foreign import "c_ffi_declaration_compatibility/2/header1.h"
+foreign import "c_ffi_declaration_compatibility/2/header2.h"
+foreign import "c_ffi_declaration_compatibility/2/header3.h"
+                function run(): integer
+                    return ffi.ffi_named { value = 1 }
+                end
+]],
+    [[]])
+  out:module([[foreign import "c_ffi_declaration_compatibility/3/header1.h"
+foreign import "c_ffi_declaration_compatibility/3/header2.h"
+                function run(): integer
+                    return ffi.ffi_named { value = 1 }
+                end
+]],
+    [[]])
+  -- S0 c_ffi_declaration_compatibility_spec.lua@122: permanently disables named calls after differing complete lists
+  out:module([[foreign import "c_ffi_declaration_compatibility/4/header1.h"
+foreign import "c_ffi_declaration_compatibility/4/header2.h"
+foreign import "c_ffi_declaration_compatibility/4/header3.h"
+                function positional(): integer return ffi.ffi_named(1) end
+]],
+    [[]])
+  out:module([[foreign import "c_ffi_declaration_compatibility/4/header1.h"
+foreign import "c_ffi_declaration_compatibility/4/header2.h"
+foreign import "c_ffi_declaration_compatibility/4/header3.h"
+                function named(): integer
+                    return ffi.ffi_named { first = 1 }
+                end
+]],
+    [[test.titan:5:42: type error: parameter names are unavailable for foreign function 'ffi.ffi_named' because its prototypes do not provide one complete unambiguous list
+]])
+  -- S0 c_ffi_declaration_compatibility_spec.lua@145: retains names in array and callback abstract-declarator repeats
+  out:module([[foreign import "c_ffi_declaration_compatibility/5/header1.h"
+foreign import "c_ffi_declaration_compatibility/5/header2.h"
+]],
+    [[]])
+  -- S0 c_ffi_declaration_compatibility_spec.lua@163: accepts function and object redeclarations through equivalent typedefs
+  out:module([[foreign import "c_ffi_declaration_compatibility/6/header1.h"
+foreign import "c_ffi_declaration_compatibility/6/header2.h"
+            function run(): integer return ffi.ffi_lock(1, ffi.ffi_cursor) end
+]],
+    [[]])
+  -- S0 c_ffi_declaration_compatibility_spec.lua@179: merges named-call metadata through equivalent typedef spellings
+  out:module([[foreign import "c_ffi_declaration_compatibility/7/header1.h"
+foreign import "c_ffi_declaration_compatibility/7/header2.h"
+            function run(): integer return ffi.ffi_named { value = 1 } end
+]],
+    [[]])
+  -- S0 c_ffi_declaration_compatibility_spec.lua@192: forms a prototype composite from an old-style declaration in either order
+  out:module([[foreign import "c_ffi_declaration_compatibility/8/header1.h"
+foreign import "c_ffi_declaration_compatibility/8/header2.h"
+                function run(): integer return ffi.ffi_composite { value = 1 } end
+]],
+    [[]])
+  out:module([[foreign import "c_ffi_declaration_compatibility/9/header1.h"
+foreign import "c_ffi_declaration_compatibility/9/header2.h"
+                function run(): integer return ffi.ffi_composite { value = 1 } end
+]],
+    [[]])
+  -- S0 c_ffi_declaration_compatibility_spec.lua@207: normalizes typedef and direct pointee qualifiers
+  out:module([[foreign import "c_ffi_declaration_compatibility/10/header1.h"
+foreign import "c_ffi_declaration_compatibility/10/header2.h"
+]],
+    [[]])
+  -- S0 c_ffi_declaration_compatibility_spec.lua@223: forms a known-bound array composite in either order
+  out:module([[foreign import "c_ffi_declaration_compatibility/11/header1.h"
+foreign import "c_ffi_declaration_compatibility/11/header2.h"
+]],
+    [[]])
+  out:module([[foreign import "c_ffi_declaration_compatibility/12/header1.h"
+foreign import "c_ffi_declaration_compatibility/12/header2.h"
+]],
+    [[]])
+  -- S0 c_ffi_declaration_compatibility_spec.lua@234: completes only the redeclared object without mutating its array typedef
+  out:module([[foreign import "c_ffi_declaration_compatibility/13/header1.h"
+foreign import "c_ffi_declaration_compatibility/13/header2.h"
+]],
+    [[]])
+  out:module([[foreign import "c_ffi_declaration_compatibility/14/header1.h"
+foreign import "c_ffi_declaration_compatibility/14/header2.h"
+]],
+    [[]])
+  -- S0 c_ffi_declaration_compatibility_spec.lua@252: completes nested pointer and function arrays without mutating other uses
+  out:module([[foreign import "c_ffi_declaration_compatibility/15/header1.h"
+foreign import "c_ffi_declaration_compatibility/15/header2.h"
+]],
+    [[]])
+  -- S0 c_ffi_declaration_compatibility_spec.lua@273: retains exact pointer, array, and function declarator ordering
+  out:module([[foreign import "c_ffi_declaration_compatibility/16/header1.h"
+]],
+    [[]])
+  -- S0 c_ffi_declaration_compatibility_spec.lua@300: adjusts matrix and bare callback parameters to their pointer forms
+  out:module([[foreign import "c_ffi_declaration_compatibility/17/header1.h"
+foreign import "c_ffi_declaration_compatibility/17/header2.h"
+]],
+    [[]])
+  -- S0 c_ffi_declaration_compatibility_spec.lua@320: preserves qualified nonvoid and void returns through typedefs
+  out:module([[foreign import "c_ffi_declaration_compatibility/18/header1.h"
+foreign import "c_ffi_declaration_compatibility/18/header2.h"
+]],
+    [[]])
+  -- S0 c_ffi_declaration_compatibility_spec.lua@334: accepts nested aliased callbacks in direct, array, and returned value paths
+  out:module([[foreign import "c_ffi_declaration_compatibility/19/header1.h"
+local function use()
+    ffi.ffi_take_callback(ffi.ffi_get_callback())
+    ffi.ffi_take_callback(ffi.ffi_callbacks[0])
+    ffi.ffi_take_callback(ffi.ffi_direct)
+    ffi.ffi_take_factory(ffi.ffi_get_factory())
+    ffi.ffi_take_pointer(ffi.ffi_get_pointer())
+end
+]],
+    [[]])
+  -- S0 c_ffi_declaration_compatibility_spec.lua@363: accepts callback parameter qualification and incomplete array compatibility
+  out:module([[foreign import "c_ffi_declaration_compatibility/20/header1.h"
+local function use()
+    ffi.ffi_take(ffi.ffi_get())
+    ffi.ffi_take_array(ffi.ffi_get_array())
+end
+]],
+    [[]])
+  -- S0 c_ffi_declaration_compatibility_spec.lua@395: accepts C-equivalent enum and numeric bounds
+  out:module([[foreign import "c_ffi_declaration_compatibility/21/header1.h"
+foreign import "c_ffi_declaration_compatibility/21/header2.h"
+]],
+    [[]])
+  out:module([[foreign import "c_ffi_declaration_compatibility/22/header1.h"
+foreign import "c_ffi_declaration_compatibility/22/header2.h"
+]],
+    [[]])
+  out:module([[foreign import "c_ffi_declaration_compatibility/23/header1.h"
+foreign import "c_ffi_declaration_compatibility/23/header2.h"
+]],
+    [[]])
+  out:module([[foreign import "c_ffi_declaration_compatibility/24/header1.h"
+foreign import "c_ffi_declaration_compatibility/24/header2.h"
+]],
+    [[]])
+  out:module([[foreign import "c_ffi_declaration_compatibility/25/header1.h"
+foreign import "c_ffi_declaration_compatibility/25/header2.h"
+]],
+    [[]])
+  -- S0 c_ffi_declaration_compatibility_spec.lua@401: lets earlier macros suppress later declarations before type conversion
+  out:module([[foreign import "c_ffi_declaration_compatibility/26/header1.h"
+foreign import "c_ffi_declaration_compatibility/26/header2.h"
+foreign import "c_ffi_declaration_compatibility/26/header3.h"
+]],
+    [[]])
+  -- S0 c_ffi_declaration_compatibility_spec.lua@417: uses final redefinition and undef state for macro members
+  out:module([[foreign import "c_ffi_declaration_compatibility/27/header1.h"
+foreign import "c_ffi_declaration_compatibility/27/header2.h"
+            function number(): float return ffi.FFI_REDEFINED end
+]],
+    [[]])
+  -- S0 c_ffi_declaration_compatibility_spec.lua@450: uses only the active conditional declaration of a shared C name
+  out:module([[foreign import "c_ffi_declaration_compatibility/29/header1.h"
+foreign import "c_ffi_declaration_compatibility/29/header2.h"
+foreign import "c_ffi_declaration_compatibility/29/header3.h"
+]],
+    [[]])
+  -- S0 c_ffi_declaration_compatibility_spec.lua@459: keeps distinct anonymous aliases when one conflicting object is suppressed
+  out:module([[foreign import "c_ffi_declaration_compatibility/30/header1.h"
+foreign import "c_ffi_declaration_compatibility/30/header2.h"
+]],
+    [[]])
+  -- S0 c_ffi_declaration_compatibility_spec.lua@475: parses one guarded anonymous definition through repeated real includes
+  out:module([[foreign import "c_ffi_declaration_compatibility/31/header1.h"
+foreign import "c_ffi_declaration_compatibility/31/header2.h"
+foreign import "c_ffi_declaration_compatibility/31/header3.h"
+]],
+    [[]])
+  -- S0 c_ffi_declaration_compatibility_spec.lua@496: honors pragma once for repeated inclusion of the same authored header
+  out:module([[foreign import "c_ffi_declaration_compatibility/32/header1.h"
+foreign import "c_ffi_declaration_compatibility/32/header2.h"
+foreign import "c_ffi_declaration_compatibility/32/header3.h"
+]],
+    [[]])
+  -- S0 c_ffi_declaration_compatibility_spec.lua@510: shares an anonymous union only among declarators of that definition
+  out:module([[foreign import "c_ffi_declaration_compatibility/33/header1.h"
+]],
+    [[]])
+  -- S0 c_ffi_declaration_compatibility_spec.lua@523: keeps incompatible callback signatures strict at direct argument boundaries
+  out:module([[foreign import "c_ffi_declaration_compatibility/34/header1.h"
+local function use()
+    ffi.ffi_take_callback(ffi.ffi_get_callback())
+end
+]],
+    [[test.titan:3:27: type error: types in argument 1 of call to function 'ffi.ffi_take_callback' do not match, expected foreign ffi_const_callback but found foreign ffi_mutable_callback
+]])
+  -- S0 c_ffi_declaration_compatibility_spec.lua@541: keeps a guarded prototype-local tag out of the file-scope namespace
+  out:module([[foreign import "c_ffi_declaration_compatibility/35/header1.h"
+foreign import "c_ffi_declaration_compatibility/35/header2.h"
+foreign import "c_ffi_declaration_compatibility/35/header3.h"
+]],
+    [[]])
+  -- S0 c_ffi_declaration_compatibility_spec.lua@576: rejects old-style promotion conflicts in the combined context
+  out:module([[foreign import "c_ffi_declaration_compatibility/36/header1.h"
+foreign import "c_ffi_declaration_compatibility/36/header2.h"
+]],
+    [[<FIXTURES>/c_ffi_declaration_compatibility/36/header2.h:1:12: conflicting types for 'ffi_conflict'
+]])
+  out:module([[foreign import "c_ffi_declaration_compatibility/37/header1.h"
+foreign import "c_ffi_declaration_compatibility/37/header2.h"
+]],
+    [[<FIXTURES>/c_ffi_declaration_compatibility/37/header2.h:1:12: redeclaration of 'ffi_conflict' with a different type: 'int' vs 'const int'
+]])
+  out:module([[foreign import "c_ffi_declaration_compatibility/38/header1.h"
+foreign import "c_ffi_declaration_compatibility/38/header2.h"
+]],
+    [[<FIXTURES>/c_ffi_declaration_compatibility/38/header2.h:1:12: conflicting types for 'ffi_conflict'
+]])
+  out:module([[foreign import "c_ffi_declaration_compatibility/39/header1.h"
+foreign import "c_ffi_declaration_compatibility/39/header2.h"
+]],
+    [[<FIXTURES>/c_ffi_declaration_compatibility/39/header2.h:1:16: typedef redefinition with different types ('double' vs 'int')
+]])
+  out:module([[foreign import "c_ffi_declaration_compatibility/40/header1.h"
+foreign import "c_ffi_declaration_compatibility/40/header2.h"
+]],
+    [[<FIXTURES>/c_ffi_declaration_compatibility/40/header2.h:1:61: typedef redefinition with different types ('struct ffi_second' vs 'struct ffi_first')
+]])
+  out:module([[foreign import "c_ffi_declaration_compatibility/41/header1.h"
+foreign import "c_ffi_declaration_compatibility/41/header2.h"
+]],
+    [[<FIXTURES>/c_ffi_declaration_compatibility/41/header2.h:1:31: typedef redefinition with different types ('struct ffi_conflict' vs 'struct ffi_conflict')
+]])
+  out:module([[foreign import "c_ffi_declaration_compatibility/42/header1.h"
+foreign import "c_ffi_declaration_compatibility/42/header2.h"
+]],
+    [[<FIXTURES>/c_ffi_declaration_compatibility/42/header2.h:1:12: conflicting types for 'ffi_conflict'
+]])
+  out:module([[foreign import "c_ffi_declaration_compatibility/43/header1.h"
+foreign import "c_ffi_declaration_compatibility/43/header2.h"
+]],
+    [[<FIXTURES>/c_ffi_declaration_compatibility/43/header2.h:1:12: redeclaration of 'ffi_conflict' with a different type: 'int[4]' vs 'int[3]'
+]])
+  out:module([[foreign import "c_ffi_declaration_compatibility/44/header1.h"
+foreign import "c_ffi_declaration_compatibility/44/header2.h"
+]],
+    [[<FIXTURES>/c_ffi_declaration_compatibility/44/header2.h:1:8: redefinition of 'ffi_conflict'
+]])
+  out:module([[foreign import "c_ffi_declaration_compatibility/45/header1.h"
+foreign import "c_ffi_declaration_compatibility/45/header2.h"
+]],
+    [[<FIXTURES>/c_ffi_declaration_compatibility/45/header2.h:1:7: redefinition of 'ffi_conflict'
+]])
+  out:module([[foreign import "c_ffi_declaration_compatibility/46/header1.h"
+foreign import "c_ffi_declaration_compatibility/46/header2.h"
+]],
+    [[<FIXTURES>/c_ffi_declaration_compatibility/46/header2.h:1:6: redefinition of 'ffi_conflict'
+]])
+  -- S0 c_ffi_declaration_compatibility_spec.lua@581: rejects a header guard explicitly invalidated before another include
+  out:module([[foreign import "c_ffi_declaration_compatibility/47/header1.h"
+foreign import "c_ffi_declaration_compatibility/47/header2.h"
+]],
+    [[<FIXTURES>/c_ffi_declaration_compatibility/47/header1.h:3:31: typedef redefinition with different types ('struct ffi_conflict' vs 'struct ffi_conflict')
+]])
+  -- S0 c_ffi_declaration_compatibility_spec.lua@593: preserves repeated directives so a state-changing header can conflict
+  out:module([[foreign import "c_ffi_declaration_compatibility/48/header1.h"
+foreign import "c_ffi_declaration_compatibility/48/header1.h"
+]],
+    [[<FIXTURES>/c_ffi_declaration_compatibility/48/header1.h:5:13: redeclaration of 'ffi_conflict' with a different type: 'long' vs 'int'
+]])
+  -- S0 c_ffi_declaration_compatibility_spec.lua@608: validates one module baseline without per-name reconciliation probes
+  out:module([[foreign import "c_ffi_declaration_compatibility/608/header1.h"
+foreign import "c_ffi_declaration_compatibility/608/header2.h"
+
+function run(): integer
+  return ffi.ffi_first(1) + ffi.ffi_second(2)
+end
+]],
+    [[]])
+  if out.text ~= "" then raise out.text end
+end

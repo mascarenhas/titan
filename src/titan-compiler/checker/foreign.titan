@@ -72,7 +72,10 @@ local function State:headers(config: ForeignConfig?, catalog: cmodel.Answer?, pr
     case decls[i].kind
     when c_alias(name, annotation) then
       const aliases = self:foreign_unit().aliases
-      if aliases[name.text] then self:problem(name.span, "DuplicateCAlias", "duplicate foreign type '" .. name.text .. "'")
+      const previous? = aliases[name.text]
+      if previous then
+        self:problem(decls[i].span, "DuplicateCAlias", "duplicate foreign type alias for " .. name.text .. ", previous one at " ..
+                     location(previous.name.span))
       else aliases[name.text] = ForeignAlias(name, annotation, false, false, nil) end
     when import_header(path, literal) then
       const unit = self:foreign_unit()
@@ -298,5 +301,91 @@ local function ForeignUnit:finish(state: State)
       elseif not q.type_only or c_prototype(decl.ty) then state:need_layout(decl.ty, q.span) end
     end
     i = i + 1
+  end
+end
+
+-- An ordinary import names header C declarations by identity but carries no
+-- headers, so the importing module must see each one itself through its own
+-- foreign imports. A source import inherits its provider's headers instead.
+local function State:imported_declaration(raw: cmodel.CType, name: string, edge: CImport,
+                                          seen: {string: boolean}): boolean
+  if seen[name] then return true end
+  seen[name] = true
+  const unit? = self.c
+  if unit and #unit.headers > 0 then
+    -- An unanswered question waits for the C service, which reports a name
+    -- missing from this module's headers itself.
+    const decl? = self:question(cmodel.Query.type_name(name, edge.span))
+    if not decl or decl.ty:same(raw) or cmodel.normalized(decl.ty):same(raw) then return true end
+  end
+  self:problem(edge.span, "ImportedCType", "imported C declaration '" .. types.Type.foreign(raw):display() ..
+               "' from module '" .. edge.provider .. "' is not visible with its original identity and layout; " ..
+               "foreign import its declaring header or use an explicit .titan source import")
+  return false
+end
+
+-- The compiler provides lua_State from the pack's own Lua headers to every module.
+local function provided(origin: cmodel.Origin): boolean
+  return origin.name == "lua_State" and strings.sub(origin.root, 33, 37) == "pack:"
+end
+
+local function State:imported_c(raw: cmodel.CType, edge: CImport, seen: {string: boolean})
+  case raw
+  when qualified(item) then self:imported_c(item, edge, seen)
+  when pointer(item) then self:imported_c(item, edge, seen)
+  when array(item) then self:imported_c(item, edge, seen)
+  when function_type(proto) then
+    for i = 1, #proto.inputs do self:imported_c(proto.inputs[i], edge, seen) end
+    self:imported_c(proto.result, edge, seen)
+  when typedef(origin, base) then
+    if provided(origin) or self:imported_declaration(raw, origin.name, edge, seen) then self:imported_c(base, edge, seen) end
+  when tag(origin, _, _, builtin) then
+    if not builtin and not provided(origin) and origin.name ~= "" and strings.sub(origin.name, 1, 1) ~= "@" then
+      self:imported_declaration(raw, origin.name, edge, seen)
+    end
+  end
+end
+
+local function State:imported_type(ty: types.Type, edge: CImport, seen: {string: boolean})
+  case ty
+  when foreign(raw) then self:imported_c(raw, edge, seen)
+  when owned(raw) then self:imported_c(raw, edge, seen)
+  when option(inner) then self:imported_type(inner, edge, seen)
+  when array(_, item) then self:imported_type(item, edge, seen)
+  when map(key, item) then
+    self:imported_type(key, edge, seen)
+    self:imported_type(item, edge, seen)
+  when callable(sig) then self:imported_signature(sig, edge, seen)
+  when nominal(_, args) then for i = 1, #args do self:imported_type(args[i], edge, seen) end
+  end
+end
+
+local function State:imported_signature(sig: types.Signature, edge: CImport, seen: {string: boolean})
+  for i = 1, #sig.inputs do self:imported_type(sig.inputs[i], edge, seen) end
+  for i = 1, #sig.results do self:imported_type(sig.results[i], edge, seen) end
+  if sig.vararg then self:imported_type(sig.vararg, edge, seen) end
+  if sig.flex then self:imported_type(sig.flex, edge, seen) end
+end
+
+local function State:imported_declarations(edge: CImport)
+  const seen: {string: boolean} = {}
+  for i = 1, #edge.exports do
+    case edge.exports[i]
+    when func(callable) then self:imported_signature(callable.declared, edge, seen)
+    when variable(_, ty) then self:imported_type(ty, edge, seen)
+    when record_type(_, fields, _, constructor) then
+      for j = 1, #fields do self:imported_type(fields[j].ty, edge, seen) end
+      if constructor then self:imported_signature(constructor.declared, edge, seen) end
+    when union_type(_, variants) then
+      for j = 1, #variants do
+        const parts = variants[j].parts
+        for k = 1, #parts do self:imported_type(parts[k].ty, edge, seen) end
+      end
+    when interface_type(_, fields, methods) then
+      for j = 1, #fields do self:imported_type(fields[j].ty, edge, seen) end
+      for j = 1, #methods do self:imported_signature(methods[j].declared, edge, seen) end
+    when alias(_, target) then self:imported_type(target, edge, seen)
+    when raw(entry) then self:imported_c(cmodel.CType.function_type(entry.prototype), edge, seen)
+    end
   end
 end

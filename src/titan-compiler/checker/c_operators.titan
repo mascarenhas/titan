@@ -10,24 +10,98 @@ end
 local const signed_ranks = {"int", "long", "long long"}
 local const unsigned_ranks = {"unsigned int", "unsigned long", "unsigned long long"}
 
-local function State:numeral_type(span: source.Span, n: integer, spelling: string, expected: types.Type?): cmodel.CType?
-  const target? = as_foreign(expected)
-  if target then
-    case cmodel.normalized(target)
-    when integer(_, bits, signed) then if integer_fits(n, bits, signed) then return target end
-    when plain_char(signed) then if integer_fits(n, 8, signed) then return target end
+local function hexadecimal(spelling: string): boolean
+  const prefix = strings.sub(spelling, 1, 2)
+  return prefix == "0x" or prefix == "0X"
+end
+
+-- A numeral written with only digits is a C integer token, even when its
+-- value is too large for a Lua integer.
+local function integer_token(spelling: string): boolean
+  const hex = hexadecimal(spelling)
+  const first = hex and 3 or 1
+  if first > #spelling then return false end
+  for i = first, #spelling do
+    const byte = strings.byte(spelling, i)
+    const digit = byte >= 48 and byte <= 57
+    const letter = hex and ((byte >= 97 and byte <= 102) or (byte >= 65 and byte <= 70))
+    if not digit and not letter then return false end
+  end
+  return true
+end
+
+-- The exact value of a C integer token as an unsigned 64-bit pattern, or nil
+-- when it does not fit 64 bits.
+local function magnitude(spelling: string): integer?
+  local base, first, limit = 10, 1, 0x1999999999999999
+  if hexadecimal(spelling) then base, first, limit = 16, 3, 0x0FFFFFFFFFFFFFFF end
+  local value = 0
+  for i = first, #spelling do
+    const byte = strings.byte(spelling, i)
+    local digit = byte - 48
+    if byte >= 97 then digit = byte - 87 elseif byte >= 65 then digit = byte - 55 end
+    if math.ult(limit, value) then return nil end
+    const next = value * base + digit
+    if math.ult(next, digit) then return nil end
+    value = next
+  end
+  return value
+end
+
+-- Whether a value of `size` (an unsigned pattern), negated when `negative`,
+-- lies in the range of a C integer type.
+local function magnitude_fits(size: integer, negative: boolean, bits: integer, signed: boolean): boolean
+  if size == 0 then return true end
+  if not signed then return not negative and (bits >= 64 or math.ult(size, 1 << bits)) end
+  const limit = 1 << (bits - 1)
+  if negative then return not math.ult(limit, size) end
+  return math.ult(size, limit)
+end
+
+-- C99 gives a decimal token the signed candidates and a hexadecimal token the
+-- unsigned ones as well, in rank order.
+local function State:numeral_type(span: source.Span, spelling: string): cmodel.CType?
+  const nondecimal = hexadecimal(spelling)
+  const size? = magnitude(spelling)
+  if size then
+    for i = 1, #signed_ranks do
+      const scalar = self.destination.runtime_layout:scalar(signed_ranks[i])
+      if magnitude_fits(size, false, scalar.bits, true) then return self:c_builtin(signed_ranks[i], span) end
+      if nondecimal and magnitude_fits(size, false, scalar.bits, false) then
+        return self:c_builtin(unsigned_ranks[i], span)
+      end
     end
   end
-  const hex = strings.sub(spelling, 1, 2)
-  const nondecimal = hex == "0x" or hex == "0X"
-  for i = 1, #signed_ranks do
-    const scalar = self.destination.runtime_layout:scalar(signed_ranks[i])
-    if n >= 0 and integer_fits(n, scalar.bits, true) then return self:c_builtin(signed_ranks[i], span) end
-    if nondecimal and (scalar.bits == 64 or integer_fits(n, scalar.bits, false)) then
-      return self:c_builtin(unsigned_ranks[i], span)
-    end
+  const candidates = nondecimal and "int, unsigned int, long, unsigned long, long long, unsigned long long" or
+                     "int, long, long long"
+  self:problem(span, "CNumeral", "C integer literal '" .. spelling .. "' does not fit any C99 candidate type (" ..
+               candidates .. ")")
+  return nil
+end
+
+-- An integer token, negated when `negative`, as a constant of the C integer
+-- type `target` when its value lies in that type. An enum keeps its identity.
+local function contextual_integer(spelling: string, negative: boolean, target: cmodel.CType): types.Constant?
+  const size? = magnitude(spelling)
+  if not size then return nil end
+  local fits = false
+  case cmodel.normalized(target)
+  when integer(_, bits, signed) then fits = magnitude_fits(size, negative, bits, signed)
+  when plain_char(signed) then fits = magnitude_fits(size, negative, 8, signed)
+  when c_bool() then fits = magnitude_fits(size, negative, 1, false)
   end
-  self:problem(span, "CNumeral", "integer literal out of range for the target C implementation")
+  if not fits then return nil end
+  return types.Constant.integer(negative and -size or size)
+end
+
+-- A finite floating numeral as a constant of the C floating type `target`
+-- when it does not overflow that type.
+local function contextual_float(n: float, target: cmodel.CType): types.Constant?
+  case cmodel.normalized(target) when floating(format) then
+    local limit = 1.7976931348623157e308
+    case format when f32() then limit = 3.4028234663852886e38 end
+    if n == n and -limit <= n and n <= limit then return types.Constant.float(n) end
+  end
   return nil
 end
 
@@ -97,7 +171,7 @@ local function State:operand_type(expr: Expression, literal: syntax.Expr?): cmod
   when integer() then
     if literal then
       case literal.kind when literal(item) then
-        case item when integer(n, spelling) then return self:numeral_type(expr.span, n, spelling) end
+        case item when integer(_, spelling) then return self:numeral_type(expr.span, spelling) end
       end
     end
     return self:c_builtin("lua_Integer", expr.span)
@@ -131,11 +205,34 @@ local function pointer_item(ty: cmodel.CType?): cmodel.CType?
   return nil
 end
 
+-- C compatibility (C11 6.2.7) of the types a function pointer reaches: each
+-- parameter is compared without its own qualifiers, and an array of unknown
+-- extent is compatible with one of known extent.
+local function c_compatible(a: cmodel.CType, b: cmodel.CType): boolean
+  if a:same(b) then return true end
+  const x, x_const, x_volatile = cmodel.normalized(a)
+  const y, y_const, y_volatile = cmodel.normalized(b)
+  if x_const ~= y_const or x_volatile ~= y_volatile then return false end
+  case x
+  when pointer(p) then case y when pointer(q) then return c_compatible(p, q) end
+  when array(p, n) then case y when array(q, m) then return (n == nil or m == nil or n == m) and c_compatible(p, q) end
+  when function_type(f) then
+    case y when function_type(g) then
+      if #f.inputs ~= #g.inputs or f.variadic ~= g.variadic or not c_compatible(f.result, g.result) then return false end
+      for i = 1, #f.inputs do
+        if not c_compatible(unqualified(f.inputs[i]), unqualified(g.inputs[i])) then return false end
+      end
+      return true
+    end
+  else return x:same(y) end
+  return false
+end
+
 local function pointer_conversion(from: cmodel.CType, to: cmodel.CType, written: boolean): boolean
   const a?, b? = pointer_item(from), pointer_item(to)
   if not a or not b then return false end
   if function_pointer(a) or function_pointer(b) then
-    return a:same(b) or (written and (c_void(a) or c_void(b)))
+    return c_compatible(a, b) or (written and (c_void(a) or c_void(b)))
   end
   const source_type, immutable, volatile = cmodel.normalized(a)
   const target, readonly, target_volatile = cmodel.normalized(b)
@@ -152,8 +249,9 @@ local function Frame:c_pointer_op(span: source.Span, op: syntax.BinaryOp, a: Exp
     case op when eq() then equality = true when ne() then equality = true end
     local valid = false
     if p and q then
+      -- Ordering needs a complete object type; `void` has none.
       if function_pointer(p) or function_pointer(q) then valid = equality and p:same(q)
-      else valid = equality or cmodel.normalized(p):same(cmodel.normalized(q)) end
+      else valid = equality or (not c_void(p) and cmodel.normalized(p):same(cmodel.normalized(q))) end
     elseif equality then
       if p and b.ty:same(nil_type) then r, valid = l, true
       elseif q and a.ty:same(nil_type) then l, valid = r, true end

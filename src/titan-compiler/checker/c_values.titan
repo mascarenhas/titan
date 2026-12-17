@@ -62,6 +62,16 @@ local function State:check_c_receiver(base: Expression, at: source.Span, address
   if readonly then self:problem(at, "ConstCField", "cannot modify a const C object") end
 end
 
+-- Clang reports a C array as a nonmodifiable lvalue because it cannot be
+-- assigned whole; its storage is writable unless its elements are const.
+local function c_object_readonly(ty: cmodel.CType, readonly: boolean): boolean
+  case cmodel.normalized(ty) when array(element) then
+    const _, immutable = cmodel.normalized(element)
+    return immutable
+  end
+  return readonly
+end
+
 -- A by-value member read drops its top-level qualifiers. For a write or a
 -- writable borrow, walk the actual places back to the storage declaration.
 local function State:check_c_storage(expr: Expression, at: source.Span, address: boolean?)
@@ -87,7 +97,9 @@ local function State:check_c_storage(expr: Expression, at: source.Span, address:
       return
     when c_value(declaration) then
       case declaration.category when lvalue(readonly) then
-        if readonly then self:problem(at, "ConstCField", "cannot mutate inline storage of a const C object") end
+        if c_object_readonly(declaration.ty, readonly) then
+          self:problem(at, "ConstCField", "cannot mutate inline storage of a const C object")
+        end
         return
       end
     when c_field(base, field) then
@@ -100,7 +112,8 @@ local function State:check_c_storage(expr: Expression, at: source.Span, address:
     self:problem(at, "TemporaryCField", "a C struct literal is a temporary; bind it to a local to assign its members")
     return
   end
-  self:problem(at, "TemporaryCField", "cannot assign to a field of a temporary by-value C aggregate")
+  self:problem(at, "TemporaryCField", "C assignment receiver must have persistent storage; expression of type '" ..
+               expr.ty:display() .. "' is a by-value C aggregate")
 end
 
 local function Frame:c_member(base: Expression, ty: cmodel.CType, name: syntax.Identifier, write: boolean): Access?
@@ -117,7 +130,12 @@ local function Frame:c_member(base: Expression, ty: cmodel.CType, name: syntax.I
   end
   const layout? = self.state:c_layout(ty, name.span)
   if not layout then
-    self.state:problem(name.span, "InvalidCMember", "trying to access a member of value of type '" .. base.ty:display() .. "'")
+    local reason = ""
+    case cmodel.normalized(ty) when tag(_, _, complete) then
+      if not complete then reason = " because its definition is incomplete or not yet visible" end
+    end
+    self.state:problem(name.span, "InvalidCMember", "field '" .. name.text .. "' not found in C type '" ..
+                       types.Type.foreign(ty):display() .. "'" .. reason)
     return nil
   end
   const field? = self.state:c_field(layout, ty, name)

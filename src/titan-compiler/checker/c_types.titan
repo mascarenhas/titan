@@ -43,6 +43,39 @@ local function c_void(ty: cmodel.CType): boolean
   case cmodel.normalized(ty) when void_type() then return true else return false end
 end
 
+-- A value kept in a Lua slot (behind an Option, in a module variable or in an
+-- Interface field) needs a TValue form. C scalars, pointers, owned storage and
+-- Lua's own TValue have one; C aggregates, arrays and functions do not.
+local function tvalue_representable(ty: types.Type): boolean
+  case ty
+  when foreign(raw) then
+    case cmodel.normalized(raw)
+    when integer() then return true
+    when plain_char() then return true
+    when c_bool() then return true
+    when floating() then return true
+    when pointer() then return true
+    when tag(_, kind) then
+      case kind when c_enum() then return true end
+      return lua_tag(raw, "TValue")
+    end
+    return false
+  when option(inner) then return tvalue_representable(inner)
+  end
+  return true
+end
+
+-- A GC object whose own address a written `as foreign *void` exposes.
+local function gc_identity(ty: types.Type): boolean
+  case ty
+  when nominal() then return true
+  when array() then return true
+  when map() then return true
+  when callable() then return true
+  end
+  return false
+end
+
 local function c_pointer_type(proto: cmodel.Prototype): cmodel.CType
   return cmodel.CType.pointer(cmodel.CType.function_type(proto))
 end
@@ -69,6 +102,11 @@ local function State:c_type(written: syntax.TypeSyntax): cmodel.CType?
     if immutable then return cmodel.CType.array(cmodel.CType.qualified(item, true, false), nil) end
     return cmodel.CType.array(item, nil)
   when c_function(inputs, result, variadic) then
+    -- A written C function type is a fixed prototype; C variadics come only from headers.
+    if variadic then
+      self:problem(written.span, "ForeignVariadic", "foreign function type cannot have variadic parameters")
+      return nil
+    end
     const types_in: {cmodel.CType}, names: {string} = {}, {}
     for i = 1, #inputs do
       const ty? = self:c_parameter(inputs[i])
@@ -100,9 +138,13 @@ local function State:c_annotation(written: syntax.TypeSyntax, object: syntax.Ide
     else self:problem(written.span, "VoidValue", "void is not a value type") end
     return nil
   end
-  case cmodel.normalized(ty) when tag(origin, _, complete) then
+  case cmodel.normalized(ty) when tag(origin, kind, complete) then
     if not complete then
-      self:problem(written.span, "IncompleteType", "incomplete C type '" .. origin.name .. "'")
+      if object then
+        self:problem(written.span, "IncompleteType", "declaration of local variable '" .. object.text ..
+                     "' requires complete C " .. tag_kind(kind) .. " type '" .. types.Type.foreign(ty):display() ..
+                     "', but its definition is incomplete or not yet visible")
+      else self:problem(written.span, "IncompleteType", "incomplete C type '" .. origin.name .. "'") end
       return nil
     end
   end

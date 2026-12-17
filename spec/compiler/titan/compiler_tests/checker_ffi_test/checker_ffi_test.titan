@@ -995,7 +995,7 @@ function test_foreign_diagnostics(_: test.Context)
   test.assert(duplicate:format() == "app.titan:2:42: type error: field 'x' is set more than once in this C struct literal")
   const missing = reject("function f() local p = foreign Pair {bad=2} end", "MissingCField")
   test.assert(missing:format() == "app.titan:2:38: type error: field 'bad' not found in C type 'foreign Pair'")
-  reject("function test() const x: foreign int = 0 ffi.write_then_jump(x,x) end", "TypeMismatch")
+  reject("function test() const x: foreign int = 0 ffi.write_then_jump(x,x) end", "ConstAddress")
   reject("function f() local p = foreign Packed {count=3} p.count = 3 end", "ConstCField")
   const direct = reject("function f() const p = foreign Pair { x=3, d=2.5 } p.x = 4 end", "ConstCField")
   const nested = reject("function f() const o = foreign Large {} o.p.x = 4 end", "ConstCField")
@@ -1243,13 +1243,41 @@ local function Mismatches:case(body: string, wanted: string)
   self:same(body, callable_problems(body), wanted)
 end
 
--- A module the case imports through a direct ".titan" edge.
+-- A module a case imports, listed before any module that imports it.
 local record Provider
   const name: string
   const text: string
 end
 
--- Every diagnostic of a module over its source-visible providers, one line each.
+-- The imports a module writes, from the providers checked before it: a
+-- ".titan" edge sees the provider's source, any other its public interface.
+local function written_imports(tree: syntax.ModuleSyntax, done: {string: checker.CheckedModule}):
+    const {checker.Imported}
+  const imports: {checker.Imported} = {}
+  for i = 1, #tree.declarations do
+    case tree.declarations[i].kind
+    when import_module(_, path) then
+      const name, required = syntax.normalize_import(path)
+      const provider? = done[name]
+      if not provider then raise "provider '" .. name .. "' must precede its importers" end
+      if required then imports[#imports + 1] = provider:source_view()
+      else imports[#imports + 1] = checker.Imported.public(provider:declared_interface()) end
+    end
+  end
+  return imports as const {checker.Imported}
+end
+
+-- Expected diagnostics name fixture headers through `<FIXTURES>`.
+local function located(text: string): string
+  const root = setting("FIXTURES")
+  local out, at = "", 1
+  while true do
+    const first?, last? = strings.find(text, "<FIXTURES>", at)
+    if not first or not last then return out .. strings.sub(text, at) end
+    out, at = out .. strings.sub(text, at, first - 1) .. root, last + 1
+  end
+end
+
 -- The issues of a check, including a C query rejected before checking.
 local function outcome(tree: syntax.ModuleSyntax, imports: const {checker.Imported}): const {diagnostic.Issue}
   const service = client()
@@ -1263,15 +1291,20 @@ local function outcome(tree: syntax.ModuleSyntax, imports: const {checker.Import
   end
 end
 
+-- Every diagnostic of a module over its providers, one line each.
 local function Mismatches:module(text: string, wanted: string, providers: (const {Provider})?)
-  const imports: {checker.Imported} = {}
+  const done: {string: checker.CheckedModule} = {}
   if providers then
-    for i = 1, #providers do imports[i] = checked(inspect(parse(providers[i].name, providers[i].text), {})):source_view() end
+    for i = 1, #providers do
+      const tree = parse(providers[i].name, providers[i].text)
+      done[providers[i].name] = checked(inspect(tree, written_imports(tree, done)))
+    end
   end
-  const issues = outcome(parse("test", text), imports as const {checker.Imported})
+  const tree = parse("test", text)
+  const issues = outcome(tree, written_imports(tree, done))
   local got = ""
   for i = 1, #issues do got = got .. message(issues[i]) .. "\n" end
-  self:same(text, got, wanted)
+  self:same(text, got, located(wanted))
 end
 
 -- C functions and C variadics at Titan's callable boundaries: decay only to
@@ -2409,7 +2442,7 @@ foreign import "not_a_header_file"
   -- S0 checker_spec.lua@2079
   out:module([[foreign import "bare_define.h"
 ]],
-             setting("FIXTURES") .. "/bare_define.h:2:8: macro name missing\n", nil)
+             "<FIXTURES>/bare_define.h:2:8: macro name missing\n", nil)
   -- S0 checker_spec.lua@2122
   out:module([[foreign import "stdio.h"
 ]],

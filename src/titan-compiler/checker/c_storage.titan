@@ -1,24 +1,28 @@
 -- A carrier is evidence for this compilation, not a public portable enum.
--- The declared ABI graph includes every wrapper and callback signature.
-local function private_c_graph(raw: cmodel.CType): boolean
+-- The declared ABI graph includes every wrapper and callback signature. An
+-- aggregate with a flexible array member has no fixed extent to describe,
+-- even behind a pointer.
+local function State:private_c_graph(raw: cmodel.CType, at: source.Span): boolean
   case raw
   when tag(origin, kind) then
     case kind when c_enum() then return true end
-    return origin.name == "" or strings.sub(origin.name, 1, 1) == "@"
-  when qualified(item) then return private_c_graph(item)
-  when pointer(item) then return private_c_graph(item)
-  when typedef(_, base) then return private_c_graph(base)
-  when array(item) then return private_c_graph(item)
+    if origin.name == "" or strings.sub(origin.name, 1, 1) == "@" then return true end
+    const layout? = self:c_layout(raw, at)
+    return layout ~= nil and has_flexible_member(layout)
+  when qualified(item) then return self:private_c_graph(item, at)
+  when pointer(item) then return self:private_c_graph(item, at)
+  when typedef(_, base) then return self:private_c_graph(base, at)
+  when array(item) then return self:private_c_graph(item, at)
   when function_type(proto) then
     if proto.variadic then return true end
-    for i = 1, #proto.inputs do if private_c_graph(proto.inputs[i]) then return true end end
-    return private_c_graph(proto.result)
+    for i = 1, #proto.inputs do if self:private_c_graph(proto.inputs[i], at) then return true end end
+    return self:private_c_graph(proto.result, at)
   end
   return false
 end
 
 local function State:public_c(at: source.Span, raw: cmodel.CType)
-  if private_c_graph(raw) then
+  if self:private_c_graph(raw, at) then
     self:problem(at, "PrivateCType", "cannot export C FFI type '" .. types.Type.foreign(raw):display() ..
                  "' from Titan module '" .. self.module.name ..
                  "'; this non-portable header-defined type remains local to modules that import its header")

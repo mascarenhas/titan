@@ -29,11 +29,13 @@ const cases = mode
     'original_interior_owners_survive_reassignment', 'plain_character', 'projected_call_owners', 'promoted_storage',
     'raw_automatic_extent_and_character_array', 'raw_numeric_loop', 'rvalue_field_const_address', 'scope_adoption',
     'stable_subobject_address', 'variadic_witness']
-  : ['aggregate_plans', 'c_completion', 'callable_c_boundaries', 'callback_and_aliases', 'character_identity', 'checker_c_cases', 'closed_completion', 'counter_calls',
-    'foreign_diagnostics', 'generic_transient_argument', 'initializer_c_cases', 'interface_c_signatures',
-    'named_available', 'named_bad_labels', 'named_indirect', 'named_positional_arity', 'named_record_omissions',
-    'named_unavailable', 'named_variadic', 'qualified_storage', 'query_recovery', 'semantic_c_cases',
-    'transitive_copies', 'variadic_and_layout_closure', 'wide_enum_carriers'];
+  : ['aggregate_plans', 'c_completion', 'c_ffi_cases', 'callable_c_boundaries', 'callback_and_aliases',
+    'character_identity', 'checker_c_cases', 'closed_completion', 'counted_string_cases', 'counter_calls',
+    'declaration_compatibility_cases', 'foreign_diagnostics', 'foreign_function_cases', 'foreign_type_alias_cases',
+    'generic_transient_argument', 'initializer_c_cases', 'interface_c_signatures', 'named_available',
+    'named_bad_labels', 'named_indirect', 'named_positional_arity', 'named_record_omissions', 'named_unavailable',
+    'named_variadic', 'owned_type_cases', 'qualified_storage', 'query_recovery', 'semantic_c_cases',
+    'tag_name_cases', 'transitive_copies', 'variadic_and_layout_closure', 'wide_enum_carriers'];
 const expected = cases.map(name => `${suite}.test_${name}`);
 
 function check(host, destination, status, output) {

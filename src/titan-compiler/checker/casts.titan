@@ -82,14 +82,7 @@ local function State:written(from: types.Type, to: types.Type, span: source.Span
     return types.Adjustment.scalar(types.Conversion.foreign(target))
   end
   const item? = pointer_item(target)
-  if item and c_void(item) then
-    case from
-    when nominal() then return types.Adjustment.scalar(types.Conversion.foreign(target))
-    when array() then return types.Adjustment.scalar(types.Conversion.foreign(target))
-    when map() then return types.Adjustment.scalar(types.Conversion.foreign(target))
-    when callable() then return types.Adjustment.scalar(types.Conversion.foreign(target))
-    end
-  end
+  if item and c_void(item) and gc_identity(from) then return types.Adjustment.scalar(types.Conversion.foreign(target)) end
   return self:assignment(from, to, span, not test_only)
 end
 
@@ -140,6 +133,12 @@ local function Frame:cast(span: source.Span, written: syntax.Expr, annotation: s
     if count then
       const n? = self:expression(count, 1, integer_type)
       if not n then return nil end
+      const length = n.ty
+      const raw? = as_foreign(length)
+      if not length:same(integer_type) and not (raw and c_integral(cmodel.normalized(raw))) then
+        self.state:problem(count.span, "CountType", "counted string length must be an integer or C integer")
+        return nil
+      end
       size = self.state:adjust(n, integer_type, "string conversion count")
       if not size then return nil end
     end

@@ -1,0 +1,16 @@
+typedef int ffi_first_int;
+typedef int ffi_second_int;
+typedef ffi_first_int (*ffi_first_callback)(ffi_first_int);
+typedef ffi_second_int (*ffi_second_callback)(ffi_second_int);
+typedef ffi_first_callback (*ffi_first_factory)(void);
+typedef ffi_second_callback (*ffi_second_factory)(void);
+typedef ffi_first_callback *ffi_first_pointer;
+typedef ffi_second_callback *ffi_second_pointer;
+extern ffi_first_callback ffi_get_callback(void);
+extern void ffi_take_callback(ffi_second_callback callback);
+extern ffi_first_callback ffi_callbacks[4];
+extern ffi_first_int ffi_direct(ffi_first_int value);
+extern ffi_first_factory ffi_get_factory(void);
+extern void ffi_take_factory(ffi_second_factory factory);
+extern ffi_first_pointer ffi_get_pointer(void);
+extern void ffi_take_pointer(ffi_second_pointer pointer);

@@ -45,7 +45,14 @@ local function Frame:c_measure(span: source.Span, annotation: syntax.TypeSyntax,
   end
   const size?, alignment? = self.state:c_extent(raw, id.span)
   if not size then
-    self.state:problem(span, "IncompleteCType", id.text .. " requires a complete C object type")
+    local message = id.text .. " requires a complete C object type"
+    case cmodel.normalized(raw) when tag(_, kind, complete) then
+      if not complete then
+        message = "C pseudo-member '." .. id.text .. "' requires complete C " .. tag_kind(kind) .. " type '" ..
+                  types.Type.foreign(raw):display() .. "', but its definition is incomplete or not yet visible"
+      end
+    end
+    self.state:problem(span, "IncompleteCType", message)
     return nil
   end
   local n = size

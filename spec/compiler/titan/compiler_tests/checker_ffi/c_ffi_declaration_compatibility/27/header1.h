@@ -1,0 +1,2 @@
+#define FFI_REDEFINED 1
+#define FFI_REMOVED 3

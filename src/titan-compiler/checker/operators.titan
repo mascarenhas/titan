@@ -225,6 +225,18 @@ local function Frame:binary(span: source.Span, left: syntax.Expr, op: syntax.Bin
   end
   const b? = self:expression(right, 1, context)
   if not a or not b then return nil end
+  if self.raw then
+    case op
+    when idiv() then
+      self.state:problem(token, "RawOperator",
+                         "operator '//' has no C meaning inside a foreign function; C division is '/'")
+      return nil
+    when pow() then
+      self.state:problem(token, "RawOperator",
+                         "operator '^' has no C meaning inside a foreign function; the C exclusive-or is '~'")
+      return nil
+    end
+  end
   if in_c_mode(op, a.ty, b.ty) then return self:c_binary(span, left, op, right, a, b, token) end
   case op
   when eq() then return self.state:compare(span, op, a, b, true, token)

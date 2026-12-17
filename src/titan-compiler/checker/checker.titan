@@ -1,6 +1,7 @@
 --- Source occurrences and elaborated operations are separate immutable graphs.
 -- Only this module can publish a checked program.
 local iteration = import "iteration"
+local math = import "math"
 local strings = import "string"
 local source = import "titan-compiler.source"
 local diagnostic = import "titan-compiler.diagnostic"

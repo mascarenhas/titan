@@ -1,0 +1,1227 @@
+-- C declarations, values, calls, enums and Lua-tag boundaries: the 0.6 c_ffi_spec.lua checks over the fixture
+-- headers in checker_ffi/c_ffi/.
+function test_c_ffi_cases(_: test.Context)
+  const out = Mismatches("")
+  -- S0 c_ffi_spec.lua@107: publishes complete, empty, and unavailable parameter-name metadata
+  out:module([[foreign import "c_ffi/3.h"
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@128: keeps Titan keyword spellings usable as contextual C names
+  out:module([[foreign import "c_ffi/11.h"
+
+local function read(h: foreign ffi_keyword_holder): foreign type
+    return h.when + h.interface
+        + ffi.when {
+            interface = ffi.interface,
+            repeat = ffi.repeat,
+        }
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@158: rejects absent keyword-named members on Titan values and modules
+  out:module([[record R
+    x: integer
+end
+
+union U
+    item()
+end
+
+local function record_keyword(r: R): integer
+    return r.when
+end
+
+local function union_keyword(u: U): integer
+    return u.when
+end
+]],
+    [[test.titan:10:14: type error: field 'when' not found in record 'test.R'
+test.titan:14:14: type error: union value of type 'test.U' has no fields; use a case statement
+]])
+  out:module([[local m = import "provider"
+
+local function invalid(): integer
+    return m.when
+end
+]],
+    [[test.titan:4:14: type error: member 'when' not found inside module 'provider'
+]],
+    {Provider("provider", [[function ordinary(): integer
+    return 1
+end
+]])})
+  -- S0 c_ffi_spec.lua@200: rejects absent keyword-named Titan types
+  out:module([[record R
+    x: integer
+end
+
+union U
+    item()
+end
+
+local function record_type(x: R.when)
+end
+
+local function union_type(x: U.when)
+end
+]],
+    [[test.titan:9:31: type error: module 'R' referenced by type not found
+test.titan:12:30: type error: union member 'U.when' is not a type; use union type 'U' or a case statement
+]])
+  out:module([[local m = import "provider"
+
+local function invalid(x: m.when)
+end
+
+local function invalid_cast(x: value): value
+    return x as m.when
+end
+]],
+    [[test.titan:3:27: type error: type 'when' not found inside module 'provider'
+test.titan:7:17: type error: type 'when' not found inside module 'provider'
+]],
+    {Provider("provider", [[record Item
+    x: integer
+end
+]])})
+  -- S0 c_ffi_spec.lua@244: types the built-in Lua state against a canonical declaration
+  out:module([[foreign import "c_ffi/42.h"
+
+local function current_state(): foreign *lua_State
+    return L
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@259: compares a returned status with direct libuv-shaped UV_E enumerators
+  out:module([[foreign import "c_ffi/43.h"
+
+local function is_io(): boolean
+    local status = ffi.ffi_uv_eio()
+    return (status as integer) == (ffi.UV_EIO as integer)
+        and (status as integer) ~= (ffi.UV_EOF as integer)
+        and (status as integer)
+            ~= (ffi.UV_ECANCELED as integer)
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@283: accepts matching C redeclarations reached through typedef chains
+  out:module([[foreign import "c_ffi/44.h"
+foreign import "c_ffi/45.h"
+
+local function f(x: foreign ffi_alias): foreign ffi_alias
+    return ffi.ffi_redeclared(x)
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@306: coerces between by-value C TValue and Titan value
+  out:module([[foreign import "c_ffi/46.h"
+
+local function echo(x: value): value
+    local raw: foreign TValue = x
+    return ffi.ffi_value_echo(raw)
+end
+
+local function raw(x: value): foreign TValue
+    return x
+end
+
+local function back(x: foreign TValue): value
+    return x
+end
+
+local function implicit_value(): value
+    return ffi.ffi_value_echo(42)
+end
+
+local function seen(f: function (value): value): integer
+    return ffi.ffi_value_seen(f)
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@340: coerces Titan functions with C pointer parameters to TValue
+  out:module([[foreign import "c_ffi/47.h"
+
+local function entry(func: function (value): value, co: foreign *ffi_coro)
+end
+
+local function store_entry()
+    ffi.ffi_accept_value(entry)
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@360: does not treat an unrelated typedef named TValue as Lua TValue
+  out:module([[foreign import "c_ffi/48.h"
+
+local function bad(v: value): foreign TValue
+    return v
+end
+]],
+    [[test.titan:4:12: type error: types in return do not match, expected foreign TValue but found value
+]])
+  -- S0 c_ffi_spec.lua@375: exposes TValue pointer and array forms as C types
+  out:module([[foreign import "c_ffi/49.h"
+
+local function has_pointer(v: value): integer
+    local raw: foreign TValue = v
+    local p: foreign const *TValue = raw
+    return (ffi.ffi_value_pointer(raw) as integer)
+        + (ffi.ffi_value_pointer(p) as integer)
+        + (ffi.ffi_void_pointer(raw) as integer)
+end
+
+function array_entry(): value
+    return ffi.ffi_value_array[0]
+end
+]],
+    [[]])
+  out:module([[foreign import "c_ffi/49.h"
+local function bad(v: value): integer
+    return ffi.ffi_value_pointer(v)
+end
+]],
+    [[test.titan:3:34: type error: types in argument 1 of call to function 'ffi.ffi_value_pointer' do not match, expected foreign const *TValue but found value
+]])
+  out:module([[foreign import "c_ffi/49.h"
+local function bad(v: value): integer
+    return ffi.ffi_void_pointer(v)
+end
+]],
+    [[test.titan:3:33: type error: types in argument 1 of call to function 'ffi.ffi_void_pointer' do not match, expected foreign const *void but found value
+]])
+  out:module([[foreign import "c_ffi/50.h"
+
+local function has_pointer(p: foreign const *TValue): integer
+    return ffi.ffi_struct_value_pointer(p)
+end
+
+function array_entry(): value
+    return ffi.ffi_struct_value_array[0]
+end
+]],
+    [[]])
+  out:module([[foreign import "c_ffi/50.h"
+local function bad(v: value): integer
+    return ffi.ffi_struct_value_pointer(v)
+end
+]],
+    [[test.titan:3:41: type error: types in argument 1 of call to function 'ffi.ffi_struct_value_pointer' do not match, expected foreign const *TValue but found value
+]])
+  -- S0 c_ffi_spec.lua@447: types the built-in L as lua_State pointer for C calls
+  out:module([[foreign import "c_ffi/51.h"
+
+function f(): integer
+    return ffi.ffi_has_state(L)
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@464: matches built-in L when lua_State typedef and struct spelling mix
+  out:module([[foreign import "c_ffi/52.h"
+
+function f(): integer
+    return ffi.ffi_has_state(L)
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@480: matches built-in L against tag-only struct lua_State pointers
+  out:module([[foreign import "c_ffi/53.h"
+
+function f(): integer
+    return ffi.ffi_has_state(L)
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@496: types the built-in M as Udata pointer for C calls
+  out:module([[foreign import "c_ffi/54.h"
+
+function f(): integer
+    return ffi.ffi_has_module(M as foreign *Udata)
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@513: matches built-in M against tag-only struct Udata pointers
+  out:module([[foreign import "c_ffi/55.h"
+
+function f(): integer
+    return ffi.ffi_has_module(M as foreign *Udata)
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@529: allows imported C typedefs in local type annotations
+  out:module([[foreign import "c_ffi/37.h"
+
+local function id(x: foreign ffi_count): foreign ffi_count
+    return x
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@542: indexes C arrays, C pointers, and counted owned C arrays
+  out:module([[foreign import "c_ffi/56.h"
+
+function f(i: integer): integer
+    local owner = foreign ffi_int.new_array(3)
+    return (ffi.ffi_values[i] as integer)
+        + (ffi.ffi_ptr[0] as integer)
+        + (owner[1] as integer)
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@562: takes length of C arrays and counted owned C arrays
+  out:module([[foreign import "c_ffi/57.h"
+
+function f(): integer
+    local owner = foreign ffi_int.new_array(3)
+    return #ffi.ffi_values + #owner
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@579: rejects indexing and length of C arrays with symbolic extents
+  out:module([[foreign import "c_ffi/58.h"
+
+function f(i: integer): integer
+    return ffi.ffi_values[i] as integer
+end
+]],
+    [[<FIXTURES>/c_ffi/58.h:1:23: use of undeclared identifier 'UNKNOWN'
+]])
+  out:module([[foreign import "c_ffi/58.h"
+
+function f(): integer
+    return #ffi.ffi_values
+end
+]],
+    [[<FIXTURES>/c_ffi/58.h:1:23: use of undeclared identifier 'UNKNOWN'
+]])
+  -- S0 c_ffi_spec.lua@605: does not take length of bare C pointers or scalar owned C objects
+  out:module([[foreign import "c_ffi/59.h"
+
+function f(): integer
+    return #ffi.ffi_ptr
+end
+]],
+    [[test.titan:4:12: type error: trying to take the length of a foreign *int instead of an array, integer-keyed map, string, C array, or counted owned C array
+]])
+  out:module([[foreign import "c_ffi/59.h"
+
+function f(): integer
+    local owner = foreign ffi_int.new()
+    return #owner
+end
+]],
+    [[test.titan:5:12: type error: trying to take the length of a owned *ffi_int instead of an array, integer-keyed map, string, C array, or counted owned C array
+]])
+  -- S0 c_ffi_spec.lua@633: keeps anonymous typedef structs distinct
+  out:module([[foreign import "c_ffi/60.h"
+
+function f(): integer
+    return ffi.ffi_value.y as integer
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@650: reads fields from imported C structs and struct pointers
+  out:module([[foreign import "c_ffi/61.h"
+
+function f(): integer
+    return (ffi.ffi_origin.x as integer)
+        + (ffi.ffi_origin_ptr.y as integer)
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@668: rejects C assignment receivers without persistent storage
+  out:module([[foreign import "c_ffi/62.h"
+
+local function from_return(): integer
+    ffi.ffi_make_outer().inner.x = 1
+    return 0
+end
+
+local function from_cast(): integer
+    (ffi.ffi_make_outer() as foreign ffi_outer).inner.x = 2
+    return 0
+end
+
+local function array_from_return(): integer
+    ffi.ffi_make_outer().values[0] = 3
+    return 0
+end
+
+local function union_from_return(): integer
+    ffi.ffi_make_payload().x = 4
+    return 0
+end
+]],
+    [[test.titan:4:32: type error: C assignment receiver must have persistent storage; expression of type 'foreign ffi_outer' is a by-value C aggregate
+test.titan:9:55: type error: C assignment receiver must have persistent storage; expression of type 'foreign ffi_outer' is a by-value C aggregate
+test.titan:14:5: type error: C assignment receiver must have persistent storage; expression of type 'foreign ffi_outer' is a by-value C aggregate
+test.titan:19:28: type error: C assignment receiver must have persistent storage; expression of type 'foreign ffi_payload' is a by-value C aggregate
+]])
+  -- S0 c_ffi_spec.lua@715: accepts persistent nested C assignment receivers
+  out:module([[foreign import "c_ffi/63.h"
+
+local function update(): integer
+    local aggregate: foreign ffi_outer = ffi.ffi_make_outer()
+    local owner = foreign ffi_outer.new()
+
+    ffi.ffi_global.inner.x = 1
+    ffi.ffi_global.values[0] = 2
+    ffi.ffi_array[0].inner.x = 3
+    ffi.ffi_array[1].values[0] = 4
+    ffi.ffi_pointer.inner.x = 5
+    ffi.ffi_pointer.values[0] = 6
+    ffi.ffi_make_pointer().inner.x = 7
+    owner.inner.x = 8
+    owner.values[0] = 9
+    aggregate.inner.x = 10
+    aggregate.values[0] = 11
+    foreign ffi_outer.new().inner.x = 12
+    ffi.ffi_make_outer().pointer_field.x = 13
+    ffi.ffi_make_outer().pointer_array[0].x = 14
+    return 0
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@758: completes named C structs after forward typedef declarations
+  out:module([[foreign import "c_ffi/64.h"
+
+local function next_node(): foreign ffi_node_ref
+    return ffi.ffi_node_ptr.next
+end
+
+function f(): integer
+    return (ffi.ffi_node_ptr.x as integer)
+        + (next_node().x as integer)
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@781: types dotted field macros through objects and pointers
+  out:module([[foreign import "c_ffi/65.h"
+
+function projected_fields(): integer
+    local left = ffi.ffi_projection_left_value.projected
+    ffi.ffi_projection_left_value.projected = 19
+    local right = ffi.ffi_projection_right_ptr.projected
+    ffi.ffi_projection_right_ptr.projected = 23
+    return (left as integer) + (right as integer)
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@826: uses a later imported field macro in an earlier closure initializer
+  out:module([[foreign import "c_ffi/66.h"
+local reader = function(): integer
+    return ffi.ffi_final_value.projected as integer
+end
+foreign import "c_ffi/67.h"
+
+function read_projected(): integer
+    return reader()
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@857: removes a projected field after a later imported undefinition
+  out:module([[foreign import "c_ffi/68.h"
+foreign import "c_ffi/67.h"
+local reader = function(): integer
+    return ffi.ffi_undef_value.projected as integer
+end
+foreign import "c_ffi/69.h"
+
+function read_physical(): integer
+    return reader()
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@945: types scalar cast macros and skips unsupported cast targets
+  out:module([[foreign import "c_ffi/70.h"
+
+function use_cast_macros(): integer
+    local typedef_callback: foreign ffi_macro_callback =
+        ffi.FFI_TYPEDEF_CALLBACK
+    local direct_callback: foreign ffi_macro_callback =
+        ffi.FFI_DIRECT_CALLBACK
+    local count: foreign ffi_macro_long = ffi.FFI_CAST_INT
+    local fraction: foreign ffi_macro_double = ffi.FFI_CAST_DOUBLE
+    local pointer: foreign ffi_macro_int_ptr = ffi.FFI_CAST_POINTER
+
+    if typedef_callback ~= direct_callback
+       and count == ffi.FFI_CAST_INT
+       and fraction < 2.0
+       and pointer == ffi.FFI_CAST_POINTER then
+        return (typedef_callback(1) as integer)
+            + (direct_callback(1) as integer)
+            + (pointer[0] as integer)
+    end
+    return 0
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@1007: keeps CRT call and indexed-call macros outside identifier alias support
+  out:module([[foreign import "c_ffi/1.h"
+function read_streams(): integer
+    return ffi.ffi_crt_iob_func(1).marker
+        + ffi.ffi_crt_iob_func(2).marker
+        + ffi.ffi_crt_base[0].marker
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@1049: imports floating constants with their C ranks including math sentinels
+  out:module([[foreign import "c_ffi/2.h"
+function read(): float
+    local a = ffi.FFI_FLOAT_EXP
+    local b = ffi.FFI_DOUBLE_EXP
+    local c = ffi.FFI_LONG_DOUBLE_HEX
+    local d = ffi.FFI_FLOAT_MIXED
+    local comparison = ffi.FFI_FLOAT_COMPARISON
+    local infinity = ffi.INFINITY
+    local nan = ffi.NAN
+    return a + b + c + d + comparison + infinity + nan
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@1087: imports real POSIX signal disposition macros as function pointers
+  -- WASI has no signal.h.
+  if setting("DESTINATION") == "linux" then
+    out:module([[foreign import "signal.h"
+
+function signal_dispositions_differ(): boolean
+    local default_handler = ffi.SIG_DFL
+    local ignored_handler = ffi.SIG_IGN
+    return default_handler ~= ignored_handler
+end
+]],
+    [[]])
+  end
+  -- S0 c_ffi_spec.lua@1120: imports the real POSIX errno accessor macro as an integer expression
+  out:module([[foreign import "errno.h"
+
+function current_errno(): integer
+    return ffi.errno
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@1136: completes forward-declared C structs across foreign imports
+  out:module([[foreign import "c_ffi/4.h"
+foreign import "c_ffi/5.h"
+
+function f(): integer
+    return ffi.ffi_split_ptr.x as integer
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@1157: decays C array parameters to pointers
+  out:module([[foreign import "c_ffi/6.h"
+
+function f(): integer
+    local xs = foreign ffi_int.new_array(4)
+    return (ffi.sum4(xs) as integer) + (ffi.slen("abc") as integer)
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@1175: uses typedef targets when decaying C arrays to pointer parameters
+  out:module([[foreign import "c_ffi/7.h"
+
+function f(): integer
+    return ffi.sum(ffi.ffi_values) as integer
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@1192: offers new and new_array pseudo-functions on primitive C types
+  out:module([[foreign import "titan/ffi.h"
+
+function f(): integer
+    local one = foreign int.new()
+    local many = foreign int.new_array(8)
+    return #many
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@1205: allows owned C allocation in sound top-level initializers
+  out:module([[foreign import "titan/ffi.h"
+
+local one = foreign int.new()
+local many = foreign int.new_array(8)
+local parenthesized_one = (foreign int.new())
+local parenthesized_many = (foreign int.new_array(4))
+
+function count(): integer
+    return #many + #parenthesized_many
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@1221: rejects top-level C allocation counts that read module state
+  out:module([[foreign import "titan/ffi.h"
+
+count = 8
+local many = foreign int.new_array(count)
+]],
+    [[test.titan:4:36: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]])
+  -- S0 c_ffi_spec.lua@1232: offers sizeof and alignof pseudo-members on C types
+  out:module([[foreign import "c_ffi/8.h"
+
+function f(): integer
+    return foreign ffi_int.sizeof + foreign ffi_record.alignof
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@1267: allows source-level pointer types over imported C types
+  out:module([[foreign import "c_ffi/9.h"
+
+local function accepted(p: foreign const *ffi_int): foreign const *ffi_void
+    return p
+end
+
+local function bad(p: foreign *integer)
+end
+]],
+    [[test.titan:7:32: unknown C declaration: integer
+]])
+  -- S0 c_ffi_spec.lua@1287: coerces by-value C expressions but not values to const C pointers
+  out:module([[foreign import "c_ffi/10.h"
+
+function f(v: value): integer
+    local x: foreign ffi_int = 41 as foreign ffi_int
+    local p: foreign const *ffi_int = x
+    return (ffi.ffi_read_const_int(x) as integer)
+        + (ffi.ffi_read_const_int(p) as integer)
+end
+]],
+    [[]])
+  out:module([[foreign import "c_ffi/10.h"
+local function bad(v: value): integer
+    return ffi.ffi_has_const_ptr(v)
+end
+]],
+    [[test.titan:3:34: type error: types in argument 1 of call to function 'ffi.ffi_has_const_ptr' do not match, expected foreign const *void but found value
+]])
+  -- S0 c_ffi_spec.lua@1316: coerces mutable C locals to mutable C pointer arguments
+  out:module([[foreign import "c_ffi/12.h"
+
+function f(v: value): integer
+    local x: foreign ffi_int = 0 as foreign ffi_int
+    local raw: foreign TValue = v
+    return (ffi.ffi_write_int(x) as integer)
+        + (ffi.ffi_write_void(x) as integer)
+        + (ffi.ffi_write_void(raw) as integer)
+end
+]],
+    [[]])
+  out:module([[foreign import "c_ffi/12.h"
+
+function bad(): integer
+    return ffi.ffi_write_int(0 as foreign ffi_int) as integer
+end
+]],
+    [[test.titan:4:30: type error: types in argument 1 of call to function 'ffi.ffi_write_int' do not match, expected foreign *ffi_int but found foreign ffi_int
+]])
+  out:module([[foreign import "c_ffi/12.h"
+
+function bad(): integer
+    local x: foreign ffi_int = 1 as foreign ffi_int
+    local cp: foreign const *ffi_int = x
+    return ffi.ffi_write_int(cp) as integer
+end
+]],
+    [[test.titan:6:30: type error: unsafe C conversion from 'foreign const *ffi_int' to 'foreign *ffi_int' would discard const in argument 1 of call to function 'ffi.ffi_write_int'
+]])
+  out:module([[foreign import "c_ffi/12.h"
+
+function bad(): integer
+    local x: foreign ffi_int = 1 as foreign ffi_int
+    local cp: foreign const *ffi_int = x
+    return ffi.ffi_write_void(cp) as integer
+end
+]],
+    [[test.titan:6:31: type error: unsafe C conversion from 'foreign const *ffi_int' to 'foreign *void' would discard const in argument 1 of call to function 'ffi.ffi_write_void'
+]])
+  out:module([[foreign import "c_ffi/12.h"
+
+function good(): integer
+    local x: foreign ffi_int = 1 as foreign ffi_int
+    local p: foreign *ffi_int = x
+    return (ffi.ffi_read_const_int(p) as integer)
+        + (ffi.ffi_read_const_void(p) as integer)
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@1386: rejects allocation for C types that are not v1 object allocations
+  out:module([[foreign import "c_ffi/13.h"
+
+function bad_void()
+    local v = foreign ffi_void.new()
+end
+function bad_array()
+    local a = foreign ffi_array.new()
+end
+function bad_incomplete()
+    local p = foreign ffi_incomplete.new()
+end
+]],
+    [[test.titan:4:32: type error: cannot allocate C void type in this FFI version
+test.titan:10:23: type error: cannot allocate incomplete C struct type 'foreign ffi_incomplete' in this FFI version because its definition is incomplete or not yet visible
+]])
+  -- S0 c_ffi_spec.lua@1412: requires a FAM count and rejects arrays of extended structs
+  out:module([[foreign import "c_ffi/14.h"
+            function bad()
+    local packet = foreign ffi_packet.new()
+end
+]],
+    [[test.titan:3:20: type error: function 'foreign ffi_packet.new' called with 0 arguments but expects 1.
+]])
+  out:module([[foreign import "c_ffi/14.h"
+            function bad()
+    local packets = foreign ffi_packet.new_array(2)
+end
+]],
+    [[test.titan:3:40: type error: C pseudo-member '.new_array' is unavailable for struct type 'foreign ffi_packet' because it has a flexible array member
+]])
+  -- S0 c_ffi_spec.lua@1449: makes the complete C environment available to module initializers
+  out:module([[foreign import "c_ffi/4.h"
+                local owner = foreign ffi_split.new()
+                foreign import "c_ffi/5.h"
+]],
+    [[]])
+  out:module([[foreign import "c_ffi/4.h"
+                local read = function(): integer
+    return ffi.ffi_split_ptr.x as integer
+end
+                foreign import "c_ffi/5.h"
+]],
+    [[]])
+  out:module([[foreign import "c_ffi/4.h"
+                foreign import "c_ffi/5.h"
+                local owner = foreign ffi_split.new()
+]],
+    [[]])
+  out:module([[foreign import "c_ffi/4.h"
+                function read(): integer
+    local owner = foreign ffi_split.new()
+    return owner.x as integer
+end
+                foreign import "c_ffi/5.h"
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@1495: rejects indexing unsized C array fields
+  out:module([[foreign import "c_ffi/15.h"
+
+function f(): integer
+    return #ffi.ffi_pkt.data
+end
+]],
+    [[test.titan:4:12: type error: trying to take the length of a foreign char[] instead of an array, integer-keyed map, string, C array, or counted owned C array
+]])
+  -- S0 c_ffi_spec.lua@1525: keeps C value members out of the C type namespace
+  out:module([[foreign import "c_ffi/16.h"
+
+local function f(x: foreign ffi_value): integer
+    return 1
+end
+]],
+    [[test.titan:3:29: unknown C declaration: ffi_value
+]])
+  -- S0 c_ffi_spec.lua@1539: allows explicit casts from C object pointers to void pointers
+  out:module([[foreign import "c_ffi/17.h"
+
+local function f(p: foreign ffi_iptr): foreign ffi_vptr
+    return p as foreign ffi_vptr
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@1555: allows casts and assignments from void pointers to C object pointers
+  out:module([[foreign import "c_ffi/17.h"
+
+local function explicit(p: foreign ffi_vptr): foreign ffi_iptr
+    return p as foreign ffi_iptr
+end
+
+local function implicit(p: foreign ffi_vptr): foreign ffi_iptr
+    local q: foreign ffi_iptr = p
+    return q
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@1576: exposes function pointer typedefs as callable C pointer types
+  out:module([[foreign import "c_ffi/18.h"
+
+local function call_local(cb: foreign ffi_callback): integer
+    return cb(3) as integer
+end
+
+function f(): integer
+    local cb: foreign ffi_callback = ffi.ffi_add1
+    return (ffi.call_callback(ffi.ffi_add1, 2) as integer)
+        + (ffi.call_callback(cb, 4) as integer)
+        + call_local(cb)
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@1641: rejects direct C declarations in every Titan value context
+  out:module([[foreign import "c_ffi/19.h"
+function run(): nil
+local f = ffi.ffi_call
+return nil
+end
+]],
+    [[test.titan:3:11: type error: a foreign (C) function cannot be used as a first-class value
+]])
+  out:module([[foreign import "c_ffi/19.h"
+function run(): nil
+local f: function (integer): integer = ffi.ffi_call
+return nil
+end
+]],
+    [[test.titan:3:40: type error: a foreign (C) function cannot be used as a first-class value
+]])
+  out:module([[foreign import "c_ffi/19.h"
+function run(): nil
+local v: value = ffi.ffi_call
+return nil
+end
+]],
+    [[test.titan:3:18: type error: a foreign (C) function cannot be used as a first-class value
+]])
+  out:module([[foreign import "c_ffi/19.h"
+function run(): nil
+local fs: {function (integer): integer} = { ffi.ffi_call }
+return nil
+end
+]],
+    [[test.titan:3:45: type error: a foreign (C) function cannot be used as a first-class value
+]])
+  out:module([[foreign import "c_ffi/19.h"
+local function take(f: function (integer): integer): nil
+    return nil
+end
+function run(): nil
+    take(ffi.ffi_call)
+    return nil
+end
+]],
+    [[test.titan:6:10: type error: a foreign (C) function cannot be used as a first-class value
+]])
+  out:module([[foreign import "c_ffi/19.h"
+local function produce(): value
+    return ffi.ffi_call
+end
+function run(): nil
+    produce()
+    return nil
+end
+]],
+    [[test.titan:3:12: type error: a foreign (C) function cannot be used as a first-class value
+]])
+  -- S0 c_ffi_spec.lua@1685: keeps C allocation pseudo-members out of callable values
+  out:module([[foreign import "titan/ffi.h"
+
+function run(): value
+    return foreign int.new_array
+end
+]],
+    [[test.titan:4:24: type error: unknown C type operation 'new_array'
+]])
+  -- S0 c_ffi_spec.lua@1699: keeps function-pointer and pseudo-constructor positional arity strict
+  out:module([[foreign import "c_ffi/20.h"
+
+local function use(cb: foreign ffi_callback): nil
+    cb(1)
+    cb(1, 2, 3)
+    local one = foreign ffi_int.new(1)
+    local many = foreign ffi_int.new_array()
+    local too_many = foreign ffi_int.new_array(1, 2)
+    return nil
+end
+]],
+    [[test.titan:4:7: type error: function pointer 'cb' called with 1 arguments but expects 2.
+foreign function (int, int): int
+test.titan:5:7: type error: function pointer 'cb' called with 3 arguments but expects 2.
+foreign function (int, int): int
+test.titan:6:17: type error: function 'foreign ffi_int.new' called with 1 arguments but expects 0.
+test.titan:7:18: type error: function 'foreign ffi_int.new_array' called with 0 arguments but expects 1.
+test.titan:8:22: type error: function 'foreign ffi_int.new_array' called with 2 arguments but expects 1.
+]])
+  -- S0 c_ffi_spec.lua@1731: rejects incompatible foreign functions as C function pointers
+  out:module([[foreign import "c_ffi/21.h"
+
+function f(): float
+    return ffi.call_callback(ffi.ffi_add1, 2.0) as float
+end
+]],
+    [[test.titan:4:30: type error: a foreign (C) function cannot be used as a first-class value
+]])
+  -- S0 c_ffi_spec.lua@1749: boxes C function pointers and keeps pointer recovery explicit
+  out:module([[foreign import "c_ffi/22.h"
+
+local function box(cb: foreign ffi_callback): value
+    return cb
+end
+local function written_box(cb: foreign ffi_callback): value
+    return cb as value
+end
+local function recover(raw: value): foreign ffi_callback
+    return raw as foreign ffi_callback
+end
+]],
+    [[]])
+  out:module([[foreign import "c_ffi/22.h"
+local function recover(raw: value): foreign ffi_callback
+    return raw
+end
+]],
+    [[test.titan:3:12: type error: types in return do not match, expected foreign ffi_callback but found value
+]])
+  out:module([[foreign import "c_ffi/22.h"
+
+local function f(cb: foreign ffi_callback): foreign ffi_vptr
+    return cb as foreign ffi_vptr
+end
+]],
+    [[]])
+  out:module([[foreign import "c_ffi/22.h"
+
+local function f(cb: foreign ffi_callback): foreign ffi_vptr
+    return cb
+end
+]],
+    [[test.titan:4:12: type error: types in return do not match, expected foreign ffi_vptr but found foreign ffi_callback
+]])
+  -- S0 c_ffi_spec.lua@1799: rejects C pointer types as Titan variadic parameter elements
+  out:module([[foreign import "c_ffi/23.h"
+
+local function f(...: foreign ffi_iptr)
+end
+]],
+    [[test.titan:3:23: type error: a variadic parameter cannot have a foreign pointer type
+]])
+  -- S0 c_ffi_spec.lua@1812: imports bare enum constants as C integer members
+  out:module([[foreign import "c_ffi/24.h"
+
+function f(): integer
+    local result: foreign ffi_result = ffi.FFI_FAIL as foreign ffi_result
+    return (ffi.FFI_A as integer) + (result as integer)
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@1829: rejects only used enums whose compiler carrier exceeds lua_Integer
+  out:module([[foreign import "c_ffi/25.h"
+
+local function safe(): integer
+    return ffi.ffi_safe_take(ffi.FFI_SAFE_HIGH) as integer
+end
+
+local function wide_zero(): integer
+    return ffi.FFI_WIDE_ZERO as integer
+end
+
+local function named_zero(): integer
+    return ffi.FFI_NAMED_WIDE_ZERO as integer
+end
+
+local function object_value(): integer
+    return ffi.ffi_enum_object as integer
+end
+
+local function address_only(): integer
+    local callback: foreign ffi_wide_callback = ffi.ffi_wide_result
+    local returned_callback = ffi.ffi_wide_pointer()
+    return 1
+end
+]],
+    [[]])
+  out:module([[foreign import "c_ffi/25.h"
+
+local function high(): integer
+    return ffi.FFI_WIDE_HIGH as integer
+end
+
+local function named_high(): integer
+    return ffi.FFI_NAMED_WIDE_HIGH as integer
+end
+
+local function wide_value(): integer
+    return ffi.ffi_wide_take(ffi.FFI_WIDE_ZERO) as integer
+end
+
+local function address_call(): integer
+    local callback: foreign ffi_wide_callback = ffi.ffi_wide_result
+    return callback() as integer
+end
+
+local function pointer_call(): integer
+    local callback = ffi.ffi_wide_pointer()
+    return callback() as integer
+end
+]],
+    [[test.titan:4:16: type error: C enumerator 'FFI_WIDE_HIGH' is outside the range of lua_Integer
+test.titan:8:16: type error: C enumerator 'FFI_NAMED_WIDE_HIGH' is outside the range of lua_Integer
+test.titan:12:29: type error: C enum type 'foreign ffi_wide_enum' has no compiler-selected carrier whose full range fits in lua_Integer
+test.titan:17:20: type error: C enum type 'foreign ffi_wide_enum' has no compiler-selected carrier whose full range fits in lua_Integer
+test.titan:22:20: type error: C enum type 'foreign ffi_wide_enum' has no compiler-selected carrier whose full range fits in lua_Integer
+]])
+  -- S0 c_ffi_spec.lua@1924: validates enum carriers at the exact value and declarator boundary
+  out:module([[foreign import "c_ffi/26.h"
+foreign type Wide = ffi_pointer_wide_enum
+foreign type DirectWidePointer = *ffi_pointer_wide_enum
+foreign type AliasWidePointer = *Wide
+local type OptionalWide = (foreign Wide)?
+local type ArrayWide = {foreign Wide}
+local type MapWide = {string: foreign Wide}
+local type FunctionWide = function (foreign Wide): integer
+]],
+    [[]])
+  out:module([[foreign import "c_ffi/26.h"
+foreign type UnusedWide = ffi_pointer_wide_enum
+function f(): integer return 1 end
+]],
+    [[]])
+  out:module([[foreign import "c_ffi/26.h"
+foreign type Wide = ffi_pointer_wide_enum
+                    local type Composite = {foreign Wide}
+                    function f(): integer
+                        local items: Composite = { ffi.FFI_PTR_ZERO }
+                        return #items
+                    end
+]],
+    [[test.titan:5:38: type error: C enum type 'foreign Wide' has no compiler-selected carrier whose full range fits in lua_Integer
+test.titan:6:33: type error: variable 'items' not declared
+]])
+  out:module([[foreign import "c_ffi/26.h"
+foreign type Wide = ffi_pointer_wide_enum
+                    local type Composite = {string: foreign Wide}
+                    function f(): integer
+                        local items: Composite = {
+                            ["item"] = ffi.FFI_PTR_ZERO,
+                        }
+                        return 1
+                    end
+]],
+    [[test.titan:5:38: type error: C enum type 'foreign Wide' has no compiler-selected carrier whose full range fits in lua_Integer
+]])
+  out:module([[foreign import "c_ffi/26.h"
+foreign type Wide = ffi_pointer_wide_enum
+local type OptionalWide = (foreign Wide)?
+function f(): integer
+    local item: OptionalWide = nil
+    return 1
+end
+]],
+    [[test.titan:5:17: type error: C enum type 'foreign Wide' has no compiler-selected carrier whose full range fits in lua_Integer
+]])
+  out:module([[foreign import "c_ffi/26.h"
+foreign type Wide = ffi_pointer_wide_enum
+function f(): integer
+    local item: foreign Wide = ffi.FFI_PTR_ZERO
+    return item as integer
+end
+]],
+    [[test.titan:4:17: type error: C enum type 'foreign Wide' has no compiler-selected carrier whose full range fits in lua_Integer
+test.titan:5:12: type error: variable 'item' not declared
+]])
+  out:module([[foreign import "c_ffi/26.h"
+local function f(): integer
+    return ffi.ffi_take_b(ffi.FFI_OWNER_A) as integer
+end
+]],
+    [[]])
+  out:module([[foreign import "c_ffi/26.h"
+function f(): integer
+    local a: foreign ffi_owner_a = ffi.FFI_OWNER_A
+    return ffi.ffi_take_b(a) as integer
+end
+]],
+    [[test.titan:4:27: type error: types in argument 1 of call to function 'ffi.ffi_take_b' do not match, expected foreign ffi_owner_b but found foreign ffi_owner_a (only compile-time C constants convert implicitly; write 'as foreign ffi_owner_b')
+]])
+  out:module([[foreign import "c_ffi/26.h"
+local function f(): integer
+    return ffi.ffi_take_int(ffi.FFI_OWNER_A) as integer
+end
+]],
+    [[]])
+  out:module([[foreign import "c_ffi/26.h"
+function f(): integer
+    local a: foreign ffi_owner_a = ffi.FFI_OWNER_A
+    return ffi.ffi_take_int(a) as integer
+end
+]],
+    [[test.titan:4:29: type error: types in argument 1 of call to function 'ffi.ffi_take_int' do not match, expected foreign int but found foreign ffi_owner_a (only compile-time C constants convert implicitly; write 'as foreign int')
+]])
+  -- S0 c_ffi_spec.lua@2078: completes a forward enum in a later ordered header
+  out:module([[foreign import "c_ffi/27.h"
+foreign import "c_ffi/28.h"
+function f(): integer
+    local item: foreign ffi_forward_enum =
+        ffi.FFI_FORWARD_ONE
+    return ffi.ffi_forward_take(item) as integer
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@2111: checks enum carrier spelling in the final direct-header context
+  out:module([[foreign import "c_ffi/29.h"
+foreign import "c_ffi/30.h"
+function f(): integer
+    return ffi.ffi_context_typedef_value() as integer
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@2149: reports conflicting ordinary C declarations across foreign imports
+  out:module([[foreign import "c_ffi/31.h"
+foreign import "c_ffi/32.h"
+
+function f(): integer
+    return 0
+end
+]],
+    [[<FIXTURES>/c_ffi/32.h:1:15: redeclaration of 'ffi_conflict' with a different type: 'double' vs 'int'
+]])
+  -- S0 c_ffi_spec.lua@2166: matches decimal and hexadecimal C limit macro ranks
+  out:module([[foreign import "c_ffi/33.h"
+foreign import "c_ffi/34.h"
+
+local function limits(): integer
+    return (ffi.FFI_LONG_MAX as integer) +
+           (ffi.FFI_LLONG_MIN as integer)
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@2197: rejects C arrays crossing through value
+  out:module([[foreign import "c_ffi/35.h"
+
+function f(): value
+    return ffi.ffi_values as value
+end
+]],
+    [[test.titan:4:12: type error: cannot cast 'foreign ffi_arr' to 'value'
+]])
+  out:module([[foreign import "c_ffi/35.h"
+
+function f(v: value): integer
+    local xs = v as foreign ffi_arr
+    return xs[0] as integer
+end
+]],
+    [[test.titan:4:16: type error: cannot cast 'value' to 'foreign ffi_arr'
+test.titan:5:12: type error: variable 'xs' not declared
+]])
+  -- S0 c_ffi_spec.lua@2225: rejects by-value C aggregates crossing through value
+  out:module([[foreign import "c_ffi/36.h"
+
+function f(): value
+    return ffi.ffi_origin as value
+end
+]],
+    [[test.titan:4:12: type error: cannot cast 'foreign ffi_point' to 'value'
+]])
+  out:module([[foreign import "c_ffi/36.h"
+
+function f(v: value): integer
+    local p = v as foreign ffi_point
+    return p.x as integer
+end
+]],
+    [[test.titan:4:15: type error: cannot cast 'value' to 'foreign ffi_point'
+test.titan:5:12: type error: variable 'p' not declared
+]])
+  -- S0 c_ffi_spec.lua@2253: does not treat C modules as first-class values
+  out:module([[foreign import "c_ffi/16.h"
+
+local function f(): value
+    return ffi
+end
+]],
+    [[test.titan:4:12: type error: trying to access module 'ffi' as a first-class value
+]])
+  -- S0 c_ffi_spec.lua@2267: exports functions with named header C typedefs
+  out:module([[foreign import "c_ffi/37.h"
+
+function f(x: foreign ffi_count): integer
+    return 1
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@2280: requires C declarations at ordinary importing sites
+  out:module([[local a = import "a"
+]],
+    [[test.titan:1:18: type error: imported C declaration 'foreign ffi_count' from module 'a' is not visible with its original identity and layout; foreign import its declaring header or use an explicit .titan source import
+]],
+    {Provider("a", [[foreign import "c_ffi/37.h"
+
+function f(x: foreign ffi_count): integer
+    return 1
+end
+]])})
+  -- S0 c_ffi_spec.lua@2299: exports record fields with named header C typedefs
+  out:module([[foreign import "c_ffi/37.h"
+
+record R
+    x: foreign ffi_count
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@2312: allows C FFI types in local record fields
+  out:module([[foreign import "c_ffi/38.h"
+
+record Handle
+    local pointer: foreign *ffi_handle
+end
+
+local function use(pointer: foreign *ffi_handle): Handle
+    return Handle.new(pointer)
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@2329: accepts fixed C storage in private records and unions without general boxing
+  out:module([[foreign import "c_ffi/39.h"
+
+local record RecordSlots
+    structure: foreign ffi_struct
+    aggregate: foreign ffi_union
+    values: foreign ffi_values
+    callback: foreign ffi_callback
+end
+
+local union UnionSlots
+    structure(foreign ffi_struct)
+    aggregate(foreign ffi_union)
+    values(foreign ffi_values)
+    callback(foreign ffi_callback)
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@2364: accepts boxable C payloads and hides local C union variants
+  out:module([[foreign import "c_ffi/40.h"
+
+record Slots
+    local count: foreign ffi_count
+    local handle: foreign *ffi_handle
+    local raw: foreign TValue
+    local userdata: foreign *Udata
+    local owner: owned *ffi_handle
+    local callback: foreign ffi_callback
+end
+
+union Message
+    visible(integer)
+    local count(foreign ffi_count)
+    local handle(foreign *ffi_handle)
+    local raw(foreign TValue)
+    local userdata(foreign *Udata)
+    local owner(owned *ffi_handle)
+    local callback(foreign ffi_callback)
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@2406: exports named C typedefs in public union variants
+  out:module([[foreign import "c_ffi/37.h"
+
+union Message
+    count(foreign ffi_count)
+end
+]],
+    [[]])
+  -- S0 c_ffi_spec.lua@2419: exports named complete C aggregate signatures
+  out:module([[foreign import "c_ffi/41.h"
+
+function f(x: foreign ffi_point): integer
+    return 1
+end
+]],
+    [[]])
+  if out.text ~= "" then raise out.text end
+end

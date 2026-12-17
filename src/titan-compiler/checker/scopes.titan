@@ -40,6 +40,13 @@ local function Scope:put(symbol: Symbol)
   self.names[symbol.name] = symbol
 end
 
+-- An ordinary import whose interface may name header C declarations.
+local record CImport
+  const provider: string
+  const exports: const {types.Export}
+  const span: source.Span
+end
+
 local record State
   const module: syntax.ModuleSyntax
   const destination: target.TargetSpec
@@ -59,6 +66,7 @@ local record State
   const issues: {diagnostic.Issue}
   const facts: {Fact}
   const imports: {types.Import}
+  const c_imports: {CImport}
   const layouts: {types.Layout}
   const layout_owners: {string: boolean}
   const requirements: {types.Requirement}

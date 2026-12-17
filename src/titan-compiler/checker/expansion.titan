@@ -198,9 +198,18 @@ end
 local function State:project(from: types.Type, to: types.Type, at: source.Span, context: string,
                              argument: boolean?, nil_fill: boolean?): types.Projection?
   const raw? = borrow_target(to)
-  if argument == true and raw and borrowable(from:required(), raw, false) then
+  const owner = from:required()
+  local lendable = argument == true and raw ~= nil and borrowable(owner, raw, false)
+  -- As for a direct borrow, an absent owned buffer never lends. A projected
+  -- string is optional because a run position may be absent; it lends when
+  -- present, or stays absent for an Option sink.
+  if from ~= owner then case owner when owned() then lendable = false end end
+  if lendable and raw then
     local plan = types.Adjustment.borrow(raw)
-    if from ~= from:required() then plan = types.Adjustment.optional(types.Absence.require_present(), false, plan) end
+    if from ~= owner then
+      if to == to:required() then plan = types.Adjustment.optional(types.Absence.require_present(), false, plan)
+      else plan = types.Adjustment.optional(types.Absence.keep_nil(), true, plan) end
+    end
     return types.Projection(from, to, plan, nil_fill)
   end
   const step? = self:match(at, from, to, context)

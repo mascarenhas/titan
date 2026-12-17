@@ -200,7 +200,10 @@ local function State:interface_signature(decl: syntax.Decl, name: syntax.Identif
     case members[i]
     when field(field, annotation) then
       const ty? = self:resolve(annotation)
-      if ty then
+      if ty and not tvalue_representable(ty) then
+        self:problem(annotation.span, "SlotType", "interface field '" .. field.text .. "' in interface '" .. name.text ..
+                     "' cannot have type '" .. ty:display() .. "' because it has no TValue representation")
+      elseif ty then
         self:public_type(field.span, ty)
         fields[#fields + 1] = types.Field(field.text, ty, true, #fields)
       end
