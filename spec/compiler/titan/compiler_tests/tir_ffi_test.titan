@@ -592,9 +592,31 @@ function inline_defer(h: Holder, mut: function(): integer): integer
     defer do ffi.inspect_box(p) end
     return n
   end)(h.box, mut())
+end
+function opt_pair(flag: boolean): (integer, string?)
+  if flag then return 1, "hello" end
+  return 0, nil
+end
+function take_opt_pair(n: integer, p: (foreign const *char)?): boolean
+  return n == 1 and p ~= nil
+end
+function opt_string_return(s: string?): (foreign const *char)?
+  return s
+end
+function opt_string_project(flag: boolean): boolean
+  return take_opt_pair(opt_pair(flag))
+end
+function opt_string_local(s: string?): boolean
+  local present = false
+  do
+    local p: (foreign const *char)? = s
+    present = p ~= nil
+  end
+  return present
 end]]).ordered[1])
   local fn: tir.Func?, emb_fn: tir.Func?, void_fn: tir.Func?, tail_fn: tir.Func?, case_fn: tir.Func?
   local inl_emb: tir.Func?, inl_void: tir.Func?, inl_tail: tir.Func?, inl_defer: tir.Func?
+  local opt_ret: tir.Func?, opt_proj: tir.Func?, opt_loc: tir.Func?
   for i = 1, #ir.functions do
     const f = ir.functions[i]
     if f.symbol.name == "bytes" then fn = f
@@ -605,10 +627,14 @@ end]]).ordered[1])
     elseif f.symbol.name == "inline_embedded" then inl_emb = f
     elseif f.symbol.name == "inline_void" then inl_void = f
     elseif f.symbol.name == "inline_tail" then inl_tail = f
-    elseif f.symbol.name == "inline_defer" then inl_defer = f end
+    elseif f.symbol.name == "inline_defer" then inl_defer = f
+    elseif f.symbol.name == "opt_string_return" then opt_ret = f
+    elseif f.symbol.name == "opt_string_project" then opt_proj = f
+    elseif f.symbol.name == "opt_string_local" then opt_loc = f end
   end
   test.assert(fn ~= nil and emb_fn ~= nil and void_fn ~= nil and tail_fn ~= nil and case_fn ~= nil)
   test.assert(inl_emb ~= nil and inl_void ~= nil and inl_tail ~= nil and inl_defer ~= nil)
+  test.assert(opt_ret ~= nil and opt_proj ~= nil and opt_loc ~= nil)
   const entry = fn.entry:body()
   const op, block = forward(fn, "take_bytes")
   const _, after = invoked(block)
@@ -714,6 +740,34 @@ end]]).ordered[1])
   check_inline_anchor(inl_void, "inline_void")
   check_inline_anchor(inl_tail, "inline_tail")
   check_inline_anchor(inl_defer, "inline_defer")
+  -- Item 51: optional string borrows lower cleanly via Op.borrow without leaving
+  -- Adjustment.borrow inside Op.adjust, and lexical bindings anchor & clear the owner.
+  const check_opt_borrow = function(target_fn: tir.Func, label: string, needs_anchor: boolean)
+    local saw_borrow, saw_anchor, saw_clear = false, false, false
+    for i = 1, #target_fn.blocks do
+      const code = target_fn.blocks[i]:body().instructions
+      for j = 1, #code do
+        case code[j].op
+        when borrow() then saw_borrow = true
+        when adjust(_, _, plan) then
+          case plan
+          when borrow() then raise label .. " left Adjustment.borrow inside Op.adjust"
+          when optional(_, _, inner) then
+            case inner when borrow() then raise label .. " left optional(borrow) inside Op.adjust" end
+          end
+        when store(slot) then
+          case slot.kind when root_slot() then saw_anchor = true end
+        when root_clear(slot) then
+          case slot.kind when root_slot() then saw_clear = true end
+        end
+      end
+    end
+    test.assert(saw_borrow, label .. " missing Op.borrow")
+    if needs_anchor then test.assert(saw_anchor and saw_clear, label .. " missing root_slot anchor/release") end
+  end
+  check_opt_borrow(opt_ret, "opt_string_return", false)
+  check_opt_borrow(opt_proj, "opt_string_project", false)
+  check_opt_borrow(opt_loc, "opt_string_local", true)
 end
 
 function test_automatic_and_counted_storage(_: test.Context)

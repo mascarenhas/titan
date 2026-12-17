@@ -71,17 +71,9 @@ end
 local function Builder:apply_projection(input: tir.Def, projection: types.Projection,
                                          anchor: checker.Binding?, span: source.Span,
                                          implicit: boolean?): tir.Def
-  local plan = projection.adjustment
-  case plan
-  when optional(absence, _, inner) then
-    case inner
-    when borrow() then
-      case absence when require_present() then input = self:force(input, span); plan = inner end
-    end
-  end
-  case plan
-  when borrow(target) then return self:borrowed_value(input, target, anchor, span)
-  else return self:apply(input, projection.target_type, plan, span, implicit) end
+  const borrowed? = self:borrow_adjustment(input, projection.target_type, projection.adjustment, anchor, span)
+  if borrowed then return borrowed end
+  return self:apply(input, projection.target_type, projection.adjustment, span, implicit)
 end
 
 -- Exactly one call or spread supplies the finite prefix and optional rest.

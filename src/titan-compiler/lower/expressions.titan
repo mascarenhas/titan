@@ -327,14 +327,13 @@ local function Builder:expression(expr: checker.Expression, anchor: checker.Bind
     local inner_anchor? = anchor
     if borrows then inner_anchor = nil end
     const input, run? = self:expression(inner, inner_anchor)
+    const borrowed? = self:borrow_adjustment(input, ty, plan, anchor, span)
+    if borrowed then return borrowed, run end
     case plan
     when array_freeze() then plan = types.Adjustment.array_freeze(self.unit.checked:consumes_array(plan))
     end
     const output = self:define(tir.Op.adjust(input, ty, plan), ty, span)
-    if borrows then
-      if anchor then self:anchor(input, anchor, span)
-      else self:companion(output, input) end
-    elseif self.borrows and self.borrows[input] then
+    if self.borrows and self.borrows[input] then
       self:companion(output, self.borrows[input])
     end
     return output, run

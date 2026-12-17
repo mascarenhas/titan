@@ -59,7 +59,7 @@ end
 local function Builder:anchor(owner: tir.Def, anchor: checker.Binding, span: source.Span)
   -- Never republish the replaceable variable or re-evaluate the owner.
   -- It may already have changed by the time the binding tuple commits.
-  const slot = self:home(anchor.ty, tir.HomeKind.root_slot(), anchor.span)
+  const slot = self:home(owner.ty, tir.HomeKind.root_slot(), anchor.span)
   self.locations[anchor] = slot
   self:store(slot, owner, span)
   self.anchors = Anchor(slot, self.anchors)
@@ -74,6 +74,59 @@ local function Builder:borrowed_value(owner: tir.Def, target: cmodel.CType, anch
   const view = self:define(tir.Op.borrow(owner, target), types.Type.foreign(target), span)
   if not anchor and retained then self:companion(view, retained) end
   return view
+end
+
+local function Builder:wrap_borrowed(view: tir.Def, ty: types.Type, anchor: checker.Binding?,
+                                     span: source.Span): tir.Def
+  if ty:same(view.ty) then return view end
+  const wrapped = self:adjust(view, types.Conversion.wrap(ty), span)
+  if not anchor and self.borrows and self.borrows[view] then self:companion(wrapped, self.borrows[view]) end
+  return wrapped
+end
+
+local function Builder:optional_borrow(input: tir.Def, ty: types.Type, target: cmodel.CType,
+                                       anchor: checker.Binding?, span: source.Span): tir.Def
+  if input.ty == input.ty:required() then
+    return self:wrap_borrowed(self:borrowed_value(input, target, anchor, span), ty, anchor, span)
+  end
+  if anchor then self:anchor(input, anchor, span) end
+  const flag = self:define(tir.Op.is_nil(input), boolean_type, span)
+  const parent = self.current
+  const absent = self:block(span, Incoming.path(parent))
+  const present = self:block(span, Incoming.path(parent))
+  parent.exit = tir.Term.branch(flag, tir.Edge(absent.block, {}), tir.Edge(present.block, {}))
+  const selected = self:block(span, Incoming.path(parent))
+  const result = tir.Def(ty, nil, span)
+  selected.parameters[1] = result
+  self.current = absent
+  const none = self:adjust(self:nil_value(span), types.Conversion.wrap(ty), span)
+  self.current.exit = tir.Term.jump(tir.Edge(selected.block, {none}))
+  self.current = present
+  const required = self:adjust(input, types.Conversion.present(), span)
+  const view = self:define(tir.Op.borrow(required, target), types.Type.foreign(target), span)
+  const some = self:adjust(view, types.Conversion.wrap(ty), span)
+  self.current.exit = tir.Term.jump(tir.Edge(selected.block, {some}))
+  self.current = selected
+  if not anchor then self:companion(result, input) end
+  return result
+end
+
+local function Builder:borrow_adjustment(input: tir.Def, ty: types.Type, plan: types.Adjustment,
+                                         anchor: checker.Binding?, span: source.Span): tir.Def?
+  case plan
+  when borrow(target) then
+    return self:wrap_borrowed(self:borrowed_value(input, target, anchor, span), ty, anchor, span)
+  when optional(absence, _, inner) then
+    case inner
+    when borrow(target) then
+      case absence
+      when require_present() then
+        return self:wrap_borrowed(self:borrowed_value(self:force(input, span), target, anchor, span), ty, anchor, span)
+      when keep_nil() then return self:optional_borrow(input, ty, target, anchor, span)
+      end
+    end
+  end
+  return nil
 end
 
 local function Builder:borrowed_address(binding: checker.Binding, span: source.Span, checked: boolean): tir.Def?
