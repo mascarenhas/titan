@@ -1044,6 +1044,25 @@ function loop_defer_gc_probe(make: function(string): value, poll: function(), ch
   return true
 end
 
+function nested_defer_gc_probe(make: function(string): value, poll: function(), check: function(): boolean): boolean
+  for j = 1, 4 do
+    const count = var_count((function(...: value): (...: value)
+      defer do
+        const x = var_count((function(...: value): (...: value)
+          defer poll()
+          return ...
+        end)(make("x"), make("y")))
+        if x ~= 2 then raise "inner count" end
+        do defer poll(); raise "recovered" catch poll() end
+      end
+      return ...
+    end)(make("a"), make("b")))
+    poll()
+    if count ~= 2 or not check() then return false end
+  end
+  return true
+end
+
 function main(args: {string}): integer
   return 63
 end

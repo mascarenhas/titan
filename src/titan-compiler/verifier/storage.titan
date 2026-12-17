@@ -316,12 +316,40 @@ local function Graph:save_exits(): {tir.Region: {tir.Action: {Node}}}
   return result
 end
 
-local function Graph:cleanup_clears(): {tir.Region: {tir.Home: boolean}}
+local function Graph:cleanup_clears(exits: {tir.Region: {tir.Action: {Node}}}): {tir.Region: {tir.Home: boolean}}
   const dispatches: {tir.Region: Node} = {}
+  const cleanup_owner: {Node: tir.Region} = {}
+  const cleanup_body: {tir.Region: {Node: boolean}} = {}
   for i = 1, #self.order do
     const node = self.order[i]
     case node.body.terminator
     when dispatch(region) then dispatches[region] = node
+    end
+  end
+  for i = 1, #self.fn.regions do
+    const region = self.fn.regions[i]
+    const cleanup? = region.cleanup
+    if cleanup then
+      const start = self.nodes[cleanup]
+      cleanup_owner[start] = region
+      const stop? = dispatches[region]
+      const body: {Node: boolean} = {[start] = true}
+      const queue: {Node} = {start}
+      local q = 1
+      while q <= #queue do
+        const cur = queue[q]
+        q = q + 1
+        if cur ~= stop then
+          for j = 1, #cur.outgoing do
+            const nxt = cur.outgoing[j].dest
+            if not body[nxt] and dominated_by(nxt, start) then
+              body[nxt] = true
+              queue[#queue + 1] = nxt
+            end
+          end
+        end
+      end
+      cleanup_body[region] = body
     end
   end
   const result: {tir.Region: {tir.Home: boolean}} = {}
@@ -331,12 +359,42 @@ local function Graph:cleanup_clears(): {tir.Region: {tir.Home: boolean}}
     const finish? = dispatches[region]
     if cleanup and finish then
       const start = self.nodes[cleanup]
+      const inner_regions: {tir.Region} = {}
+      for j = 1, #self.fn.regions do
+        const cand = self.fn.regions[j]
+        if cand ~= region and cand.cleanup and dominated_by(self.nodes[cand.cleanup], start) then
+          inner_regions[#inner_regions + 1] = cand
+        end
+      end
       const dropped: {tir.Home: boolean} = {}
       const pending: {Node} = {finish}
       const seen: {Node: boolean} = {[finish] = true}
+      const allowed: {tir.Region: {tir.Action: boolean}} = {}
+      const escaped: {tir.Region: boolean} = {}
+      const enqueue = function(node: Node)
+        if not seen[node] and dominated_by(node, start) then
+          seen[node] = true
+          pending[#pending + 1] = node
+        end
+      end
+      const visit_inner_preds = function(inner: tir.Region, node: Node)
+        if escaped[inner] then
+          for j = 1, #node.incoming do enqueue(node.incoming[j].origin) end
+          return
+        end
+        const actions? = allowed[inner]
+        const by_action? = exits[inner]
+        if actions and by_action then
+          for act in iteration.pairs(actions) do
+            const origins? = by_action[act]
+            if origins then for j = 1, #origins do enqueue(origins[j]) end end
+          end
+        end
+      end
       local k = 1
       -- Walk strictly backwards from dispatch(region) inside nodes dominated by
-      -- region.cleanup so outer failure/catch edges never pollute normal exits.
+      -- region.cleanup, restricting nested cleanup entries to actions whose
+      -- dispatch arm (or an escape out of the nested cleanup body) can reach finish.
       while k <= #pending do
         const cur = pending[k]
         k = k + 1
@@ -362,11 +420,41 @@ local function Graph:cleanup_clears(): {tir.Region: {tir.Home: boolean}}
           case op when cell_new(home, input) then if not input then dropped[home] = true end end
         end
         if cur ~= start then
-          for j = 1, #cur.incoming do
-            const prev = cur.incoming[j].origin
-            if not seen[prev] and dominated_by(prev, start) then
-              seen[prev] = true
-              pending[#pending + 1] = prev
+          const owner? = cleanup_owner[cur]
+          if owner and owner ~= region then
+            visit_inner_preds(owner, cur)
+          else
+            for j = 1, #cur.incoming do
+              const arc = cur.incoming[j]
+              const prev = arc.origin
+              if dominated_by(prev, start) then
+                local inner_dispatch: tir.Region?
+                case prev.body.terminator
+                when dispatch(inner, arms) then
+                  if inner ~= region then
+                    inner_dispatch = inner
+                    local acts? = allowed[inner]
+                    if not acts then acts = {}; allowed[inner] = acts end
+                    for a = 1, #arms do
+                      if arms[a].target == arc.edge and not acts[arms[a].action] then
+                        acts[arms[a].action] = true
+                        const ic? = inner.cleanup and self.nodes[inner.cleanup]
+                        if ic and seen[ic] then visit_inner_preds(inner, ic) end
+                      end
+                    end
+                  end
+                end
+                for r = 1, #inner_regions do
+                  const inner = inner_regions[r]
+                  const body = cleanup_body[inner]
+                  if inner ~= inner_dispatch and not escaped[inner] and body[prev] and not body[cur] then
+                    escaped[inner] = true
+                    const ic = self.nodes[inner.cleanup]
+                    if seen[ic] then visit_inner_preds(inner, ic) end
+                  end
+                end
+                enqueue(prev)
+              end
             end
           end
         end
@@ -382,7 +470,7 @@ local function Graph:slot_contents(states: {Node: State}): ({tir.Region: {tir.Ac
   local clears: {tir.Region: {tir.Home: boolean}}?
   if #self.fn.regions > 0 then
     exits = self:save_exits()
-    clears = self:cleanup_clears()
+    clears = self:cleanup_clears(exits)
   end
   const converge = function(defer_unmatched: boolean)
     local changed = true

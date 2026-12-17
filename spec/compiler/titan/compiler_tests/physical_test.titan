@@ -773,3 +773,167 @@ end
   test.assert(saw_direct_raw and saw_erased_raw and not saw_sliced_raw and
               cleared_tails >= 2 and loop_cleared_tails >= 3)
 end
+
+function test_nested_cleanup_tail_liveness_and_soundness(_: test.Context)
+  const source_text = [[
+local function ignore(...: value): integer return #... end
+local function noop() end
+function nested_secondary(): integer
+  const a = ignore((function (...: value): (...: value)
+    defer do
+      const x = ignore((function (...: value): (...: value) defer noop(); return ... end)(4, 8))
+      if x ~= 2 then raise "inner" end
+    end
+    return ...
+  end)(1, 2))
+  return 40 + a
+end
+function nested_catch_loop(make: function (string): value, poll: function (), check: function (): boolean): boolean
+  for j = 1, 3 do
+    const a = ignore((function (...: value): (...: value)
+      defer do
+        do defer poll(); raise "recovered" catch poll() end
+      end
+      return ...
+    end)(make("a"), make("b")))
+    poll()
+    if a ~= 2 or not check() then return false end
+  end
+  return true
+end
+function nested_noexc_loop(make: function (string): value, poll: function (), check: function (): boolean): boolean
+  for j = 1, 3 do
+    const a = ignore((function (...: value): (...: value)
+      defer do
+        do defer poll(); poll() catch poll() end
+      end
+      return ...
+    end)(make("a"), make("b")))
+    poll()
+    if a ~= 2 or not check() then return false end
+  end
+  return true
+end
+]]
+  const lowered = ok(physical.lower(semantic(source_text), active)).ir
+  local catch_clears, noexc_clears = 0, 0
+  local secondary_fn: tir.Func?
+  for i = 1, #lowered.functions do
+    const fn = lowered.functions[i]
+    if fn.symbol.name == "nested_secondary" then
+      secondary_fn = fn
+    elseif fn.symbol.name == "nested_catch_loop" or fn.symbol.name == "nested_noexc_loop" then
+      const seen: {tir.Home: boolean} = {}
+      for j = 1, #fn.blocks do
+        const code = fn.blocks[j]:body().instructions
+        for k = 1, #code do
+          case code[k].op
+          when root_clear(h) then
+            case h.kind when tail_roots() then seen[h] = true end
+          end
+        end
+      end
+      local count = 0
+      for j = 1, #fn.homes do if seen[fn.homes[j]] then count = count + 1 end end
+      if fn.symbol.name == "nested_catch_loop" then catch_clears = count else noexc_clears = count end
+    end
+  end
+  test.assert(secondary_fn ~= nil and catch_clears >= 3 and noexc_clears >= 3)
+
+  -- Soundness negative control: injecting root_clear(outer_tail_roots) inside the
+  -- reachable inner cleanup body of nested_secondary MUST be rejected by verifier.physical.
+  const orig = secondary_fn as tir.Func
+  local outer_flex_roots: tir.Home?
+  local inner_cleanup_block: tir.Block?
+  for i = 1, #orig.regions do
+    const r = orig.regions[i]
+    if r.cleanup then
+      if not inner_cleanup_block then inner_cleanup_block = r.cleanup
+      else inner_cleanup_block = r.cleanup end
+    end
+  end
+  for i = 1, #orig.blocks do
+    const code = orig.blocks[i]:body().instructions
+    for j = 1, #code do
+      case code[j].op
+      when save_exit(r, action) then
+        if r == orig.regions[1] then
+          case action
+          when return_saved(_, flex) then
+            if flex then
+              case flex.kind when tail_backing(roots) then outer_flex_roots = roots end
+            end
+          end
+        end
+      end
+    end
+  end
+  test.assert(outer_flex_roots ~= nil and inner_cleanup_block ~= nil)
+  const block_map: {tir.Block: tir.Block} = {}
+  const new_blocks: {tir.Block} = {}
+  for i = 1, #orig.blocks do
+    const nb = tir.Block(orig.blocks[i].span)
+    block_map[orig.blocks[i]], new_blocks[i] = nb, nb
+  end
+  const region_map: {tir.Region: tir.Region} = {}
+  const new_regions: {tir.Region} = {}
+  for i = 1, #orig.regions do
+    const r = orig.regions[i]
+    const nr = tir.Region(r.parent and region_map[r.parent], r.handler and block_map[r.handler],
+                          r.cleanup and block_map[r.cleanup], r:live_homes())
+    region_map[r], new_regions[i] = nr, nr
+  end
+  const map_edge = function(e: tir.Edge): tir.Edge return tir.Edge(block_map[e.target], e.arguments) end
+  const map_exit = function(e: tir.ExitEdge): tir.ExitEdge return tir.ExitEdge(e.produced, map_edge(e.continuation)) end
+  for i = 1, #orig.blocks do
+    const ob = orig.blocks[i]
+    const body = ob:body()
+    const insts: {tir.Inst} = {}
+    for j = 1, #body.instructions do
+      const inst = body.instructions[j]
+      local op = inst.op
+      case op
+      when save_exit(r, act) then op = tir.Op.save_exit(region_map[r], act)
+      when resume_exit(r) then op = tir.Op.resume_exit(region_map[r])
+      end
+      insts[#insts + 1] = tir.Inst(inst.outputs, op, inst.span)
+    end
+    if ob == inner_cleanup_block then
+      insts[#insts + 1] = tir.Inst({}, tir.Op.root_clear(outer_flex_roots as tir.Home), ob.span)
+    end
+    local term = body.terminator
+    case term
+    when jump(e) then term = tir.Term.jump(map_edge(e))
+    when branch(c, y, n) then term = tir.Term.branch(c, map_edge(y), map_edge(n))
+    when select_variant(s, cs, o) then
+      const ncs: {tir.Choice} = {}
+      for j = 1, #cs do ncs[j] = tir.Choice(cs[j].variant, map_edge(cs[j].target)) end
+      term = tir.Term.select_variant(s, ncs as const {tir.Choice}, map_edge(o))
+    when invoke(op, normal, failure, abandon, span) then
+      local nop = op
+      case op when protect(r, entry) then nop = tir.Op.protect(region_map[r], block_map[entry]) end
+      term = tir.Term.invoke(nop, map_exit(normal), failure and map_exit(failure), abandon and map_edge(abandon), span)
+    when leave(r, e) then term = tir.Term.leave(region_map[r], map_edge(e))
+    when dispatch(r, arms) then
+      const narms: {tir.Resume} = {}
+      for j = 1, #arms do narms[j] = tir.Resume(arms[j].action, map_edge(arms[j].target)) end
+      term = tir.Term.dispatch(region_map[r], narms as const {tir.Resume})
+    when raise_error(v, m, f, span) then term = tir.Term.raise_error(v, m, f and map_exit(f), span)
+    end
+    block_map[ob]:seal(tir.Body(body.parameters, insts as const {tir.Inst}, term,
+                                body.scope and region_map[body.scope], body.inline_frame, body.root_frame))
+  end
+  const forged_fn = tir.Func(orig.symbol, orig.role, orig.signature, block_map[orig.entry],
+                             new_blocks as const {tir.Block}, orig.homes, new_regions as const {tir.Region})
+  const forged_funcs: {tir.Func} = {}
+  for i = 1, #lowered.functions do
+    forged_funcs[i] = lowered.functions[i] == orig and forged_fn or lowered.functions[i]
+  end
+  const forged_mod = tir.TirModule(lowered.name, lowered.target, lowered.phase, lowered.declared,
+                                   lowered.requirements, forged_funcs as const {tir.Func}, lowered.environment,
+                                   lowered.adapters, lowered.local_entries, lowered.imported_layouts,
+                                   lowered.local_layouts, lowered.c_declarations,
+                                   lowered.source_shapes, lowered.witnesses, lowered.method_sites,
+                                   lowered.local_surface)
+  expect_verify_error(forged_mod, "UninitializedTail")
+end
