@@ -1,5 +1,5 @@
 -- Batch 2b: closure_adjustment_wrappers@976 (MAXUPVAL=250 capture adjustment fallback)
-function make_max_upval_adjusted(): function (value): integer
+function make_max_upval_pair(): (function (integer): integer, function (value): integer)
   const c1 = 1
   const c2 = 2
   const c3 = 3
@@ -505,5 +505,5 @@ function make_max_upval_adjusted(): function (value): integer
     return total
   end
   const adjusted: function (value): integer = raw as function (value): integer
-  return adjusted
+  return raw, adjusted
 end

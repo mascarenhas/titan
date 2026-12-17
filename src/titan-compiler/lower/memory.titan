@@ -3,6 +3,7 @@
 local record Anchor
   const slot: tir.Home
   const outer: Anchor?
+  const mirror: tir.Home?
 end
 
 local union CBase

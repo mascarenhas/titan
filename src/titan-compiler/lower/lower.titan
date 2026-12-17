@@ -87,6 +87,11 @@ local function Draft:read(binding: checker.Binding): tir.Def
   end
 end
 
+local record Mirror
+  const loc: tir.Home
+  const root: tir.Home
+end
+
 local record BorrowedCase
   const ct: cmodel.CType
   const direct: tir.Def?
@@ -122,6 +127,8 @@ local record Builder
   const homes: {tir.Home}
   const locations: {checker.Binding: tir.Home}
   const lexical_roots: {checker.Binding: tir.Home}
+  const param_mirrors: {Mirror}
+  has_stable_root: boolean
   const carried_cases: {checker.Binding: boolean}
   const borrowed_cases: {checker.Binding: BorrowedCase}
   const regions: {tir.Region}
@@ -250,7 +257,7 @@ local function function_body(fn: checker.Function, role: tir.Role, unit: Unit, c
   case role when lambda(_, _, owner, member) then owner_scheme, function_scheme = owner, member end
   const builder: Builder = {
     cancel = cancel, blocks = {entry}, unit = unit, role = role, results = results,
-    homes = {}, locations = {}, lexical_roots = {}, carried_cases = {}, borrowed_cases = {}, regions = {}, current = entry, stopped = false,
+    homes = {}, locations = {}, lexical_roots = {}, param_mirrors = {}, has_stable_root = false, carried_cases = {}, borrowed_cases = {}, regions = {}, current = entry, stopped = false,
     prune = false, assigned = {}, owner_scheme = owner_scheme, function_scheme = function_scheme,
   }
   builder.vararg = fn.symbol.declared.vararg

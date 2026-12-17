@@ -1139,9 +1139,19 @@ end
 
 function i58_finite_short(f: function (): (...: integer)): integer
   const a?: integer, b?: integer = f()
-  if not a then return -1 end
+  if not a then return b and (100 + (b as integer)) or -1 end
   if not b then return a as integer end
   return (a as integer) * 10 + (b as integer)
+end
+
+function i58_bad_surplus(): (...: integer)
+  const bad: value = "invalid-surplus"
+  return 1, 2, bad
+end
+
+function i58_finite_values(f: function (): (...: value)): (value, value)
+  const a?: value, b?: value = f()
+  return a, b
 end
 
 function i58_opt_slice(...: integer): (integer?, integer?, integer?) return ...[1, 3] end

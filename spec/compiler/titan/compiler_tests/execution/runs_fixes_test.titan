@@ -21,18 +21,27 @@ function test_item58_named_gc_surplus_finally_and_finite_generic(_: test.Context
     collectgarbage("collect")
     assert(m.ffi_named_was_finalized() == 1)
 
-    -- named_arguments@413
+    -- named_arguments@413 (normal return, catch landing, defer landing, and eventual release)
     assert(m.ffi_named_gc_copyback() == 1)
     collectgarbage("collect")
     collectgarbage("collect")
     assert(m.ffi_named_was_finalized() == 1)
+    assert(m.ffi_named_catch_gc() == 42)
+    collectgarbage("collect")
+    collectgarbage("collect")
+    assert(m.ffi_named_was_finalized() == 1)
+    assert(m.ffi_named_defer_gc() == 42)
+    collectgarbage("collect")
+    collectgarbage("collect")
+    assert(m.ffi_named_was_finalized() == 1)
 
-    -- flexible_returns@1023
+    -- flexible_returns@1023 (including excess Lua argument control)
     local exercised = m.exercise_surplus()
     assert(exercised == 6, "exercised=" .. tostring(exercised))
     assert(m.return_surplus() == 6)
     assert(m.get_surplus_hits() == 7)
     assert(m.mapped_surplus_value() == 8)
+    assert(m.take_opt(1, nil, 99) == 8)
 
     -- flexible_returns_finally@446
     local a, b = m.recovered_fin()
@@ -54,11 +63,21 @@ function test_item58_named_gc_surplus_finally_and_finite_generic(_: test.Context
     assert(not ok and tostring(err):find("expected integer", 1, true), tostring(err))
     assert(m.get_fin_count() == before + 1)
 
-    -- flexible_returns@165 and @443
+    -- flexible_returns@165 and @443 (exact finite VM demand, short, explicit nil, nil holes, nonexact surplus)
     assert(s.generic200(function() end) == true)
     assert(m.invoke_finite(function() return 8, 9, 10 end) == 89)
     assert(m.invoke_finite(function() return 7 end) == 7)
     assert(m.invoke_finite(function() end) == -1)
+    local w1, w2 = m.finite_pair(m.finite_want_probe())
+    assert(w1 == 2 and w2 == nil, tostring(w1) .. "," .. tostring(w2))
+    local sh1, sh2 = m.finite_pair(function() return 6 end)
+    assert(sh1 == 6 and sh2 == nil)
+    local en1, en2 = m.finite_pair(function() return 6, nil end)
+    assert(en1 == 6 and en2 == nil)
+    local hl1, hl2 = m.finite_pair(function() return nil, 7 end)
+    assert(hl1 == nil and hl2 == 7)
+    local ne1, ne2 = m.finite_value_pair(m.bad_surplus_producer)
+    assert(ne1 == 1 and ne2 == 2)
   ]])
 end
 

@@ -70,12 +70,25 @@ local function Builder:declare(binding: checker.Binding, initial: tir.Def?, is_p
     if not has_root then
       if is_param then
         if self.assigned[binding] or loc ~= nil then
-          self.lexical_roots[binding] = self:home(binding.ty, tir.HomeKind.root_slot(), binding.span)
+          const slot = self:home(binding.ty, tir.HomeKind.root_slot(), binding.span)
+          self.lexical_roots[binding] = slot
+          if loc then
+            self.param_mirrors[#self.param_mirrors + 1] = Mirror(loc, slot)
+            self.has_stable_root = true
+          end
         end
       else
         const slot = self:home(binding.ty, tir.HomeKind.root_slot(), binding.span)
         self.lexical_roots[binding] = slot
-        self.anchors = Anchor(slot, self.anchors)
+        self.anchors = Anchor(slot, self.anchors, loc)
+        if loc then self.has_stable_root = true end
+      end
+    end
+    if not initial and loc and not binding.ty:accepts_nil() then
+      case binding.ty
+      when foreign(ct) then
+        initial = self:define(tir.Op.convert(self:nil_value(binding.span), types.Conversion.to_tvalue(ct)),
+                              binding.ty, binding.span)
       end
     end
   end

@@ -1444,4 +1444,34 @@ function bad_prefix(f: function(): (integer, ...: integer)): (...: integer) retu
   end
   check_fill("typed_opt_dots", true)
   check_fill("bare_opt_dots", false)
+
+  -- B1 (R2): finite generic flexible indirect call projects optional outputs directly without run_read.
+  do
+    const fin_mod = ok(physical.lower(semantic([[
+function finite_indirect(f: function (): (...: integer)): (integer?, integer?)
+  const a?: integer, b?: integer = f()
+  return a, b
+end
+]]), active)).ir
+    const fn = fin_mod.functions[1]
+    local saw_indirect, saw_run_read = false, false
+    for i = 1, #fn.blocks do
+      const body = fn.blocks[i]:body()
+      for j = 1, #body.instructions do
+        case body.instructions[j].op when run_read() then saw_run_read = true end
+      end
+      case body.terminator
+      when invoke(op, normal) then
+        case op
+        when indirect(_, _, _, request, _, output) then
+          test.assert(request == 2 and output ~= nil and (output as tir.Flex).want == 2)
+          test.assert(#normal.produced == 2)
+          test.assert(normal.produced[1].ty:accepts_nil() and normal.produced[2].ty:accepts_nil())
+          saw_indirect = true
+        when run_read() then saw_run_read = true
+        end
+      end
+    end
+    test.assert(saw_indirect and not saw_run_read)
+  end
 end

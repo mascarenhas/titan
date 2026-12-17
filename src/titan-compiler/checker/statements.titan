@@ -125,7 +125,7 @@ local function Frame:bind(is_const: boolean, names: const {syntax.Binding},
       end end
     end
     if ty then
-      if binding.preserve_option then ty = ty:optional() end
+      if not binding.annotation and binding.preserve_option then ty = ty:optional() end
       if empty and not ty:accepts_nil() then
         if self.raw then
           self.state:problem(binding.name.span, "RawInitializer", "a local declaration inside a foreign function requires an initializer")

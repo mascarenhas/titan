@@ -199,6 +199,19 @@ local function Builder:return_values(values: const {tir.Def}, span: source.Span)
   boundary:save(current, boundary.returning, span)
 end
 
+local function Builder:sync_stable_roots(span: source.Span)
+  if not self.has_stable_root then return end
+  for i = 1, #self.param_mirrors do
+    const pair = self.param_mirrors[i]
+    self:store(pair.root, self:load(pair.loc, span), span)
+  end
+  local item? = self.anchors
+  while item do
+    if item.mirror then self:store(item.slot, self:load(item.mirror, span), span) end
+    item = item.outer
+  end
+end
+
 local function Builder:enter(body: checker.Block, handler: checker.Handler?, cleanup: source.Span?, span: source.Span): Boundary
   const parent = self.current
   const outer? = self.scope
@@ -208,6 +221,7 @@ local function Builder:enter(body: checker.Block, handler: checker.Handler?, cle
   const saved = Caught(self:home(value_type, tir.HomeKind.root_slot(), span), self:home(string_type, tir.HomeKind.root_slot(), span))
   self.current = failure
   self:store(saved.payload, arg, span); self:store(saved.trace, trace, span)
+  self:sync_stable_roots(span)
   local start: Draft?, unwind: Draft?
   if cleanup then
     start = self:block(cleanup, Incoming.entry())
@@ -220,6 +234,8 @@ local function Builder:enter(body: checker.Block, handler: checker.Handler?, cle
   const boundary = Boundary(region, outer, failure, abandon, start, saved, {}, live, {}, nil, nil, self.anchors)
   if unwind then
     boundary:save(failure, boundary:action(tir.Action.propagate(saved.payload, saved.trace)), span)
+    self.current = unwind
+    self:sync_stable_roots(span)
     boundary:save(unwind, boundary:action(tir.Action.unwind()), span)
   end
   self.scope = boundary

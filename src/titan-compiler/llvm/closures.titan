@@ -45,10 +45,13 @@ local function Flow:indirect(callee: tir.Def, sig: types.Signature, inputs: cons
   const shape = image:call_type(sig)
   const mode = image:helper(abi.Helper.callable_mode(), {state, boxed, shape.key})
   const witness = shape.witness
+  const open_tail = output_tail ~= nil and output_tail.want < 0
   const slots: {integer} = {}
   -- Native calls receive every fixed destination. Lua projects only the
-  -- visible prefix; never ask a discarded result to pass a typed guard.
+  -- visible prefix; finite flexible tails project optional slots directly
+  -- so Lua VM demand, nil padding, and holes match S0 semantics.
   for i = 1, #sig.results do slots[i] = image:result_slot(sig.results[i]) end
+  for i = #sig.results + 1, #outputs do slots[i] = image:result_slot(outputs[i].ty) end
   local output, want = 0, 0
   if output_tail then output, want = self:prepare_output(output_tail) end
   const fast, slow, join = image:block(self.fn), image:block(self.fn), image:block(self.fn)
@@ -75,11 +78,33 @@ local function Flow:indirect(callee: tir.Def, sig: types.Signature, inputs: cons
     args[#args + 1], args[#args + 2] = desc, image:int(0)
   end
   const first = witness.result == void and 1 or 2
-  for i = first, #slots do args[#args + 1] = slots[i] end
+  for i = first, #sig.results do args[#args + 1] = slots[i] end
   if output_tail then args[#args + 1], args[#args + 2] = output, want end
   const result = image:call(witness, args as const {integer}, native)
-  if output_tail then self:publish_tail(output_tail.home) end
+  if open_tail then self:publish_tail(output_tail.home) end
   if first == 2 and #outputs > 0 then image:store_result(state, slots[1], outputs[1].ty, result) end
+  if not open_tail and output_tail and #outputs > #sig.results then
+    const count = image:tail_count(output)
+    const item = output_tail.home.ty
+    for j = 1, #outputs - #sig.results do
+      const dst = slots[#sig.results + j]
+      const ty = outputs[#sig.results + j].ty
+      const present, missing, done = image:block(self.fn), image:block(self.fn), image:block(self.fn)
+      image:branch(image:binary(57, image:integer(j - 1), count), present, missing)
+      image:position(present)
+      image:location(self.body_scope, span)
+      local val = image:tail_load(output, item, image:integer(j - 1))
+      if not ty:same(item) then val = image:wrap(state, item, ty, val) end
+      image:store_result(state, dst, ty, val)
+      image:jump(done)
+      image:position(missing)
+      image:location(self.body_scope, span)
+      image:absent_slot(dst, ty)
+      image:jump(done)
+      image:position(done)
+      image:location(self.body_scope, span)
+    end
+  end
   image:jump(join)
   image:position(slow)
   image:location(self.body_scope, span)
@@ -113,10 +138,10 @@ local function Flow:indirect(callee: tir.Def, sig: types.Signature, inputs: cons
       nargs = image:binary(add, nargs, image:cast(trunc, raw_n, i32))
     end
   end
-  const lua_want = (output_tail and (output_tail.want ~= 0 or output_tail.inherit ~= nil)) and -1 or wanted
+  const lua_want = open_tail and -1 or wanted
   const base = image:helper(abi.Helper.lua_call(), {state, boxed, snapshots, nargs, image:int(lua_want), mode})
   local count = 0
-  if output_tail then count = image:helper(abi.Helper.open_results(), {state,base,image:int(#outputs),want}) end
+  if open_tail then count = image:helper(abi.Helper.open_results(), {state,base,image:int(#outputs),want}) end
   const stride = image.spec.runtime_layout:structure("StackValue").size
   for i = 1, #outputs do
     const ty = outputs[i].ty
@@ -134,7 +159,7 @@ local function Flow:indirect(callee: tir.Def, sig: types.Signature, inputs: cons
       when interface_type() then image:box(state, image:root_at(state,base,i - 1), ty, checked) end
     end
   end
-  if output_tail then
+  if open_tail then
     const home = output_tail.home
     const item = home.ty
     const start = image:binary(add,base,image:size(#outputs * stride))

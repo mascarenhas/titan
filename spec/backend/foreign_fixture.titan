@@ -575,6 +575,20 @@ function tvalue_out_anchor_cast(): integer
   return 1
 end
 
+function tvalue_out_anchor_catch(): integer
+  local raw: foreign TValue = nil
+  ffi.reset_tvalue_out_finalized {}
+  do
+    ffi.write_tvalue_out_and_raise { out = raw, state = L }
+  catch
+    ffi.collect_now(L)
+    if (ffi.get_tvalue_out_finalized() as integer) ~= 0 then return -1 end
+    if (ffi.is_tvalue_udata(raw) as integer) == 0 then return -2 end
+    return 42
+  end
+  return -3
+end
+
 function tvalue_out_finalized_count(): integer
   return ffi.get_tvalue_out_finalized() as integer
 end

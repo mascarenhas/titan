@@ -165,9 +165,14 @@ local function mutable_out_binding(expr: checker.Expression): checker.Binding?
   end
 end
 
-local function Builder:sync_out_roots(actuals: const {checker.Actual}, span: source.Span)
-  for i = 1, #actuals do
-    const binding? = mutable_out_binding(actuals[i].expr)
+local function Builder:sync_out_roots(plan: checker.CallPlan, span: source.Span)
+  if not self.has_stable_root then return end
+  case plan.callee
+  when foreign() then self:sync_stable_roots(span); return
+  when raw() then self:sync_stable_roots(span); return
+  end
+  for i = 1, #plan.actuals do
+    const binding? = mutable_out_binding(plan.actuals[i].expr)
     if binding then
       const loc?, root? = self.locations[binding], self.lexical_roots[binding]
       if loc and root then self:store(root, self:load(loc, span), span) end
@@ -233,17 +238,32 @@ local function Builder:produce(plan: checker.CallPlan, span: source.Span, inheri
     const op = self:call_operation(plan, span, output)
     const results: {tir.Def} = {}
     local count = #fixed
+    local finite_indirect = false
     case op
     when direct(symbol, _, _, app) then
       count = tir.visible_results(app and app.applied or symbol.declared, request)
-    when indirect(_, sig) then count = tir.visible_results(sig, request)
+    when indirect(_, sig) then
+      if sig.flex and request >= 0 then
+        count = request
+        finite_indirect = true
+      else
+        count = tir.visible_results(sig, request)
+      end
     end
-    for i = 1, count do results[i] = tir.Def(fixed[i], nil, span) end
+    for i = 1, count do
+      const ty = i <= #fixed and fixed[i] or (plan.results.tail as types.Type):optional()
+      results[i] = tir.Def(ty, nil, span)
+    end
     outputs = results as const {tir.Def}
     self:emit(op, outputs, span)
     if self.borrows then op:each_input(function(def: tir.Def) self:keep_owner(def, span) end) end
+    self:sync_out_roots(plan, span)
+    if not finite_indirect and output and output.want ~= 0 then
+      return outputs, self:range(tir.RunSource.buffer(output.home), output.home.ty, nil, nil, span)
+    end
+    return outputs, nil
   end
-  self:sync_out_roots(plan.actuals, span)
+  self:sync_out_roots(plan, span)
   if output and output.want ~= 0 then
     return outputs, self:range(tir.RunSource.buffer(output.home), output.home.ty, nil, nil, span)
   end

@@ -15,6 +15,64 @@ function ffi_named_was_finalized(): integer
   return ffi.rf_was_outparam_finalized {} as integer
 end
 
+function ffi_named_catch_gc(): integer
+  local raw: foreign TValue = nil
+  ffi.rf_reset_outparam_finalized {}
+  -- titan-lint: allow(extra-do-block-around-try)
+  do
+    ffi.rf_write_and_raise { out = raw, state = L }
+  catch
+    ffi.rf_collect { state = L }
+    if (ffi.rf_was_outparam_finalized {} as integer) ~= 0 then return -1 end
+    if (ffi.rf_is_userdata { value = raw } as integer) == 0 then return -2 end
+    return 42
+  end
+  return -3
+end
+
+function ffi_named_defer_gc(): integer
+  local raw: foreign TValue = nil
+  local saw_ok = 0
+  ffi.rf_reset_outparam_finalized {}
+  -- titan-lint: allow(extra-do-block-around-try)
+  do
+    defer do
+      ffi.rf_collect { state = L }
+      if (ffi.rf_was_outparam_finalized {} as integer) == 0 and
+         (ffi.rf_is_userdata { value = raw } as integer) ~= 0 then
+        saw_ok = 42
+      else
+        saw_ok = -1
+      end
+    end
+    ffi.rf_write_and_raise { out = raw, state = L }
+  catch
+    return saw_ok
+  end
+  return -3
+end
+
+function finite_pair(f: function (): (...: integer)): (integer?, integer?)
+  const a?: integer, b?: integer = f()
+  return a, b
+end
+
+function finite_want_probe(): value
+  local v: foreign TValue = nil
+  ffi.rf_push_want_probe { out = v, state = L }
+  return v as value
+end
+
+function bad_surplus_producer(): (...: integer)
+  const x: value = "invalid-surplus"
+  return 1, 2, x
+end
+
+function finite_value_pair(f: function (): (...: value)): (value, value)
+  const a?: value, b?: value = f()
+  return a, b
+end
+
 -- flexible_returns@1023: surplus 0-return calls in locals, assigns, arrays, maps, for-in, returns
 local surplus_hits: integer = 0
 function zero_eff(): () surplus_hits = surplus_hits + 1 end

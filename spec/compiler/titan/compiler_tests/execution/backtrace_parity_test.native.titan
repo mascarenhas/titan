@@ -6,9 +6,14 @@ local lua = import "lua"
 local os = import "os"
 local path = import "path"
 local strings = import "string"
+local proc = import "compiler_tests.process_support"
 local _m = import "compiler_tests.execution.backtrace_parity_mod"
 
 local const MOD = "compiler_tests.execution.backtrace_parity_mod"
+
+local function is_windows(): boolean
+  return path.separator == "\\"
+end
 
 local function titanc_bin(): string
   const explicit? = os.getenv("TITAN_EXEC_TITANC")
@@ -16,47 +21,27 @@ local function titanc_bin(): string
   return "titanc"
 end
 
-local function drain_stream(stream: os.InputStream?): string
-  if not stream then return "" end
-  const out = strings.writer()
-  defer out:close()
-  while true do
-    const chunk? = stream:read()
-    if not chunk then break end
-    out:write(chunk)
-  end
-  return out:drain()
-end
-
-local function run_cmd_status(exe: string, args: {string}): (integer, string)
-  const proc = os.spawn(exe, args, os.with_merged_output)
-  const out = drain_stream(proc.stdout)
-  const status = proc:wait()
-  test.assert(status.signal == nil, exe .. " killed by signal")
-  return status.code, out
-end
-
 local function support_cpath(): string
-  const code, raw = run_cmd_status(titanc_bin(), {"--print-root"})
-  test.assert(code == 0, "titanc --print-root failed: " .. raw)
-  local root = raw
+  const res = proc.spawn_capture(titanc_bin(), {"--print-root"}, nil, nil)
+  test.assert(res.code == 0 and res.signal_number == 0, "titanc --print-root failed: " .. res.stderr)
+  local root = res.stdout
   while #root > 0 do
     const last = strings.sub(root, #root, #root)
     if last == "\n" or last == "\r" then root = strings.sub(root, 1, #root - 1) else break end
   end
-  return path.join(root, "lib/lua/5.5/?.so")
+  return path.join(root, "lib", "lua", "5.5", is_windows() and "?.dll" or "?.so")
 end
 
-local function remove_tree(dir: string)
-  const info? = fs.lstat(dir)
-  if not info then return end
-  if info.kind == "directory" then
-    const entries = fs.list(dir)
-    for i = 1, #entries do remove_tree(path.join(dir, entries[i])) end
-    fs.rmdir(dir)
-  else
-    fs.unlink(dir)
+local function normalize_newlines(text: string): string
+  const out = strings.writer()
+  defer out:close()
+  local i = 1
+  while i <= #text do
+    const ch = strings.sub(text, i, i)
+    if ch ~= "\r" then out:write(ch) end
+    i = i + 1
   end
+  return out:drain()
 end
 
 function test_backtrace_foreign_unified_method_and_anonymous_names(_: test.Context)
@@ -103,6 +88,13 @@ function test_backtrace_foreign_unified_method_and_anonymous_names(_: test.Conte
     local pos_out = a2 and bt:find('in function <[string "backtrace_parity_test"]:', a2, true)
     local a3 = pos_out and bt:find("in ]] .. MOD .. [[.apply_chain", pos_out, true)
     assert(pos_boom and a1 and pos_in and a2 and pos_out and a3 and pos_boom < a1 and a1 < pos_in and pos_in < a2 and a2 < pos_out and pos_out < a3, bt)
+    assert(bt:find("backtrace_parity_mod.titan:22: in ]] .. MOD .. [[.apply_chain", 1, true),
+           "apply_chain frame is not attributed to call line 22\n" .. bt)
+    assert(not bt:find("backtrace_parity_mod%.titan:1%d+: in ") and not bt:find("backtrace_parity_mod%.titan:3%d+: in "),
+           "apply_chain frame drifted outside its body\n" .. bt)
+    assert(bt:find("in main chunk", 1, true), "missing main chunk\n" .. bt)
+    assert(not bt:find("lua%-5%.5%.0/src/") and not bt:find("lua%-5%.5%.1/src/"), "leaked interp frame\n" .. bt)
+    assert(not bt:find("titan%-runtime/"), "leaked runtime frame\n" .. bt)
 
     -- L328: method frame formatted as Module.Point:bad (colon, 1 logical frame, no separators)
     local p = m.Point(7)
@@ -130,27 +122,33 @@ function test_backtrace_foreign_unified_method_and_anonymous_names(_: test.Conte
 end
 
 function test_backtrace_standalone_main_error_handler_and_raised_types(_: test.Context)
-  const tmp = fs.tmpname()
-  fs.unlink(tmp)
-  const root = tmp .. "_bt_parity"
+  const root = proc.temp_dir()
   const src_dir = path.join(root, "src")
   const out_dir = path.join(root, "out")
-  fs.mkdir(root)
-  fs.mkdir(src_dir)
-  fs.mkdir(out_dir)
-  defer remove_tree(root)
+  proc.mkdir_p(src_dir)
+  proc.mkdir_p(out_dir)
+  defer proc.remove_tree(root)
 
-  const compile_and_run_app = function(name: string, src: string): (integer, string)
+  const win = is_windows()
+  const compile_and_run_app = function(name: string, src: string): proc.RunResult
     const mod_file = path.join(src_dir, name .. ".titan")
-    const exe_file = path.join(out_dir, name)
+    const exe_file = path.join(out_dir, win and (name .. ".exe") or name)
     fs.write_file(mod_file, src)
-    const bc, bout = run_cmd_status(titanc_bin(), {"--exe", exe_file, "--static", "-o", out_dir, "-t", src_dir, name})
-    test.assert(bc == 0, "compile " .. name .. " failed: " .. bout)
-    return run_cmd_status(exe_file, {})
+    const args: {string} = {"--exe", exe_file}
+    if not win then args[#args + 1] = "--static" end
+    args[#args + 1] = "-o"
+    args[#args + 1] = out_dir
+    args[#args + 1] = "-t"
+    args[#args + 1] = src_dir
+    args[#args + 1] = name
+    const build = proc.spawn_capture(titanc_bin(), args, nil, nil)
+    test.assert(build.code == 0 and build.signal_number == 0,
+                "compile " .. name .. " failed: " .. build.stdout .. build.stderr)
+    return proc.spawn_capture(exe_file, {}, nil, nil)
   end
 
-  -- L511: deep -> mid -> main stops cleanly at test.main with no trailing [C]: in ?
-  const s1, out1 = compile_and_run_app("bt_main", [[
+  -- L511: deep -> mid -> main exact diagnostic, exact 3-frame trace, empty stdout, no trailing [C]: in ?
+  const r1 = compile_and_run_app("bt_main", [[
 function deep(): integer
   const x: value = {}
   return x
@@ -162,16 +160,17 @@ function main(_: {string}): integer
   return mid()
 end
 ]])
-  test.assert(s1 == 1, "expected exit 1, got " .. s1)
-  test.assert(strings.find(out1, "bt_main: ", 1, true) == 1, out1)
-  test.assert(strings.find(out1, "type error, expected integer", 1, true) ~= nil, out1)
-  test.assert(strings.find(out1, "stack traceback:\n\t", 1, true) ~= nil, out1)
-  test.assert(strings.find(out1, ":3: in bt_main.deep\n\t", 1, true) ~= nil, out1)
-  test.assert(strings.find(out1, ":6: in bt_main.mid\n\t", 1, true) ~= nil, out1)
-  test.assert(strings.find(out1, ":9: in bt_main.main\n", 1, true) ~= nil, out1)
-  test.assert(strings.find(out1, "[C]: in ?", 1, true) == nil, out1)
+  test.assert(r1.code == 1 and r1.signal_number == 0, "expected exit 1, got " .. r1.code)
+  test.assert(r1.stdout == "", "expected empty stdout, got: " .. r1.stdout)
+  const want1 = "bt_main: " .. path.join(src_dir, "bt_main.titan") ..
+                ":3:10: type error, expected integer tag but found userdata\n" ..
+                "stack traceback:\n" ..
+                "\tbt_main.titan:3: in bt_main.deep\n" ..
+                "\tbt_main.titan:6: in bt_main.mid\n" ..
+                "\tbt_main.titan:9: in bt_main.main\n"
+  test.assert(normalize_newlines(r1.stderr) == want1, "unexpected stderr:\n" .. r1.stderr .. "\nwant:\n" .. want1)
 
-  -- L547 x6: raised integer, integral float, -0.0, fractional float, boolean, nil
+  -- L547 x6: raised integer, integral float, -0.0, fractional float, boolean, nil (exact full stderr + empty stdout)
   const exprs: {string} = {"42", "2.0", "-0.0", "2.5", "false", "nil"}
   const msgs: {string} = {
     "42",
@@ -183,11 +182,13 @@ end
   }
   for i = 1, #exprs do
     const mod_name = "bt_raise_" .. i
-    const st, output = compile_and_run_app(mod_name,
+    const r = compile_and_run_app(mod_name,
       "function main(_: {string}): integer\n  raise " .. exprs[i] .. "\nend\n")
-    test.assert(st == 1, mod_name .. " expected exit 1, got " .. st)
-    test.assert(strings.find(output, mod_name .. ": " .. msgs[i] .. "\nstack traceback:\n\t", 1, true) == 1, output)
-    test.assert(strings.find(output, ":2: in " .. mod_name .. ".main\n", 1, true) ~= nil, output)
-    test.assert(strings.find(output, "[C]: in ?", 1, true) == nil, output)
+    test.assert(r.code == 1 and r.signal_number == 0, mod_name .. " expected exit 1, got " .. r.code)
+    test.assert(r.stdout == "", mod_name .. " expected empty stdout, got: " .. r.stdout)
+    const want = mod_name .. ": " .. msgs[i] .. "\nstack traceback:\n\t" ..
+                 mod_name .. ".titan:2: in " .. mod_name .. ".main\n"
+    test.assert(normalize_newlines(r.stderr) == want,
+                mod_name .. " unexpected stderr:\n" .. r.stderr .. "\nwant:\n" .. want)
   end
 end
