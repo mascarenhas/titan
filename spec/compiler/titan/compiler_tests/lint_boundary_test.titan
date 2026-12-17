@@ -277,3 +277,76 @@ function test_lint_underscore_rename_interval_is_constant_time(_: test.Context)
   const size_ratio = cost("shallow") / cost("small")
   test.assert(size_ratio < 24.0, "size cost ratio " .. size_ratio)
 end
+
+-- L1306 + L1316: verify production lint.rules() catalog matches the complete covered fixture rule set
+-- (fails automatically if a new rule is added without a fixture) and compare lint.Report warning_count,
+-- hint_count, and denied_count against actual emitted findings on a mixed warning+hint module.
+function test_lint_catalog_rules_and_report_counts(_: test.Context)
+  const catalog = lint.rules()
+  const covered: {string: boolean} = {
+    ["unused-local-binding"] = true, ["unused-lambda-param"] = true,
+    ["prefer-record-call-shorthand"] = true, ["c-number-condition"] = true,
+    ["unmatched-public-test-signature"] = true, ["union-identity-equality"] = true,
+    ["stdlib-import-spelling"] = true, ["prefer-const-local-field"] = true,
+    ["prefer-const-local"] = true, ["boolean-option-silent-truthiness-local"] = true,
+    ["tautological-boolean-test"] = true, ["falsy-ternary-branch"] = true,
+    ["ephemeral-interface-map-key"] = true, ["catch-reraise-resets-trace"] = true,
+    ["extra-do-block-around-try"] = true, ["duplicate-record-literal-field"] = true,
+    ["dso-imported-record-literal"] = true, ["dso-closed-union-case"] = true,
+    ["gc-finalizable-non-collectable-arg"] = true, ["gc-finalizable-captures-target"] = true,
+    ["race-any-unmanaged-losers"] = true, ["header-dependent-public-c-export"] = true,
+  }
+  const seen: {string: boolean} = {}
+  for i = 1, #catalog do
+    const id = catalog[i].id
+    test.assert(covered[id] == true, "production lint rule missing fixture coverage: " .. id)
+    test.assert(not seen[id], "duplicate rule in lint.rules(): " .. id)
+    seen[id] = true
+  end
+  test.assert(#catalog == 22)
+
+  const spec = linux_spec()
+  const mixed: {string: string} = {
+    ["src/mixed.titan"] = [==[function f(flag: boolean): integer
+  local unused = 1
+  local mut = 2
+  const chosen = flag and false or true
+  return chosen and mut or 0
+end
+]==],
+  }
+  const r_all = ok(lint_files(resolver.memory(mixed), {"mixed"}, spec, {lint.Directive.enable("all")}))
+  local warns, hints = 0, 0
+  for i = 1, #r_all.issues do
+    case r_all.issues[i].severity
+    when warning() then warns = warns + 1
+    when hint() then hints = hints + 1
+    else raise "unexpected error severity when nothing denied" end
+  end
+  test.assert(warns == 1 and hints == 2, r_all:human())
+  test.assert(r_all.warning_count == warns and r_all.hint_count == hints and r_all.denied_count == 0)
+
+  const r_deny = ok(lint_files(resolver.memory(mixed), {"mixed"}, spec, {
+    lint.Directive.enable("all"),
+    lint.Directive.deny("prefer-const-local"),
+  }))
+  local d_warns, d_hints = 0, 0
+  for i = 1, #r_deny.issues do
+    case r_deny.issues[i].severity
+    when warning() then d_warns = d_warns + 1
+    when hint() then d_hints = d_hints + 1
+    else raise "denied lint finding must retain its rule severity" end
+  end
+  test.assert(d_warns == 1 and d_hints == 2, r_deny:human())
+  test.assert(r_deny.warning_count == d_warns and r_deny.hint_count == d_hints and r_deny.denied_count == 1)
+  const denied_json = r_deny:json()
+  local true_count, pos = 0, 1
+  while true do
+    const found? = strings.find(denied_json, '"denied":true', pos, true)
+    if not found then break end
+    true_count = true_count + 1
+    pos = (found as integer) + 13
+  end
+  test.assert(true_count == r_deny.denied_count, denied_json)
+  test.assert(strings.find(r_all:json(), '"denied":true', 1, true) == nil)
+end

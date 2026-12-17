@@ -39,6 +39,8 @@ const sysIncludes = ['/usr/local/include', '/usr/include/x86_64-linux-gnu', '/us
 function cleanBase() {
   const env = { ...process.env };
   for (const k of ['TITAN_PATH_0_7', 'TITAN_PATH_0_6', 'TITAN_PATH', 'TITAN_TARGET', 'TITAN_JOBS',
+      'TITAN_TARGET_PACK', 'TITAN_CLANG_WORKER', 'TITAN_CLANG_QUERY', 'TITAN_LLVM_WORKER',
+      'TITAN_CLANG', 'TITAN_LLD', 'TITAN_AR', 'TITAN_CLANG_RESOURCES', 'TITAN_SYSTEM_INCLUDES',
       'TITAN_EXTRA_CFLAGS', 'TITAN_EXTRA_LDFLAGS', 'TITAN_BROWSER_SDK',
       'LIBRARY_PATH', 'COMPILER_PATH', 'LD_RUN_PATH', 'GCC_EXEC_PREFIX',
       'CCC_OVERRIDE_OPTIONS', 'CPATH', 'C_INCLUDE_PATH', 'CPLUS_INCLUDE_PATH', 'OBJC_INCLUDE_PATH']) {
@@ -51,7 +53,7 @@ function runTitanc(args, extraEnv = {}, cwd = root) {
   const env = {
     ...cleanBase(),
     TITAN_LLVM_WORKER: resolve(llvmWorker),
-    TITAN_CLANG_QUERY: resolve(clangQuery),
+    TITAN_CLANG_WORKER: resolve(clangQuery),
     TITAN_CLANG: clang,
     TITAN_LLD: lld,
     TITAN_AR: ar,
@@ -285,19 +287,42 @@ const cases = [
         'page.browser.titan': 'local strings = import "titan.string"\nfunction f(): integer\n  local unused_on_browser = 1\n  return #strings.upper("x")\nend\n',
       });
 
-      // L1904: invalid CLI options & directives rejected cleanly
+      // L1784 + L1904 via production CLI: broken+good roots, syntax error, missing root,
+      // folder contributor root, and invalid options emit ZERO partial JSON report;
+      // valid multi-root including folder module emits both warnings cleanly.
+      writeFiles(tree, {
+        'part_good.titan': 'function f(): integer\n  local unused = 1\n  return 2\nend\n',
+        'part_typed.titan': 'function f(): integer\n  return "no"\nend\n',
+        'part_broken.titan': 'function f(\n',
+        'pkg/pkg.titan': 'function main_part(): integer\n  return 1\nend\n',
+        'pkg/extra.titan': 'function extra_part(): integer\n  local unused = 1\n  return 2\nend\n',
+      });
       for (const [args, pat] of [
-        [['--target-pack', sdkPackDir, '-t', tree, '--lint'], /at least one module/i],
-        [['--target-pack', sdkPackDir, '-t', tree, '--lint', '--lint-enable=bogus', 'good'], /unknown lint rule 'bogus'/],
-        [['--target-pack', sdkPackDir, '-t', tree, '--lint', 'bad..name'], /invalid.*module name|bad\.\.name/i],
-        [['--target-pack', sdkPackDir, '-t', tree, '--lint', '--test', '--test-exclude', 'x', 'good'], /--test-dir/i],
-        [['-t', tree, '--lint', '-T', 'native', 'good'], /not a compilation target|target/i],
-        [['-t', tree, '--lint', '-T', 'plan9', 'good'], /unknown target 'plan9'/i],
+        [['--target-pack', sdkPackDir, '-t', tree, '--lint', '--lint-format=json'], /at least one module/i],
+        [['--target-pack', sdkPackDir, '-t', tree, '--lint', '--lint-format=json', '--lint-enable=bogus', 'good'], /unknown lint rule 'bogus'/],
+        [['--target-pack', sdkPackDir, '-t', tree, '--lint', '--lint-format=json', 'bad..name'], /invalid.*module name|bad\.\.name/i],
+        [['--target-pack', sdkPackDir, '-t', tree, '--lint', '--lint-format=json', '--test', '--test-exclude', 'x', 'good'], /--test-dir/i],
+        [['-t', tree, '--lint', '--lint-format=json', '-T', 'native', 'good'], /not a compilation target|target/i],
+        [['-t', tree, '--lint', '--lint-format=json', '-T', 'plan9', 'good'], /unknown target 'plan9'/i],
+        [['--target-pack', sdkPackDir, '-t', tree, '--lint', '--lint-enable=all', '--lint-format=json', 'part_good', 'part_typed'], /expected integer/],
+        [['--target-pack', sdkPackDir, '-t', tree, '--lint', '--lint-enable=all', '--lint-format=json', 'part_good', 'part_broken'], /syntax error/],
+        [['--target-pack', sdkPackDir, '-t', tree, '--lint', '--lint-enable=all', '--lint-format=json', 'part_good', 'does_not_exist'], /does_not_exist/],
+        [['--target-pack', sdkPackDir, '-t', tree, '--lint', '--lint-enable=all', '--lint-format=json', 'pkg.extra'], /belongs to folder module 'pkg'/],
       ]) {
         const res = runTitanc(args);
         assert.notEqual(res.status, 0, `expected refusal for ${args.join(' ')}`);
-        assert.match(res.stderr + res.stdout, pat, `args: ${args.join(' ')}`);
+        assert.equal(res.stdout, '', `refusal must not emit partial JSON report for ${args.join(' ')}: ${res.stdout}`);
+        assert.match(res.stderr, pat, `args: ${args.join(' ')}`);
       }
+      const folderOk = runTitanc([
+        '--target-pack', sdkPackDir, '-t', tree, '--lint', '--lint-enable=all', '--lint-format=json', 'part_good', 'pkg',
+      ]);
+      assert.equal(folderOk.status, 0, folderOk.stderr);
+      const folderHits = JSON.parse(folderOk.stdout).diagnostics.map((d) => `${basename(d.file)}:${d.line}:${d.rule}`);
+      assert.deepEqual(folderHits, [
+        'part_good.titan:2:unused-local-binding',
+        'extra.titan:2:unused-local-binding',
+      ]);
 
       // L1925: -I and -D forwarded to C header analysis
       const inc = join(tree, 'include');
@@ -324,12 +349,14 @@ const cases = [
       assert.notEqual(d3.status, 0);
       assert.match(d3.stderr, /no test modules found/);
 
-      // L1964: clean bailout when browser SDK is absent (no traceback)
+      // L1964: force absent browser target.tpk via TITAN_TARGET_PACK, assert exact missing path & no traceback
       const emptyWeb = join(root, 'empty-web-sdk');
       mkdirSync(emptyWeb, { recursive: true });
-      const missWeb = runTitanc(['-T', 'browser', '-t', tree, '--lint', 'good'], { TITAN_BROWSER_SDK: emptyWeb });
+      const missingPack = join(emptyWeb, 'target.tpk');
+      const missWeb = runTitanc(['-T', 'browser', '-t', tree, '--lint', 'good'], { TITAN_TARGET_PACK: missingPack });
       assert.notEqual(missWeb.status, 0);
-      assert(missWeb.stderr.trim().length > 0 && !missWeb.stderr.includes('stack traceback'), missWeb.stderr);
+      assert(missWeb.stderr.includes(missingPack), `expected missing pack path ${missingPack}: ${missWeb.stderr}`);
+      assert(!missWeb.stderr.includes('stack traceback'), missWeb.stderr);
 
       // L1976: --target browser selects page.browser.titan and lints against browser SDK
       const webRes = runTitanc([
@@ -419,46 +446,10 @@ const cases = [
         assert(soBytes.includes(Buffer.from(summary, 'utf8')), `provider missing embedded doc: ${summary}`);
       }
 
-      // spec/util_spec.lua:39 — bytewise string ordering independent of LC_COLLATE across real locales
-      const locSrc = join(root, 'loc-src');
-      const locOut = join(root, 'loc-out');
-      writeFiles(locSrc, {
-        'byteorder.titan': [
-          'function main(_: {string}): integer',
-          '  const vals = {"\\195\\169", "z", "aa", "a", "A"}',
-          '  for i = 2, #vals do',
-          '    const cur = vals[i]',
-          '    local j = i - 1',
-          '    while j >= 1 and cur < vals[j] do',
-          '      vals[j + 1] = vals[j]',
-          '      j = j - 1',
-          '    end',
-          '    vals[j + 1] = cur',
-          '  end',
-          '  if vals[1] ~= "A" or vals[2] ~= "a" or vals[3] ~= "aa" or vals[4] ~= "z" or vals[5] ~= "\\195\\169" then return 1 end',
-          '  if not ("a" < "aa") or ("aa" < "a") or ("same" < "same") then return 2 end',
-          '  return 0',
-          'end',
-          '',
-        ].join('\n'),
-      });
-      const buildLoc = runTitanc([
-        '--target-pack', sdkPackDir, '--binary-root', sdkPackDir,
-        '-t', locSrc, '-o', locOut, 'byteorder',
-      ]);
-      assert.equal(buildLoc.status, 0, buildLoc.stderr);
-      for (const locale of ['C', 'C.UTF-8', 'en_US.UTF-8']) {
-        const res = spawnSync(join(locOut, 'byteorder'), [], {
-          env: { ...cleanBase(), LC_ALL: locale, LC_COLLATE: locale, TITAN_PATH_0_7: sdkPackDir },
-          encoding: 'utf8',
-        });
-        assert.equal(res.status, 0, `locale ${locale} failed: ${res.stderr}`);
-      }
-
       // spec/coder/split_units_spec.lua:463 & L1981:
       // Authored headers aliasing final program OR provider outputs are refused before mutation,
       // and removed 0.6 --c-parts is rejected cleanly.
-      const cparts = runTitanc(['--target-pack', sdkPackDir, '-t', locSrc, '--c-parts', '4', 'byteorder']);
+      const cparts = runTitanc(['--target-pack', sdkPackDir, '-t', docSrc, '--c-parts', '4', 'documentation_reflection']);
       assert.notEqual(cparts.status, 0);
       assert.match(cparts.stderr, /unknown option.*--c-parts/i);
 

@@ -9,6 +9,7 @@ local path = import "path"
 local strings = import "string"
 local test = import "test"
 local diagnostic = import "titan-compiler.diagnostic"
+local metadata = import "titan-compiler.metadata.titan"
 local resolver = import "titan-compiler.resolver"
 local sha256 = import "titan-compiler.sha256"
 
@@ -164,4 +165,40 @@ function test_filesystem_binary_symlinks_dangling_and_streaming_sha256(_: test.C
     rem = rem + #chunk
   end
   test.assert(rem == #stream_bytes - 7 and h2:finish() == expected_digest, "stream absorb from offset 7")
+end
+
+-- util_spec.lua L39: production metadata.byte_less stays unsigned-byte ordered under live os.setlocale
+-- even when LC_COLLATE (e.g. en_US.UTF-8) makes generic Lua/Titan '<' put "é" before "z".
+function test_metadata_byte_less_independent_of_lc_collate(_: test.Context)
+  const previous = os.setlocale(nil, "collate")
+  defer do const _ = os.setlocale(previous, "collate") end
+  const locales = {"C", "C.UTF-8", "en_US.UTF-8"}
+  local tested = 0
+  local saw_non_byte_locale = false
+  for i = 1, #locales do
+    const selected? = os.setlocale(locales[i], "collate")
+    if selected then
+      tested = tested + 1
+      const vals = {"\195\169", "z", "aa", "a", "A"}
+      for j = 2, #vals do
+        const cur = vals[j]
+        local k = j - 1
+        while k >= 1 and metadata.byte_less(cur, vals[k]) do
+          vals[k + 1] = vals[k]
+          k = k - 1
+        end
+        vals[k + 1] = cur
+      end
+      test.assert(vals[1] == "A" and vals[2] == "a" and vals[3] == "aa" and vals[4] == "z" and vals[5] == "\195\169")
+      test.assert(metadata.byte_less("a", "aa") and not metadata.byte_less("aa", "a"))
+      test.assert(not metadata.byte_less("same", "same"))
+      test.assert(metadata.byte_less("z", "\195\169"))
+      if locales[i] == "en_US.UTF-8" then
+        test.assert(not ("z" < "\195\169"), "en_US.UTF-8 collate should distinguish generic '<' from byte_less")
+        saw_non_byte_locale = true
+      end
+    end
+  end
+  test.assert(tested >= 1, "at least one collation locale must be available")
+  test.assert(saw_non_byte_locale or os.setlocale("en_US.UTF-8", "collate") == nil)
 end

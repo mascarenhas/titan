@@ -78,7 +78,7 @@ local function wasm_str(s: string): string
   return leb(#s) .. s
 end
 
-local function wasm_archive(member_name: string, module_name: string, public_meta: string): string
+local function wasm_member(member_name: string, module_name: string, public_meta: string): string
   const mangled = (strings.gsub(module_name, "[.-]", function(_: string): string return "_" end))
   const syms = {"luaopen_" .. mangled, mangled .. "_abi", mangled .. "_abi_value",
                 mangled .. "_types", mangled .. "_layouts", mangled .. "_runtime",
@@ -98,7 +98,18 @@ local function wasm_archive(member_name: string, module_name: string, public_met
   const feat = wasm_str("target_features") .. "\1+\11bulk-memory"
   const obj = "\0asm\1\0\0\0" .. sec_type .. sec_fn .. sec_code .. sec_data .. section(0, linking) .. section(0, feat)
   const header = strings.format("%-16s%-12d%-6d%-6d%-8s%-10d`\n", member_name .. "/", 0, 0, 0, "100644", #obj)
-  return "!<arch>\n" .. header .. obj .. (#obj % 2 == 1 and "\n" or "")
+  return header .. obj .. (#obj % 2 == 1 and "\n" or "")
+end
+
+local function wasm_archive(entries: const {const {string}}): string
+  const out = strings.writer()
+  defer out:close()
+  out:write("!<arch>\n")
+  for i = 1, #entries do
+    const e = entries[i]
+    out:write(wasm_member(e[1], e[2], e[3]))
+  end
+  return out:drain()
 end
 
 local function find_doc(docs: const {types.NamedDoc}, key: types.DocKey): types.Document?
@@ -352,20 +363,23 @@ end
   end
   test.assert(found_item, "missing Box.item completion with documentation")
 
-  -- L200 + L234: TTMD binary metadata round-trip retains public docs, omits Hidden, and serves source-free consumer & sibling
-  const pub_bytes = ok(metadata.encode_public(c_lib:declared_interface(), spec))
-  const decoded = ok(metadata.read_public(pub_bytes, "lib", spec, metadata.reader(), running))
+  -- L200 + L234: TTMD binary metadata round-trip retains public docs, omits Hidden, and serves
+  -- BOTH pkg.lib and provider sibling pkg.sib from ONE shared multi-module archive bin/pkg.a!
+  const pkg_lib_src = (strings.gsub(SAMPLE, "@module sample", function(_: string): string return "@module pkg.lib" end))
+  const c_pkg_lib = check_one("pkg.lib", pkg_lib_src, spec)
+  const pub_bytes = ok(metadata.encode_public(c_pkg_lib:declared_interface(), spec))
+  const decoded = ok(metadata.read_public(pub_bytes, "pkg.lib", spec, metadata.reader(), running))
   test.assert(find_doc(decoded.docs, types.DocKey.module_doc()) ~= nil)
   test.assert(find_doc(decoded.docs, types.DocKey.type_name("Count")) ~= nil)
   test.assert(find_doc(decoded.docs, types.DocKey.type_name("Hidden")) == nil)
   test.assert(find_doc(decoded.docs, types.DocKey.member("View", "get")) ~= nil)
 
-  const sib_src = "--- Sibling module.\n-- @module sib\n--- Sibling helper.\nfunction ping(): integer return 1 end\n"
-  const c_sib = check_one("sib", sib_src, spec)
+  const sib_src = "--- Sibling module.\n-- @module pkg.sib\n--- Sibling helper.\nfunction ping(): integer return 1 end\n"
+  const c_sib = check_one("pkg.sib", sib_src, spec)
   const sib_bytes = ok(metadata.encode_public(c_sib:declared_interface(), spec))
 
-  const use_text = [==[local lib = import "lib"
-local sib = import "sib"
+  const use_text = [==[local lib = import "pkg.lib"
+local sib = import "pkg.sib"
 function go(v: lib.Count, box: lib.Box<|integer|>): integer
   local created = lib.Box<|integer|>.new(1)
   local bound = box:get
@@ -373,8 +387,10 @@ function go(v: lib.Count, box: lib.Box<|integer|>): integer
 end
 ]==]
   const bin_files: {string: string} = {
-    ["bin/lib.a"] = wasm_archive("lib.o", "lib", pub_bytes),
-    ["bin/sib.a"] = wasm_archive("sib.o", "sib", sib_bytes),
+    ["bin/pkg.a"] = wasm_archive({
+      {"lib.o", "pkg.lib", pub_bytes},
+      {"sib.o", "pkg.sib", sib_bytes},
+    }),
     ["app/use.titan"] = use_text,
   }
   const locked = LockedFiles(resolver.memory(bin_files), "lib.titan", 0)
@@ -408,7 +424,7 @@ end
   check_hover_doc("lib.echo", 4, "A top-level function.")
   check_hover_doc("sib.ping", 4, "Sibling helper.")
   check_hover_doc("local sib =", 6, "Sibling module.")
-  test.assert(locked.forbidden_hits == 0, "source-free provider hover must not touch lib.titan")
+  test.assert(locked.forbidden_hits == 0, "source-free multi-member provider hover must not touch lib.titan")
 
   -- L294: synthesized public record & union constructors inherit @field and @usage
   const synth_src = [==[--- A record.
@@ -481,37 +497,47 @@ function test_digests_abi_invariance_malformed_decode_and_bytewise_order(_: test
   const ttmd_b = ok(metadata.encode_public(cb:declared_interface(), spec))
   test.assert(ttmd_a ~= ttmd_b, "public doc change must update full TTMD bytes")
 
-  -- L336: malformed documentation metadata rejected cleanly (empty key, duplicate key, empty private_docs, tampered TTMD, plain nil)
+  -- L336: malformed documentation metadata rejected with exact validation errors (matching spec.abi_key!)
+  -- and re-signed TTMD DocumentPage with duplicate doc keys rejected at decode (not just checksum failure).
   const doc_val = types.Document("Summary.", "", {types.Tag("return", "result")})
+  const issue_msg = function(issues: const {diagnostic.Issue}): string
+    case issues[1].reason
+    when external(_, _, msg) then return msg
+    when located(p) then return p:format()
+    end
+  end
   const reject_encode = function(docs: const {types.NamedDoc})
-    const bad_view = types.InterfaceSnapshot("bad", "0.7", {}, {}, {}, {}, docs, nil)
+    const bad_view = types.InterfaceSnapshot("bad", spec.abi_key, {}, {}, {}, {}, docs, nil)
     case metadata.encode_public(bad_view, spec)
-    when failed(issues) then test.assert(#issues > 0)
+    when failed(issues) then
+      const msg = issue_msg(issues)
+      test.assert(strings.find(msg, "invalid documentation key", 1, true) ~= nil, msg)
     else raise "expected encode_public rejection on malformed docs" end
   end
   reject_encode({types.NamedDoc("", doc_val)})
   reject_encode({types.NamedDoc("dup", doc_val), types.NamedDoc("dup", doc_val)})
   case metadata.encode_source(metadata.SourceRecord("bad", strings.rep("r", 32), {}, {}, {}, {}, {}, nil, {}, nil), spec, sha256.digest(ttmd_a), strings.rep("o", 32))
-  when failed(issues) then test.assert(#issues > 0)
+  when failed(issues) then
+    const msg = issue_msg(issues)
+    test.assert(strings.find(msg, "empty private documentation list", 1, true) ~= nil, msg)
   else raise "expected encode_source rejection on empty private_docs" end
-  const bad = strings.sub(ttmd_a, 1, #ttmd_a - 5) .. "XXXXX"
-  case metadata.read_public(bad, "dmod", spec, metadata.reader(), running)
-  when failed(issues) then test.assert(#issues > 0)
-  else raise "accepted tampered documented TTMD" end
+
+  -- Re-signed same-length duplicate-key DocumentPage must pass checksum and fail DocumentPage validation!
+  const signed_ok = ok(metadata.encode_public(
+    types.InterfaceSnapshot("bad", spec.abi_key, {}, {}, {}, {}, {
+      types.NamedDoc("unique-doc-key-a", doc_val),
+      types.NamedDoc("unique-doc-key-b", doc_val),
+    }, nil), spec))
+  const loc = strings.find(signed_ok, "unique-doc-key-b", 1, true) as integer
+  const changed = strings.sub(signed_ok, 49, loc - 1) .. "unique-doc-key-a" .. strings.sub(signed_ok, loc + #"unique-doc-key-b")
+  const prefix = strings.sub(signed_ok, 1, 16)
+  const forged = prefix .. sha256.digest(prefix .. changed) .. changed
+  case metadata.read_public(forged, "bad", spec, metadata.reader(), running)
+  when failed(issues) then
+    const msg = issue_msg(issues)
+    test.assert(strings.find(msg, "invalid documentation key", 1, true) ~= nil, msg)
+  else raise "accepted re-signed duplicate-key DocumentPage" end
+
   const plain_c = check_one("plain", "function f(): integer return 1 end\n", spec)
   test.assert(find_doc(plain_c:declared_interface().docs, types.DocKey.named("f")) == nil)
-
-  -- util_spec L39: bytewise string ordering independent of locale collation
-  const vals = {"\195\169", "z", "aa", "a", "A"}
-  for i = 2, #vals do
-    const cur = vals[i]
-    local j = i - 1
-    while j >= 1 and cur < vals[j] do
-      vals[j + 1] = vals[j]
-      j = j - 1
-    end
-    vals[j + 1] = cur
-  end
-  test.assert(vals[1] == "A" and vals[2] == "a" and vals[3] == "aa" and vals[4] == "z" and vals[5] == "\195\169")
-  test.assert("a" < "aa" and not ("aa" < "a") and not ("same" < "same"))
 end
