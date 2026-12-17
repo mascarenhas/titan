@@ -244,6 +244,22 @@ local function scan(bytes: string, target: targets.TargetSpec, cancel: diagnosti
   return Index(search.names as const {string}, search.envelopes, search.stems, search.orphans)
 end
 
+--- Construct an authenticated in-memory index directly from pre-verified
+-- public TTMD envelopes (used by playground catalogs without raw archives).
+function index_from_envelopes(names: const {string}, envelopes: {string: string}): diagnostic.Result<|Index|>
+  return protect("compiled provider", function (): Index
+    const stems: {string: boolean} = {}
+    for i = 1, #names do
+      const name = names[i]
+      if not envelopes[name] then reject("missing catalog envelope for " .. name) end
+      const stem = mangle(name)
+      if stems[stem] then reject("duplicate provider claim: " .. name) end
+      stems[stem] = true
+    end
+    return Index(names, envelopes, stems, {})
+  end)
+end
+
 --- Scan one physical carrier once. The index retains the admitted envelopes
 -- in carrier order, not the raw container or any hydrated declaration graphs.
 function index(bytes: string, target: targets.TargetSpec, cancel: diagnostic.Cancel,

@@ -1,0 +1,163 @@
+-- In-memory browser trace preparation, source-map remapping, and loader
+-- assembly for playground builds (zero host filesystem access).
+
+record TraceSources
+  const factory: string
+  const browser: string
+  const vfs: string?
+  const sql: string?
+  const worker: string?
+  const sqlite: string?
+  const process: string?
+  const threads: string?
+end
+
+record CompanionAsset
+  const name: string
+  const bytes: string
+end
+
+record PreparedTrace
+  const wasm: string
+  const map: string
+  const capabilities: browsertrace.Capabilities
+end
+
+record BuiltTrace
+  const mjs: string
+  const wasm: string
+  const trace: string
+  const map: string
+  const companions: const {CompanionAsset}
+  const capabilities: browsertrace.Capabilities
+end
+
+local function replace_exact(text: string, from: string, to: string): string?
+  const first?, last? = strings.find(text, from)
+  if not first or not last or strings.find(text, from, last + 1) then return nil end
+  return strings.sub(text, 1, first - 1) .. to .. strings.sub(text, last + 1)
+end
+
+local function decode_hex_key(identity_hex: string): string?
+  if not is_hex(identity_hex, 64) then return nil end
+  const out = strings.writer()
+  defer out:close()
+  for i = 1, 64, 2 do
+    const hi = strings.byte(identity_hex, i)
+    const lo = strings.byte(identity_hex, i + 1)
+    const h = hi >= 97 and (hi - 87) or (hi - 48)
+    const l = lo >= 97 and (lo - 87) or (lo - 48)
+    out:write(strings.char(h * 16 + l))
+  end
+  return out:drain()
+end
+
+--- Prepare a linked Wasm image for Binaryen `wasm-opt -ism/-osm/-osu`:
+-- extracts pre-opt source map, strips DWARF, and detects linked capabilities.
+function prepare_trace(linked_wasm: string, cancel: diagnostic.Cancel): diagnostic.Result<|PreparedTrace|>
+  case browsertrace.prepare_trace(linked_wasm, cancel)
+  when cancelled() then return diagnostic.Result.cancelled()
+  when failed(issues) then return diagnostic.Result.failed(issues)
+  when ok(prepared) then
+    return diagnostic.Result.ok(PreparedTrace(prepared.wasm, prepared.map, prepared.capabilities))
+  end
+end
+
+local function assemble_loader(identity_hex: string, sources: TraceSources,
+                               capabilities: browsertrace.Capabilities): (string?, const {CompanionAsset}, string?)
+  const factory? = replace_exact(sources.factory, "export default instantiate;", "")
+  if not factory then return nil, {}, "unexpected browser factory interface" end
+  const code, count = strings.gsub(factory, "\nexport function ", function(_: string): string return "\nfunction " end)
+  if count ~= 3 then return nil, {}, "unexpected browser factory interface" end
+
+  const runtime = strings.writer()
+  defer runtime:close()
+  runtime:write(code)
+
+  const companions: {CompanionAsset} = {}
+  local binding, located, boot = "", "", ""
+  local storage, sql = false, false
+  case capabilities.storage
+  when vfs() then storage = true
+  when sql() then storage, sql = true, true
+  end
+  if storage then
+    const vfs_src? = sources.vfs
+    const worker_src? = sources.worker
+    if not vfs_src or not worker_src then return nil, {}, "missing browser storage sources" end
+    const vfs_inlined? = replace_exact(vfs_src, "export function titanBrowserStorage(", "function titanBrowserStorage(")
+    if not vfs_inlined then return nil, {}, "unexpected titanBrowserStorage export" end
+    runtime:write(vfs_inlined)
+    const worker_file = '"app.worker.mjs"'
+    const worker_bytes = "// Titan-Generated-Browser-Worker: " .. identity_hex .. "\n" .. worker_src
+    companions[#companions + 1] = CompanionAsset("app.worker.mjs", worker_bytes)
+    binding = ", storage: titanBrowserStorage, worker: " .. worker_file
+    located = "name === " .. worker_file .. " ? new URL(" .. worker_file .. ", import.meta.url).href : "
+    if sql then
+      const sql_src? = sources.sql
+      const sqlite_bytes? = sources.sqlite
+      if not sql_src or not sqlite_bytes then return nil, {}, "missing browser sqlite sources" end
+      const sql_inlined? = replace_exact(sql_src, "export function titanBrowserSql(", "function titanBrowserSql(")
+      if not sql_inlined then return nil, {}, "unexpected titanBrowserSql export" end
+      runtime:write(sql_inlined)
+      const sqlite_file = '"app.sqlite3.wasm"'
+      companions[#companions + 1] = CompanionAsset("app.sqlite3.wasm", sqlite_bytes)
+      binding = binding .. ", sql: titanBrowserSql, sqlite: {wasm: " .. sqlite_file ..
+                ", sha256: " .. json_quote(sha256_hex(sqlite_bytes)) .. "}"
+      located = located .. "name === " .. sqlite_file .. " ? new URL(" .. sqlite_file .. ", import.meta.url).href : "
+    end
+  end
+  if capabilities.process then
+    const proc_src? = sources.process
+    if not proc_src then return nil, {}, "missing browser process source" end
+    const proc_inlined? = replace_exact(proc_src, "export function titanBrowserProcess(", "function titanBrowserProcess(")
+    if not proc_inlined then return nil, {}, "unexpected titanBrowserProcess export" end
+    runtime:write(proc_inlined)
+    binding = binding .. ", process: titanBrowserProcess"
+  end
+  if capabilities.threads then
+    const thr_src? = sources.threads
+    if not thr_src then return nil, {}, "missing browser thread source" end
+    const thr_inlined? = replace_exact(thr_src, "export function titanBrowserThreads(", "function titanBrowserThreads(")
+    if not thr_inlined then return nil, {}, "unexpected titanBrowserThreads export" end
+    runtime:write(thr_inlined)
+    binding = binding .. ", threads: titanBrowserThreads"
+    boot = "titanBrowserThreads.boot?.(create);\n"
+  end
+  if capabilities.process or capabilities.threads then binding = binding .. ", moduleUrl: import.meta.url" end
+
+  const browser_inlined? = replace_exact(sources.browser, "export function create(", "function create(")
+  if not browser_inlined then return nil, {}, "unexpected titan-browser.mjs create export" end
+  runtime:write("\nconst titanCreate = (() => {\n")
+  runtime:write(browser_inlined)
+  runtime:write("\nreturn create;\n})();\n")
+  runtime:write("const titanImage = { instantiate, trace: \"app.wasm.trace.gz\", identity: " ..
+                json_quote(identity_hex) .. binding .. " };\n")
+  runtime:write("export async function create(options) {\n")
+  runtime:write("  return titanCreate(titanImage, name => " .. located ..
+                "new URL(name === \"app.wasm.trace.gz\" ? \"app.wasm.trace.gz\" : \"app.wasm\", import.meta.url).href, options);\n}\n")
+  runtime:write("export async function run(args, options) {\n")
+  runtime:write("  const instance = await create(options);\n")
+  runtime:write("  try { return await instance.run(args); } finally { await instance.dispose(); }\n}\n")
+  runtime:write(boot)
+  return runtime:drain(), companions as const {CompanionAsset}, nil
+end
+
+--- Build the final browser trace table, source map, loader module, and
+-- link-gated storage/process/thread companions from an optimized Wasm image.
+function build_trace(optimized_wasm: string, identity_hex: string, sources: TraceSources,
+                     post_opt_map: string?, cancel: diagnostic.Cancel): diagnostic.Result<|BuiltTrace|>
+  const key_bytes? = decode_hex_key(identity_hex)
+  if not key_bytes then return pg_failed("BrowserTrace", "expected a 64-character lowercase hex image identity") end
+  const built_res = post_opt_map and browsertrace.build_trace(optimized_wasm, post_opt_map, key_bytes, cancel)
+                    or browsertrace.build(optimized_wasm, key_bytes, cancel)
+  case built_res
+  when cancelled() then return diagnostic.Result.cancelled()
+  when failed(issues) then return diagnostic.Result.failed(issues)
+  when ok(assets) then
+    const mjs?, companions, err? = assemble_loader(identity_hex, sources, assets.capabilities)
+    if not mjs or err then return pg_failed("BrowserSDK", err or "failed to assemble browser loader") end
+    return diagnostic.Result.ok(BuiltTrace(mjs, assets.wasm, assets.trace_gzip, assets.map,
+                                           companions, assets.capabilities))
+  end
+end

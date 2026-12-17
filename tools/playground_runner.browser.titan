@@ -1,0 +1,106 @@
+-- Browser playground compiler Wasm entrypoint: hosts a persistent
+-- `playground.WireHost` over streaming `<I4>`-framed stdin/stdout without host
+-- filesystem access. Frame 1 initializes the browser target pack; each
+-- subsequent frame dispatches one `playground.WireHost` request and writes its
+-- reply immediately so a single persistent Wasm instance preserves warm
+-- incremental compiler snapshots across interactive edits.
+local os = import "os"
+local strings = import "string"
+local diagnostic = import "titan-compiler.diagnostic"
+local playground = import "titan-compiler.playground"
+local target = import "titan-compiler.target"
+
+local const max_frame_bytes = 128 * 1024 * 1024
+
+local record Never end
+function Never:cancelled(): boolean return false end
+
+local const never = Never()
+
+local record FrameStream
+  buf: string
+  pos: integer
+  eof: boolean
+end
+
+local function FrameStream:ensure(need: integer): boolean
+  if #self.buf - self.pos + 1 >= need then return true end
+  if self.eof then return false end
+  const out = strings.writer()
+  defer out:close()
+  local have = 0
+  if self.pos <= #self.buf then
+    const tail = strings.sub(self.buf, self.pos)
+    out:write(tail)
+    have = #tail
+  end
+  while have < need do
+    const chunk? = os.stdin:read()
+    if not chunk then self.eof = true; break end
+    if #chunk > 0 then
+      out:write(chunk)
+      have = have + #chunk
+    end
+  end
+  self.buf, self.pos = out:drain(), 1
+  return #self.buf >= need
+end
+
+local function FrameStream:next_frame(): (string?, boolean)
+  if not self:ensure(1) then return nil, false end
+  if not self:ensure(4) then return nil, true end
+  const len = (strings.unpack("<I4", self.buf, self.pos)) as integer
+  self.pos = self.pos + 4
+  if len > max_frame_bytes then return nil, true end
+  if len == 0 then return "", false end
+  if not self:ensure(len) then return nil, true end
+  const payload = strings.sub(self.buf, self.pos, self.pos + len - 1)
+  self.pos = self.pos + len
+  if self.pos > #self.buf then self.buf, self.pos = "", 1 end
+  return payload, false
+end
+
+local function write_frame(payload: string)
+  os.stdout:write(strings.pack("<I4", #payload) .. payload)
+end
+
+local function first_error(issues: const {diagnostic.Issue}): string
+  if #issues > 0 then
+    case issues[1].reason
+    when located(d) then return d.message
+    when external(_, _, m) then return m
+    end
+  end
+  return "invalid browser target pack"
+end
+
+function main(_args: {string}): integer
+  const stream = FrameStream("", 1, false)
+  const pack_bytes?, pack_bad = stream:next_frame()
+  if pack_bad or not pack_bytes then
+    write_frame(playground.encode_frame({"error", "missing or truncated browser target pack frame"}))
+    return 1
+  end
+  local host: playground.WireHost?
+  case target.load(pack_bytes, "/sdk")
+  when ok(pack) then host = playground.host(pack.spec, never)
+  when failed(issues) then
+    write_frame(playground.encode_frame({"error", first_error(issues)}))
+    return 1
+  when cancelled() then
+    write_frame(playground.encode_frame({"error", "cancelled"}))
+    return 1
+  end
+  const active? = host
+  if not active then return 1 end
+  write_frame(playground.encode_frame({"ok"}))
+  while true do
+    const req?, bad = stream:next_frame()
+    if bad then
+      write_frame(playground.encode_frame({"error", "truncated wire request frame"}))
+      return 1
+    end
+    if not req then return 0 end
+    write_frame(active:handle(req))
+  end
+end

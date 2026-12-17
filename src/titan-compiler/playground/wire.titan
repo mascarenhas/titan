@@ -1,0 +1,529 @@
+-- Binary frame codec (`<I4` count + `<s4` parts), strict canonical JSON lock
+-- parser, deterministic sorted-key JSON serializer, and playground wire Host.
+
+--- Encode an array of opaque byte strings into one wire frame.
+function encode_frame(parts: const {string}): string
+  const out = strings.writer()
+  defer out:close()
+  out:write(strings.pack("<I4", #parts))
+  for i = 1, #parts do
+    const p = parts[i]
+    out:write(strings.pack("<I4", #p))
+    out:write(p)
+  end
+  return out:drain()
+end
+
+--- Decode one wire frame; returns nil + error message on truncated or trailing bytes.
+function decode_frame(bytes: string): ((const {string})?, string?)
+  const count?, pos0 = read_u32(bytes, 1)
+  if not count then return nil, "malformed wire frame" end
+  if count > 100000 then return nil, "wire frame part count exceeded" end
+  local pos = pos0
+  const parts: {string} = {}
+  for i = 1, count do
+    const len?, p1 = read_u32(bytes, pos)
+    if not len or p1 + len - 1 > #bytes then return nil, "truncated wire frame" end
+    parts[i] = strings.sub(bytes, p1, p1 + len - 1)
+    pos = p1 + len
+  end
+  if pos ~= #bytes + 1 then return nil, "trailing bytes in wire frame" end
+  return parts as const {string}, nil
+end
+
+local function decode_json_string(text: string, pos: integer): (string?, integer)
+  if pos > #text or strings.byte(text, pos) ~= 34 then return nil, pos end
+  local i = pos + 1
+  const out = strings.writer()
+  defer out:close()
+  while i <= #text do
+    const b = strings.byte(text, i)
+    if b == 34 then return out:drain(), i + 1 end
+    if b < 32 then return nil, pos end
+    if b == 92 then
+      i = i + 1
+      if i > #text then return nil, pos end
+      const esc = strings.byte(text, i)
+      if esc == 34 then out:write('"'); i = i + 1
+      elseif esc == 92 then out:write('\\'); i = i + 1
+      elseif esc == 47 then out:write('/'); i = i + 1
+      elseif esc == 98 then out:write('\b'); i = i + 1
+      elseif esc == 102 then out:write('\f'); i = i + 1
+      elseif esc == 110 then out:write('\n'); i = i + 1
+      elseif esc == 114 then out:write('\r'); i = i + 1
+      elseif esc == 116 then out:write('\t'); i = i + 1
+      elseif esc == 117 then
+        if i + 4 > #text then return nil, pos end
+        const h = strings.sub(text, i + 1, i + 4)
+        local code = 0
+        for k = 1, 4 do
+          const c = strings.byte(h, k)
+          local d = -1
+          if c >= 48 and c <= 57 then d = c - 48
+          elseif c >= 97 and c <= 102 then d = c - 87
+          elseif c >= 65 and c <= 70 then d = c - 55 end
+          if d < 0 then return nil, pos end
+          code = code * 16 + d
+        end
+        if code > 127 then return nil, pos end
+        out:write(strings.char(code))
+        i = i + 5
+      else return nil, pos end
+    else
+      out:write(strings.sub(text, i, i))
+      i = i + 1
+    end
+  end
+  return nil, pos
+end
+
+--- Parse a canonical JSON object of string fields (strictly sorted keys,
+-- no whitespace, no duplicate keys, no non-string values).
+function parse_canonical_lock_map(text: string): ({string: string}?, string?)
+  if #text < 2 or strings.byte(text, 1) ~= 123 then return nil, "malformed provider lock" end
+  local pos = 2
+  const fields: {string: string} = {}
+  const keys: {string} = {}
+  if pos <= #text and strings.byte(text, pos) == 125 then
+    if pos ~= #text then return nil, "provider lock is not canonical JSON" end
+    return fields, nil
+  end
+  while true do
+    if pos > #text then return nil, "malformed provider lock" end
+    if strings.byte(text, pos) ~= 34 then return nil, "malformed provider lock" end
+    const key?, p1 = decode_json_string(text, pos)
+    if not key then return nil, "malformed provider lock" end
+    if fields[key] ~= nil then return nil, "malformed provider lock" end
+    if p1 > #text or strings.byte(text, p1) ~= 58 then return nil, "malformed provider lock" end
+    const val?, p2 = decode_json_string(text, p1 + 1)
+    if not val then return nil, "malformed provider lock" end
+    fields[key] = val
+    keys[#keys + 1] = key
+    if p2 > #text then return nil, "malformed provider lock" end
+    const sep = strings.byte(text, p2)
+    if sep == 125 then
+      if p2 ~= #text then return nil, "provider lock is not canonical JSON" end
+      break
+    elseif sep == 44 then
+      pos = p2 + 1
+    else
+      return nil, "malformed provider lock"
+    end
+  end
+  for i = 2, #keys do
+    if not byte_less(keys[i - 1], keys[i]) then
+      return nil, "provider lock is not canonical JSON"
+    end
+  end
+  -- Verify exact canonical round-trip (catches non-canonical escapes).
+  const canonical = strings.writer()
+  defer canonical:close()
+  canonical:write("{")
+  for i = 1, #keys do
+    if i > 1 then canonical:write(",") end
+    canonical:write(json_quote(keys[i]))
+    canonical:write(":")
+    canonical:write(json_quote(fields[keys[i]]))
+  end
+  canonical:write("}")
+  if canonical:drain() ~= text then return nil, "provider lock is not canonical JSON" end
+  return fields, nil
+end
+
+local function parse_nonneg_int(text: string): integer?
+  if #text == 0 then return nil end
+  local n = 0
+  for i = 1, #text do
+    const b = strings.byte(text, i)
+    if b < 48 or b > 57 then return nil end
+    n = n * 10 + (b - 48)
+    if n > 1000000000 then return nil end
+  end
+  return n
+end
+
+local function encode_range_json(r: Span0): string
+  return '{"from":' .. r.from .. ',"path":' .. json_quote(r.path) .. ',"to":' .. r.to .. '}'
+end
+
+local function encode_diagnostics_json(diags: const {PgDiagnostic}): string
+  const out = strings.writer()
+  defer out:close()
+  out:write("[")
+  for i = 1, #diags do
+    if i > 1 then out:write(",") end
+    const d = diags[i]
+    out:write("{")
+    local first = true
+    if d.col ~= nil then
+      out:write('"col":' .. (d.col as integer))
+      first = false
+    end
+    if d.line ~= nil then
+      if not first then out:write(",") end
+      out:write('"line":' .. (d.line as integer))
+      first = false
+    end
+    if not first then out:write(",") end
+    out:write('"message":' .. json_quote(d.message))
+    if d.path ~= nil then out:write(',"path":' .. json_quote(d.path as string)) end
+    out:write(',"severity":' .. json_quote(d.severity))
+    out:write("}")
+  end
+  out:write("]")
+  return out:drain()
+end
+
+local function encode_hover_json(hover: HoverResult?): string
+  if not hover then return "null" end
+  const out = strings.writer()
+  defer out:close()
+  out:write('{"at":' .. encode_range_json(hover.at))
+  if hover.declaration then
+    out:write(',"declaration":' .. encode_range_json(hover.declaration))
+  end
+  if hover.description then
+    out:write(',"description":' .. json_quote(hover.description))
+  end
+  if #hover.sections > 0 then
+    out:write(',"sections":[')
+    for i = 1, #hover.sections do
+      if i > 1 then out:write(",") end
+      const s = hover.sections[i]
+      out:write('{"heading":' .. json_quote(s.heading) .. ',"lines":[')
+      for j = 1, #s.lines do
+        if j > 1 then out:write(",") end
+        out:write(json_quote(s.lines[j]))
+      end
+      out:write("]}")
+    end
+    out:write("]")
+  end
+  out:write(',"signature":' .. json_quote(hover.signature))
+  if hover.summary then
+    out:write(',"summary":' .. json_quote(hover.summary))
+  end
+  out:write("}")
+  return out:drain()
+end
+
+local function encode_completion_json(comp: CompletionResult?): string
+  if not comp then return "null" end
+  const out = strings.writer()
+  defer out:close()
+  out:write('{"items":[')
+  for i = 1, #comp.items do
+    if i > 1 then out:write(",") end
+    const item = comp.items[i]
+    out:write('{"detail":' .. json_quote(item.detail) .. ',"kind":' .. json_quote(item.kind) ..
+              ',"label":' .. json_quote(item.label))
+    if item.summary then out:write(',"summary":' .. json_quote(item.summary)) end
+    out:write("}")
+  end
+  out:write('],"replace":' .. encode_range_json(comp.replace) .. "}")
+  return out:drain()
+end
+
+local function encode_capabilities_json(caps: browsertrace.Capabilities): string
+  local st = "null"
+  case caps.storage
+  when vfs() then st = '"vfs"'
+  when sql() then st = '"sql"'
+  end
+  return '{"process":' .. (caps.process and "true" or "false") ..
+         ',"storage":' .. st ..
+         ',"threads":' .. (caps.threads and "true" or "false") .. '}'
+end
+
+local function encode_dts_json(res: DtsResult): string
+  const out = strings.writer()
+  defer out:close()
+  out:write('{"bindings":{')
+  const bkeys: {string} = {}
+  for k in iteration.pairs(res.bindings) do bkeys[#bkeys + 1] = k end
+  sort_strings(bkeys)
+  for i = 1, #bkeys do
+    if i > 1 then out:write(",") end
+    out:write(json_quote(bkeys[i]) .. ":" .. json_quote(res.bindings[bkeys[i]]))
+  end
+  out:write("}")
+  if res.combined_bindings then out:write(',"combined_bindings":' .. json_quote(res.combined_bindings)) end
+  out:write(',"diagnostics":' .. encode_diagnostics_json(res.diagnostics))
+  out:write(',"files":{')
+  const fkeys: {string} = {}
+  for k in iteration.pairs(res.files) do fkeys[#fkeys + 1] = k end
+  sort_strings(fkeys)
+  for i = 1, #fkeys do
+    if i > 1 then out:write(",") end
+    out:write(json_quote(fkeys[i]) .. ":" .. json_quote(res.files[fkeys[i]]))
+  end
+  out:write('},"imports":[')
+  for i = 1, #res.imports do
+    if i > 1 then out:write(",") end
+    out:write(json_quote(res.imports[i]))
+  end
+  out:write('],"requested_global_anchors":[')
+  for i = 1, #res.requested_global_anchors do
+    if i > 1 then out:write(",") end
+    out:write(json_quote(res.requested_global_anchors[i]))
+  end
+  out:write('],"requested_roots":[')
+  for i = 1, #res.requested_roots do
+    if i > 1 then out:write(",") end
+    out:write(json_quote(res.requested_roots[i]))
+  end
+  out:write("]}")
+  return out:drain()
+end
+
+local function encode_emit_json(res: EmitResult): string
+  const out = strings.writer()
+  defer out:close()
+  out:write('{"diagnostics":' .. encode_diagnostics_json(res.diagnostics))
+  out:write(',"launcher":' .. json_quote(res.launcher_name))
+  out:write(',"providers":[')
+  for i = 1, #res.providers do
+    if i > 1 then out:write(",") end
+    const p = res.providers[i]
+    out:write('{"archive_sha256":' .. json_quote(p.archive_sha256) .. ',"name":' .. json_quote(p.name) .. '}')
+  end
+  out:write('],"units":[')
+  for i = 1, #res.units do
+    if i > 1 then out:write(",") end
+    out:write(json_quote(res.units[i].name))
+  end
+  out:write("]}")
+  return out:drain()
+end
+
+interface HostBackend
+  function open(catalog: string, sdk_sha256: string, absent_modules: const {string},
+                providers: const {ProviderAsset}): diagnostic.Result<|Service|>
+  function prepare_trace(linked_wasm: string, cancel: diagnostic.Cancel): diagnostic.Result<|PreparedTrace|>
+  function build_trace(optimized_wasm: string, identity_hex: string, sources: TraceSources,
+                       post_opt_map: string?, cancel: diagnostic.Cancel): diagnostic.Result<|BuiltTrace|>
+end
+
+local record DefaultHostBackend
+  const target: target.TargetSpec
+  const dts_hook: DtsHook?
+end
+
+function DefaultHostBackend:open(catalog: string, sdk_sha256: string, absent_modules: const {string},
+                                 providers: const {ProviderAsset}): diagnostic.Result<|Service|>
+  case open_bundle(self.target, catalog, sdk_sha256, absent_modules, providers)
+  when cancelled() then return diagnostic.Result.cancelled()
+  when failed(issues) then return diagnostic.Result.failed(issues)
+  when ok(bundle) then return diagnostic.Result.ok(open(bundle, self.dts_hook))
+  end
+end
+
+function DefaultHostBackend:prepare_trace(linked_wasm: string, cancel: diagnostic.Cancel): diagnostic.Result<|PreparedTrace|>
+  return prepare_trace(linked_wasm, cancel)
+end
+
+function DefaultHostBackend:build_trace(optimized_wasm: string, identity_hex: string, sources: TraceSources,
+                                        post_opt_map: string?, cancel: diagnostic.Cancel): diagnostic.Result<|BuiltTrace|>
+  return build_trace(optimized_wasm, identity_hex, sources, post_opt_map, cancel)
+end
+
+record WireHost
+  local const backend: HostBackend
+  local const cancel: diagnostic.Cancel
+  local service: Service?
+end
+
+--- Create a wire host backed by the real compiler service for `spec`.
+function host(spec: target.TargetSpec, cancel: diagnostic.Cancel, dts_hook: DtsHook?): WireHost
+  return WireHost(DefaultHostBackend(spec, dts_hook), cancel, nil)
+end
+
+--- Create a wire host backed by a custom backend (e.g., for wire-protocol tests).
+function host_with(backend: HostBackend, cancel: diagnostic.Cancel): WireHost
+  return WireHost(backend, cancel, nil)
+end
+
+local function wire_error(message: string): string
+  return encode_frame({"error", message})
+end
+
+local function first_issue_text(issues: const {diagnostic.Issue}): string
+  if #issues == 0 then return "unknown compiler error" end
+  case issues[1].reason
+  when located(d) then return d.message
+  when external(_, _, m) then return m
+  end
+end
+
+local function parse_project_pairs(parts: const {string}, start: integer): ({string: string}?, string?)
+  const rem = #parts - start + 1
+  if rem < 0 or rem % 2 ~= 0 then return nil, "malformed project files" end
+  const files: {string: string} = {}
+  for i = start, #parts, 2 do
+    files[parts[i]] = parts[i + 1]
+  end
+  return files, nil
+end
+
+local function split_absent(text: string): const {string}
+  const out: {string} = {}
+  if #text == 0 then return out as const {string} end
+  local pos = 1
+  while pos <= #text do
+    const nl? = strings.find(text, "\n", pos)
+    const raw = nl and strings.sub(text, pos, nl - 1) or strings.sub(text, pos)
+    const line = (#raw > 0 and strings.byte(raw, #raw) == 13) and strings.sub(raw, 1, -2) or raw
+    if #line > 0 then out[#out + 1] = line end
+    if not nl then break end
+    pos = nl + 1
+  end
+  return out as const {string}
+end
+
+--- Dispatch one framed binary wire request and return one framed binary reply.
+function WireHost:handle(request: string): string
+  const parts?, frame_err? = decode_frame(request)
+  if not parts or frame_err or #parts == 0 then return wire_error(frame_err or "malformed wire frame") end
+  const op = parts[1]
+
+  if op == "open" then
+    if #parts < 4 or (#parts - 4) % 2 ~= 0 then return wire_error("malformed open request") end
+    const catalog = parts[2]
+    const sdk_sha = parts[3]
+    const absent = split_absent(parts[4])
+    const extras: {ProviderAsset} = {}
+    for i = 5, #parts, 2 do
+      const lock_map?, lock_err? = parse_canonical_lock_map(parts[i])
+      if not lock_map or lock_err then return wire_error(lock_err or "malformed provider lock") end
+      const lock = ProviderLock(
+          lock_map["format"] or "", lock_map["name"] or "",
+          lock_map["archive_sha256"] or "", lock_map["catalog_sha256"] or "",
+          lock_map["sdk_sha256"] or "", lock_map["abi_key"] or "",
+          lock_map["members_sha256"] or "")
+      extras[#extras + 1] = ProviderAsset(lock, parts[i + 1])
+    end
+    case self.backend:open(catalog, sdk_sha, absent, extras as const {ProviderAsset})
+    when ok(svc) then
+      self.service = svc
+      return encode_frame({"ok", "true"})
+    when failed(issues) then return wire_error(first_issue_text(issues))
+    when cancelled() then return wire_error("request cancelled")
+    end
+  end
+
+  if op == "prepare_trace" then
+    if #parts ~= 2 then return wire_error("malformed prepare_trace request") end
+    case self.backend:prepare_trace(parts[2], self.cancel)
+    when ok(prep) then
+      return encode_frame({"ok", encode_capabilities_json(prep.capabilities), prep.wasm, prep.map})
+    when failed(issues) then return wire_error(first_issue_text(issues))
+    when cancelled() then return wire_error("request cancelled")
+    end
+  end
+
+  if op == "build_trace" then
+    if #parts < 5 then return wire_error("malformed build_trace request") end
+    const wasm_bytes, id_hex, factory_src, browser_src = parts[2], parts[3], parts[4], parts[5]
+    local vfs_src: string?, sql_src: string?, worker_src: string?, sqlite_src: string?
+    local proc_src: string?, thr_src: string?, post_map: string?
+    local i = 6
+    while i <= #parts do
+      const tag = parts[i]
+      if tag == "storage" then
+        if i + 4 > #parts then return wire_error("incomplete browser storage sources") end
+        vfs_src, sql_src, worker_src, sqlite_src = parts[i + 1], parts[i + 2], parts[i + 3], parts[i + 4]
+        i = i + 5
+      elseif tag == "process" then
+        if i + 1 > #parts then return wire_error("incomplete browser process source") end
+        proc_src = parts[i + 1]
+        i = i + 2
+      elseif tag == "threads" then
+        if i + 1 > #parts then return wire_error("incomplete browser thread source") end
+        thr_src = parts[i + 1]
+        i = i + 2
+      elseif tag == "map" then
+        if i + 1 > #parts then return wire_error("incomplete browser source map") end
+        post_map = parts[i + 1]
+        i = i + 2
+      else
+        return wire_error("unknown build_trace tag: " .. tag)
+      end
+    end
+    const sources = TraceSources(factory_src, browser_src, vfs_src, sql_src, worker_src, sqlite_src, proc_src, thr_src)
+    case self.backend:build_trace(wasm_bytes, id_hex, sources, post_map, self.cancel)
+    when ok(built) then
+      const comp_names = strings.writer()
+      defer comp_names:close()
+      comp_names:write("[")
+      for c = 1, #built.companions do
+        if c > 1 then comp_names:write(",") end
+        comp_names:write(json_quote(built.companions[c].name))
+      end
+      comp_names:write("]")
+      const meta = '{"capabilities":' .. encode_capabilities_json(built.capabilities) ..
+                   ',"companions":' .. comp_names:drain() .. '}'
+      const reply: {string} = {"ok", meta, built.mjs, built.wasm, built.trace, built.map}
+      for c = 1, #built.companions do reply[#reply + 1] = built.companions[c].bytes end
+      return encode_frame(reply as const {string})
+    when failed(issues) then return wire_error(first_issue_text(issues))
+    when cancelled() then return wire_error("request cancelled")
+    end
+  end
+
+  const svc? = self.service
+  if not svc then return wire_error("the playground compiler is not open") end
+
+  if op == "check" then
+    const files?, perr? = parse_project_pairs(parts, 2)
+    if not files or perr then return wire_error(perr or "malformed project files") end
+    case svc:check(files, self.cancel)
+    when ok(diags) then return encode_frame({"ok", encode_diagnostics_json(diags)})
+    when failed(issues) then return wire_error(first_issue_text(issues))
+    when cancelled() then return wire_error("request cancelled")
+    end
+  elseif op == "hover" then
+    if #parts < 3 then return wire_error("malformed hover request") end
+    const offset? = parse_nonneg_int(parts[3])
+    if not offset then return wire_error("invalid hover offset") end
+    const files?, perr? = parse_project_pairs(parts, 4)
+    if not files or perr then return wire_error(perr or "malformed project files") end
+    case svc:hover(files, parts[2], offset, self.cancel)
+    when ok(res) then return encode_frame({"ok", encode_hover_json(res)})
+    when failed(issues) then return wire_error(first_issue_text(issues))
+    when cancelled() then return wire_error("request cancelled")
+    end
+  elseif op == "complete" then
+    if #parts < 3 then return wire_error("malformed complete request") end
+    const offset? = parse_nonneg_int(parts[3])
+    if not offset then return wire_error("invalid complete offset") end
+    const files?, perr? = parse_project_pairs(parts, 4)
+    if not files or perr then return wire_error(perr or "malformed project files") end
+    case svc:complete(files, parts[2], offset, self.cancel)
+    when ok(res) then return encode_frame({"ok", encode_completion_json(res)})
+    when failed(issues) then return wire_error(first_issue_text(issues))
+    when cancelled() then return wire_error("request cancelled")
+    end
+  elseif op == "emit" then
+    if #parts < 2 then return wire_error("malformed emit request") end
+    const files?, perr? = parse_project_pairs(parts, 3)
+    if not files or perr then return wire_error(perr or "malformed project files") end
+    case svc:emit(files, parts[2], self.cancel)
+    when ok(res) then
+      const reply: {string} = {"ok", encode_emit_json(res), res.launcher_payload}
+      for u = 1, #res.units do reply[#reply + 1] = res.units[u].payload end
+      return encode_frame(reply as const {string})
+    when failed(issues) then return wire_error(first_issue_text(issues))
+    when cancelled() then return wire_error("request cancelled")
+    end
+  elseif op == "generate_dts" then
+    const files?, perr? = parse_project_pairs(parts, 2)
+    if not files or perr then return wire_error(perr or "malformed project files") end
+    case svc:generate_dts(files, self.cancel)
+    when ok(res) then return encode_frame({"ok", encode_dts_json(res)})
+    when failed(issues) then return wire_error(first_issue_text(issues))
+    when cancelled() then return wire_error("request cancelled")
+    end
+  else
+    return wire_error("unknown playground operation: " .. op)
+  end
+end

@@ -34,6 +34,12 @@ function Providers.new(files: Files, roots: const {string}, destination: target.
            reader = reader, images = {}, remaining = max_job_bytes }
 end
 
+--- Pre-seed a verified provider index so catalog-backed resolution never reads
+-- or scans the underlying archive bytes.
+function Providers:preload(canonical_path: string, index: objects.Index, digest: string, shared: boolean)
+  self.images[canonical_path] = Image(index, shared, digest)
+end
+
 local function Providers:image(filename: string, shared: boolean, cancel: diagnostic.Cancel): Image
   const previous? = self.images[filename]
   if previous then
