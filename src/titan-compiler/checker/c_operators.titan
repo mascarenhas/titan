@@ -281,7 +281,7 @@ end
 local function pointer_pair(p: cmodel.CType?, q: cmodel.CType?, mode: string): string?
   if not p or not q then return nil end
   if function_pointer(p) or function_pointer(q) then
-    if mode == "equality" and p:same(q) then return nil end
+    if mode == "equality" and c_compatible(p, q) then return nil end
     return "only matching function pointers support equality"
   end
   if mode == "equality" then return nil end
@@ -390,6 +390,7 @@ local function Frame:literal_operand(expr: syntax.Expr): (cmodel.CType?, boolean
     end
     if c_integral(ty) then return self.state:promote(ty, expr.span), true end
     return ty, true
+  when group(inner) then return self:literal_operand(inner)
   end
   return nil, false
 end

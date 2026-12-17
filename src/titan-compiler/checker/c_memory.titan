@@ -324,8 +324,9 @@ local function Frame:allocate_c(span: source.Span, annotation: syntax.TypeSyntax
     -- A spread supplies the count as its first element.
     const given? = self:values(args, 1, {integer_type})
     if not given or not self.state:enough(given, 1, args) then return nil end
+    const before = #self.state.issues
     self.state:adjust_slot(given, 1, integer_type, "C allocation count")
-    if not given:finish(self.state, nil, nil, true) then return nil end
+    if #self.state.issues > before or not given:finish(self.state, nil, nil, true) then return nil end
     count = given.expressions[1]
   elseif arity == 1 then
     count = self:expression(args[1], 1, integer_type)
@@ -402,7 +403,7 @@ local function Frame:allocate_c(span: source.Span, annotation: syntax.TypeSyntax
       end
       const target? = borrow_target(expected)
       const item? = target and c_element(target)
-      if item and compatible_pointee(payload, item) then
+      if item and cmodel.normalized(item):same(cmodel.normalized(payload)) and compatible_pointee(payload, item) then
         return self.state:automatic(expected, payload, count, types.CStorage.automatic_view(extent), span)
       end
     end

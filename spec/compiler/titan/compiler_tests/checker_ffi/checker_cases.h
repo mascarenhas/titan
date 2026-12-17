@@ -23,4 +23,10 @@ typedef int (*cmp_unary)(int);
 typedef int (*cmp_binary)(int, int);
 extern cmp_unary cmp_u;
 extern cmp_binary cmp_b;
+typedef int (*cmp_unary_const)(const int);
+typedef int (*cmp_reader)(const int *);
+typedef int (*cmp_writer)(int *);
+extern cmp_unary_const cmp_uc;
+extern cmp_reader cmp_r;
+extern cmp_writer cmp_w;
 #endif

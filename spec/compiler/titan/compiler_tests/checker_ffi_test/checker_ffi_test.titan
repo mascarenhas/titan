@@ -2578,5 +2578,16 @@ test.titan:9:12: type error: C binary operator '==' only matching function point
 test.titan:9:38: type error: C binary operator '<' only matching function pointers support equality (found 'foreign cmp_unary' and 'foreign cmp_unary')
 test.titan:9:63: type error: C binary operator '==' only matching function pointers support equality (found 'foreign cmp_unary' and 'foreign *int')
 ]], nil)
+  -- A parameter's own qualifiers do not change a function type; its pointee's do.
+  out:module([[foreign import "checker_cases.h"
+function f(): boolean
+    return ffi.cmp_u == ffi.cmp_uc
+end
+function g(): boolean
+    return ffi.cmp_r == ffi.cmp_w
+end
+]],
+             [[test.titan:6:12: type error: C binary operator '==' only matching function pointers support equality (found 'foreign cmp_reader' and 'foreign cmp_writer')
+]], nil)
   if out.text ~= "" then raise out.text end
 end

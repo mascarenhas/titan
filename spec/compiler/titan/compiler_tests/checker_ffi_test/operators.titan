@@ -16,7 +16,7 @@ function test_c_operator_cases(_: test.Context)
     c_unsigned: foreign unsigned int,
     c_float: foreign float
 )
-    local result = c_unsigned & 0xFFFFFFFF                end
+    local result: foreign unsigned int = c_unsigned & 0xFFFFFFFF                end
 ]],
     [[]])
   out:module([[local function literal(
@@ -24,7 +24,7 @@ function test_c_operator_cases(_: test.Context)
     c_unsigned: foreign unsigned int,
     c_float: foreign float
 )
-    local result = c_unsigned + (-1)                end
+    local result: foreign unsigned int = c_unsigned + (-1)                end
 ]],
     [[]])
   out:module([[local function literal(
@@ -32,7 +32,7 @@ function test_c_operator_cases(_: test.Context)
     c_unsigned: foreign unsigned int,
     c_float: foreign float
 )
-    local result = c_float * 2                end
+    local result: foreign float = c_float * 2                end
 ]],
     [[]])
   out:module([[local function literal(
@@ -40,7 +40,7 @@ function test_c_operator_cases(_: test.Context)
     c_unsigned: foreign unsigned int,
     c_float: foreign float
 )
-    local result = c_float * 0.5                end
+    local result: foreign double = c_float * 0.5                end
 ]],
     [[]])
   out:module([[local function literal(
@@ -48,7 +48,7 @@ function test_c_operator_cases(_: test.Context)
     c_unsigned: foreign unsigned int,
     c_float: foreign float
 )
-    local result = 2 * c_float                end
+    local result: foreign float = 2 * c_float                end
 ]],
     [[]])
   out:module([[local function literal(
@@ -56,7 +56,7 @@ function test_c_operator_cases(_: test.Context)
     c_unsigned: foreign unsigned int,
     c_float: foreign float
 )
-    local result = c_unsigned & (~0xFFFFFFFF)                end
+    local result: foreign unsigned int = c_unsigned & (~0xFFFFFFFF)                end
 ]],
     [[]])
   out:module([[local function literal(
@@ -77,62 +77,62 @@ function test_c_operator_cases(_: test.Context)
     [[]])
   -- S0 c_ffi_operators_spec.lua@140: uses C literals across arithmetic, bitwise and shift operators
   out:module([[local function literal(number: foreign int)
-    local right = number + ((1))
-    local left = ((1)) + number
+    local right: foreign int = number + ((1))
+    local left: foreign int = ((1)) + number
 end
 ]],
     [[]])
   out:module([[local function literal(number: foreign int)
-    local right = number - ((1))
-    local left = ((1)) - number
+    local right: foreign int = number - ((1))
+    local left: foreign int = ((1)) - number
 end
 ]],
     [[]])
   out:module([[local function literal(number: foreign int)
-    local right = number * ((1))
-    local left = ((1)) * number
+    local right: foreign int = number * ((1))
+    local left: foreign int = ((1)) * number
 end
 ]],
     [[]])
   out:module([[local function literal(number: foreign int)
-    local right = number / ((1))
-    local left = ((1)) / number
+    local right: foreign int = number / ((1))
+    local left: foreign int = ((1)) / number
 end
 ]],
     [[]])
   out:module([[local function literal(number: foreign int)
-    local right = number % ((1))
-    local left = ((1)) % number
+    local right: foreign int = number % ((1))
+    local left: foreign int = ((1)) % number
 end
 ]],
     [[]])
   out:module([[local function literal(number: foreign int)
-    local right = number & ((1))
-    local left = ((1)) & number
+    local right: foreign int = number & ((1))
+    local left: foreign int = ((1)) & number
 end
 ]],
     [[]])
   out:module([[local function literal(number: foreign int)
-    local right = number | ((1))
-    local left = ((1)) | number
+    local right: foreign int = number | ((1))
+    local left: foreign int = ((1)) | number
 end
 ]],
     [[]])
   out:module([[local function literal(number: foreign int)
-    local right = number ~ ((1))
-    local left = ((1)) ~ number
+    local right: foreign int = number ~ ((1))
+    local left: foreign int = ((1)) ~ number
 end
 ]],
     [[]])
   out:module([[local function literal(number: foreign int)
-    local right = number << ((1))
-    local left = ((1)) << number
+    local right: foreign int = number << ((1))
+    local left: foreign int = ((1)) << number
 end
 ]],
     [[]])
   out:module([[local function literal(number: foreign int)
-    local right = number >> ((1))
-    local left = ((1)) >> number
+    local right: foreign int = number >> ((1))
+    local left: foreign int = ((1)) >> number
 end
 ]],
     [[]])
@@ -141,12 +141,12 @@ end
                          floating: foreign float,
                          offset: integer, scale: float,
                          pointer: foreign *int)
-    local integer_mix = number + offset
-    local float_mix = floating * scale
-    local forced_titan = number + (1 as integer)
-    local comparison = number < -1
-    local equality = number == 1
-    local pointer_offset = pointer + 1
+    local integer_mix: foreign long long = number + offset
+    local float_mix: foreign double = floating * scale
+    local forced_titan: foreign long long = number + (1 as integer)
+    local comparison: boolean = number < -1
+    local equality: boolean = number == 1
+    local pointer_offset: foreign *int = pointer + 1
 end
 ]],
     [[]])
@@ -174,6 +174,12 @@ end
 ]],
     [[test.titan:2:20: type error: C unary operator '~' requires a C integer operand, not 'foreign double'
 ]])
+  out:module([[local function rejected(number: foreign int)
+    local result = number & (~0.5)
+end
+]],
+    [[test.titan:2:30: type error: C unary operator '~' requires a C integer operand, not 'foreign double'
+]])
   -- S0 c_ffi_operators_spec.lua@216: reports the C99 candidate list when an integer spelling cannot fit
   out:module([[local function rejected(number: foreign double)
     local result = number + 9223372036854775808                end
@@ -184,6 +190,12 @@ end
     local result = number + 0x1FFFFFFFFFFFFFFFF                end
 ]],
     [[test.titan:2:29: type error: C integer literal '0x1FFFFFFFFFFFFFFFF' does not fit any C99 candidate type (int, unsigned int, long, unsigned long, long long, unsigned long long)
+]])
+  out:module([[local function rejected(number: foreign double)
+    local result = number + (9223372036854775808)
+end
+]],
+    [[test.titan:2:30: type error: C integer literal '9223372036854775808' does not fit any C99 candidate type (int, long, long long)
 ]])
   -- S0 c_ffi_operators_spec.lua@234: reports each rejected assignment once at the delivered value
   out:module([[foreign import "c_ffi_operators/1.h"
@@ -240,9 +252,9 @@ test.titan:3:53: type error: types in assignment do not match, expected foreign 
   out:module([[foreign import "c_ffi_operators/2.h"
 local function categories(count: foreign ffi_count,
                           flag: foreign bool)
-    local typedef_result = count + 1
-    local enum_result = ffi.FFI_CHOICE_ONE + 1
-    local bool_result = flag + 1
+    local typedef_result: foreign int = count + 1
+    local enum_result: foreign int = ffi.FFI_CHOICE_ONE + 1
+    local bool_result: foreign int = flag + 1
 end
 ]],
     [[]])

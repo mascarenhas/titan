@@ -50,6 +50,30 @@ local function State:raw_parameter(ty: cmodel.CType, param: syntax.Parameter, in
   return direct
 end
 
+-- C returns a result by value too, so it is void or a complete C scalar,
+-- pointer or aggregate.
+local function State:raw_result(ty: cmodel.CType, written: syntax.TypeSyntax, owner: string): boolean
+  local direct = true
+  case cmodel.normalized(ty)
+  when array() then direct = false
+  when function_type() then direct = false
+  when tag(_, kind, complete) then
+    case kind when c_enum() then else
+      if not complete then
+        self:problem(written.span, "IncompleteType", "return type 1 of function '" .. owner .. "' requires complete C " ..
+                     tag_kind(kind) .. " type '" .. types.Type.foreign(ty):display() ..
+                     "', but its definition is incomplete or not yet visible")
+        return false
+      end
+    end
+  end
+  if not direct then
+    self:problem(written.span, "ForeignResult", "return type of foreign function '" .. owner ..
+                 "' must be a direct C FFI type, not '" .. types.Type.foreign(ty):display() .. "'")
+  end
+  return direct
+end
+
 local function State:raw_signature(decl: syntax.Decl, order: integer, name: syntax.Identifier,
                                    parameters: const {syntax.Parameter}, result: syntax.TypeSyntax?, dots: source.Span?)
   if dots then
@@ -73,7 +97,10 @@ local function State:raw_signature(decl: syntax.Decl, order: integer, name: synt
     end
   end
   local output: cmodel.CType? = cmodel.CType.void_type()
-  if result then output = self:c_type(result) end
+  if result then
+    output = self:c_type(result)
+    if output and not self:raw_result(output, result, name.text) then output = nil end
+  end
   if not output or #args ~= #parameters then return end
   if scope_storage(output) then self:problem(result.span, "ScopeCopy", "a 'titan_scope' cannot be returned by value") end
   const proto = cmodel.Prototype(args as const {cmodel.CType}, names as const {string}, output, false,

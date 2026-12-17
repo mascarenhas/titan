@@ -803,5 +803,13 @@ end
 ]],
     [[test.titan:3:9: type error: type of for control variable current must be integer or float
 ]])
+  -- C returns a complete scalar, pointer or aggregate by value, never an array.
+  out:module([[foreign import "foreign_functions/1.h"
+local foreign function row(): ffi_row end
+local foreign function opaque(): ffi_incomplete end
+]],
+    [[test.titan:2:31: type error: return type of foreign function 'row' must be a direct C FFI type, not 'foreign ffi_row'
+test.titan:3:34: type error: return type 1 of function 'opaque' requires complete C struct type 'foreign ffi_incomplete', but its definition is incomplete or not yet visible
+]])
   if out.text ~= "" then raise out.text end
 end

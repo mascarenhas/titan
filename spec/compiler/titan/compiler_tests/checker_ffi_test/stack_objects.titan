@@ -199,5 +199,20 @@ local function calls()
 end
 ]],
     [[]])
+  -- A lambda returns no whole C array either.
+  out:module([[foreign import "c_ffi_stack_objects/1.h"
+local function bad()
+    local read = function(): foreign ffi_vector return ffi.ffi_global_vector end
+end
+]],
+    [[test.titan:3:30: type error: a whole C array cannot be returned by value; return a pointer to its storage instead
+]])
+  -- A spread count that is not an integer is reported once.
+  out:module([[local function bad(names: {string})
+    local items = foreign int.new_array(...names)
+end
+]],
+    [[test.titan:2:41: type error: types in C allocation count do not match, expected integer but found string?
+]])
   if out.text ~= "" then raise out.text end
 end

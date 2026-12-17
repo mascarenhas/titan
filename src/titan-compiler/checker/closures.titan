@@ -114,6 +114,7 @@ local function Frame:lambda_type(span: source.Span, params: const {syntax.Lambda
   if results then
     const fixed? = self.state:resolve_list(results.fixed)
     if not fixed then return nil end
+    self.state:array_results(fixed, results.fixed)
     outputs = fixed
     flex = self.state:resolve_tail(results.tail, true)
   elseif context then outputs, flex = context.results, context.flex end

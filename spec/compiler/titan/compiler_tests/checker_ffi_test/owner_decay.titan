@@ -546,5 +546,18 @@ end
 ]],
     [[test.titan:5:17: type error: open result element type integer is not coerceable to array element type T
 ]])
+  -- Only a view of the allocation's own elements is automatic; any other
+  -- pointer needs a retained owner, whether the count is constant or not.
+  out:module([[local function views(n: integer)
+    local own: foreign const *int = foreign int.new_array(4)
+    local bytes: foreign *void = foreign int.new_array(4)
+    local read: foreign const *void = foreign int.new_array(4)
+    local dynamic: foreign *void = foreign int.new_array(n)
+end
+]],
+    [[test.titan:3:34: type error: temporary owned C value of type 'owned int[]' cannot implicitly decay to borrowed pointer 'foreign *void' in declaration of local variable bytes because no variable or owner retains it; store it in an 'owned' field or local, or use a synthesized record constructor for fused storage
+test.titan:4:39: type error: temporary owned C value of type 'owned int[]' cannot implicitly decay to borrowed pointer 'foreign const *void' in declaration of local variable read because no variable or owner retains it; store it in an 'owned' field or local, or use a synthesized record constructor for fused storage
+test.titan:5:36: type error: temporary owned C value of type 'owned int[]' cannot implicitly decay to borrowed pointer 'foreign *void' in declaration of local variable dynamic because no variable or owner retains it; store it in an 'owned' field or local, or use a synthesized record constructor for fused storage
+]])
   if out.text ~= "" then raise out.text end
 end

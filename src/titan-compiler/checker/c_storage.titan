@@ -127,6 +127,16 @@ local function whole_array(ty: types.Type): boolean
   return false
 end
 
+-- C returns no array by value.
+local function State:array_results(outputs: const {types.Type}, written: const {syntax.TypeSyntax})
+  for i = 1, #outputs do
+    if whole_array(outputs[i]) then
+      self:problem(written[i].span, "CArrayResult",
+                   "a whole C array cannot be returned by value; return a pointer to its storage instead")
+    end
+  end
+end
+
 -- A C array local holds only its own automatic allocation or a string-literal
 -- macro, which is a fresh read-only value at each use rather than an array
 -- object the local would copy.
