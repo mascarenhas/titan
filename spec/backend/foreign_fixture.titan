@@ -36,7 +36,8 @@ function heap_publish(n: integer): integer
 end
 
 function pp_access(): integer
-  ffi.SELECTED = 13
+  local cell = ffi.selected()
+  cell[0] = 13
   local first = ffi.SELECTED
   local last = ffi.CALCULATED
   return first as integer * 100 + last as integer

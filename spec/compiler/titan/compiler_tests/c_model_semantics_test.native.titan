@@ -482,7 +482,7 @@ foreign import "sem_b.h"
 function bad_other(): boolean
   return prev.get_other_cb() == ffi.fp_other_state_b
 end
-]], {checker.Imported.public(rec_view)}, "incompatible C pointer comparison")
+]], {checker.Imported.public(rec_view)}, "only matching function pointers support equality")
 
   -- L656: on Browser ILP32 (long is 32-bit), long + unsigned int infers unsigned long (not signed long!)
   const mod_ilp32 = check_ok(browser.spec, bclient, bcfg, "sem_ilp32", src_path, [[
@@ -570,7 +570,7 @@ function bad(): foreign int return -ffi.v_ush end
   check_fail(linux.spec, lclient, lcfg, "bad_inc_arith", src_path,
     'foreign import "sem_a.h"\nfunction f() local _ = ffi.p_opaque + 1 end\n', {}, "incomplete C type")
   check_fail(linux.spec, lclient, lcfg, "bad_void_lt", src_path,
-    'foreign import "sem_a.h"\nfunction f(): boolean return ffi.p_int < ffi.p_void end\n', {}, "incompatible C pointer comparison")
+    'foreign import "sem_a.h"\nfunction f(): boolean return ffi.p_int < ffi.p_void end\n', {}, "pointer ordering requires qualification")
   check_fail(linux.spec, lclient, lcfg, "bad_pdiff_void", src_path,
     'foreign import "sem_a.h"\nfunction f() local _ = ffi.p_void - ffi.p_cvoid end\n', {}, "invalid C pointer operands for '-'")
   check_fail(linux.spec, lclient, lcfg, "bad_pdiff_inc", src_path,
@@ -581,12 +581,12 @@ function bad(): foreign int return -ffi.v_ush end
     'foreign import "sem_a.h"\nfunction get_a(): foreign *SameTag return ffi.p_tag_a end\n', {})
   check_fail(linux.spec, lclient, lcfg, "bad_nom_tags_lt", path.join(work, "mod_tag_b.titan"),
     'local a = import "mod_tag_a"\nforeign import "sem_b.h"\nfunction f(): boolean return a.get_a() < ffi.p_tag_b end\n',
-    {checker.Imported.public(m_tag_a:declared_interface())}, "incompatible C pointer comparison")
+    {checker.Imported.public(m_tag_a:declared_interface())}, "pointer ordering requires qualification")
   check_fail(linux.spec, lclient, lcfg, "bad_nom_tags_sub", path.join(work, "mod_tag_b.titan"),
     'local a = import "mod_tag_a"\nforeign import "sem_b.h"\nfunction f() local _ = a.get_a() - ffi.p_tag_b end\n',
     {checker.Imported.public(m_tag_a:declared_interface())}, "invalid C pointer operands for '-'")
   check_fail(linux.spec, lclient, lcfg, "bad_fp_mismatch", src_path,
-    'foreign import "sem_a.h"\nfunction f(): boolean return ffi.fp_a == ffi.fp_other end\n', {}, "incompatible C pointer comparison")
+    'foreign import "sem_a.h"\nfunction f(): boolean return ffi.fp_a == ffi.fp_other end\n', {}, "only matching function pointers support equality")
   check_fail(linux.spec, lclient, lcfg, "bad_agg_eq", src_path,
     'foreign import "sem_a.h"\nfunction f(): boolean return ffi.s_agg == ffi.s_agg end\n', {},
     "C operator '==' requires arithmetic or compatible pointer operands")
