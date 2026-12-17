@@ -627,7 +627,9 @@ function MockDtsHook:generate(files: {string: string}): playground.DtsResult
         {}, nil, {}, {}, {}, {})
   end
   return playground.DtsResult(
-      {["api.browser.titan"] = "function scale(x: float): float\n  return x * 2.0\nend\n"},
+      {
+        ["api.browser.titan"] = "--- Scale a number.\n-- @dts_origin api.d.ts:1:18:23\n-- @name scale\n-- @see math\nfunction scale(x: float): float\n  return x * 2.0\nend\n",
+      },
       {}, nil, {}, {}, {}, {})
 end
 
@@ -648,6 +650,14 @@ function test_incremental_invalidation_union_variants_and_rich_hover(_: test.Con
   const calls_after_first = dts_hook.calls
   test.assert(#expect_ok(dts_svc:check(dts_proj, never), "dts cached") == 0)
   test.assert(dts_hook.calls == calls_after_first)
+  -- Editing a `.titan` file without changing `.d.ts` or user path set reuses DtsCache!
+  const edited_main = {
+    ["api.d.ts"] = base_dts,
+    ["lib.titan"] = lib_ok,
+    ["main.titan"] = main_ok .. "\nlocal function unused_leaf(): integer\n  return 1\nend\n",
+  }
+  test.assert(#expect_ok(dts_svc:check(edited_main, never), "dts titan-only edit") == 0)
+  test.assert(dts_hook.calls == calls_after_first, "titan-only edit should reuse cached dts output")
   const broken_dts = expect_ok(dts_svc:check({
     ["api.d.ts"] = "interface Calc { scale(x: number, y: number): number; }\n",
     ["lib.titan"] = lib_ok, ["main.titan"] = main_ok,
@@ -665,6 +675,11 @@ function test_incremental_invalidation_union_variants_and_rich_hover(_: test.Con
   test.assert(h_scale_pos ~= nil)
   const h_scale? = expect_ok(dts_svc:hover(dts_proj, "lib.titan", (h_scale_pos as integer), never), "dts hover")
   test.assert(h_scale ~= nil and (h_scale as playground.HoverResult).signature == "api.scale(x: float): float")
+  const hs = h_scale as playground.HoverResult
+  test.assert(hs.origin ~= nil and (hs.origin as playground.HoverOrigin).path == "api.d.ts" and
+              (hs.origin as playground.HoverOrigin).line == 1 and (hs.origin as playground.HoverOrigin).col == 18 and
+              (hs.origin as playground.HoverOrigin).end_col == 23, "dts hover origin")
+  test.assert(#hs.tags == 1 and hs.tags[1].name == "see" and hs.tags[1].value == "math", "dts hover visible tags")
   test.assert(#expect_ok(dts_svc:check({["api.d.ts"] = base_dts, ["main.titan"] = main_ok}, never), "dts del") > 0)
   test.assert(#expect_ok(dts_svc:check(dts_proj, never), "dts post-del recover") == 0)
   const em_dts = expect_ok(dts_svc:emit(dts_proj, strings.rep("a", 64), never), "dts emit")

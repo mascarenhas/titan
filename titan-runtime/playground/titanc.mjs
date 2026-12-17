@@ -1,89 +1,66 @@
-// The browser playground compiler adapter: instantiates titanc.wasm (the
-// Titan compiler in one Lua state, see titanc.c), supplies the few WASI
-// imports a reactor without files or processes needs, and converts between
-// the page's 0-based UTF-16 offsets and the compiler's UTF-8 byte positions.
-// The wire format and the C exports are private to this pair.
+// Browser- and Node-portable ABI 3 playground compiler adapter.
+// Instantiates the compiled Titan playground runner (`titanc.wasm` via
+// `titanc.runner.mjs`), streams `<I4>`-framed binary RPC requests over stdin/stdout,
+// optionally loads the sandboxed pure-Lua `.d.ts` bundle (`dts-bundle.lua`),
+// and converts between the editor's 0-based UTF-16 offsets and the compiler's
+// UTF-8 byte positions. Zero Node-only imports.
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-// WASI errno values the imports report.
-const EBADF = 8;
-const ENOSYS = 52;
-
-// Exactly the imports titanc.wasm declares. The compiler has no files,
-// environment or processes: only standard output and error (diagnostic
-// prints) and the clocks exist.
-function wasiImports(memory, output) {
-  const view = () => new DataView(memory().buffer);
-  return {
-    environ_get: () => 0,
-    environ_sizes_get(countPtr, sizePtr) {
-      view().setUint32(countPtr, 0, true);
-      view().setUint32(sizePtr, 0, true);
-      return 0;
-    },
-    clock_time_get(id, _precision, resultPtr) {
-      const nanoseconds = id === 0 ? BigInt(Date.now()) * 1000000n :
-        BigInt(Math.round(performance.now() * 1e6));
-      view().setBigUint64(resultPtr, nanoseconds, true);
-      return 0;
-    },
-    fd_write(fd, iovs, count, writtenPtr) {
-      if (fd !== 1 && fd !== 2) return EBADF;
-      let total = 0;
-      for (let index = 0; index < count; index++) {
-        const base = view().getUint32(iovs + index * 8, true);
-        const length = view().getUint32(iovs + index * 8 + 4, true);
-        output(fd, new Uint8Array(memory().buffer, base, length).slice());
-        total += length;
-      }
-      view().setUint32(writtenPtr, total, true);
-      return 0;
-    },
-    fd_read: () => EBADF,
-    fd_close: () => EBADF,
-    fd_seek: () => EBADF,
-    fd_fdstat_get: () => EBADF,
-    fd_fdstat_set_flags: () => EBADF,
-    fd_prestat_get: () => EBADF,
-    fd_prestat_dir_name: () => EBADF,
-    fd_renumber: () => EBADF,
-    path_open: () => ENOSYS,
-    path_remove_directory: () => ENOSYS,
-    path_rename: () => ENOSYS,
-    path_unlink_file: () => ENOSYS,
-    proc_exit(code) {
-      throw new Error(`titanc.wasm exited with status ${code}`);
-    },
-  };
+function u32le(n) {
+  const b = new Uint8Array(4);
+  new DataView(b.buffer).setUint32(0, n >>> 0, true);
+  return b;
 }
 
-function encodeMessage(parts) {
-  const chunks = parts.map(part => typeof part === 'string' ? encoder.encode(part) : part);
-  const size = chunks.reduce((sum, chunk) => sum + 4 + chunk.length, 4);
-  const message = new Uint8Array(size);
-  const view = new DataView(message.buffer);
-  view.setUint32(0, chunks.length, true);
-  let offset = 4;
+function toBytes(part) {
+  if (typeof part === 'string') return encoder.encode(part);
+  if (part instanceof Uint8Array) return part;
+  throw new TypeError('wire frame part must be a string or Uint8Array');
+}
+
+function encodeFrame(parts) {
+  const chunks = parts.map(toBytes);
+  let size = 4;
+  for (const chunk of chunks) size += 4 + chunk.length;
+  const out = new Uint8Array(size);
+  const dv = new DataView(out.buffer);
+  dv.setUint32(0, chunks.length, true);
+  let at = 4;
   for (const chunk of chunks) {
-    view.setUint32(offset, chunk.length, true);
-    message.set(chunk, offset + 4);
-    offset += 4 + chunk.length;
+    dv.setUint32(at, chunk.length, true);
+    out.set(chunk, at + 4);
+    at += 4 + chunk.length;
   }
-  return message;
+  return out;
 }
 
-function decodeMessage(message) {
-  const view = new DataView(message.buffer, message.byteOffset, message.byteLength);
+function decodeFrame(buf) {
+  if (buf.length < 4) throw new Error('truncated wire reply');
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const count = dv.getUint32(0, true);
   const parts = [];
-  let offset = 4;
-  for (let index = view.getUint32(0, true); index > 0; index--) {
-    const length = view.getUint32(offset, true);
-    parts.push(message.subarray(offset + 4, offset + 4 + length));
-    offset += 4 + length;
+  let at = 4;
+  for (let i = 0; i < count; i++) {
+    if (at + 4 > buf.length) throw new Error('truncated wire reply part');
+    const len = dv.getUint32(at, true);
+    at += 4;
+    if (at + len > buf.length) throw new Error('truncated wire reply payload');
+    parts.push(buf.subarray(at, at + len));
+    at += len;
   }
+  if (at !== buf.length) throw new Error('trailing bytes in wire reply');
   return parts;
+}
+
+function concatBytes(a, b) {
+  if (a.length === 0) return b;
+  if (b.length === 0) return a;
+  const out = new Uint8Array(a.length + b.length);
+  out.set(a, 0);
+  out.set(b, a.length);
+  return out;
 }
 
 // Offsets of one file's text in both encodings.
@@ -93,6 +70,9 @@ class Text {
     this.bytes = encoder.encode(text);
   }
   byteOffset(offset) {
+    if (typeof offset !== 'number' || !Number.isInteger(offset) || offset < 0 || offset > this.text.length) {
+      throw new RangeError(`invalid UTF-16 offset ${offset}`);
+    }
     return encoder.encode(this.text.slice(0, offset)).length;
   }
   utf16Offset(byteOffset) {
@@ -110,95 +90,234 @@ class Text {
   }
 }
 
-// Path and UTF-8 contents pairs, reusing each Text's one encoding.
 function fileArguments(texts) {
   const parts = [];
   for (const [path, text] of texts) parts.push(path, text.bytes);
   return parts;
 }
 
-// A provider lock as the canonical JSON the compiler accepts: string fields
-// in sorted key order, no whitespace.
 function canonicalLock(lock) {
   if (lock === null || typeof lock !== 'object' || Array.isArray(lock)) {
     throw new TypeError('a provider lock must be an object');
   }
-  const fields = Object.keys(lock).sort().map(key => {
+  const fields = Object.keys(lock).sort().map((key) => {
     if (typeof lock[key] !== 'string') throw new TypeError(`provider lock field ${key} must be a string`);
     return `${JSON.stringify(key)}:${JSON.stringify(lock[key])}`;
   });
   return `{${fields.join(',')}}`;
 }
 
-// `providers`: extra providers, each `{lock, catalog}` with the lock taken
-// from the host's own trusted configuration and the catalog bytes it names.
-export async function openCompiler({wasm, catalog, analysisTarget, absentModules, providers = []}) {
-  let memory;
-  // Diagnostic prints from the compiler, one decoder and partial line per stream.
-  const streams = {1: {decoder: new TextDecoder(), line: ''}, 2: {decoder: new TextDecoder(), line: ''}};
-  const output = (fd, chunk) => {
-    const stream = streams[fd];
-    const lines = (stream.line + stream.decoder.decode(chunk, {stream: true})).split('\n');
-    stream.line = lines.pop();
-    for (const line of lines) (fd === 1 ? console.log : console.error)(`titanc: ${line}`);
-  };
-  const {instance} = await WebAssembly.instantiate(wasm,
-    {wasi_snapshot_preview1: wasiImports(() => memory, output)});
-  let exports = instance.exports;
-  memory = exports.memory;
-  // Dropping the instance releases the Lua state and all of its memory.
-  const retire = () => {
-    exports = undefined;
-    memory = undefined;
-  };
-  let cells;
+function checkStringOrBytes(value, message) {
+  if (typeof value !== 'string' && !(value instanceof Uint8Array)) throw new TypeError(message);
+}
 
-  function reply(status) {
-    const view = new DataView(memory.buffer);
-    const pointer = view.getUint32(cells, true);
-    const length = view.getUint32(cells + 4, true);
-    const bytes = new Uint8Array(memory.buffer, pointer, length).slice();
-    if (status !== 0) throw new Error(decoder.decode(bytes));
-    return bytes;
+/**
+ * Open a persistent ABI 3 playground compiler session.
+ *
+ * Options:
+ * - `wasm`: `Uint8Array` or `WebAssembly.Module` of the compiled `titanc.wasm` runner
+ * - `runner`: optional default export `create` from `titanc.runner.mjs` (defaults to dynamic import `./titanc.runner.mjs`)
+ * - `targetPack`: `Uint8Array` of the browser `target.tpk`
+ * - `catalog`: `Uint8Array` of `stdlib_catalog.bin` (`TPG\1`)
+ * - `sdkSha256`: 64-char lowercase hex SHA-256 of raw `titan.a`
+ * - `absentModules`: optional string or `Uint8Array` of newline-separated absent stdlib module names
+ * - `dtsBundle`: optional string or `Uint8Array` of `dts-bundle.lua` for virtual `.d.ts` projects
+ * - `providers`: optional array of `{ lock, catalog }` extra provider packages
+ * - `requireTrace`: optional boolean (default `false`)
+ */
+export async function openCompiler(options) {
+  if (!options || typeof options !== 'object') {
+    throw new TypeError('openCompiler requires an options object');
   }
+  const {
+    wasm,
+    runner,
+    targetPack,
+    catalog,
+    sdkSha256,
+    absentModules = '',
+    dtsBundle,
+    providers = [],
+    requireTrace = false,
+  } = options;
 
-  // A trap leaves the reactor's state undefined, so the instance is retired
-  // and every later operation is refused before it allocates.
-  function call(parts) {
-    if (!exports) throw new Error('the playground compiler is disposed');
-    const message = encodeMessage(parts);
-    let pointer = 0;
-    let bytes;
-    try {
-      pointer = exports.titanc_alloc(message.length);
-      if (!pointer) throw new Error('titanc.wasm is out of memory');
-      new Uint8Array(memory.buffer).set(message, pointer);
-      bytes = reply(exports.titanc_call(pointer, message.length, cells, cells + 4));
-    } catch (error) {
-      if (error instanceof WebAssembly.RuntimeError) retire();
-      else if (pointer) exports.titanc_free(pointer);
-      throw error;
+  if (!(wasm instanceof Uint8Array) && !(wasm instanceof WebAssembly.Module)) {
+    throw new TypeError('openCompiler requires wasm bytes or a WebAssembly.Module');
+  }
+  if (!(targetPack instanceof Uint8Array)) {
+    throw new TypeError('openCompiler requires targetPack bytes');
+  }
+  if (!(catalog instanceof Uint8Array)) {
+    throw new TypeError('openCompiler requires catalog bytes');
+  }
+  if (typeof sdkSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(sdkSha256)) {
+    throw new TypeError('openCompiler requires a 64-character lowercase hex sdkSha256');
+  }
+  checkStringOrBytes(absentModules, 'absentModules must be a string or Uint8Array');
+  if (dtsBundle !== undefined) checkStringOrBytes(dtsBundle, 'dtsBundle must be a string or Uint8Array');
+  if (!Array.isArray(providers)) throw new TypeError('providers must be an array');
+
+  const extra = [];
+  for (const provider of providers) {
+    if (!provider || typeof provider !== 'object' || !(provider.catalog instanceof Uint8Array)) {
+      throw new TypeError('each provider must have { lock, catalog: Uint8Array }');
     }
-    exports.titanc_free(pointer);
-    const [status, payload, ...rest] = decodeMessage(bytes);
-    if (decoder.decode(status) !== 'ok') throw new Error(decoder.decode(payload));
-    return {value: JSON.parse(decoder.decode(payload)), rest};
+    extra.push(canonicalLock(provider.lock), provider.catalog);
   }
 
+  let runnerCreate = runner;
+  if (typeof runnerCreate !== 'function') {
+    const mod = await import('./titanc.runner.mjs');
+    runnerCreate = mod.default;
+  }
+  if (typeof runnerCreate !== 'function') {
+    throw new TypeError('playground runner module did not export a default create function');
+  }
+
+  const wasmModule = wasm instanceof WebAssembly.Module ? wasm : await WebAssembly.compile(wasm);
+
+  const inQueue = [];
+  let inWaiter = null;
+  let outBuf = new Uint8Array(0);
+  let replyWaiter = null;
+  let disposed = false;
+  let exited = false;
+  let exitError = null;
+  const stderrChunks = [];
+
+  function pushStdin(chunk) {
+    if (inWaiter) {
+      const resolve = inWaiter;
+      inWaiter = null;
+      resolve(chunk);
+    } else {
+      inQueue.push(chunk);
+    }
+  }
+
+  function deliverIfReady() {
+    if (!replyWaiter || outBuf.length < 4) return;
+    const len = new DataView(outBuf.buffer, outBuf.byteOffset, outBuf.byteLength).getUint32(0, true);
+    if (outBuf.length < 4 + len) return;
+    const frame = outBuf.subarray(4, 4 + len).slice();
+    outBuf = outBuf.subarray(4 + len);
+    const { resolve } = replyWaiter;
+    replyWaiter = null;
+    resolve(frame);
+  }
+
+  const image = runnerCreate({
+    wasmModule,
+    requireTrace,
+    ...(requireTrace ? {} : { traceBytes: null }),
+    stdin() {
+      if (inQueue.length > 0) return inQueue.shift();
+      return new Promise((resolve) => { inWaiter = resolve; });
+    },
+    stdout(chunk) {
+      const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
+      outBuf = concatBytes(outBuf, bytes);
+      deliverIfReady();
+    },
+    stderr(chunk) {
+      const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
+      stderrChunks.push(decoder.decode(bytes, { stream: true }));
+    },
+  });
+
+  const running = Promise.resolve(image.run([])).then(
+    (res) => {
+      exited = true;
+      if (replyWaiter) {
+        const { reject } = replyWaiter;
+        replyWaiter = null;
+        const tail = stderrChunks.join('').trim();
+        const detail = tail || `playground runner exited with status ${res?.status ?? 'unknown'}`;
+        exitError = new Error(detail);
+        reject(exitError);
+      }
+      return res;
+    },
+    (err) => {
+      exited = true;
+      exitError = err instanceof Error ? err : new Error(String(err));
+      if (replyWaiter) {
+        const { reject } = replyWaiter;
+        replyWaiter = null;
+        reject(exitError);
+      }
+      return { status: 1, error: exitError };
+    },
+  );
+
+  let chain = Promise.resolve();
+
+  function sendRaw(payloadBytes) {
+    const task = chain.then(async () => {
+      if (disposed || exited) {
+        throw exitError || new Error('the playground compiler is disposed');
+      }
+      const replyPromise = new Promise((resolve, reject) => {
+        replyWaiter = { resolve, reject };
+      });
+      const header = u32le(payloadBytes.length);
+      const packet = new Uint8Array(4 + payloadBytes.length);
+      packet.set(header, 0);
+      packet.set(payloadBytes, 4);
+      pushStdin(packet);
+      deliverIfReady();
+      const rawReply = await replyPromise;
+      return decodeFrame(rawReply);
+    });
+    // Keep the serialization chain alive even if one request rejects.
+    chain = task.then(() => {}, () => {});
+    return task;
+  }
+
+  async function rpc(parts) {
+    const [statusBytes, payloadBytes, ...rest] = await sendRaw(encodeFrame(parts));
+    const status = decoder.decode(statusBytes);
+    if (status !== 'ok') {
+      throw new Error(decoder.decode(payloadBytes || new Uint8Array(0)) || 'playground compiler error');
+    }
+    return { value: JSON.parse(decoder.decode(payloadBytes)), rest };
+  }
+
+  async function dispose() {
+    if (disposed) return;
+    disposed = true;
+    try {
+      pushStdin(null);
+      await running;
+    } catch (_) {
+      // Ignore shutdown errors after trap/exit.
+    }
+    try {
+      await image.dispose();
+    } catch (_) {
+      // Idempotent teardown.
+    }
+  }
+
+  // Boot handshake: Frame 1 = browser target.tpk; optional load_dts; then open.
   try {
-    exports._initialize();
-    cells = exports.titanc_alloc(8);
-    if (!cells) throw new Error('titanc.wasm is out of memory');
-    reply(exports.titanc_open(cells, cells + 4));
-    const extra = [];
-    for (const provider of providers) extra.push(canonicalLock(provider.lock), provider.catalog);
-    call(['open', catalog, analysisTarget, absentModules, ...extra]);
-  } catch (error) {
-    retire();
-    throw error;
+    const bootReply = await sendRaw(targetPack);
+    if (decoder.decode(bootReply[0] || new Uint8Array(0)) !== 'ok') {
+      throw new Error(decoder.decode(bootReply[1] || new Uint8Array(0)) || 'failed to initialize browser target pack');
+    }
+    if (dtsBundle !== undefined) {
+      await rpc(['load_dts', dtsBundle]);
+    }
+    await rpc(['open', catalog, sdkSha256, absentModules, ...extra]);
+  } catch (err) {
+    await dispose();
+    throw err;
   }
 
-  const texts = files => {
+  const texts = (files) => {
+    if (!files || typeof files !== 'object' || Array.isArray(files)) {
+      throw new TypeError('project files must be an object');
+    }
     const result = new Map();
     for (const [path, contents] of Object.entries(files)) {
       if (typeof contents !== 'string') throw new TypeError(`project file ${path} is not text`);
@@ -206,40 +325,52 @@ export async function openCompiler({wasm, catalog, analysisTarget, absentModules
     }
     return result;
   };
-  const span = (texts, value) => value && texts.has(value.path) ? {path: value.path,
-    from: texts.get(value.path).utf16Offset(value.from), to: texts.get(value.path).utf16Offset(value.to)} :
-    undefined;
-  const diagnostic = (texts, value) => {
-    const result = {message: value.message, severity: value.severity};
-    const text = value.path !== undefined && texts.get(value.path);
-    const offset = text && text.lineOffset(value.line, value.col);
+
+  const span = (known, value) => (value && known.has(value.path)
+    ? {
+        path: value.path,
+        from: known.get(value.path).utf16Offset(value.from),
+        to: known.get(value.path).utf16Offset(value.to),
+      }
+    : undefined);
+
+  const diagnostic = (known, value) => {
+    const result = { message: value.message, severity: value.severity };
+    const text = value.path !== undefined && known.get(value.path);
+    const offset = text && value.line !== undefined && value.col !== undefined
+      ? text.lineOffset(value.line, value.col)
+      : null;
     if (offset !== null && offset !== undefined && offset !== false) {
-      result.at = {path: value.path, from: offset, to: offset};
+      result.at = { path: value.path, from: offset, to: offset };
     }
     return result;
   };
-  const cursorArguments = (texts, at) => {
-    const text = texts.get(at.path);
+
+  const cursorArguments = (known, at) => {
+    if (!at || typeof at !== 'object') throw new TypeError('cursor must be { path, offset }');
+    const text = known.get(at.path);
     if (!text) throw new TypeError(`no project file ${at.path}`);
     return [at.path, String(text.byteOffset(at.offset))];
   };
 
   return {
-    check(files) {
+    async check(files) {
       const known = texts(files);
-      return call(['check', ...fileArguments(known)]).value.map(value => diagnostic(known, value));
+      const { value } = await rpc(['check', ...fileArguments(known)]);
+      return value.map((item) => diagnostic(known, item));
     },
-    hover(files, at) {
+
+    async hover(files, at) {
       const known = texts(files);
-      const value = call(['hover', ...cursorArguments(known, at), ...fileArguments(known)]).value;
+      const { value } = await rpc(['hover', ...cursorArguments(known, at), ...fileArguments(known)]);
       if (!value) return null;
-      const result = {at: span(known, value.at), signature: value.signature};
+      const result = { at: span(known, value.at), signature: value.signature };
       if (value.summary !== undefined) result.summary = value.summary;
       if (value.description !== undefined) result.description = value.description;
       if (Array.isArray(value.sections) && value.sections.length > 0) result.sections = value.sections;
       if (Array.isArray(value.tags) && value.tags.length > 0) result.tags = value.tags;
       if (value.origin && typeof value.origin.path === 'string') {
-        const origin = {path: value.origin.path, line: value.origin.line, col: value.origin.col};
+        const origin = { path: value.origin.path, line: value.origin.line, col: value.origin.col };
         if (value.origin.end_col !== undefined) origin.endCol = value.origin.end_col;
         result.origin = origin;
       }
@@ -247,29 +378,43 @@ export async function openCompiler({wasm, catalog, analysisTarget, absentModules
       if (declaration) result.declaration = declaration;
       return result;
     },
-    complete(files, at) {
+
+    async complete(files, at) {
       const known = texts(files);
-      const value = call(['complete', ...cursorArguments(known, at), ...fileArguments(known)]).value;
+      const { value } = await rpc(['complete', ...cursorArguments(known, at), ...fileArguments(known)]);
       if (!value) return null;
-      return {replace: span(known, value.replace), items: value.items.map(item => {
-        const result = {label: item.label, kind: item.kind};
-        if (item.detail !== undefined) result.detail = item.detail;
-        if (item.summary !== undefined) result.summary = item.summary;
-        return result;
-      })};
+      return {
+        replace: span(known, value.replace),
+        items: value.items.map((item) => {
+          const out = { label: item.label, kind: item.kind };
+          if (item.detail !== undefined) out.detail = item.detail;
+          if (item.summary !== undefined) out.summary = item.summary;
+          return out;
+        }),
+      };
     },
-    emit_c(files, identity) {
+
+    async emit(files, identity) {
+      if (typeof identity !== 'string') throw new TypeError('emit identity must be a string');
       const known = texts(files);
-      const value = call(['emit_c', identity, ...fileArguments(known)]).value;
-      // `providers`: the archives to link, in link order; check each against
-      // its digest before handing it to the linker.
-      return {files: value.files, units: value.units, entry: value.entry,
-        providers: value.providers.map(item => ({name: item.name, archiveSha256: item.archive_sha256})),
-        diagnostics: value.diagnostics.map(item => diagnostic(known, item))};
+      const { value, rest } = await rpc(['emit', identity, ...fileArguments(known)]);
+      const diagnostics = value.diagnostics.map((item) => diagnostic(known, item));
+      const launcherPayload = rest.length > 0 ? rest[0].slice() : new Uint8Array(0);
+      const units = value.units.map((name, idx) => ({
+        name,
+        payload: rest[idx + 1] ? rest[idx + 1].slice() : new Uint8Array(0),
+      }));
+      return {
+        diagnostics,
+        launcher: { name: value.launcher, payload: launcherPayload },
+        units,
+        providers: value.providers.map((p) => ({ name: p.name, archiveSha256: p.archive_sha256 })),
+      };
     },
-    generate_dts(files) {
+
+    async generate_dts(files) {
       const known = texts(files);
-      const value = call(['generate_dts', ...fileArguments(known)]).value;
+      const { value } = await rpc(['generate_dts', ...fileArguments(known)]);
       return {
         files: value.files,
         bindings: value.bindings,
@@ -277,45 +422,53 @@ export async function openCompiler({wasm, catalog, analysisTarget, absentModules
         imports: value.imports,
         requested_roots: value.requested_roots,
         requested_global_anchors: value.requested_global_anchors,
-        diagnostics: value.diagnostics.map(item => diagnostic(known, item)),
+        diagnostics: value.diagnostics.map((item) => diagnostic(known, item)),
       };
     },
-    // The bundle's storage sources (titan-browser-vfs.mjs, titan-browser-sql.mjs,
-    // titan-storage-worker.mjs, titan-sqlite3-service.wasm) let an image that
-    // links the storage runtime embed it; `companions` maps each file to
-    // publish beside app.wasm to its bytes.
-    prepare_trace(linked) {
+
+    async prepare_trace(linked) {
       if (!(linked instanceof Uint8Array)) {
         throw new TypeError('prepare_trace linked image must be bytes');
       }
-      const {value, rest: [wasmBytes, mapBytes]} = call(['prepare_trace', linked]);
-      return {wasm: wasmBytes.slice(), map: mapBytes.slice(), capabilities: value};
+      const { value, rest } = await rpc(['prepare_trace', linked]);
+      return { wasm: rest[0].slice(), map: rest[1].slice(), capabilities: value };
     },
-    build_trace({linked, map: preMap, identity, factory, loader, vfs, sql, worker, sqlite, process, threads}) {
+
+    async build_trace({ linked, map: preMap, identity, factory, loader, vfs, sql, worker, sqlite, process, threads }) {
+      if (!(linked instanceof Uint8Array)) {
+        throw new TypeError('build_trace linked image must be bytes');
+      }
+      if (typeof identity !== 'string') throw new TypeError('build_trace identity must be a string');
+      checkStringOrBytes(factory, 'build_trace factory must be a string or bytes');
+      checkStringOrBytes(loader, 'build_trace loader must be a string or bytes');
       const parts = [vfs, sql, worker, sqlite];
-      const hasStorage = parts.some(part => part !== undefined);
-      if (hasStorage && parts.some(part => typeof part !== 'string' && !(part instanceof Uint8Array))) {
+      const hasStorage = parts.some((p) => p !== undefined);
+      if (hasStorage && parts.some((p) => typeof p !== 'string' && !(p instanceof Uint8Array))) {
         throw new TypeError('build_trace storage sources are vfs, sql, worker and sqlite, each a string or bytes');
       }
-      if (process !== undefined && typeof process !== 'string' && !(process instanceof Uint8Array)) {
-        throw new TypeError('build_trace process source must be a string or bytes');
-      }
-      if (threads !== undefined && typeof threads !== 'string' && !(threads instanceof Uint8Array)) {
-        throw new TypeError('build_trace threads source must be a string or bytes');
-      }
-      if (preMap !== undefined && typeof preMap !== 'string' && !(preMap instanceof Uint8Array)) {
-        throw new TypeError('build_trace source map must be a string or bytes');
-      }
+      if (process !== undefined) checkStringOrBytes(process, 'build_trace process source must be a string or bytes');
+      if (threads !== undefined) checkStringOrBytes(threads, 'build_trace threads source must be a string or bytes');
+      if (preMap !== undefined) checkStringOrBytes(preMap, 'build_trace source map must be a string or bytes');
+
       const optional = hasStorage ? ['storage', ...parts] : [];
       if (process !== undefined) optional.push('process', process);
       if (threads !== undefined) optional.push('threads', threads);
       if (preMap !== undefined) optional.push('map', preMap);
-      const {value, rest: [mjs, wasmBytes, trace, map, ...files]} =
-        call(['build_trace', linked, identity, factory, loader, ...optional]);
-      const companions = Object.fromEntries(value.companions.map((name, index) => [name, files[index].slice()]));
-      return {mjs: decoder.decode(mjs), wasm: wasmBytes.slice(), trace: trace.slice(), map: decoder.decode(map),
-        companions, capabilities: value.capabilities};
+      const { value, rest } = await rpc(['build_trace', linked, identity, factory, loader, ...optional]);
+      const [mjs, wasmBytes, trace, mapBytes, ...companionFiles] = rest;
+      const companions = Object.fromEntries(
+        value.companions.map((name, idx) => [name, companionFiles[idx].slice()]),
+      );
+      return {
+        mjs: decoder.decode(mjs),
+        wasm: wasmBytes.slice(),
+        trace: trace.slice(),
+        map: decoder.decode(mapBytes),
+        companions,
+        capabilities: value.capabilities,
+      };
     },
-    dispose: retire,
+
+    dispose,
   };
 }

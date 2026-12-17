@@ -44,6 +44,13 @@ record HoverSection
   const lines: const {string}
 end
 
+record HoverOrigin
+  const path: string
+  const line: integer
+  const col: integer
+  const end_col: integer?
+end
+
 record HoverResult
   const at: Span0
   const signature: string
@@ -51,6 +58,8 @@ record HoverResult
   const description: string?
   const sections: const {HoverSection}
   const declaration: Span0?
+  const origin: HoverOrigin?
+  const tags: const {types.Tag}
 end
 
 record CompletionItem
@@ -357,12 +366,19 @@ local record CachedSnapshot
   const files: {string: string}
 end
 
+local record DtsCache
+  const dts_fp: string
+  const user_paths_fp: string
+  const result: DtsResult
+end
+
 record Service
   const bundle: Bundle
   local const packages: {string: boolean}
   local const absent_set: {string: boolean}
   local const sdk_modules: const {string}
-  local const dts_hook: DtsHook?
+  local dts_hook: DtsHook?
+  local dts_cache: DtsCache?
   local cache: CachedSnapshot?
   local generation: integer
 end
@@ -384,7 +400,14 @@ function open(bundle: Bundle, dts_hook: DtsHook?): Service
   const mods: {string} = {}
   for name in iteration.pairs(mod_set) do mods[#mods + 1] = name end
   sort_strings(mods)
-  return Service(bundle, packages, absent_set, mods as const {string}, dts_hook, nil, 0)
+  return Service(bundle, packages, absent_set, mods as const {string}, dts_hook, nil, nil, 0)
+end
+
+--- Replace the optional `.d.ts` generator hook and invalidate cached expansions.
+function Service:set_dts_hook(hook: DtsHook?)
+  self.dts_hook = hook
+  self.dts_cache = nil
+  self.cache = nil
 end
 
 local function Service:validate_files(files: {string: string}): string?
@@ -414,16 +437,50 @@ local function merge_diagnostics(groups: const {const {PgDiagnostic}}): const {P
   return out as const {PgDiagnostic}
 end
 
+local function dts_cache_keys(files: {string: string}): (boolean, string, string)
+  const dts_names: {string} = {}
+  const user_names: {string} = {}
+  for k in iteration.pairs(files) do
+    if strings.sub(k, -5) == ".d.ts" then dts_names[#dts_names + 1] = k
+    else user_names[#user_names + 1] = k end
+  end
+  if #dts_names == 0 then return false, "", "" end
+  sort_strings(dts_names)
+  sort_strings(user_names)
+  const h_dts = sha256.Context()
+  for i = 1, #dts_names do
+    const k = dts_names[i]
+    const v = files[k]
+    const hdr = strings.pack("<I4I4", #k, #v)
+    h_dts:write(hdr, 1, #hdr)
+    h_dts:write(k, 1, #k)
+    h_dts:write(v, 1, #v)
+  end
+  const h_usr = sha256.Context()
+  for i = 1, #user_names do
+    const k = user_names[i]
+    const hdr = strings.pack("<I4", #k)
+    h_usr:write(hdr, 1, #hdr)
+    h_usr:write(k, 1, #k)
+  end
+  return true, h_dts:finish(), h_usr:finish()
+end
+
+local function Service:run_dts(files: {string: string}): DtsResult
+  const has_dts, dts_fp, usr_fp = dts_cache_keys(files)
+  const hook? = self.dts_hook
+  if not has_dts or not hook then return DtsResult({}, {}, nil, {}, {}, {}, {}) end
+  const prev? = self.dts_cache
+  if prev and prev.dts_fp == dts_fp and prev.user_paths_fp == usr_fp then return prev.result end
+  const gen = hook:generate(files)
+  self.dts_cache = DtsCache(dts_fp, usr_fp, gen)
+  return gen
+end
+
 local function Service:expand_files(files: {string: string}): ({string: string}, const {PgDiagnostic})
   const merged: {string: string} = {}
-  local has_dts = false
-  for k, v in iteration.pairs(files) do
-    merged[k] = v
-    if strings.sub(k, -5) == ".d.ts" then has_dts = true end
-  end
-  const hook? = self.dts_hook
-  if not has_dts or not hook then return merged, {} end
-  const gen = hook:generate(files)
+  for k, v in iteration.pairs(files) do merged[k] = v end
+  const gen = self:run_dts(files)
   for k, v in iteration.pairs(gen.files) do merged[k] = v end
   return merged, gen.diagnostics
 end
@@ -590,6 +647,128 @@ local function interface_for(graph: resolver.Graph, modname: string, same_module
   return nil
 end
 
+local function parse_positive_int(text: string): integer?
+  if #text == 0 then return nil end
+  local acc = 0
+  for i = 1, #text do
+    const b = strings.byte(text, i)
+    if b < 48 or b > 57 then return nil end
+    acc = acc * 10 + (b - 48)
+    if acc > 100000000 then return nil end
+  end
+  if acc >= 1 then return acc end
+  return nil
+end
+
+local function trim_ws(text: string): string
+  local a, b = 1, #text
+  while a <= b do
+    const c = strings.byte(text, a)
+    if c == 32 or c == 9 or c == 10 or c == 13 then a = a + 1 else break end
+  end
+  while b >= a do
+    const c = strings.byte(text, b)
+    if c == 32 or c == 9 or c == 10 or c == 13 then b = b - 1 else break end
+  end
+  if a > b then return "" end
+  return strings.sub(text, a, b)
+end
+
+local function parse_origin_tag(raw: string): HoverOrigin?
+  const text = trim_ws(raw)
+  if #text == 0 then return nil end
+  -- Find up to 3 trailing `:<digits>` segments: `<path>:<line>:<col>[:<end_col>]`.
+  const colons: {integer} = {}
+  for i = #text, 1, -1 do
+    if strings.byte(text, i) == 58 then
+      colons[#colons + 1] = i
+      if #colons == 3 then break end
+    end
+  end
+  if #colons < 2 then return nil end
+  local rel_path = ""
+  local line_n: integer?, col_n: integer?, end_col_n: integer?
+  if #colons == 3 then
+    const p3? = parse_positive_int(strings.sub(text, colons[1] + 1))
+    const p2? = parse_positive_int(strings.sub(text, colons[2] + 1, colons[1] - 1))
+    const p1? = parse_positive_int(strings.sub(text, colons[3] + 1, colons[2] - 1))
+    if p1 and p2 and p3 then
+      rel_path = strings.sub(text, 1, colons[3] - 1)
+      line_n, col_n, end_col_n = p1, p2, p3
+    end
+  end
+  if #rel_path == 0 then
+    const p2? = parse_positive_int(strings.sub(text, colons[1] + 1))
+    const p1? = parse_positive_int(strings.sub(text, colons[2] + 1, colons[1] - 1))
+    if not p1 or not p2 then return nil end
+    rel_path = strings.sub(text, 1, colons[2] - 1)
+    line_n, col_n, end_col_n = p1, p2, nil
+  end
+  if #rel_path == 0 or strings.find(rel_path, "\0") ~= nil or strings.find(rel_path, "\\") ~= nil or
+     strings.sub(rel_path, 1, 1) == "/" or strings.sub(rel_path, -1) == "/" or
+     strings.find(rel_path, "//") ~= nil then
+    return nil
+  end
+  if not line_n or not col_n then return nil end
+  if end_col_n and (end_col_n as integer) < (col_n as integer) then return nil end
+  return HoverOrigin(rel_path, line_n as integer, col_n as integer, end_col_n)
+end
+
+local function resolve_origin_path(decl_path: string?, origin_rel: string): string?
+  if #origin_rel == 0 then return nil end
+  if not decl_path or #decl_path == 0 then return origin_rel end
+  const segs: {string} = {}
+  local pos = 1
+  const dp = decl_path as string
+  while pos <= #dp do
+    const sl? = strings.find(dp, "/", pos)
+    const seg = sl and strings.sub(dp, pos, sl - 1) or strings.sub(dp, pos)
+    if #seg > 0 then segs[#segs + 1] = seg end
+    if not sl then break end
+    pos = sl + 1
+  end
+  if #segs > 0 then segs[#segs] = nil end
+  pos = 1
+  while pos <= #origin_rel do
+    const sl? = strings.find(origin_rel, "/", pos)
+    const seg = sl and strings.sub(origin_rel, pos, sl - 1) or strings.sub(origin_rel, pos)
+    if seg == ".." then
+      if #segs == 0 then return nil end
+      segs[#segs] = nil
+    elseif #seg > 0 and seg ~= "." then
+      segs[#segs + 1] = seg
+    end
+    if not sl then break end
+    pos = sl + 1
+  end
+  const out = strings.writer()
+  defer out:close()
+  for i = 1, #segs do
+    if i > 1 then out:write("/") end
+    out:write(segs[i])
+  end
+  return out:drain()
+end
+
+local function split_doc_tags(doc: types.Document?, decl_base: string?): (HoverOrigin?, const {types.Tag})
+  const visible: {types.Tag} = {}
+  local origin: HoverOrigin?
+  if not doc then return nil, visible as const {types.Tag} end
+  for i = 1, #doc.tags do
+    const tag = doc.tags[i]
+    if tag.name == "dts_origin" then
+      const parsed? = parse_origin_tag(tag.value)
+      if parsed then
+        const resolved? = resolve_origin_path(decl_base, parsed.path)
+        origin = HoverOrigin(resolved or parsed.path, parsed.line, parsed.col, parsed.end_col)
+      end
+    elseif tag.name ~= "module" and tag.name ~= "name" and tag.name ~= "class" then
+      visible[#visible + 1] = tag
+    end
+  end
+  return origin, visible as const {types.Tag}
+end
+
 local function build_rich_hover(graph: resolver.Graph, current_mod: string, hover: analysis.Hover,
                                 def_range: analysis.Range?, fact: checker.Fact?): HoverResult
   const at = Span0(strip_project_prefix(hover.range.canonical_path), hover.range.first - 1, hover.range.limit - 1)
@@ -599,9 +778,25 @@ local function build_rich_hover(graph: resolver.Graph, current_mod: string, hove
   end
   local summary: string?, description: string?
   if hover.documentation then
-    summary = hover.documentation.summary
+    if #hover.documentation.summary > 0 then summary = hover.documentation.summary end
     if #hover.documentation.description > 0 then description = hover.documentation.description end
   end
+  local decl_base: string? = nil
+  if decl then decl_base = decl.path end
+  if not decl_base and fact then
+    const owner_mod?, _ = fact:origin()
+    if owner_mod then
+      const parts = strings.writer()
+      defer parts:close()
+      for k = 1, #owner_mod do
+        const b = strings.byte(owner_mod, k)
+        if b == 46 then parts:write("/") else parts:write(strings.sub(owner_mod, k, k)) end
+      end
+      parts:write(".browser.titan")
+      decl_base = parts:drain()
+    end
+  end
+  const origin?, visible_tags = split_doc_tags(hover.documentation, decl_base)
 
   local sig = hover.detail
   const sections: {HoverSection} = {}
@@ -618,7 +813,7 @@ local function build_rich_hover(graph: resolver.Graph, current_mod: string, hove
       for i = 1, #entries do lines[i] = format_export_member(target_mod, entries[i]) end
       sections[#sections + 1] = HoverSection("Members", lines as const {string})
     end
-    return HoverResult(at, sig, summary, description, sections as const {HoverSection}, decl)
+    return HoverResult(at, sig, summary, description, sections as const {HoverSection}, decl, origin, visible_tags)
   end
 
   if fact then
@@ -639,8 +834,8 @@ local function build_rich_hover(graph: resolver.Graph, current_mod: string, hove
               if fn.owner then
                 if fn.owner.name .. "." .. fn.name == member_key then return e end
               elseif fn.name == member_key then return e end
-            when record_type(o) then if o.name == member_key then return e end
-            when union_type(o) then if o.name == member_key then return e end
+            when record_type(o) then if o.name .. "\0type" == member_key or o.name == member_key then return e end
+            when union_type(o) then if o.name .. "\0type" == member_key or o.name == member_key then return e end
             when interface_type(o) then if o.name .. "\0type" == member_key or o.name == member_key then return e end
             when alias(n) then if n .. "\0type" == member_key or n == member_key then return e end
             end
@@ -656,8 +851,8 @@ local function build_rich_hover(graph: resolver.Graph, current_mod: string, hove
           when func(fn) then
             if fn.owner then matched = fn.owner.name .. "." .. fn.name == member_key
             else matched = fn.name == member_key end
-          when record_type(o) then matched = o.name == member_key
-          when union_type(o) then matched = o.name == member_key
+          when record_type(o) then matched = o.name .. "\0type" == member_key or o.name == member_key
+          when union_type(o) then matched = o.name .. "\0type" == member_key or o.name == member_key
           when interface_type(o) then matched = o.name .. "\0type" == member_key or o.name == member_key
           when alias(n) then matched = n .. "\0type" == member_key or n == member_key
           end
@@ -705,19 +900,60 @@ local function build_rich_hover(graph: resolver.Graph, current_mod: string, hove
               for i = 1, #methods do mlines[i] = format_callable_sig(methods[i]) end
               sections[#sections + 1] = HoverSection("Methods", mlines as const {string})
             end
-          when record_type(o, fields, _, _, scheme) then
+          when record_type(o, fields, _, ctor, scheme) then
             sig = "record " .. o.module .. "." .. o.name .. format_type_params(scheme)
             if #fields > 0 then
               const flines: {string} = {}
               for i = 1, #fields do flines[i] = fields[i].name .. ": " .. fields[i].ty:display() end
               sections[#sections + 1] = HoverSection("Fields", flines as const {string})
             end
+            const seen_fn: {string: boolean} = {}
+            const seen_m: {string: boolean} = {}
+            local new_sig: string?
+            if ctor then
+              new_sig = format_callable_sig(ctor)
+              seen_fn["new"] = true
+            end
+            const fn_sigs: {string} = {}
+            const m_sigs: {string} = {}
+            for i = 1, #entries do
+              case entries[i]
+              when func(fn) then
+                if fn.owner and fn.owner.name == o.name then
+                  if fn.receiver ~= nil then
+                    if not seen_m[fn.name] then
+                      seen_m[fn.name] = true
+                      m_sigs[#m_sigs + 1] = format_callable_sig(fn)
+                    end
+                  elseif not seen_fn[fn.name] then
+                    seen_fn[fn.name] = true
+                    if fn.name == "new" then new_sig = format_callable_sig(fn)
+                    else fn_sigs[#fn_sigs + 1] = format_callable_sig(fn) end
+                  end
+                end
+              end
+            end
+            sort_strings(fn_sigs)
+            sort_strings(m_sigs)
+            if new_sig or #fn_sigs > 0 then
+              const out_fn: {string} = {}
+              if new_sig then out_fn[#out_fn + 1] = new_sig as string end
+              for i = 1, #fn_sigs do out_fn[#out_fn + 1] = fn_sigs[i] end
+              sections[#sections + 1] = HoverSection("Functions", out_fn as const {string})
+            end
+            if #m_sigs > 0 then
+              sections[#sections + 1] = HoverSection("Methods", m_sigs as const {string})
+            end
           end
         end
       end
     end
   end
-  return HoverResult(at, sig, summary, description, sections as const {HoverSection}, decl)
+  return HoverResult(at, sig, summary, description, sections as const {HoverSection}, decl, origin, visible_tags)
+end
+
+local function is_ident_byte(b: integer): boolean
+  return (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 95
 end
 
 local function hover_checked_alias(graph: resolver.Graph, an: analysis.Analysis, canonical: string,
@@ -728,11 +964,26 @@ local function hover_checked_alias(graph: resolver.Graph, an: analysis.Analysis,
   case analysis.prepare(req)
   when ok(prep) then
     if not prep.hole then return nil end
+    local after_colon = false
     case prep.context
     when lexical() then
+    when type_name() then
+    when colon() then after_colon = true
     else return nil end
-    const first1, limit1 = prep.replacement.first, prep.replacement.limit
+    local first1, limit1 = prep.replacement.first, prep.replacement.limit
+    if limit1 <= first1 and pt.offset >= 1 and pt.offset <= #raw_text and
+       is_ident_byte(strings.byte(raw_text, pt.offset)) then
+      first1, limit1 = pt.offset, pt.offset + 1
+      while first1 > 1 and is_ident_byte(strings.byte(raw_text, first1 - 1)) do first1 = first1 - 1 end
+      while limit1 <= #raw_text and is_ident_byte(strings.byte(raw_text, limit1)) do limit1 = limit1 + 1 end
+    end
     if limit1 <= first1 then return nil end
+    if after_colon then
+      -- Distinguish type annotation qualifier (`x: g.Type`) from method call (`obj:g()`).
+      local k = limit1
+      while k <= #raw_text and strings.byte(raw_text, k) <= 32 do k = k + 1 end
+      if k > #raw_text or strings.byte(raw_text, k) ~= 46 then return nil end
+    end
     const ident = strings.sub(raw_text, first1, limit1 - 1)
     for i = 1, #graph.modules do
       const tree = graph.modules[i].syntax
@@ -756,7 +1007,7 @@ local function hover_checked_alias(graph: resolver.Graph, an: analysis.Analysis,
               const at = Span0(rel_path, first1 - 1, limit1 - 1)
               const decl = Span0(strip_project_prefix(alias.span.file.canonical_path),
                                  alias.span.first - 1, alias.span.limit - 1)
-              return HoverResult(at, "module " .. target_mod, nil, nil, sections as const {HoverSection}, decl)
+              return HoverResult(at, "module " .. target_mod, nil, nil, sections as const {HoverSection}, decl, nil, {})
             end
           end
         end
@@ -1149,11 +1400,9 @@ function Service:emit(files: {string: string}, identity_hex: string,
   end
 end
 
---- Run optional `.d.ts` expansion without touching compiler caches.
+--- Run optional `.d.ts` expansion (reusing cached output for identical `.d.ts` + user-path sets).
 function Service:generate_dts(files: {string: string}, _: diagnostic.Cancel): diagnostic.Result<|DtsResult|>
   const bad? = self:validate_files(files)
   if bad then return pg_failed("InvalidProject", bad) end
-  const hook? = self.dts_hook
-  if not hook then return diagnostic.Result.ok(DtsResult({}, {}, nil, {}, {}, {}, {})) end
-  return diagnostic.Result.ok(hook:generate(files))
+  return diagnostic.Result.ok(self:run_dts(files))
 end

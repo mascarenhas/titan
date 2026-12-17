@@ -185,6 +185,12 @@ local function encode_hover_json(hover: HoverResult?): string
   if hover.description then
     out:write(',"description":' .. json_quote(hover.description))
   end
+  const origin? = hover.origin
+  if origin then
+    out:write(',"origin":{"col":' .. origin.col)
+    if origin.end_col ~= nil then out:write(',"end_col":' .. (origin.end_col as integer)) end
+    out:write(',"line":' .. origin.line .. ',"path":' .. json_quote(origin.path) .. "}")
+  end
   if #hover.sections > 0 then
     out:write(',"sections":[')
     for i = 1, #hover.sections do
@@ -202,6 +208,15 @@ local function encode_hover_json(hover: HoverResult?): string
   out:write(',"signature":' .. json_quote(hover.signature))
   if hover.summary then
     out:write(',"summary":' .. json_quote(hover.summary))
+  end
+  if #hover.tags > 0 then
+    out:write(',"tags":[')
+    for i = 1, #hover.tags do
+      if i > 1 then out:write(",") end
+      const t = hover.tags[i]
+      out:write('{"name":' .. json_quote(t.name) .. ',"value":' .. json_quote(t.value) .. "}")
+    end
+    out:write("]")
   end
   out:write("}")
   return out:drain()
@@ -306,7 +321,7 @@ end
 
 local record DefaultHostBackend
   const target: target.TargetSpec
-  const dts_hook: DtsHook?
+  local dts_hook: DtsHook?
 end
 
 function DefaultHostBackend:open(catalog: string, sdk_sha256: string, absent_modules: const {string},
@@ -329,18 +344,28 @@ end
 
 record WireHost
   local const backend: HostBackend
+  local const default_backend: DefaultHostBackend?
   local const cancel: diagnostic.Cancel
   local service: Service?
 end
 
 --- Create a wire host backed by the real compiler service for `spec`.
 function host(spec: target.TargetSpec, cancel: diagnostic.Cancel, dts_hook: DtsHook?): WireHost
-  return WireHost(DefaultHostBackend(spec, dts_hook), cancel, nil)
+  const def = DefaultHostBackend(spec, dts_hook)
+  return WireHost(def, def, cancel, nil)
 end
 
 --- Create a wire host backed by a custom backend (e.g., for wire-protocol tests).
 function host_with(backend: HostBackend, cancel: diagnostic.Cancel): WireHost
-  return WireHost(backend, cancel, nil)
+  return WireHost(backend, nil, cancel, nil)
+end
+
+--- Install or replace the optional `.d.ts` generator hook on this host.
+function WireHost:set_dts_hook(hook: DtsHook?)
+  const def? = self.default_backend
+  if def then def.dts_hook = hook end
+  const svc? = self.service
+  if svc then svc:set_dts_hook(hook) end
 end
 
 local function wire_error(message: string): string

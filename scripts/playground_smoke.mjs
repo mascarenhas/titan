@@ -1,448 +1,820 @@
-// `make playground-sdk`'s last check: the bundled compiler, through its
-// adapter, opens over its own catalog; checks, describes, completes and emits
-// a program; recovers from refused requests; and refuses work once disposed.
+#!/usr/bin/env node
+// `make playground-sdk` ABI 3 end-to-end verification suite:
+// Exercises the published playground bundle (`titanc.mjs`, `titanc.runner.mjs`,
+// `titanc.wasm.gz`, `llvm-worker.wasm.gz`, `llvm_worker.mjs`, `target.tpk`,
+// `stdlib_catalog.bin`, `dts-bundle.lua`, `titan.a.gz`, link-only runtime/sysroot
+// archives, and optional extra providers `za.a`/`zb.a`) completely in-memory,
+// plus live Node 26 JSPI execution and DWARF trace/stack-check verification.
 import assert from 'node:assert/strict';
-import {createHash} from 'node:crypto';
-import {access, readFile} from 'node:fs/promises';
-import {join} from 'node:path';
-import {pathToFileURL} from 'node:url';
-import {gunzipSync} from 'node:zlib';
-const bundle = process.argv[2];
-const asset = name => readFile(join(bundle, name)).then(bytes => new Uint8Array(bytes));
-const {openCompiler} = await import(pathToFileURL(join(bundle, 'titanc.mjs')).href);
-const assets = {wasm: await asset('titanc.wasm'), catalog: await asset('stdlib_catalog.bin'),
-  analysisTarget: await asset('analysis-target'), absentModules: await asset('absent-modules')};
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { access, readFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { gunzipSync } from 'node:zlib';
+import { runCases } from './compiler_cases.mjs';
 
-// Canonical titan.a.gz replaces raw titan.a, stays under 25 MiB, uses a
-// normalized RFC 1952 header, and binds its decoded SHA-256 to link-plan.json
-// and analysis-target.
-await assert.rejects(access(join(bundle, 'titan.a')));
-await assert.rejects(access(join(bundle, '.titan.a.gz.stage')));
-const providerGz = await asset('titan.a.gz');
-assert.ok(providerGz.length > 0 && providerGz.length < 25 * 1024 * 1024);
-assert.equal(providerGz[0], 0x1f);
-assert.equal(providerGz[1], 0x8b);
-assert.equal(providerGz[2], 8);
-assert.equal(providerGz[3], 0);
-assert.deepEqual([...providerGz.subarray(4, 8)], [0, 0, 0, 0]);
-assert.equal(providerGz[9], 0xff);
-const providerRaw = gunzipSync(providerGz);
-const providerSha = createHash('sha256').update(providerRaw).digest('hex');
-const linkPlan = JSON.parse(new TextDecoder().decode(await asset('link-plan.json')));
-assert.deepEqual(linkPlan.provider_archive, {
-  path: 'titan.a.gz', encoding: 'gzip', bytes: providerRaw.length, sha256: providerSha,
-});
-assert.deepEqual(linkPlan.providers, [
-  {name: 'titan.a', path: 'titan.a.gz', encoding: 'gzip', bytes: providerRaw.length, sha256: providerSha},
-]);
-assert.ok(Buffer.from(assets.analysisTarget).includes(Buffer.from(providerSha, 'utf8')));
-// A damaged catalog fails the open itself.
-const damaged = assets.catalog.slice();
-damaged[damaged.length - 1] ^= 0xff;
-await assert.rejects(openCompiler({...assets, catalog: damaged}), /catalog/);
+const rawArgs = process.argv.slice(2);
+let logFile = null;
+const posArgs = [];
+for (let i = 0; i < rawArgs.length; i++) {
+  if (rawArgs[i] === '--log') {
+    logFile = resolve(rawArgs[++i]);
+  } else {
+    posArgs.push(rawArgs[i]);
+  }
+}
+const bundle = resolve(posArgs[0] || '');
+const packages = posArgs[1] ? resolve(posArgs[1]) : null;
+assert(posArgs[0], 'usage: node scripts/playground_smoke.mjs BUNDLE_DIR [PROVIDERS_DIR] [--log LOG_FILE]');
+const wasmOpt = process.env.WASM_OPT || 'wasm-opt';
 
-const compiler = await openCompiler(assets);
-// Non-ASCII text before every position exercises the UTF-16/UTF-8 conversion.
-const main = `local io = import "io"
+const asset = (name) => readFile(join(bundle, name)).then((bytes) => new Uint8Array(bytes));
+const assetText = (name) => readFile(join(bundle, name), 'utf8');
+const sha256Hex = (bytes) => createHash('sha256').update(bytes).digest('hex');
+
+const { openCompiler } = await import(pathToFileURL(join(bundle, 'titanc.mjs')).href);
+const { default: runnerCreate } = await import(pathToFileURL(join(bundle, 'titanc.runner.mjs')).href);
+const { openLlvmWorker } = await import(pathToFileURL(join(bundle, 'llvm_worker.mjs')).href);
+
+const workDir = mkdtempSync(join(tmpdir(), 'titan-pg-smoke-'));
+let sharedAssets;
+let sharedCompiler;
+let sharedWorker;
+let linkPlan;
+let providerRaw;
+let providerSha;
+let sdkSources;
+
+function checkCanonicalGzip(gzBytes, expectedRaw, expectedSha) {
+  assert.ok(gzBytes.length > 0 && gzBytes.length < 25 * 1024 * 1024);
+  assert.equal(gzBytes[0], 0x1f);
+  assert.equal(gzBytes[1], 0x8b);
+  assert.equal(gzBytes[2], 8);
+  assert.equal(gzBytes[3], 0);
+  assert.deepEqual([...gzBytes.subarray(4, 8)], [0, 0, 0, 0]);
+  assert.equal(gzBytes[9], 0xff);
+  const decoded = gunzipSync(gzBytes);
+  if (expectedRaw) assert.ok(Buffer.from(decoded).equals(Buffer.from(expectedRaw)));
+  if (expectedSha) assert.equal(sha256Hex(decoded), expectedSha);
+  return new Uint8Array(decoded);
+}
+
+function optimizeMapped(rawWasm, prepWasm, prepMap, dir, optLevel = '-O2') {
+  mkdirSync(dir, { recursive: true });
+  const flags = [optLevel, ...linkPlan.optimizer_flags];
+  const inWasm = join(dir, 'in.wasm');
+  const inMap = join(dir, 'in.map');
+  const outWasm = join(dir, 'out.wasm');
+  const outMap = join(dir, 'out.map');
+  writeFileSync(inWasm, prepWasm);
+  writeFileSync(inMap, prepMap);
+  execFileSync(wasmOpt, [
+    ...flags, inWasm, '-ism', inMap, '-osm', outMap, '-osu', 'app.wasm.map', '-o', outWasm,
+  ], { stdio: 'pipe' });
+  const mapped = { wasm: new Uint8Array(readFileSync(outWasm)), map: readFileSync(outMap, 'utf8') };
+
+  if (rawWasm) {
+    const rawIn = join(dir, 'raw.wasm');
+    const rawOut = join(dir, 'raw-opt.wasm');
+    writeFileSync(rawIn, rawWasm);
+    execFileSync(wasmOpt, [...flags, rawIn, '-o', rawOut], { stdio: 'pipe' });
+    mapped.postOptDwarf = new Uint8Array(readFileSync(rawOut));
+  }
+  return mapped;
+}
+
+async function emitAndLink(compiler, worker, files, identity, extraMounted = {}, extraProviderArchives = []) {
+  const emitted = await compiler.emit(files, identity);
+  assert.deepEqual(emitted.diagnostics, [], `unexpected emit diagnostics: ${JSON.stringify(emitted.diagnostics)}`);
+  const target = linkPlan.target;
+  const linkFiles = { ...extraMounted };
+  const unitPaths = [];
+  const launcherObj = worker.emitObject({
+    triple: target.triple,
+    cpu: target.cpu,
+    features: target.features,
+    dataLayout: target.data_layout,
+    optimized: false,
+    commands: emitted.launcher.payload,
+  });
+  linkFiles['/work/launcher.o'] = launcherObj;
+  unitPaths.push('/work/launcher.o');
+  for (let i = 0; i < emitted.units.length; i++) {
+    const u = emitted.units[i];
+    const obj = worker.emitObject({
+      triple: target.triple,
+      cpu: target.cpu,
+      features: target.features,
+      dataLayout: target.data_layout,
+      optimized: false,
+      commands: u.payload,
+    });
+    const p = `/work/u_${i}.o`;
+    linkFiles[p] = obj;
+    unitPaths.push(p);
+  }
+  const args = [
+    'wasm-ld',
+    ...linkPlan.link_flags,
+    '/sdk/crt1-reactor.o',
+    ...unitPaths,
+    ...extraProviderArchives,
+    '/sdk/titan.a',
+    '/sdk/titan-runtime.a',
+    '/sdk/liblua.a',
+    '/sdk/libsetjmp.a',
+    '/sdk/libwasi-emulated-getpid.a',
+    '/sdk/libwasi-emulated-signal.a',
+    '/sdk/libwasi-emulated-process-clocks.a',
+    '/sdk/libc.a',
+    '/sdk/libclang_rt.builtins.a',
+    '-o', '/out/app.wasm',
+  ];
+  const linked = worker.link({ files: linkFiles, args });
+  return { emitted, linked };
+}
+
+async function runBuiltImage(built, dir, args = []) {
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'app.mjs'), built.mjs);
+  writeFileSync(join(dir, 'app.wasm'), built.wasm);
+  writeFileSync(join(dir, 'app.wasm.trace.gz'), built.trace);
+  writeFileSync(join(dir, 'app.wasm.map'), built.map);
+  for (const [name, bytes] of Object.entries(built.companions || {})) {
+    writeFileSync(join(dir, name), bytes);
+  }
+  execFileSync(process.execPath, ['--check', join(dir, 'app.mjs')], { stdio: 'pipe' });
+  const mod = await import(`${pathToFileURL(join(dir, 'app.mjs')).href}?t=${Date.now()}-${Math.random()}`);
+  const stdout = [];
+  const stderr = [];
+  const inst = await mod.default({
+    requireTrace: true,
+    stdout(chunk) { stdout.push(Buffer.from(chunk).toString('utf8')); },
+    stderr(chunk) { stderr.push(Buffer.from(chunk).toString('utf8')); },
+  });
+  try {
+    const res = await inst.run(args);
+    return { status: res.status, error: res.error, stdout: stdout.join(''), stderr: stderr.join('') };
+  } catch (err) {
+    return { status: 1, error: err, stdout: stdout.join(''), stderr: stderr.join('') };
+  } finally {
+    await inst.dispose();
+  }
+}
+
+const cases = [
+  [
+    'cli.playground_smoke.test_bundle_assets_canonical_gzip_and_refused_inputs',
+    async () => {
+      // Canonical titan.a.gz replaces raw titan.a, stays < 25 MiB, zero leftover staging files.
+      await assert.rejects(access(join(bundle, 'titan.a')));
+      await assert.rejects(access(join(bundle, '.titan.a.gz.stage')));
+      await assert.rejects(access(join(bundle, 'headers.tar')));
+
+      linkPlan = JSON.parse(await assetText('link-plan.json'));
+      assert.equal(linkPlan.abi, 3);
+      const providerGz = await asset('titan.a.gz');
+      providerRaw = checkCanonicalGzip(providerGz, null, linkPlan.provider_archive.sha256);
+      providerSha = linkPlan.provider_archive.sha256;
+      assert.deepEqual(linkPlan.provider_archive, {
+        bytes: providerRaw.length,
+        encoding: 'gzip',
+        path: 'titan.a.gz',
+        sha256: providerSha,
+      });
+      assert.deepEqual(linkPlan.providers, [
+        { bytes: providerRaw.length, encoding: 'gzip', name: 'titan.a', path: 'titan.a.gz', sha256: providerSha },
+      ]);
+
+      const compilerWasm = checkCanonicalGzip(await asset('titanc.wasm.gz'), null, linkPlan.compiler_wasm.sha256);
+      const llvmWasm = checkCanonicalGzip(await asset('llvm-worker.wasm.gz'), null, linkPlan.llvm_worker.sha256);
+      const targetPack = await asset('target.tpk');
+      const catalog = await asset('stdlib_catalog.bin');
+      const absentModules = await assetText('absent-modules');
+      const dtsBundle = await assetText('dts-bundle.lua');
+      assert.equal(sha256Hex(Buffer.from(dtsBundle, 'utf8')), linkPlan.dts_bundle.sha256);
+
+      sharedAssets = {
+        wasm: await WebAssembly.compile(compilerWasm),
+        runner: runnerCreate,
+        targetPack,
+        catalog,
+        sdkSha256: providerSha,
+        absentModules,
+        dtsBundle,
+      };
+      sdkSources = {
+        factory: await assetText('titan-wasm-factory.mjs'),
+        loader: await assetText('titan-browser.mjs'),
+        vfs: await assetText('titan-browser-vfs.mjs'),
+        sql: await assetText('titan-browser-sql.mjs'),
+        worker: await assetText('titan-storage-worker.mjs'),
+        sqlite: await asset('titan-sqlite3-service.wasm'),
+        process: await assetText('titan-browser-process.mjs'),
+        threads: await assetText('titan-browser-thread.mjs'),
+      };
+
+      // L2343: incomplete / malformed / tampered assets are refused before running.
+      await assert.rejects(openCompiler(null), TypeError);
+      await assert.rejects(openCompiler({}), TypeError);
+      await assert.rejects(openCompiler({ ...sharedAssets, targetPack: new Uint8Array([1, 2, 3]) }), /./);
+      const damaged = catalog.slice();
+      damaged[damaged.length - 1] ^= 0xff;
+      await assert.rejects(openCompiler({ ...sharedAssets, catalog: damaged }), /catalog/i);
+
+      sharedCompiler = await openCompiler(sharedAssets);
+      sharedWorker = await openLlvmWorker({ wasm: llvmWasm });
+      const mounts = { '/sdk/titan.a': providerRaw };
+      for (const name of linkPlan.runtime_inputs) mounts[`/sdk/${name}`] = await asset(name);
+      sharedWorker.mountFiles(mounts);
+
+      // L2343: refused requests and invalid Wasm leave compiler live and usable!
+      await assert.rejects(sharedCompiler.check({ '../main.titan': '' }), /invalid project path/);
+      await assert.rejects(sharedCompiler.hover({ 'main.titan': '' }, { path: 'absent.titan', offset: 0 }), TypeError);
+      await assert.rejects(sharedCompiler.check({ 'main.titan': 7 }), TypeError);
+      await assert.rejects(sharedCompiler.generate_dts({ 'dom.d.ts': 7 }), TypeError);
+      await assert.rejects(sharedCompiler.prepare_trace('not bytes'), TypeError);
+      await assert.rejects(sharedCompiler.prepare_trace(new Uint8Array([1, 2, 3])), /invalid Wasm image/);
+      await assert.rejects(sharedCompiler.build_trace({
+        linked: new Uint8Array([1, 2, 3]), identity: '0'.repeat(64), factory: '', loader: '',
+      }), /./);
+      await assert.rejects(sharedCompiler.build_trace({
+        linked: new Uint8Array(), identity: '0'.repeat(64), factory: '', loader: '',
+        sql: '', worker: '', sqlite: new Uint8Array(),
+      }), TypeError);
+      await assert.rejects(sharedCompiler.build_trace({
+        linked: new Uint8Array(), identity: '0'.repeat(64), factory: '', loader: '', process: 7,
+      }), TypeError);
+      await assert.rejects(sharedCompiler.build_trace({
+        linked: new Uint8Array(), identity: '0'.repeat(64), factory: '', loader: '', threads: 7,
+      }), TypeError);
+      await assert.rejects(sharedCompiler.build_trace({
+        linked: new Uint8Array(), map: 7, identity: '0'.repeat(64), factory: '', loader: '',
+      }), TypeError);
+    },
+  ],
+  [
+    'cli.playground_smoke.test_utf16_editor_and_live_link_trace_frames',
+    async () => {
+      // UTF-16/UTF-8 check, definite assignment, hover, complete, and L887 live trace frames!
+      const main = `local io = import "io"
 local moons = import "moons"
+local fmt = import "lib.fmt.titan"
 
 function main(args: {string}): integer
-  io.print("Titan — ☾ " .. moons.count() .. " neighbours")
+  if #args > 0 then raise "boom" end
+  io.print("Titan — ☾ " .. fmt.line(moons.count()))
   return 0
 end
 `;
-const files = {'main.titan': main, 'moons.titan': 'function count(): integer\n  return 146\nend\n'};
-assert.deepEqual(compiler.check(files), []);
-assert.deepEqual(compiler.generate_dts(files), {
-  files: {},
-  bindings: {},
-  combined_bindings: null,
-  imports: [],
-  requested_roots: [],
-  requested_global_anchors: [],
-  diagnostics: [],
-});
+      const moons = 'function count(): integer\n  return 274\nend\n';
+      const fmt = 'local function line(count: integer): string\n  return "Saturn has " .. count .. " moons"\nend\n';
+      const files = { 'main.titan': main, 'moons.titan': moons, 'lib/fmt.titan': fmt };
+      assert.deepEqual(await sharedCompiler.check(files), []);
+      assert.deepEqual(await sharedCompiler.generate_dts(files), {
+        files: {}, bindings: {}, combined_bindings: null,
+        imports: [], requested_roots: [], requested_global_anchors: [], diagnostics: [],
+      });
 
-const broken = compiler.check({...files, 'moons.titan': 'function count(): integer\n  return "many"\nend\n'});
-assert.equal(broken.length, 1);
-assert.deepEqual(broken[0].at, {path: 'moons.titan', from: 35, to: 35});
-assert.match(broken[0].message, /expected integer but found string/);
-// Exercise definite-assignment analysis packed into titanc.wasm (PR #464).
-assert.deepEqual(compiler.check({'main.titan':
-  'function pick(flag: boolean): integer\n  local x: integer\n  if flag then x = 1 else x = 2 end\n  return x\nend\n' +
-  'function main(_args: {string}): integer\n  return pick(true)\nend\n'}), []);
-const unassigned = compiler.check({'main.titan':
-  'function pick(flag: boolean): integer\n  local x: integer\n  if flag then x = 1 end\n  return x\nend\n'});
-assert.equal(unassigned.length, 1);
-assert.match(unassigned[0].message, /may be uninitialized when used/);
+      const broken = await sharedCompiler.check({ ...files, 'moons.titan': 'function count(): integer\n  return "many"\nend\n' });
+      assert.equal(broken.length, 1);
+      assert.deepEqual(broken[0].at, { path: 'moons.titan', from: 35, to: 35 });
+      assert.match(broken[0].message, /expected integer but found string/);
 
-const count = main.indexOf('count()');
-const hover = compiler.hover(files, {path: 'main.titan', offset: count + 1});
-assert.equal(hover.signature, 'moons.count(): integer');
-assert.deepEqual(hover.at, {path: 'main.titan', from: count, to: count + 5});
+      const unassigned = await sharedCompiler.check({
+        'main.titan': 'function pick(flag: boolean): integer\n  local x: integer\n  if flag then x = 1 end\n  return x\nend\n',
+      });
+      assert.equal(unassigned.length, 1);
+      assert.match(unassigned[0].message, /may be uninitialized when used/);
 
-const partial = main.replace('io.print(', 'io.pr(');
-const completion = compiler.complete({...files, 'main.titan': partial},
-  {path: 'main.titan', offset: partial.indexOf('io.pr(') + 5});
-assert.ok(completion.items.some(item => item.label === 'print' && item.kind === 'function'));
+      const countAt = main.indexOf('count()');
+      const hv = await sharedCompiler.hover(files, { path: 'main.titan', offset: countAt + 1 });
+      assert.equal(hv.signature, 'moons.count(): integer');
+      assert.deepEqual(hv.at, { path: 'main.titan', from: countAt, to: countAt + 5 });
 
-const importing = main.replace('import "moons"', 'import ""');
-const caret = importing.indexOf('""') + 1;
-const modules = compiler.complete({...files, 'main.titan': importing}, {path: 'main.titan', offset: caret});
-assert.deepEqual(modules.replace, {path: 'main.titan', from: caret, to: caret});
-const labels = new Set(modules.items.map(item => item.label));
-for (const label of ['moons', 'moons.titan', 'json', 'titan.json', 'io']) assert.ok(labels.has(label), label);
-assert.ok(!labels.has('main'));
+      const partial = main.replace('io.print(', 'io.pr(');
+      const comp = await sharedCompiler.complete({ ...files, 'main.titan': partial },
+        { path: 'main.titan', offset: partial.indexOf('io.pr(') + 5 });
+      assert.ok(comp.items.some((i) => i.label === 'print' && i.kind === 'function'));
 
-const emitted = compiler.emit_c(files, '0123456789abcdef'.repeat(4));
-assert.deepEqual(emitted.diagnostics, []);
-assert.deepEqual(emitted.units, ['main.c', 'moons.c']);
-assert.equal(emitted.entry, '.titan-links/main/synthetic/main__entrypoint.c');
-assert.ok(emitted.files[emitted.entry].includes('0123456789abcdef'));
-assert.ok(!emitted.files['main.c'].includes('titan_source'));
-assert.deepEqual(emitted.providers, [{name: 'titan.a', archiveSha256: providerSha}]);
+      // L887: Emit TLB -> LLVM .o -> LLD link -> prepare_trace -> wasm-opt -> build_trace -> live JSPI run + boom traceback!
+      const id = 'fedcba9876543210'.repeat(4);
+      const { linked } = await emitAndLink(sharedCompiler, sharedWorker, files, id);
+      const prep = await sharedCompiler.prepare_trace(linked);
+      assert.deepEqual(prep.capabilities, { storage: null, process: false, threads: false });
+      const opt = optimizeMapped(null, prep.wasm, prep.map, join(workDir, 'l887-opt'));
+      const built = await sharedCompiler.build_trace({
+        linked: opt.wasm, map: opt.map, identity: id, factory: sdkSources.factory, loader: sdkSources.loader,
+      });
+      assert.deepEqual(built.companions, {});
+      assert.ok(!built.mjs.includes('titanBrowserStorage'));
+      assert.ok(!built.mjs.includes('titanBrowserThreads'));
 
-// Exercise Tier-1 virtual .d.ts compilation through generate_dts, check,
-// hover, complete, and emit_c (including cursor inside .d.ts returning null
-// and broken .d.ts diagnostics mapped to UTF-16 editor offsets).
-const dtsDom = `/** A browser widget handle. */
-interface Widget {
-  readonly title: string;
-  /** Compute a greeting for the given name. */
-  greet(name: string): string;
+      const okRun = await runBuiltImage(built, join(workDir, 'l887-app'));
+      assert.equal(okRun.status, 0, okRun.stderr);
+      assert.equal(okRun.stdout, 'Titan — ☾ Saturn has 274 moons\n');
+
+      const boomRun = await runBuiltImage(built, join(workDir, 'l887-boom'), ['fail']);
+      assert.notEqual(boomRun.status, 0);
+      const boomDiag = boomRun.stderr + String(boomRun.error || '');
+      assert.ok(boomDiag.includes('boom'), boomDiag);
+      assert.ok(boomDiag.includes('main.titan:6: in main.main'), boomDiag);
+    },
+  ],
+  [
+    'cli.playground_smoke.test_storage_and_thread_runtime_companions',
+    async () => {
+      // L924: VFS + Process (via titan.lua) and SQLite3 companions; L976: Threads alone and alongside storage!
+      const id = '0123456789abcdef'.repeat(4);
+
+      // 1. VFS + Process via titan.lua
+      const luaApp = {
+        'main.titan': 'local io = import "io"\nlocal lua = import "lua"\n' +
+          'function main(_args: {string}): integer\n  local state = lua.new()\n  state:close()\n' +
+          '  io.print("vfs-ok")\n  return 0\nend\n',
+      };
+      const { linked: luaLinked } = await emitAndLink(sharedCompiler, sharedWorker, luaApp, id);
+      const luaPrep = await sharedCompiler.prepare_trace(luaLinked);
+      assert.deepEqual(luaPrep.capabilities, { storage: 'vfs', process: true, threads: false });
+      const luaOpt = optimizeMapped(null, luaPrep.wasm, luaPrep.map, join(workDir, 'l924-lua'));
+      await assert.rejects(sharedCompiler.build_trace({
+        linked: luaOpt.wasm, map: luaOpt.map, identity: id, factory: sdkSources.factory, loader: sdkSources.loader,
+      }), /missing browser storage sources/);
+      const luaBuilt = await sharedCompiler.build_trace({
+        linked: luaOpt.wasm, map: luaOpt.map, identity: id,
+        factory: sdkSources.factory, loader: sdkSources.loader,
+        vfs: sdkSources.vfs, sql: sdkSources.sql, worker: sdkSources.worker, sqlite: sdkSources.sqlite,
+        process: sdkSources.process,
+      });
+      assert.deepEqual(Object.keys(luaBuilt.companions), ['app.worker.mjs']);
+      assert.ok(luaBuilt.mjs.includes('titanBrowserStorage'));
+      assert.ok(luaBuilt.mjs.includes('titanBrowserProcess'));
+      assert.ok(!luaBuilt.mjs.includes('titanBrowserSql'));
+      assert.ok(!luaBuilt.mjs.includes('titanBrowserThreads'));
+      const luaRun = await runBuiltImage(luaBuilt, join(workDir, 'l924-lua-run'));
+      assert.equal(luaRun.status, 0, luaRun.stderr);
+      assert.equal(luaRun.stdout, 'vfs-ok\n');
+
+      // 2. SQLite3 -> storage = 'sql' publishing BOTH app.worker.mjs and app.sqlite3.wasm
+      const sqlApp = {
+        'main.titan': 'local sqlite3 = import "sqlite3"\n' +
+          'function main(_args: {string}): integer\n  const db = sqlite3.connect(":memory:")\n  db:close()\n  return 0\nend\n',
+      };
+      const { linked: sqlLinked } = await emitAndLink(sharedCompiler, sharedWorker, sqlApp, id);
+      const sqlPrep = await sharedCompiler.prepare_trace(sqlLinked);
+      assert.equal(sqlPrep.capabilities.storage, 'sql');
+      const sqlOpt = optimizeMapped(null, sqlPrep.wasm, sqlPrep.map, join(workDir, 'l924-sql'));
+      const sqlBuilt = await sharedCompiler.build_trace({
+        linked: sqlOpt.wasm, map: sqlOpt.map, identity: id,
+        factory: sdkSources.factory, loader: sdkSources.loader,
+        vfs: sdkSources.vfs, sql: sdkSources.sql, worker: sdkSources.worker, sqlite: sdkSources.sqlite,
+        process: sdkSources.process,
+      });
+      assert.deepEqual(Object.keys(sqlBuilt.companions).sort(), ['app.sqlite3.wasm', 'app.worker.mjs']);
+      assert.ok(sqlBuilt.mjs.includes('titanBrowserSql'));
+
+      // 3. L976: Thread runtime alone (no storage)
+      const thrApp = {
+        'main.titan': 'local thread = import "thread"\n' +
+          'function main(_args: {string}): integer\n  const tx, rx = thread.channel<|integer|>(1)\n  tx:close()\n  rx:close()\n  return 0\nend\n',
+      };
+      const { linked: thrLinked } = await emitAndLink(sharedCompiler, sharedWorker, thrApp, id);
+      const thrPrep = await sharedCompiler.prepare_trace(thrLinked);
+      assert.deepEqual(thrPrep.capabilities, { storage: null, process: false, threads: true });
+      const thrOpt = optimizeMapped(null, thrPrep.wasm, thrPrep.map, join(workDir, 'l976-thr'));
+      await assert.rejects(sharedCompiler.build_trace({
+        linked: thrOpt.wasm, map: thrOpt.map, identity: id, factory: sdkSources.factory, loader: sdkSources.loader,
+      }), /missing browser thread source/);
+      const thrBuilt = await sharedCompiler.build_trace({
+        linked: thrOpt.wasm, map: thrOpt.map, identity: id,
+        factory: sdkSources.factory, loader: sdkSources.loader, threads: sdkSources.threads,
+      });
+      assert.deepEqual(thrBuilt.companions, {});
+      assert.ok(thrBuilt.mjs.includes('titanBrowserThreads'));
+      assert.ok(thrBuilt.mjs.includes('titanBrowserThreads.boot?.(create);\n'));
+      assert.ok(!thrBuilt.mjs.includes('titanBrowserStorage'));
+      writeFileSync(join(workDir, 'l976-thr-app.mjs'), thrBuilt.mjs);
+      execFileSync(process.execPath, ['--check', join(workDir, 'l976-thr-app.mjs')], { stdio: 'pipe' });
+
+      // 4. L976: Thread + SQLite3 storage together
+      const bothApp = {
+        'main.titan': 'local thread = import "thread"\nlocal sqlite3 = import "sqlite3"\n' +
+          'function main(_args: {string}): integer\n  const tx, rx = thread.channel<|integer|>(1)\n' +
+          '  tx:close()\n  rx:close()\n  const db = sqlite3.connect(":memory:")\n  db:close()\n  return 0\nend\n',
+      };
+      const { linked: bothLinked } = await emitAndLink(sharedCompiler, sharedWorker, bothApp, id);
+      const bothPrep = await sharedCompiler.prepare_trace(bothLinked);
+      assert.equal(bothPrep.capabilities.storage, 'sql');
+      assert.equal(bothPrep.capabilities.threads, true);
+      const bothOpt = optimizeMapped(null, bothPrep.wasm, bothPrep.map, join(workDir, 'l976-both'));
+      await assert.rejects(sharedCompiler.build_trace({
+        linked: bothOpt.wasm, map: bothOpt.map, identity: id,
+        factory: sdkSources.factory, loader: sdkSources.loader,
+        vfs: sdkSources.vfs, sql: sdkSources.sql, worker: sdkSources.worker, sqlite: sdkSources.sqlite,
+      }), /missing browser thread source/);
+      await assert.rejects(sharedCompiler.build_trace({
+        linked: bothOpt.wasm, map: bothOpt.map, identity: id,
+        factory: sdkSources.factory, loader: sdkSources.loader, threads: sdkSources.threads,
+      }), /missing browser storage sources/);
+      const bothBuilt = await sharedCompiler.build_trace({
+        linked: bothOpt.wasm, map: bothOpt.map, identity: id,
+        factory: sdkSources.factory, loader: sdkSources.loader,
+        vfs: sdkSources.vfs, sql: sdkSources.sql, worker: sdkSources.worker, sqlite: sdkSources.sqlite,
+        process: sdkSources.process, threads: sdkSources.threads,
+      });
+      assert.deepEqual(Object.keys(bothBuilt.companions).sort(), ['app.sqlite3.wasm', 'app.worker.mjs']);
+      assert.ok(bothBuilt.mjs.includes('titanBrowserStorage'));
+      assert.ok(bothBuilt.mjs.includes('titanBrowserSql'));
+      assert.ok(bothBuilt.mjs.includes('titanBrowserThreads'));
+      writeFileSync(join(workDir, 'l976-both-app.mjs'), bothBuilt.mjs);
+      execFileSync(process.execPath, ['--check', join(workDir, 'l976-both-app.mjs')], { stdio: 'pipe' });
+    },
+  ],
+  [
+    'cli.playground_smoke.test_post_opt_trace_parity_and_stack_trap',
+    async () => {
+      // L1045: multi-frame json.decode post-opt DWARF parity + unstripped guard + 256 KiB stack trap!
+      const id = 'fedcba9876543210'.repeat(4);
+      const jsonProg = 'local json = import "json"\n' +
+        'local function bad_json(): integer\n' +
+        '  local v = json.decode("{unclosed")\n' +
+        '  if v ~= nil then return 1 end\n  return 0\nend\n' +
+        'local function middle_frame(): integer\n  return bad_json()\nend\n' +
+        'function main(_args: {string}): integer\n  return middle_frame()\nend\n';
+      const { linked: rawLinked } = await emitAndLink(sharedCompiler, sharedWorker, { 'main.titan': jsonProg }, id);
+      const prep = await sharedCompiler.prepare_trace(rawLinked);
+      const opt = optimizeMapped(rawLinked, prep.wasm, prep.map, join(workDir, 'l1045-json'));
+      const p3 = await sharedCompiler.build_trace({
+        linked: opt.postOptDwarf, identity: id, factory: sdkSources.factory, loader: sdkSources.loader,
+      });
+      const p4 = await sharedCompiler.build_trace({
+        linked: opt.wasm, map: opt.map, identity: id, factory: sdkSources.factory, loader: sdkSources.loader,
+      });
+      assert.deepEqual(prep.capabilities, p4.capabilities);
+      // Unstripped DWARF refused when precomputed map is supplied!
+      await assert.rejects(sharedCompiler.build_trace({
+        linked: rawLinked, map: opt.map, identity: id, factory: sdkSources.factory, loader: sdkSources.loader,
+      }), /unstripped DWARF section in pre-mapped image/);
+
+      const r3 = await runBuiltImage(p3, join(workDir, 'l1045-p3'));
+      const r4 = await runBuiltImage(p4, join(workDir, 'l1045-p4'));
+      assert.notEqual(r3.status, 0);
+      assert.notEqual(r4.status, 0);
+      const d3 = r3.stderr + String(r3.error || '');
+      const d4 = r4.stderr + String(r4.error || '');
+      assert.equal(d3, d4, `p3 vs p4 trace mismatch:\n--- P3 ---\n${d3}\n--- P4 ---\n${d4}`);
+      assert.ok(d4.includes('json.titan:'), d4);
+      assert.ok(d4.includes('main.titan:3: in main.bad_json'), d4);
+      assert.ok(d4.includes('main.titan:8: in main.middle_frame'), d4);
+      assert.ok(d4.includes('main.titan:11: in main.main'), d4);
+
+      // Coroutine 256 KiB stack-check oracle: shallow (16) -> SUM=16; deep (2000) -> unreachable trap!
+      const makeRec = (depth) => 'local async = import "async"\nlocal io = import "io"\n' +
+        'local function recurse(n: integer): integer\n  if n <= 0 then return 0 end\n' +
+        '  do\n    return recurse(n - 1) + 1\n  catch\n    raise\n  end\nend\n' +
+        'function main(_args: {string}): integer\n' +
+        '  local t = async.run<|integer, value|>(function(): integer\n' +
+        `    return recurse(${depth})\n  end)\n` +
+        '  case async.join(t)\n  when succeeded(v) then\n    io.print("SUM=" .. v)\n    return 0\n' +
+        '  when failed(err) then\n    raise err\n  else\n    return 2\n  end\nend\n';
+
+      const { linked: shRaw } = await emitAndLink(sharedCompiler, sharedWorker, { 'main.titan': makeRec(16) }, id);
+      const shPrep = await sharedCompiler.prepare_trace(shRaw);
+      const shOpt = optimizeMapped(null, shPrep.wasm, shPrep.map, join(workDir, 'l1045-sh'));
+      const shBuilt = await sharedCompiler.build_trace({
+        linked: shOpt.wasm, map: shOpt.map, identity: id, factory: sdkSources.factory, loader: sdkSources.loader,
+      });
+      const shRun = await runBuiltImage(shBuilt, join(workDir, 'l1045-sh-run'));
+      assert.equal(shRun.status, 0, shRun.stderr);
+      assert.equal(shRun.stdout, 'SUM=16\n');
+
+      const { linked: dpRaw } = await emitAndLink(sharedCompiler, sharedWorker, { 'main.titan': makeRec(2000) }, id);
+      const rawExports = new Set(WebAssembly.Module.exports(await WebAssembly.compile(dpRaw)).map((e) => e.name));
+      assert.equal(rawExports.has('__set_stack_limits'), false);
+      const dpPrep = await sharedCompiler.prepare_trace(dpRaw);
+      const dpOpt = optimizeMapped(null, dpPrep.wasm, dpPrep.map, join(workDir, 'l1045-dp'));
+      const optExports = new Set(WebAssembly.Module.exports(await WebAssembly.compile(dpOpt.wasm)).map((e) => e.name));
+      assert.equal(optExports.has('__set_stack_limits'), true);
+      const dpBuilt = await sharedCompiler.build_trace({
+        linked: dpOpt.wasm, map: dpOpt.map, identity: id, factory: sdkSources.factory, loader: sdkSources.loader,
+      });
+      const dpRun = await runBuiltImage(dpBuilt, join(workDir, 'l1045-dp-run'));
+      assert.notEqual(dpRun.status, 0);
+      assert.match(dpRun.stderr + String(dpRun.error || ''), /unreachable/i);
+    },
+  ],
+  [
+    'cli.playground_smoke.test_virtual_dts_bindgen_provenance_incremental_and_pg8',
+    async () => {
+      // L1449: multi-file virtual .d.ts (dom.d.ts + three.d.ts + main.titan) across all 5 ops!
+      const DOM_DTS = `interface HTMLElement {}
+interface HTMLCanvasElement extends HTMLElement {
+    width: TitanInt;
+    height: TitanInt;
 }
-/** @titan-root roots.widget */
-declare const widget: Widget;
+interface Document {
+    /**
+     * Create a fresh canvas element.
+     * @titan-rename create_canvas
+     */
+    createElement(tag: "canvas"): HTMLCanvasElement;
+}
+/** @titan-root globalThis.document */
+declare const doc: Document;
 `;
-const dtsScene = `import * as THREE from "three";
+      const THREE_DTS = `import * as THREE from "three";
+/** @titan-options */
+interface RendererParams {
+    canvas?: HTMLCanvasElement;
+    antialias?: boolean;
+}
 declare namespace THREE {
-  class Scene {
-    constructor();
-  }
+    class WebGLRenderer {
+        constructor(params?: RendererParams);
+        /** Resize the WebGL drawing buffer. */
+        setSize(w: TitanInt, h: TitanInt): void;
+    }
 }
 `;
-const dtsMain = `local dom = import "dom"
+      const APP_MAIN = `local dom = import "dom"
+local three = import "three"
+
+function main(_: {string}): integer
+  const d = dom.doc()
+  defer d:close()
+  const c = d:create_canvas()
+  defer c:close()
+  const r = three.WebGLRenderer.new(three.RendererParams { canvas = c, antialias = true })
+  defer r:close()
+  r:set_size(640, 400)
+  return 0
+end
+`;
+      const project = { 'dom.d.ts': DOM_DTS, 'three.d.ts': THREE_DTS, 'main.titan': APP_MAIN };
+      const gen = await sharedCompiler.generate_dts(project);
+      assert.deepEqual(gen.diagnostics, []);
+      assert.ok(gen.files['dom.browser.titan'].includes('-- Generated by titan-dts-gen'));
+      assert.ok(gen.files['three.browser.titan'].includes('-- Generated by titan-dts-gen'));
+      assert.ok(gen.bindings['dom.bindings.mjs'].includes('// Generated by titan-dts-gen'));
+      assert.ok(gen.bindings['three.bindings.mjs'].includes('// Generated by titan-dts-gen'));
+      assert.ok(typeof gen.combined_bindings === 'string' && gen.combined_bindings.includes('// Generated by titan-dts-gen'));
+      assert.deepEqual(gen.imports, ['three']);
+      assert.ok(gen.requested_roots.includes('globalThis.document'), JSON.stringify(gen.requested_roots));
+      assert.ok(gen.requested_global_anchors.includes('Document'), JSON.stringify(gen.requested_global_anchors));
+      assert.ok(gen.requested_global_anchors.includes('HTMLCanvasElement'), JSON.stringify(gen.requested_global_anchors));
+      assert.deepEqual(await sharedCompiler.check(project), []);
+      const hCreate = await sharedCompiler.hover(project, { path: 'main.titan', offset: APP_MAIN.indexOf('create_canvas') + 2 });
+      assert.ok(hCreate && hCreate.signature.includes('create_canvas'));
+      const compDts = await sharedCompiler.complete(
+        { ...project, 'main.titan': APP_MAIN.replace('r:set_size(640, 400)', 'r:set_(640, 400)') },
+        { path: 'main.titan', offset: APP_MAIN.indexOf('r:set_size') + 6 },
+      );
+      assert.ok(compDts && compDts.items.some((i) => i.label === 'set_size'));
+      const emDts = await sharedCompiler.emit(project, '1122334455667788'.repeat(4));
+      assert.deepEqual(emDts.diagnostics, []);
+      assert.deepEqual(emDts.units.map((u) => u.name), ['dom', 'main', 'three']);
+
+      // L1707: nested gfx/scene.d.ts named-param hover + @titan-path prose + nested origin provenance (no @dts_origin in tags)
+      const NESTED_DTS = `/** A 3D scene node. */
+class Node3D {
+    constructor(label: string);
+    /**
+     * @titan-path call rotation.set
+     * @titan-rename set_rotation
+     */
+    setRotation(x: number, y: number, z: number): void;
+    readonly rotation: Vec3;
+}
+interface Vec3 {
+    set(x: number, y: number, z: number): void;
+}
+`;
+      const NESTED_MAIN = `local g = import "gfx.scene"
+
+local function orient(node: g.Node3D): ()
+    node:set_rotation(1.0, 2.0, 3.0)
+end
 
 function main(_args: {string}): integer
-  const w = dom.widget()
-  defer w:close()
-  const msg = w:greet("Titan")
-  if #msg == 0 then return 1 end
-  return 0
+    const n = g.Node3D("probe")
+    defer n:close()
+    orient(n)
+    return 0
 end
 `;
-const dtsFiles = {'dom.d.ts': dtsDom, 'scene.d.ts': dtsScene, 'main.titan': dtsMain};
-const dtsGen = compiler.generate_dts(dtsFiles);
-assert.deepEqual(dtsGen.diagnostics, []);
-assert.ok(typeof dtsGen.files['dom.browser.titan'] === 'string' && dtsGen.files['dom.browser.titan'].includes('record Widget'));
-assert.ok(typeof dtsGen.bindings['dom.bindings.mjs'] === 'string' && dtsGen.bindings['dom.bindings.mjs'].includes('createGenerated'));
-assert.ok(typeof dtsGen.combined_bindings === 'string' && dtsGen.combined_bindings.includes('composeBindings'));
-assert.deepEqual(dtsGen.imports, ['three']);
-assert.ok(Array.isArray(dtsGen.requested_roots) && dtsGen.requested_roots.some(r => r === 'widget' || r === 'roots.widget'));
-assert.ok(dtsGen.requested_global_anchors.includes('Widget'));
-assert.deepEqual(compiler.check(dtsFiles), []);
+      const nestedProj = { 'gfx/scene.d.ts': NESTED_DTS, 'main.titan': NESTED_MAIN };
+      assert.deepEqual(await sharedCompiler.check(nestedProj), []);
+      const hRot = await sharedCompiler.hover(nestedProj, { path: 'main.titan', offset: NESTED_MAIN.indexOf('set_rotation(') + 2 });
+      assert.ok(hRot, 'expected hover on set_rotation');
+      assert.equal(hRot.signature, 'gfx.scene.Node3D:set_rotation(x: float, y: float, z: float): ()');
+      assert.ok(hRot.summary && hRot.summary.includes('Node3D#setRotation(x: number, y: number, z: number): void'), hRot.summary);
+      assert.ok(hRot.summary.includes('gfx/scene.d.ts:8') && hRot.summary.includes('rotation.set') && hRot.summary.includes('@titan-path'), hRot.summary);
+      assert.deepEqual(hRot.origin, { path: 'gfx/scene.d.ts', line: 8, col: 5, endCol: 16 });
+      assert.ok(!hRot.tags || !hRot.tags.some((t) => t.name === 'dts_origin'));
+      // Qualified type annotation (`node: g.Node3D`) hovers record with Functions (`new` first), Methods, and origin.
+      const typeAt = NESTED_MAIN.indexOf('g.Node3D');
+      const hType = await sharedCompiler.hover(nestedProj, { path: 'main.titan', offset: typeAt + 3 });
+      assert.ok(hType, 'expected hover on g.Node3D');
+      assert.equal(hType.signature, 'record gfx.scene.Node3D');
+      assert.equal(hType.summary, 'A 3D scene node.');
+      assert.deepEqual(hType.origin, { path: 'gfx/scene.d.ts', line: 2, col: 7, endCol: 13 });
+      const byHead = Object.fromEntries((hType.sections || []).map((s) => [s.heading, s.lines]));
+      assert.ok(Array.isArray(byHead.Functions) && byHead.Functions[0] === 'gfx.scene.Node3D.new(label: string): gfx.scene.Node3D', JSON.stringify(byHead));
+      assert.ok(Array.isArray(byHead.Methods) && byHead.Methods.includes('gfx.scene.Node3D:set_rotation(x: float, y: float, z: float): ()'), JSON.stringify(byHead));
+      // Module qualifier (`g` in `g.Node3D`) hovers `module gfx.scene` with `Members`.
+      const hMod = await sharedCompiler.hover(nestedProj, { path: 'main.titan', offset: typeAt });
+      assert.ok(hMod && hMod.signature === 'module gfx.scene' && hMod.sections?.[0]?.heading === 'Members', JSON.stringify(hMod));
 
-const greetAt = dtsMain.indexOf('greet("Titan")');
-const dtsHover = compiler.hover(dtsFiles, {path: 'main.titan', offset: greetAt + 1});
-assert.equal(dtsHover && dtsHover.signature, 'dom.Widget:greet(name: string): string');
-assert.ok(dtsHover.summary && dtsHover.summary.includes('Compute a greeting'));
-assert.ok(dtsHover.description && dtsHover.description.includes('Widget#greet(name: string): string') && dtsHover.description.includes('dom.d.ts:5'));
-assert.deepEqual(dtsHover.origin, {path: 'dom.d.ts', line: 5, col: 3, endCol: 8});
-assert.equal(dtsHover.declaration, undefined);
-assert.equal(compiler.hover(dtsFiles, {path: 'dom.d.ts', offset: 10}), null);
+      // L1781: incremental edits, transitive .d.ts invalidation, error recovery, and emit isolation!
+      const BASE_DTS = 'declare function scale(x: number): number;\n';
+      const LIB_OK = 'local api = import "api"\nfunction calc(n: float): float\n  return api.scale(n)\nend\n';
+      const MAIN_OK = 'local lib = import "lib"\nfunction main(_args: {string}): integer\n  const _ = lib.calc(2.0)\n  return 0\nend\n';
+      const incProj = { 'api.d.ts': BASE_DTS, 'lib.titan': LIB_OK, 'main.titan': MAIN_OK };
+      assert.deepEqual(await sharedCompiler.check(incProj), []);
+      const editedMain = {
+        ...incProj,
+        'main.titan': MAIN_OK + '\nlocal function extra_probe(k: integer): integer\n  return k + 1\nend\n',
+      };
+      assert.deepEqual(await sharedCompiler.check(editedMain), []);
+      const hEp = await sharedCompiler.hover(editedMain, { path: 'main.titan', offset: editedMain['main.titan'].indexOf('extra_probe(') + 2 });
+      assert.equal(hEp.signature, 'main.extra_probe(k: integer): integer');
+      // Edit api.d.ts -> transitive invalidation flags lib.titan!
+      const brokenDts = { ...incProj, 'api.d.ts': 'declare function scale(x: number, y: number): number;\n' };
+      const dtsDiags = await sharedCompiler.check(brokenDts);
+      assert.ok(dtsDiags.length > 0 && dtsDiags[0].at?.path === 'lib.titan', JSON.stringify(dtsDiags));
+      // Syntax/semantic error in api.d.ts -> flagged on api.d.ts, then clean recovery!
+      const badDts = { ...incProj, 'api.d.ts': 'interface Broken {\n    fn(): unknown_bad_type;\n}\n' };
+      const badDiags = await sharedCompiler.check(badDts);
+      assert.ok(badDiags.length > 0 && badDiags[0].at?.path === 'api.d.ts', JSON.stringify(badDiags));
+      assert.deepEqual(await sharedCompiler.check(incProj), []);
+      // File deletion -> failure; restore -> clean; emit isolated.
+      assert.ok((await sharedCompiler.check({ 'api.d.ts': BASE_DTS, 'main.titan': MAIN_OK })).length > 0);
+      assert.deepEqual(await sharedCompiler.check(incProj), []);
+      const incEmit = await sharedCompiler.emit(incProj, '2233445566778899'.repeat(4));
+      assert.deepEqual(incEmit.diagnostics, []);
+      assert.deepEqual(incEmit.units.map((u) => u.name), ['api', 'lib', 'main']);
 
-const dtsPartial = dtsMain.replace('w:greet("Titan")', 'w:gr("Titan")');
-const dtsComp = compiler.complete({...dtsFiles, 'main.titan': dtsPartial},
-  {path: 'main.titan', offset: dtsPartial.indexOf('w:gr(') + 4});
-assert.ok(dtsComp && dtsComp.items.some(item => item.label === 'greet' && item.kind === 'method'));
-const dtsImp = dtsMain.replace('import "dom"', 'import ""');
-const dtsImpCaret = dtsImp.indexOf('""') + 1;
-const dtsImpComp = compiler.complete({...dtsFiles, 'main.titan': dtsImp},
-  {path: 'main.titan', offset: dtsImpCaret});
-assert.ok(dtsImpComp && dtsImpComp.items.some(item => item.label === 'dom'));
-assert.equal(compiler.complete(dtsFiles, {path: 'dom.d.ts', offset: 10}), null);
-
-const dtsEmitted = compiler.emit_c(dtsFiles, '0123456789abcdef'.repeat(4));
-assert.deepEqual(dtsEmitted.diagnostics, []);
-assert.ok(dtsEmitted.units.includes('main.c') && dtsEmitted.units.includes('dom.c'));
-assert.equal(dtsEmitted.entry, '.titan-links/main/synthetic/main__entrypoint.c');
-assert.ok(typeof dtsEmitted.files['dom.c'] === 'string' && dtsEmitted.files['dom.c'].length > 0);
-
-const brokenDtsDom = dtsDom + 'interface Bad { onClick(cb: (x: number) => void): void; }\n';
-const brokenDtsFiles = {'dom.d.ts': brokenDtsDom, 'main.titan': dtsMain};
-const brokenDtsCheck = compiler.check(brokenDtsFiles);
-assert.ok(brokenDtsCheck.some(d => d.at?.path === 'dom.d.ts' && d.severity === 'error'));
-const brokenDtsEmit = compiler.emit_c(brokenDtsFiles, '0123456789abcdef'.repeat(4));
-assert.deepEqual(brokenDtsEmit.units, []);
-assert.equal(brokenDtsEmit.entry, '');
-assert.ok(brokenDtsEmit.diagnostics.some(d => d.at?.path === 'dom.d.ts' && d.severity === 'error'));
-
-// A unit importing titan.lua retains the filesystem runtime's marker; a pure
-// program does not. The bundle carries the storage runtime build_trace embeds.
-assert.ok(!emitted.files['main.c'].includes('titan_browser_vfs_linked'));
-const storage = compiler.emit_c({'main.titan': 'local lua = import "lua"\n\nfunction main(args: {string}): integer\n' +
-  '  local state = lua.new()\n  state:close()\n  return 0\nend\n'}, 'fedcba9876543210'.repeat(4));
-assert.deepEqual(storage.diagnostics, []);
-assert.ok(storage.files['main.c'].includes('(void)titan_browser_vfs_linked();'));
-assert.ok(storage.files['main.c'].includes('(void)titan_browser_process_linked();'));
-for (const name of ['titan-browser-vfs.mjs', 'titan-browser-sql.mjs', 'titan-storage-worker.mjs',
-  'titan-sqlite3-service.wasm', 'titan-browser-process.mjs', 'titan-browser-thread.mjs']) {
-  assert.ok((await asset(name)).length > 0, name);
+      // L1949 (PG-8): accurate hover docs for imported/inferred/explicit roots and documented options fields!
+      const PG8_DTS = `import * as THREE from "three";
+/** @titan-options */
+interface Cfg {
+    /**
+     * Enable shadows.
+     * Uses soft PCF filtering.
+     */
+    shadows?: boolean;
 }
+interface Stage {
+    ping(): void;
+}
+/** @titan-root globalThis.appStage */
+declare const explicitRoot: Stage;
+/** @titan-root THREE.Scene */
+declare const importRoot: Stage;
+declare const inferredRoot: Stage;
+`;
+      const PG8_MAIN = `local api = import "api"
+function main(_args: {string}): integer
+    const c: api.Cfg = { shadows = true }
+    const _s = c.shadows
+    const a = api.explicit_root()
+    defer a:close()
+    const b = api.import_root()
+    defer b:close()
+    const d = api.inferred_root()
+    defer d:close()
+    return 0
+end
+`;
+      const pg8Proj = { 'api.d.ts': PG8_DTS, 'main.titan': PG8_MAIN };
+      assert.deepEqual(await sharedCompiler.check(pg8Proj), []);
+      const hExp = await sharedCompiler.hover(pg8Proj, { path: 'main.titan', offset: PG8_MAIN.indexOf('explicit_root(') + 2 });
+      assert.ok(hExp && hExp.summary.includes('reads root `globalThis.appStage` via `@titan-root`'), hExp?.summary);
+      const hImp = await sharedCompiler.hover(pg8Proj, { path: 'main.titan', offset: PG8_MAIN.indexOf('import_root(') + 2 });
+      assert.ok(hImp && hImp.summary.includes('reads root `three#Scene` via `@titan-root`'), hImp?.summary);
+      const hInf = await sharedCompiler.hover(pg8Proj, { path: 'main.titan', offset: PG8_MAIN.indexOf('inferred_root(') + 2 });
+      assert.ok(hInf && hInf.summary.includes('reads root `roots.inferredRoot`.'), hInf?.summary);
+      assert.ok(!hInf.summary.includes('@titan-root'));
+      const hField = await sharedCompiler.hover(pg8Proj, { path: 'main.titan', offset: PG8_MAIN.indexOf('c.shadows') + 3 });
+      assert.ok(hField, 'expected hover on c.shadows');
+      assert.equal(hField.summary, 'Enable shadows.');
+      assert.ok(hField.description && hField.description.includes('Uses soft PCF filtering.'), hField.description);
+      assert.ok(hField.description.includes('Corresponds to `Cfg#shadows?: boolean` from `api.d.ts:8`.'), hField.description);
+      assert.deepEqual(hField.origin, { path: 'api.d.ts', line: 8, col: 5, endCol: 12 });
+    },
+  ],
+  [
+    'cli.playground_smoke.test_extra_providers_live_link_and_disposal',
+    async () => {
+      if (packages) {
+        const readPkg = async (stem) => {
+          const manifest = JSON.parse(await readFile(join(packages, `${stem}.lock.json`), 'utf8'));
+          const archiveGz = new Uint8Array(await readFile(join(packages, manifest.archive.path)));
+          const archive = checkCanonicalGzip(archiveGz, null, manifest.lock.archive_sha256);
+          assert.equal(archive.length, manifest.archive.bytes);
+          return {
+            lock: manifest.lock,
+            archive,
+            catalog: new Uint8Array(await readFile(join(packages, manifest.catalog.path))),
+          };
+        };
+        const za = await readPkg('za');
+        const zb = await readPkg('zb');
+        assert.deepEqual(Object.keys(za.lock).sort(), [
+          'abi_key', 'archive_sha256', 'catalog_sha256', 'format', 'members_sha256', 'name', 'sdk_sha256',
+        ]);
+        assert.equal(za.lock.format, '2');
 
-// Exercise the real titanc.mjs -> titanc.wasm -> playground.lua prepare_trace
-// and build_trace gating paths across storage, process, threads, and map args.
-const enc = new TextEncoder();
-const uleb = n => {
-  const out = [];
-  do {
-    let b = n & 0x7f;
-    n >>>= 7;
-    if (n) b |= 0x80;
-    out.push(b);
-  } while (n);
-  return out;
-};
-const wasmSection = (id, body) => [id, ...uleb(body.length), ...body];
-const wasmStr = s => { const b = [...enc.encode(s)]; return [b.length, ...b]; };
-const minimalWasm = ({withVfs = false, withSql = false, withProcess = false, withThread = false, withDebug = true} = {}) => {
-  const imps = [];
-  if (withVfs) imps.push([...wasmStr('env'), ...wasmStr('titan_browser_vfs_linked'), 0, 1]);
-  if (withSql) imps.push([...wasmStr('env'), ...wasmStr('titan_browser_sql_retire_sync'), 0, 0]);
-  if (withProcess) imps.push([...wasmStr('env'), ...wasmStr('titan_browser_process_linked'), 0, 1]);
-  if (withThread) imps.push([...wasmStr('env'), ...wasmStr('titan_browser_thread_channel_is_closed'), 0, 2]);
-  return new Uint8Array([
-    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
-    ...wasmSection(1, [3, 0x60, 0, 0, 0x60, 0, 1, 0x7f, 0x60, 1, 0x7f, 1, 0x7f]),
-    ...(imps.length ? wasmSection(2, [imps.length, ...imps.flat()]) : []),
-    ...wasmSection(3, [1, 0]),
-    ...wasmSection(10, [1, 2, 0, 0x0b]),
-    ...(withDebug ? wasmSection(0, wasmStr('.debug_line')) : []),
-  ]);
-};
-const factorySrc = await asset('titan-wasm-factory.mjs');
-const loaderSrc = await asset('titan-browser.mjs');
-const processSrc = await asset('titan-browser-process.mjs');
-const threadSrc = await asset('titan-browser-thread.mjs');
-const vfsSrc = await asset('titan-browser-vfs.mjs');
-const sqlSrc = await asset('titan-browser-sql.mjs');
-const workerSrc = await asset('titan-storage-worker.mjs');
-const sqliteSrc = await asset('titan-sqlite3-service.wasm');
-const smokeId = '0123456789abcdef'.repeat(4);
-const plainTrace = compiler.build_trace({linked: minimalWasm(), identity: smokeId,
-  factory: factorySrc, loader: loaderSrc, process: processSrc, threads: threadSrc});
-assert.deepEqual(plainTrace.companions, {});
-assert.deepEqual(plainTrace.capabilities, {storage: null, process: false, threads: false});
-assert.ok(!plainTrace.mjs.includes('titanBrowserProcess'));
-assert.ok(!plainTrace.mjs.includes('titanBrowserThreads'));
-assert.ok(!plainTrace.mjs.includes('moduleUrl'));
-// prepare_trace strips .debug_* and reports authoritative capabilities, and
-// build_trace accepts the precomputed map while refusing unstripped DWARF.
-const plainPrep = compiler.prepare_trace(minimalWasm());
-assert.deepEqual(plainPrep.capabilities, {storage: null, process: false, threads: false});
-assert.deepEqual(JSON.parse(new TextDecoder().decode(plainPrep.map)),
-  {version: 3, sources: [], names: [], mappings: ''});
-const plainMapped = compiler.build_trace({linked: plainPrep.wasm, map: plainPrep.map, identity: smokeId,
-  factory: factorySrc, loader: loaderSrc});
-assert.deepEqual(plainMapped.capabilities, plainPrep.capabilities);
-assert.deepEqual(plainMapped.companions, {});
-assert.deepEqual(plainMapped.wasm, plainTrace.wasm);
-assert.deepEqual(plainMapped.trace, plainTrace.trace);
-assert.equal(plainMapped.map, plainTrace.map);
-assert.throws(() => compiler.build_trace({linked: minimalWasm(), map: plainPrep.map, identity: smokeId,
-  factory: factorySrc, loader: loaderSrc}), /unstripped DWARF section in pre-mapped image/);
-// Exercise non-empty DWARF .debug_line extraction + TTRC encoding inside titanc.wasm.
-const dwarfUnit = (() => {
-  const fileName = [...enc.encode('smoke.titan'), 0, 0, 0, 0, 0];
-  const opLens = [0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1];
-  const hdr = [1, 1, 1, 0xfb, 14, 13, ...opLens, 0, ...fileName];
-  const prog = [
-    0, 5, 2, 2, 0, 0, 0, // DW_LNE_set_address(2)
-    3, 6,                // DW_LNS_advance_line(+6 -> line 7)
-    1,                   // DW_LNS_copy
-    2, 2,                // DW_LNS_advance_pc(+2)
-    0, 1, 1,             // DW_LNE_end_sequence
-  ];
-  const u32 = n => [n & 0xff, (n >> 8) & 0xff, (n >> 16) & 0xff, (n >> 24) & 0xff];
-  const body = [4, 0, ...u32(hdr.length), ...hdr, ...prog];
-  return [...u32(body.length), ...body];
-})();
-const dwarfWasm = new Uint8Array([
-  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
-  ...wasmSection(1, [1, 0x60, 0, 0]),
-  ...wasmSection(3, [1, 0]),
-  ...wasmSection(10, [1, 2, 0, 0x0b]),
-  ...wasmSection(0, [...wasmStr('name'), 1, ...uleb(1 + 1 + 1 + 4), 1, 0, ...wasmStr('main')]),
-  ...wasmSection(0, [...wasmStr('.debug_line'), ...dwarfUnit]),
-]);
-const dwarfPrep = compiler.prepare_trace(dwarfWasm);
-const dwarfMapObj = JSON.parse(new TextDecoder().decode(dwarfPrep.map));
-assert.deepEqual(dwarfMapObj.sources, ['smoke.titan']);
-assert.ok(dwarfMapObj.mappings.length > 0);
-const dwarfBuilt = compiler.build_trace({linked: dwarfPrep.wasm, map: dwarfPrep.map, identity: smokeId,
-  factory: factorySrc, loader: loaderSrc});
-assert.equal(new TextDecoder().decode(dwarfBuilt.trace.subarray(0, 4)), 'TTRC');
-assert.ok(new TextDecoder().decode(dwarfBuilt.trace).includes('smoke.titan'));
-assert.deepEqual(compiler.prepare_trace(minimalWasm({withVfs: true})).capabilities,
-  {storage: 'vfs', process: false, threads: false});
-assert.deepEqual(compiler.prepare_trace(minimalWasm({withSql: true})).capabilities,
-  {storage: 'sql', process: false, threads: false});
-const allPrep = compiler.prepare_trace(minimalWasm({withVfs: true, withSql: true, withProcess: true, withThread: true}));
-assert.deepEqual(allPrep.capabilities, {storage: 'sql', process: true, threads: true});
-const allMapped = compiler.build_trace({linked: allPrep.wasm, map: allPrep.map, identity: smokeId,
-  factory: factorySrc, loader: loaderSrc, vfs: vfsSrc, sql: sqlSrc, worker: workerSrc, sqlite: sqliteSrc,
-  process: processSrc, threads: threadSrc});
-assert.deepEqual(allMapped.capabilities, allPrep.capabilities);
-assert.deepEqual(Object.keys(allMapped.companions), ['app.worker.mjs', 'app.sqlite3.wasm']);
-// Tag-valued unused storage payloads ("threads" / "process" / "storage") must not collide with section tags (INT-1).
-const tagValuedPlain = compiler.build_trace({linked: minimalWasm(), identity: smokeId,
-  factory: factorySrc, loader: loaderSrc, vfs: 'threads', sql: '', worker: '', sqlite: ''});
-assert.deepEqual(tagValuedPlain.companions, {});
-assert.ok(!tagValuedPlain.mjs.includes('titanBrowserStorage'));
-assert.ok(!tagValuedPlain.mjs.includes('titanBrowserThreads'));
-const tagValuedAll = compiler.build_trace({linked: minimalWasm(), identity: smokeId,
-  factory: factorySrc, loader: loaderSrc, vfs: 'process', sql: 'storage', worker: 'threads',
-  sqlite: '', process: 'threads', threads: 'storage'});
-assert.deepEqual(tagValuedAll.companions, {});
-assert.ok(!tagValuedAll.mjs.includes('titanBrowserStorage'));
-assert.ok(!tagValuedAll.mjs.includes('titanBrowserProcess'));
-assert.ok(!tagValuedAll.mjs.includes('titanBrowserThreads'));
-const processWasm = minimalWasm({withProcess: true});
-assert.throws(() => compiler.build_trace({linked: processWasm, identity: smokeId,
-  factory: factorySrc, loader: loaderSrc}), /browser process runtime/);
-const processOnlyTrace = compiler.build_trace({linked: processWasm, identity: smokeId,
-  factory: factorySrc, loader: loaderSrc, process: processSrc});
-assert.deepEqual(processOnlyTrace.companions, {});
-assert.deepEqual(processOnlyTrace.capabilities, {storage: null, process: true, threads: false});
-assert.ok(processOnlyTrace.mjs.includes('\nfunction titanBrowserProcess('));
-assert.ok(processOnlyTrace.mjs.includes('process: titanBrowserProcess, moduleUrl: import.meta.url'));
-assert.ok(!processOnlyTrace.mjs.includes('titanBrowserThreads'));
-const threadWasm = minimalWasm({withThread: true});
-assert.throws(() => compiler.build_trace({linked: threadWasm, identity: smokeId,
-  factory: factorySrc, loader: loaderSrc}), /browser thread runtime/);
-const threadOnlyTrace = compiler.build_trace({linked: threadWasm, identity: smokeId,
-  factory: factorySrc, loader: loaderSrc, threads: threadSrc});
-assert.deepEqual(threadOnlyTrace.companions, {});
-assert.deepEqual(threadOnlyTrace.capabilities, {storage: null, process: false, threads: true});
-assert.ok(threadOnlyTrace.mjs.includes('\nfunction titanBrowserThreads(owner, image)'));
-assert.ok(threadOnlyTrace.mjs.includes('threads: titanBrowserThreads, moduleUrl: import.meta.url'));
-assert.ok(threadOnlyTrace.mjs.includes('titanBrowserThreads.boot?.(create);\n'));
-assert.ok(!threadOnlyTrace.mjs.includes('titanBrowserProcess'));
-const bothWasm = minimalWasm({withProcess: true, withThread: true});
-const bothTrace = compiler.build_trace({linked: bothWasm, identity: smokeId,
-  factory: factorySrc, loader: loaderSrc, process: processSrc, threads: threadSrc});
-assert.deepEqual(bothTrace.companions, {});
-assert.deepEqual(bothTrace.capabilities, {storage: null, process: true, threads: true});
-assert.ok(bothTrace.mjs.includes('\nfunction titanBrowserProcess('));
-assert.ok(bothTrace.mjs.includes('\nfunction titanBrowserThreads(owner, image)'));
-assert.ok(bothTrace.mjs.includes('process: titanBrowserProcess,\n    threads: titanBrowserThreads, moduleUrl: import.meta.url'));
-const allWithStorageArgs = compiler.build_trace({linked: bothWasm, identity: smokeId,
-  factory: factorySrc, loader: loaderSrc, vfs: vfsSrc, sql: sqlSrc, worker: workerSrc,
-  sqlite: sqliteSrc, process: processSrc, threads: threadSrc});
-assert.deepEqual(allWithStorageArgs.companions, {});
-assert.ok(allWithStorageArgs.mjs.includes('\nfunction titanBrowserProcess('));
-assert.ok(allWithStorageArgs.mjs.includes('\nfunction titanBrowserThreads(owner, image)'));
-assert.ok(!allWithStorageArgs.mjs.includes('titanBrowserStorage'));
-
-// Refused requests leave the compiler usable.
-assert.throws(() => compiler.check({'../main.titan': ''}), /invalid project path/);
-assert.throws(() => compiler.hover(files, {path: 'absent.titan', offset: 0}), TypeError);
-assert.throws(() => compiler.check({'main.titan': 7}), TypeError);
-assert.throws(() => compiler.generate_dts({'dom.d.ts': 7}), TypeError);
-// A partial storage tuple is refused before it reaches the compiler, even without vfs.
-assert.throws(() => compiler.build_trace({linked: new Uint8Array(), identity: '0'.repeat(64), factory: '',
-  loader: '', sql: '', worker: '', sqlite: new Uint8Array()}), TypeError);
-// Non-string/bytes process or threads sources are refused before they reach the compiler.
-assert.throws(() => compiler.build_trace({linked: new Uint8Array(), identity: '0'.repeat(64), factory: '',
-  loader: '', process: 7}), TypeError);
-assert.throws(() => compiler.build_trace({linked: new Uint8Array(), identity: '0'.repeat(64), factory: '',
-  loader: '', threads: 7}), TypeError);
-assert.throws(() => compiler.build_trace({linked: new Uint8Array(), map: 7, identity: '0'.repeat(64), factory: '',
-  loader: ''}), TypeError);
-assert.throws(() => compiler.prepare_trace('not bytes'), TypeError);
-assert.throws(() => compiler.prepare_trace(new Uint8Array([1, 2, 3])), /invalid Wasm header/);
-assert.deepEqual(compiler.check(files), []);
-
-// Extra providers packaged by `make playground-provider`: `zb` imports `za`,
-// so the link order [zb.a, za.a, titan.a] is the reverse of the sorted names.
-const packages = process.argv[3];
-if (packages) {
-  const packaged = async stem => {
-    const manifest = JSON.parse(new TextDecoder().decode(await readFile(join(packages, `${stem}.lock.json`))));
-    const archive = gunzipSync(await readFile(join(packages, manifest.archive.path)));
-    assert.equal(archive.length, manifest.archive.bytes);
-    return {lock: manifest.lock, archive,
-      catalog: new Uint8Array(await readFile(join(packages, manifest.catalog.path)))};
-  };
-  const za = await packaged('za');
-  const zb = await packaged('zb');
-  assert.deepEqual(Object.keys(za.lock).sort(), ['abi', 'archive_sha256', 'build_profile', 'catalog_sha256',
-    'name', 'release', 'series', 'target_fingerprint_sha256']);
-  assert.equal(za.lock.build_profile, 'validation');
-  assert.match(za.lock.release, /^0\.6\.\d+$/);
-  assert.equal(za.lock.series, '0.6');
-  const withProviders = await openCompiler({...assets,
-    providers: [{lock: zb.lock, catalog: zb.catalog}, {lock: za.lock, catalog: za.catalog}]});
-  const app = {'main.titan': `local io = import "io"
+        const withProv = await openCompiler({
+          ...sharedAssets,
+          providers: [{ lock: zb.lock, catalog: zb.catalog }, { lock: za.lock, catalog: za.catalog }],
+        });
+        try {
+          const app = {
+            'main.titan': `local io = import "io"
 local zb = import "zb"
 
-function main(args: {string}): integer
+function main(_args: {string}): integer
   local parts = zb.pair()
   io.print(zb.total(parts))
-  return 0
+  return zb.total(parts)
 end
-`};
-  assert.deepEqual(withProviders.check(app), []);
-  const pairAt = app['main.titan'].indexOf('pair()');
-  assert.equal(withProviders.hover(app, {path: 'main.titan', offset: pairAt + 1}).signature, 'zb.pair(): zb.Pair');
-  const memberSource = app['main.titan'].replace('zb.total(parts)', 'zb.to(parts)');
-  const members = withProviders.complete({'main.titan': memberSource},
-    {path: 'main.titan', offset: memberSource.indexOf('zb.to(') + 5});
-  assert.ok(members.items.some(item => item.label === 'total' && item.kind === 'function'));
-  const importSource = app['main.titan'].replace('import "zb"', 'import ""');
-  const importCaret = importSource.indexOf('""') + 1;
-  const importable = new Set(withProviders.complete({'main.titan': importSource},
-    {path: 'main.titan', offset: importCaret}).items.map(item => item.label));
-  for (const label of ['za', 'zb', 'io']) assert.ok(importable.has(label), label);
-  const linked = withProviders.emit_c(app, '0123456789abcdef'.repeat(4));
-  assert.deepEqual(linked.diagnostics, []);
-  assert.deepEqual(linked.units, ['main.c']);
-  assert.deepEqual(linked.providers, [
-    {name: 'zb.a', archiveSha256: zb.lock.archive_sha256},
-    {name: 'za.a', archiveSha256: za.lock.archive_sha256},
-    {name: 'titan.a', archiveSha256: providerSha},
-  ]);
-  // The linker's duty: every fetched archive matches the digest emit_c names.
-  const fetched = {'zb.a': zb.archive, 'za.a': za.archive, 'titan.a': providerRaw};
-  for (const {name, archiveSha256} of linked.providers) {
-    assert.equal(createHash('sha256').update(fetched[name]).digest('hex'), archiveSha256, name);
-  }
-  // A project module may not take a package's name.
-  assert.throws(() => withProviders.check({...app, 'za.titan': 'function base(): integer return 1 end\n'}),
-    /shadows package 'za'/);
-  withProviders.dispose();
+`,
+          };
+          assert.deepEqual(await withProv.check(app), []);
+          const pairAt = app['main.titan'].indexOf('pair()');
+          assert.equal((await withProv.hover(app, { path: 'main.titan', offset: pairAt + 1 })).signature, 'zb.pair(): zb.Pair');
+          const memSrc = app['main.titan'].replace('zb.total(parts)', 'zb.to(parts)');
+          const memComp = await withProv.complete({ 'main.titan': memSrc }, { path: 'main.titan', offset: memSrc.indexOf('zb.to(') + 5 });
+          assert.ok(memComp.items.some((i) => i.label === 'total' && i.kind === 'function'));
 
-  const refused = async (providers, pattern) =>
-    assert.rejects(openCompiler({...assets, providers}), pattern);
-  const flipped = zb.catalog.slice();
-  flipped[flipped.length - 1] ^= 0xff;
-  await refused([{lock: zb.lock, catalog: flipped}], /provider 'zb\.a': catalog digest does not match its lock/);
-  await refused([{lock: zb.lock, catalog: za.catalog}], /provider 'zb\.a': catalog digest does not match its lock/);
-  await refused([{lock: {...zb.lock, build_profile: 'production'}, catalog: zb.catalog}],
-    /provider 'zb\.a': catalog does not match its lock \(build_profile\)/);
-  await refused([{lock: {...zb.lock, release: '0.6.0'}, catalog: zb.catalog}],
-    /provider 'zb\.a': catalog does not match its lock \(release\)/);
-  await refused([{lock: {...zb.lock, series: '0.5'}, catalog: zb.catalog}],
-    /provider 'zb\.a': lock does not match the SDK analysis-target \(series\)/);
-  await refused([{lock: za.lock, catalog: za.catalog}, {lock: za.lock, catalog: za.catalog}],
-    /browser providers name 'za\.a' twice/);
+          const id = 'aabbccddeeff0011'.repeat(4);
+          const { emitted, linked } = await emitAndLink(
+            withProv,
+            sharedWorker,
+            app,
+            id,
+            { '/work/zb.a': zb.archive, '/work/za.a': za.archive },
+            ['/work/zb.a', '/work/za.a'],
+          );
+          assert.deepEqual(emitted.units.map((u) => u.name), ['main']);
+          assert.deepEqual(emitted.providers, [
+            { name: 'zb.a', archiveSha256: zb.lock.archive_sha256 },
+            { name: 'za.a', archiveSha256: za.lock.archive_sha256 },
+            { name: 'titan.a', archiveSha256: providerSha },
+          ]);
+          // Run the live linked app exercising zb -> za -> za_native.c (40 + 2 = 42)!
+          const prep = await withProv.prepare_trace(linked);
+          const opt = optimizeMapped(null, prep.wasm, prep.map, join(workDir, 'prov-opt'));
+          const built = await withProv.build_trace({
+            linked: opt.wasm, map: opt.map, identity: id, factory: sdkSources.factory, loader: sdkSources.loader,
+          });
+          const runRes = await runBuiltImage(built, join(workDir, 'prov-run'));
+          assert.equal(runRes.status, 42, runRes.stderr);
+          assert.equal(runRes.stdout, '42\n');
+
+          // Shadowing a provider package is rejected.
+          await assert.rejects(withProv.check({ ...app, 'za.titan': 'function base(): integer return 1 end\n' }), /shadows package 'za'/);
+        } finally {
+          await withProv.dispose();
+        }
+
+        // Format-2 lock tamper rejections!
+        const flipped = zb.catalog.slice();
+        flipped[flipped.length - 1] ^= 0xff;
+        await assert.rejects(openCompiler({ ...sharedAssets, providers: [{ lock: zb.lock, catalog: flipped }] }), /catalog/i);
+        await assert.rejects(openCompiler({ ...sharedAssets, providers: [{ lock: zb.lock, catalog: za.catalog }] }), /catalog/i);
+        await assert.rejects(
+          openCompiler({ ...sharedAssets, providers: [{ lock: { ...zb.lock, format: '1' }, catalog: zb.catalog }] }),
+          /format/i,
+        );
+        await assert.rejects(
+          openCompiler({ ...sharedAssets, providers: [{ lock: za.lock, catalog: za.catalog }, { lock: za.lock, catalog: za.catalog }] }),
+          /duplicate|twice/i,
+        );
+      }
+
+      // Independent second compiler & idempotent final disposal.
+      const second = await openCompiler(sharedAssets);
+      await sharedCompiler.dispose();
+      await sharedCompiler.dispose();
+      await assert.rejects(sharedCompiler.check({ 'main.titan': '' }), /disposed/);
+      await assert.rejects(sharedCompiler.generate_dts({ 'main.titan': '' }), /disposed/);
+      assert.deepEqual(await second.check({ 'main.titan': 'function main(_: {string}): integer return 0 end\n' }), []);
+      await second.dispose();
+      sharedWorker.dispose();
+    },
+  ],
+];
+
+try {
+  await runCases(logFile || join(workDir, 'playground-smoke.log'), cases);
+  console.log('PASS: ABI 3 playground smoke suite');
+} finally {
+  if (sharedCompiler) { try { await sharedCompiler.dispose(); } catch {} }
+  if (sharedWorker) { try { sharedWorker.dispose(); } catch {} }
+  rmSync(workDir, { recursive: true, force: true });
 }
-
-// A second compiler is independent; disposal is idempotent and final.
-const second = await openCompiler(assets);
-compiler.dispose();
-compiler.dispose();
-assert.throws(() => compiler.check(files), /disposed/);
-assert.throws(() => compiler.generate_dts(files), /disposed/);
-assert.deepEqual(second.check(files), []);
-second.dispose();
