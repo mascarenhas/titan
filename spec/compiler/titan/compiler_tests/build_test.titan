@@ -686,6 +686,8 @@ function test_preflight_rejects_protocol_symbol_and_library_collisions(_: test.C
     ["src/bundle/left.titan"] = 'local other = import "luaopen.bundle.foo"\nfunction probe(): integer return other.probe() end\n',
     ["src/bundle/foo_abi.titan"] = "function probe(): integer return 1 end\n",
     ["src/bundle/foo_abi_value.titan"] = "function probe(): integer return 1 end\n",
+    ["src/bundle/foo_source_owner.titan"] = "function probe(): integer return 1 end\n",
+    ["src/bundle/foo_ttmd.titan"] = "function probe(): integer return 1 end\n",
   })
   const probe = function(roots: const {string}, expected: string)
     const emitter = SlowEmitter(0, 0, {}, {})
@@ -697,4 +699,6 @@ function test_preflight_rejects_protocol_symbol_and_library_collisions(_: test.C
   probe({"clash.a-b", "clash.a.b"}, "SymbolCollision")
   probe({"bundle.left", "bundle.foo_abi"}, "SymbolCollision")
   probe({"bundle.left", "bundle.foo_abi_value"}, "SymbolCollision")
+  probe({"bundle.left", "bundle.foo_source_owner"}, "SymbolCollision")
+  probe({"bundle.left", "bundle.foo_ttmd"}, "SymbolCollision")
 end

@@ -252,9 +252,14 @@ local function Job:plan()
   case spec.object_format
   when coff() then if static_link(self.request.product) then fail("StaticTarget", "Windows does not support static providers") end
   end
-  -- Reject cross-family protocol symbol collisions (e.g. luaopen.bundle.foo's
-  -- luaopen_bundle_foo_abi vs bundle.foo_abi's opener) before emitting code.
-  const protocol_suffixes: const {string} = {"_abi", "_abi_value", "_types", "_layouts", "_runtime", "_init", "_symbols"}
+  -- Reject cross-family linked symbol collisions (e.g. luaopen.bundle.foo's
+  -- emitted luaopen_bundle_foo_<suffix> vs bundle.foo_<suffix>'s opener)
+  -- before emitting code. This covers every externally linked module-level
+  -- symbol in llvm/provider.titan without widening the on-disk DSO protocol.
+  const linked_suffixes: const {string} = {
+    "_abi", "_abi_value", "_types", "_layouts", "_runtime", "_init", "_symbols",
+    "_source_owner", "_ttmd",
+  }
   const linked_symbols: {string: string} = {}
   const claim_symbol = function(sym: string, owner: string)
     const prev? = linked_symbols[sym]
@@ -269,7 +274,7 @@ local function Job:plan()
     if not provider or (self.entry ~= nil and not provider.shared) then
       const key = mangle(binding.name)
       claim_symbol("luaopen_" .. key, binding.name)
-      for j = 1, #protocol_suffixes do claim_symbol(key .. protocol_suffixes[j], binding.name) end
+      for j = 1, #linked_suffixes do claim_symbol(key .. linked_suffixes[j], binding.name) end
     end
   end
   self:begin_link_key()
