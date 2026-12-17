@@ -187,7 +187,12 @@ local function Surface:visit(ty: types.Type, depth: integer, argument: boolean?)
   when nominal(owner, arguments) then
     self.owners:check(owner, #arguments)
     for i = 1, #arguments do self:visit(arguments[i], depth + 1, true) end
-  when option(base) then self:visit(base, depth + 1, argument)
+  when option(base) then
+    case base
+    when option() then invalid("option type has an invalid schema")
+    when value() then invalid("option type has an invalid schema")
+    end
+    self:visit(base, depth + 1, argument)
   when array(_, element) then self:visit(element, depth + 1, argument)
   when map(key, element) then self:visit(key, depth + 1, argument); self:visit(element, depth + 1, argument)
   when callable(sig) then self:signature(sig, depth + 1, argument)

@@ -194,6 +194,9 @@ local function check_interface(owner: types.Owner, fields: const {types.Field}, 
   case owner.kind when interface_type() then else invalid("invalid interface owner kind") end
   if #fields > 65533 or #fields + #methods == 0 then invalid("invalid interface member count") end
   const names = field_names(fields, true)
+  for i = 1, #fields do
+    if not fields[i].is_const then invalid("mutable interface field") end
+  end
   for i = 1, #methods do
     const method = methods[i]
     own_member(method, owner)

@@ -621,7 +621,7 @@ mut_var: { boolean } = {}
   const tv_snap = types.InterfaceSnapshot("c99", spec.abi_key, {
     types.Export.record_type(cb_rec_owner, {types.Field("cb", cb_ty, false, 0)}, false, nil),
     types.Export.union_type(cb_union_owner, {types.Variant("fn_arm", 0, {types.Field("cb", cb_ty, false, 0)}, cb_arm_ctor)}, 1),
-    types.Export.interface_type(cb_iface_owner, {types.Field("cb", cb_ty, false, 0)}, {}),
+    types.Export.interface_type(cb_iface_owner, {types.Field("cb", cb_ty, true, 0)}, {}),
     types.Export.variable("opt_cb", cb_opt_ty, false),
     types.Export.variable("arr_cb", cb_arr_ty, false),
     types.Export.variable("map_cb", cb_map_ty, false),

@@ -897,3 +897,80 @@ function test_public_void_and_empty_qualifier_validation(_: test.Context)
                 strings_page .. void_types .. void_decls),
          "void public C type")
 end
+
+-- Item 47 (#2273/#2277, spec/union_interface_spec.lua L854, L1108): reject
+-- noncanonical option(option(T)) / option(value()) and mutable interface fields
+-- on both encode (public & source) and wire decode.
+function test_noncanonical_option_and_mutable_interface_field_rejection(_: test.Context)
+  const str = types.Type.string()
+  const opt_str = types.Type.option(str)
+  const opt_opt = types.Type.option(opt_str)
+  const opt_val = types.Type.option(types.Type.value())
+  const owner = types.Owner("m", "Named", types.OwnerKind.interface_type())
+  const const_field = types.Field("name", str, true, 0)
+  const mut_field = types.Field("name", str, false, 0)
+
+  -- Positive controls: canonical option(string) and const interface field round-trip cleanly.
+  const valid = read(encoded(snapshot({
+    types.Export.variable("ok_opt", opt_str, false),
+    types.Export.interface_type(owner, {const_field}, {}),
+  })))
+  test.assert(#valid.exports == 2)
+
+  -- Encode rejections (public + private source records): option(option(T)) and option(value()).
+  const d = sha256.digest("item47")
+  const bad_opts: const {types.Type} = {opt_opt, opt_val}
+  for i = 1, #bad_opts do
+    const bad_var = types.Export.variable("bad", bad_opts[i], false)
+    reject(metadata.encode_public(snapshot({bad_var}), destination()), "option type has an invalid schema")
+    const src_rec = metadata.SourceRecord("m", d, {}, {}, {bad_var}, {}, {})
+    reject(metadata.encode_source(src_rec, destination(), d, d), "option type has an invalid schema")
+    const bad_sig = types.Signature({bad_opts[i]}, nil, {}, nil)
+    const bad_method = types.Callable("m", owner, "read", {"x"}, types.Type.nominal(owner, {}), bad_sig, bad_sig)
+    reject(metadata.encode_public(snapshot({types.Export.interface_type(owner, {}, {bad_method})}), destination()),
+           "option type has an invalid schema")
+  end
+
+  -- Wire decode rejections: option(option(string)) and option(value()).
+  const opt_strings = protobuf.serialize(metadata.StringPage({"x"}))
+  const nested_opt_types = protobuf.serialize(metadata.TypePage({
+    metadata.TypeRow.string(),
+    metadata.TypeRow.option(1),
+    metadata.TypeRow.option(2),
+  }))
+  const nested_opt_decls = protobuf.serialize(metadata.DeclarationPage({metadata.Declaration.variable(1, 3, false)}))
+  refuse(packet({metadata.PageRef(2, 1, 1, #opt_strings), metadata.PageRef(4, 1, 3, #nested_opt_types),
+                 metadata.PageRef(5, 1, 1, #nested_opt_decls)},
+                opt_strings .. nested_opt_types .. nested_opt_decls),
+         "option type has an invalid schema")
+
+  const val_opt_types = protobuf.serialize(metadata.TypePage({
+    metadata.TypeRow.value(),
+    metadata.TypeRow.option(1),
+  }))
+  const val_opt_decls = protobuf.serialize(metadata.DeclarationPage({metadata.Declaration.variable(1, 2, false)}))
+  refuse(packet({metadata.PageRef(2, 1, 1, #opt_strings), metadata.PageRef(4, 1, 2, #val_opt_types),
+                 metadata.PageRef(5, 1, 1, #val_opt_decls)},
+                opt_strings .. val_opt_types .. val_opt_decls),
+         "option type has an invalid schema")
+
+  -- Encode rejections (public + private source records): mutable interface field.
+  const bad_iface = types.Export.interface_type(owner, {mut_field}, {})
+  reject(metadata.encode_public(snapshot({bad_iface}), destination()), "mutable interface field")
+  const bad_iface_src = metadata.SourceRecord("m", d, {}, {}, {bad_iface}, {}, {})
+  reject(metadata.encode_source(bad_iface_src, destination(), d, d), "mutable interface field")
+
+  -- Wire decode rejection: mutable interface field (FieldRow.is_const == false).
+  const iface_strings = protobuf.serialize(metadata.StringPage({"Named", "m", "name"}))
+  const iface_owners = protobuf.serialize(metadata.OwnerPage({
+    metadata.OwnerRow(2, 1, types.OwnerKind.interface_type(), 0),
+  }))
+  const iface_types = protobuf.serialize(metadata.TypePage({metadata.TypeRow.string()}))
+  const iface_decls = protobuf.serialize(metadata.DeclarationPage({
+    metadata.Declaration.interface_type(1, {metadata.FieldRow(3, 1, false, 0)}, {}, nil),
+  }))
+  refuse(packet({metadata.PageRef(2, 1, 3, #iface_strings), metadata.PageRef(3, 1, 1, #iface_owners),
+                 metadata.PageRef(4, 1, 1, #iface_types), metadata.PageRef(5, 1, 1, #iface_decls)},
+                iface_strings .. iface_owners .. iface_types .. iface_decls),
+         "mutable interface field")
+end
