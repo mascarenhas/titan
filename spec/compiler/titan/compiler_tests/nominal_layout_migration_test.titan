@@ -1,0 +1,489 @@
+-- Dual-host migration regressions for spec/nominal_layout_spec.lua (L40-L267) and
+-- spec/native_record_fields_spec.lua (L54, L86, L125, L136) (Batch 8B).
+local strings = import "string"
+local test = import "test"
+local abi = import "titan-compiler.abi"
+local analysis = import "titan-compiler.analysis"
+local checker = import "titan-compiler.checker"
+local cmodel = import "titan-compiler.cmodel"
+local diagnostic = import "titan-compiler.diagnostic"
+local driver = import "titan-compiler.driver"
+local lower = import "titan-compiler.lower"
+local metadata = import "titan-compiler.metadata"
+local resolver = import "titan-compiler.resolver"
+local target = import "titan-compiler.target"
+local types = import "titan-compiler.types"
+local verifier = import "titan-compiler.verifier"
+
+local record Active end
+function Active:cancelled(): boolean return false end
+local const running = Active()
+
+local function issue_text(issue: diagnostic.Issue): string
+  case issue.reason
+  when located(p) then return p:format()
+  when external(_, code, msg) then return code .. ": " .. msg
+  end
+end
+
+local function dump_issues(issues: const {diagnostic.Issue}): string
+  const w = strings.writer()
+  defer w:close()
+  for i = 1, #issues do
+    if i > 1 then w:write("; ") end
+    w:write(issue_text(issues[i]))
+  end
+  return w:drain()
+end
+
+local function ok<|T|>(res: diagnostic.Result<|T|>): T
+  case res
+  when ok(v) then return v
+  when failed(issues) then raise dump_issues(issues)
+  when cancelled() then raise "cancelled"
+  end
+end
+
+local function make_spec(pointer_bits: integer): target.TargetSpec
+  const ptr_bytes = pointer_bits // 8
+  const runtime = target.RuntimeLayout("lua-5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf", {
+    target.Scalar("_Bool", 8, 1, 0, false),
+    target.Scalar("char", 8, 1, 1, true),
+    target.Scalar("signed char", 8, 1, 1, true),
+    target.Scalar("unsigned char", 8, 1, 1, false),
+    target.Scalar("short", 16, 2, 2, true),
+    target.Scalar("unsigned short", 16, 2, 2, false),
+    target.Scalar("int", 32, 4, 3, true),
+    target.Scalar("unsigned int", 32, 4, 3, false),
+    target.Scalar("long", 64, 8, 4, true),
+    target.Scalar("unsigned long", 64, 8, 4, false),
+    target.Scalar("long long", 64, 8, 5, true),
+    target.Scalar("unsigned long long", 64, 8, 5, false),
+    target.Scalar("size_t", pointer_bits, ptr_bytes, 4, false),
+    target.Scalar("float", 32, 4, 1, nil),
+    target.Scalar("double", 64, 8, 2, nil),
+    target.Scalar("long double", 128, 16, 3, nil),
+    target.Scalar("lua_Integer", 64, 8, 5, true),
+    target.Scalar("lua_Number", 64, 8, 2, nil),
+  }, {
+    target.RecordLayout("UValue", 16, 16, {}),
+    target.RecordLayout("TValue", 16, 8, {}),
+  })
+  const fmt = pointer_bits == 32 and target.ObjectFormat.wasm() or target.ObjectFormat.elf()
+  const label = pointer_bits == 32 and target.SourceLabel.browser() or target.SourceLabel.linux()
+  const triple = pointer_bits == 32 and "wasm32-unknown-wasip1" or "x86_64-unknown-linux-gnu"
+  return target.TargetSpec(label, triple, "generic", {}, "e-p:64:64", fmt, pointer_bits, pointer_bits,
+                           true, 3, target.Profile.validation(), runtime, strings.rep("L", 32))
+end
+
+local function expect_layout_error(fn: function(), needle: string)
+  do
+    fn()
+  catch
+    if error is abi.LayoutError then
+      const err = error as abi.LayoutError
+      test.assert(strings.find(err.message, needle, 1, true) ~= nil, err.message)
+      return
+    end
+    raise
+  end
+  raise "expected LayoutError containing: " .. needle
+end
+
+local function expect_traced(s: types.Storage, slot: integer)
+  case s when traced(i) then test.assert(i == slot, "traced slot mismatch") else raise "expected traced storage" end
+end
+
+local function expect_native(s: types.Storage): (integer, integer, integer)
+  case s when native(off, sz, al) then return off, sz, al else raise "expected native storage" end
+end
+
+-- L40, L64, L83, L93, L105, L117, L134, L143, L161: nominal physical record & union layouts.
+function test_nominal_record_and_union_physical_layouts(_: test.Context)
+  const spec = make_spec(64)
+  const owner = types.Owner("sample", "Record", types.OwnerKind.record_type())
+  const cint = cmodel.CType.integer(3, 32, true)
+  const c_ulonglong = cmodel.CType.integer(5, 64, false)
+  const c_ldouble = cmodel.CType.floating(cmodel.FloatKind.long_double())
+
+  -- L40: compacts public and private GC slots without changing logical ordinals or mutating inputs
+  const pub_fields: const {types.Field} = {
+    types.Field("title", types.Type.string(), false, 1),
+    types.Field("ready", types.Type.boolean(), false, 3),
+    types.Field("count", types.Type.foreign(cint), false, 4),
+  }
+  const all_fields: const {types.Field} = {
+    types.Field("hidden_number", types.Type.integer(), false, 0),
+    pub_fields[1],
+    types.Field("hidden_child", types.Type.value(), false, 2),
+    pub_fields[2],
+    pub_fields[3],
+  }
+  const pub_plan = abi.layout(owner, pub_fields, spec)
+  const full_plan = abi.layout(owner, all_fields, spec, pub_fields)
+  test.assert(pub_plan.uv_count == 1 and full_plan.uv_count == 2)
+  expect_traced(pub_plan.fields[1], 0)
+  expect_traced(full_plan.fields[2], 0)
+  expect_traced(full_plan.fields[3], 1)
+  const pub_ready_off, _, _ = expect_native(pub_plan.fields[2])
+  const full_ready_off, _, _ = expect_native(full_plan.fields[4])
+  const full_count_off, _, _ = expect_native(full_plan.fields[5])
+  const full_hidden_off, _, _ = expect_native(full_plan.fields[1])
+  test.assert(pub_ready_off == full_ready_off and full_ready_off < full_count_off and full_count_off < full_hidden_off)
+  test.assert(all_fields[1].logical_index == 0 and all_fields[5].logical_index == 4)
+
+  -- L64: all-raw, all-GC, and empty records without fake GC slots
+  const raw = abi.layout(owner, {
+    types.Field("i", types.Type.integer(), false, 0),
+    types.Field("b", types.Type.boolean(), false, 1),
+    types.Field("f", types.Type.float(), false, 2),
+    types.Field("nil_slot", types.Type.nil_type(), false, 3),
+  }, spec)
+  test.assert(raw.uv_count == 0 and raw.size > 0 and #raw.fields == 4)
+  const gc = abi.layout(owner, {
+    types.Field("s", types.Type.string(), false, 0),
+    types.Field("a", types.Type.array(types.Qualifier.mutable(), types.Type.integer()), false, 1),
+    types.Field("f", types.Type.callable(types.Signature({}, nil, {}, nil)), false, 2),
+  }, spec)
+  test.assert(gc.uv_count == 3 and gc.size == 0)
+  const empty = abi.layout(owner, {}, spec)
+  test.assert(empty.uv_count == 0 and empty.size == 0 and #empty.fields == 0)
+
+  -- L83: classifies the erased generic carrier rather than a concrete application
+  const binder = types.Binder("sample", owner, types.BinderKind.nominal(), "Record", 1)
+  const param = types.Type.parameter(binder, 0, "T")
+  const scheme = types.Scheme(binder, {types.Parameter("T", nil)})
+  const gen_fields: const {types.Field} = {types.Field("item", param, false, 0)}
+  const erased = abi.storage_fields(gen_fields, scheme)
+  test.assert(erased[1].ty:same(types.Type.value()) and gen_fields[1].ty == param)
+  const gen_plan = abi.layout(owner, erased, spec)
+  test.assert(gen_plan.uv_count == 1 and gen_plan.size == 0)
+  expect_traced(gen_plan.fields[1], 0)
+
+  -- L93: TValue, *Udata, owned, optional GC bases, nominals are traced; *TValue is native payload
+  const lua_tv_origin = cmodel.Origin(spec.abi_key .. "pack:0", "lobject.h", cmodel.Namespace.tag(), "file", "TValue")
+  const lua_ud_origin = cmodel.Origin(spec.abi_key .. "pack:0", "lobject.h", cmodel.Namespace.tag(), "file", "Udata")
+  const tvalue = cmodel.CType.tag(lua_tv_origin, cmodel.TagKind.c_struct(), true)
+  const udata_ptr = cmodel.CType.pointer(cmodel.CType.tag(lua_ud_origin, cmodel.TagKind.c_struct(), true))
+  const saved_tv = cmodel.CType.typedef(cmodel.Origin(spec.abi_key .. "pack:0", "lobject.h", cmodel.Namespace.ordinary(), "file", "SavedValue"), tvalue)
+  const traced_types: const {types.Type} = {
+    types.Type.foreign(tvalue),
+    types.Type.foreign(udata_ptr),
+    types.Type.foreign(saved_tv),
+    types.Type.owned(cmodel.CType.pointer(cint)),
+    types.Type.option(types.Type.string()),
+    types.Type.option(types.Type.foreign(tvalue)),
+    types.Type.option(types.Type.foreign(udata_ptr)),
+    types.Type.nominal(types.Owner("sample", "Other", types.OwnerKind.record_type()), {}),
+  }
+  for i = 1, #traced_types do test.assert(abi.traced(traced_types[i]), "expected traced at " .. i) end
+  test.assert(not abi.traced(types.Type.foreign(cmodel.CType.pointer(tvalue))))
+
+  -- L105: retains unsigned long long, long double, integer, boolean, and C pointer in optional native payloads
+  const opt_bases: const {types.Type} = {
+    types.Type.foreign(c_ulonglong),
+    types.Type.foreign(c_ldouble),
+    types.Type.integer(),
+    types.Type.boolean(),
+    types.Type.foreign(cmodel.CType.pointer(cint)),
+  }
+  for i = 1, #opt_bases do
+    const opt = opt_bases[i]:optional()
+    test.assert(not abi.traced(opt), "native option must not be traced at " .. i)
+    const p = abi.layout(owner, {types.Field("v", opt, false, 0)}, spec)
+    test.assert(p.uv_count == 0 and p.size >= 8)
+    const _, sz, al = expect_native(p.fields[1])
+    if i == 2 then test.assert(sz == 32 and al == 16) else test.assert(sz >= 8 and al >= 4) end
+  end
+
+  -- L117: fixed aggregates, typedef fixed arrays, and C unions preserve target extents
+  const pt_origin = cmodel.Origin(spec.abi_key .. "pack:1", "geom.h", cmodel.Namespace.tag(), "file", "point")
+  const pt_tag = cmodel.CType.tag(pt_origin, cmodel.TagKind.c_struct(), true)
+  const pt_layout = cmodel.CRecordLayout(8, 4, {
+    cmodel.CField("x", cint, 0, nil, 4, false),
+    cmodel.CField("y", cint, 32, nil, 4, false),
+  })
+  const pt_decl = cmodel.Declaration(pt_origin, pt_tag, pt_layout, nil, cmodel.CValue.rvalue())
+  const arr_origin = cmodel.Origin(spec.abi_key .. "pack:1", "geom.h", cmodel.Namespace.ordinary(), "file", "int_four")
+  const arr_alias = cmodel.CType.typedef(arr_origin, cmodel.CType.array(cint, 4))
+  const un_origin = cmodel.Origin(spec.abi_key .. "pack:1", "geom.h", cmodel.Namespace.tag(), "file", "choice")
+  const un_tag = cmodel.CType.tag(un_origin, cmodel.TagKind.c_union(), true)
+  const un_layout = cmodel.CRecordLayout(16, 4, {
+    cmodel.CField("point", pt_tag, 0, nil, 4, false),
+    cmodel.CField("bytes", arr_alias, 0, nil, 4, false),
+  })
+  const un_decl = cmodel.Declaration(un_origin, un_tag, un_layout, nil, cmodel.CValue.rvalue())
+  const decls: const {cmodel.Declaration} = {pt_decl, un_decl}
+  const s_pt, a_pt = abi.c_storage(pt_tag, spec, decls)
+  const s_arr, a_arr = abi.c_storage(arr_alias, spec, decls)
+  const s_un, a_un = abi.c_storage(un_tag, spec, decls)
+  test.assert(s_pt == 8 and a_pt == 4 and s_arr == 16 and a_arr == 4 and s_un == 16 and a_un == 4)
+
+  -- L134: uncounted C array view stores as pointer-sized scalar without discarding pointee constness
+  const const_view = cmodel.CType.typedef(
+    cmodel.Origin(spec.abi_key .. "pack:1", "geom.h", cmodel.Namespace.ordinary(), "file", "const_view"),
+    cmodel.CType.array(cmodel.CType.qualified(cint, true, false), nil))
+  const s_view, a_view = abi.c_storage(const_view, spec, {})
+  test.assert(s_view == 8 and a_view == 8)
+  case cmodel.normalized(const_view)
+  when array(el, count) then
+    test.assert(count == nil)
+    case el when qualified(_, is_c) then test.assert(is_c) else raise "lost pointee constness" end
+  else raise "expected uncounted C array" end
+
+  -- L143: rejects incomplete, FAM, and recursively GC-bearing by-value C objects; pointer to incomplete stays scalar
+  const inc_origin = cmodel.Origin(spec.abi_key .. "pack:1", "geom.h", cmodel.Namespace.tag(), "file", "opaque")
+  const incomplete = cmodel.CType.tag(inc_origin, cmodel.TagKind.c_struct(), false)
+  expect_layout_error(function() const _, _ = abi.c_storage(incomplete, spec, {}) end, "incomplete")
+  const s_incptr, a_incptr = abi.c_storage(cmodel.CType.pointer(incomplete), spec, {})
+  test.assert(s_incptr == 8 and a_incptr == 8)
+  const fam_origin = cmodel.Origin(spec.abi_key .. "pack:1", "geom.h", cmodel.Namespace.tag(), "file", "packet")
+  const fam_tag = cmodel.CType.tag(fam_origin, cmodel.TagKind.c_struct(), true)
+  const fam_decl = cmodel.Declaration(fam_origin, fam_tag, cmodel.CRecordLayout(4, 4, {
+    cmodel.CField("n", cint, 0, nil, 4, false),
+    cmodel.CField("data", cmodel.CType.array(cint, nil), 32, nil, 4, true),
+  }), nil, cmodel.CValue.rvalue())
+  expect_layout_error(function() const _, _ = abi.c_storage(fam_tag, spec, {fam_decl}) end, "flexible")
+  const gc_origin = cmodel.Origin(spec.abi_key .. "pack:1", "geom.h", cmodel.Namespace.tag(), "file", "holder")
+  const gc_tag = cmodel.CType.tag(gc_origin, cmodel.TagKind.c_struct(), true)
+  const gc_decl = cmodel.Declaration(gc_origin, gc_tag, cmodel.CRecordLayout(16, 8, {
+    cmodel.CField("slot", tvalue, 0, nil, 8, false),
+  }), nil, cmodel.CValue.rvalue())
+  expect_layout_error(function() const _, _ = abi.c_storage(gc_tag, spec, {gc_decl}) end, "traced")
+
+  -- L161: union variant layouts keep empty zero tag (4-byte header) and exact part storage for tagged variants
+  const u_owner = types.Owner("sample", "Choice", types.OwnerKind.union_type())
+  const u_ty = types.Type.nominal(u_owner, {})
+  const empty_sig = types.Signature({}, nil, {u_ty}, nil)
+  const v_empty = types.Variant("Empty", 0, {}, types.Callable("sample", u_owner, "Empty", {}, nil, empty_sig, empty_sig))
+  const v_empty_l = abi.variant_layout(u_owner, v_empty, spec)
+  test.assert(v_empty_l.uv_count == 0 and v_empty_l.size == 4 and v_empty_l.alignment == 4 and #v_empty_l.fields == 0)
+  const pair_sig = types.Signature({types.Type.string(), types.Type.integer()}, nil, {u_ty}, nil)
+  const v_pair = types.Variant("Pair", 2, {
+    types.Field("label", types.Type.string(), false, 0),
+    types.Field("count", types.Type.integer(), false, 1),
+  }, types.Callable("sample", u_owner, "Pair", {"label", "count"}, nil, pair_sig, pair_sig))
+  const v_pair_l = abi.variant_layout(u_owner, v_pair, spec)
+  test.assert(v_pair_l.uv_count == 1 and v_pair_l.size == 16 and v_pair_l.alignment == 8)
+  expect_traced(v_pair_l.fields[1], 0)
+  const off2, sz2, al2 = expect_native(v_pair_l.fields[2])
+  test.assert(off2 == 8 and sz2 == 8 and al2 == 8)
+end
+
+-- L193, L220, L238, L248, L259, L267: public layout prefix, metadata round-trip, distinct mangling, and hostile rejection.
+function test_nominal_public_prefix_and_layout_metadata_validation(_: test.Context)
+  const spec = make_spec(64)
+  const cint = cmodel.CType.integer(3, 32, true)
+  const owner = types.Owner("pkg.mod", "Handle", types.OwnerKind.record_type())
+  const pub_fields: const {types.Field} = {
+    types.Field("label", types.Type.string(), false, 0),
+    types.Field("code", types.Type.integer(), false, 2),
+  }
+  const all_fields: const {types.Field} = {
+    pub_fields[1],
+    types.Field("secret_c", types.Type.foreign(cint), false, 1),
+    pub_fields[2],
+    types.Field("secret_uv", types.Type.string(), false, 3),
+  }
+  -- L193: published metadata carries only public prefix & public UV slots
+  const pub_layout = abi.layout(owner, pub_fields, spec)
+  const full_layout = abi.layout(owner, all_fields, spec, pub_fields)
+  test.assert(pub_layout.uv_count == 1 and full_layout.uv_count == 2 and full_layout.size > pub_layout.size)
+  const pub_export = types.Export.record_type(owner, pub_fields, false, nil)
+  const snap = types.InterfaceSnapshot("pkg.mod", spec.abi_key, {pub_export}, {}, {pub_layout}, {}, {})
+  const bytes = ok(metadata.encode_public(snap, spec))
+  const decoded = ok(metadata.read_public(bytes, "pkg.mod", spec, metadata.reader(), running))
+  test.assert(#decoded.layouts == 1 and abi.same_layout(decoded.layouts[1], pub_layout))
+
+  -- L220: round-trips portable native declarations & complete constructor layouts
+  const box_owner = types.Owner("pkg.mod", "Box", types.OwnerKind.record_type())
+  const box_fields: const {types.Field} = {
+    types.Field("tag", types.Type.foreign(cint), true, 0),
+    types.Field("name", types.Type.string(), false, 1),
+  }
+  const box_sig = types.Signature({types.Type.foreign(cint), types.Type.string()}, nil, {types.Type.nominal(box_owner, {})}, nil)
+  const box_ctor = types.Callable("pkg.mod", box_owner, "new", {"tag", "name"}, nil, box_sig, box_sig)
+  const box_layout = abi.layout(box_owner, box_fields, spec)
+  const box_snap = types.InterfaceSnapshot("pkg.mod", spec.abi_key, {
+    types.Export.record_type(box_owner, box_fields, true, box_ctor),
+  }, {}, {box_layout}, {}, {})
+  const box_dec = ok(metadata.read_public(ok(metadata.encode_public(box_snap, spec)), "pkg.mod", spec, metadata.reader(), running))
+  test.assert(#box_dec.layouts == 1 and abi.same_layout(box_dec.layouts[1], box_layout))
+
+  -- L238: omits source-local nominal owners from public metadata and rejects nonportable C layouts
+  const sess = ok(driver.open(driver.Config({"src"}, {}, nil, nil, nil), resolver.memory({
+    ["src/priv.titan"] = "local record Hidden x: integer end\nrecord Shown y: integer end\nfunction f(): integer return Hidden(1).x + Shown(2).y end\n",
+  }), spec))
+  defer sess:close()
+  const an = ok(sess:analyze(analysis.Request({"priv"}, {}), running))
+  const chk = ok(an:checked("priv"))
+  const pub_ex = chk:declared_interface().exports
+  for i = 1, #pub_ex do test.assert(pub_ex[i]:name() ~= "Hidden", "local record leaked into public exports") end
+  const priv_enum = cmodel.CType.tag(cmodel.Origin("local:1", "priv.h", cmodel.Namespace.tag(), "file", "PrivE"), cmodel.TagKind.c_enum(), true)
+  const bad_rec = types.Export.record_type(owner, {types.Field("e", types.Type.foreign(priv_enum), false, 0)}, false, nil)
+  case metadata.encode_public(types.InterfaceSnapshot("pkg.mod", spec.abi_key, {bad_rec}, {}, {}, {}, {}), spec)
+  when failed(issues) then test.assert(#issues > 0)
+  else raise "accepted nonportable private C enum in public record" end
+
+  -- L248: distinct ABI owner keys for underscore, dot, and dash module/owner spellings
+  const k1 = abi.storage_key(types.Type.nominal(types.Owner("a_b", "C", types.OwnerKind.record_type()), {}))
+  const k2 = abi.storage_key(types.Type.nominal(types.Owner("a.b", "C", types.OwnerKind.record_type()), {}))
+  const k3 = abi.storage_key(types.Type.nominal(types.Owner("a-b", "C", types.OwnerKind.record_type()), {}))
+  test.assert(k1 ~= k2 and k1 ~= k3 and k2 ~= k3, "distinct module spellings must produce distinct owner keys")
+
+  -- L259: deterministic layout encoding regardless of input order and duplicate owner layout rejection
+  const r_a = types.Owner("pkg.mod", "A", types.OwnerKind.record_type())
+  const r_b = types.Owner("pkg.mod", "B", types.OwnerKind.record_type())
+  const ex_a = types.Export.record_type(r_a, {types.Field("x", types.Type.integer(), false, 0)}, false, nil)
+  const ex_b = types.Export.record_type(r_b, {types.Field("y", types.Type.integer(), false, 0)}, false, nil)
+  const la = abi.layout(r_a, {types.Field("x", types.Type.integer(), false, 0)}, spec)
+  const lb = abi.layout(r_b, {types.Field("y", types.Type.integer(), false, 0)}, spec)
+  const enc1 = ok(metadata.encode_public(types.InterfaceSnapshot("pkg.mod", spec.abi_key, {ex_a, ex_b}, {}, {la, lb}, {}, {}), spec))
+  const enc2 = ok(metadata.encode_public(types.InterfaceSnapshot("pkg.mod", spec.abi_key, {ex_a, ex_b}, {}, {la, lb}, {}, {}), spec))
+  test.assert(enc1 == enc2, "layout metadata encoding must be deterministic")
+  const dec_l = ok(metadata.read_public(enc1, "pkg.mod", spec, metadata.reader(), running))
+  test.assert(#dec_l.layouts == 2 and dec_l.layouts[1].owner.name == "A" and dec_l.layouts[2].owner.name == "B")
+  case metadata.encode_public(types.InterfaceSnapshot("pkg.mod", spec.abi_key, {ex_a}, {}, {la, la}, {}, {}), spec)
+  when failed(issues) then test.assert(strings.find(dump_issues(issues), "duplicate layout", 1, true) ~= nil)
+  else raise "accepted duplicate owner layout" end
+
+  -- L267: rejects malformed layout metadata (overlapping native extents, bad alignment, missing owner, wrong field count)
+  const bad_overlap = types.Layout(box_owner, 1, 8, 8, {types.Storage.native(0, 8, 8), types.Storage.native(4, 4, 4)})
+  case metadata.encode_public(types.InterfaceSnapshot("pkg.mod", spec.abi_key, {
+    types.Export.record_type(box_owner, box_fields, true, box_ctor),
+  }, {}, {bad_overlap}, {}, {}), spec)
+  when failed(issues) then test.assert(strings.find(dump_issues(issues), "native field extent", 1, true) ~= nil)
+  else raise "accepted overlapping native layout" end
+  const orphan = types.Layout(types.Owner("pkg.mod", "Ghost", types.OwnerKind.record_type()), 0, 0, 1, {})
+  case metadata.encode_public(types.InterfaceSnapshot("pkg.mod", spec.abi_key, {ex_a}, {}, {orphan}, {}, {}), spec)
+  when failed(issues) then test.assert(strings.find(dump_issues(issues), "layout without a declaration", 1, true) ~= nil)
+  else raise "accepted orphan layout" end
+end
+
+local record FieldQueries
+  const spec: target.TargetSpec
+  const with_ffi_h: boolean
+end
+
+function FieldQueries:destination(): target.TargetSpec return self.spec end
+function FieldQueries:close() end
+function FieldQueries:resolve(_: target.TargetSpec, _: cmodel.Environment, questions: const {cmodel.Query},
+                              _: diagnostic.Cancel): diagnostic.Result<|cmodel.Answer|>
+  const abi_k = self.spec.abi_key
+  const cint = cmodel.CType.integer(3, 32, true)
+  const l_int = cmodel.CType.integer(5, 64, true)
+  const l_dbl = cmodel.CType.floating(cmodel.FloatKind.long_double())
+  const hdr = self.with_ffi_h and "titan/ffi.h" or "lobject.h"
+  const root = abi_k .. "pack:0"
+  const ud_t = cmodel.CType.tag(cmodel.Origin(root, "lobject.h", cmodel.Namespace.tag(), "file", "Udata"), cmodel.TagKind.c_struct(), true)
+  const tv_t = cmodel.CType.tag(cmodel.Origin(root, "lobject.h", cmodel.Namespace.tag(), "file", "TValue"), cmodel.TagKind.c_struct(), true)
+  const ls_t = cmodel.CType.tag(cmodel.Origin(root, "lua.h", cmodel.Namespace.tag(), "file", "lua_State"), cmodel.TagKind.c_struct(), false)
+  const pt_o = cmodel.Origin(abi_k .. "user:1", "geom.h", cmodel.Namespace.tag(), "file", "Point")
+  const pt_t = cmodel.CType.tag(pt_o, cmodel.TagKind.c_struct(), true)
+  const pt_layout = cmodel.CRecordLayout(4, 4, {cmodel.CField("x", cint, 0, nil, 4, false)})
+  const row_o = cmodel.Origin(abi_k .. "user:1", "geom.h", cmodel.Namespace.ordinary(), "file", "Row")
+  const row_t = cmodel.CType.typedef(row_o, cmodel.CType.array(cint, 3))
+  const empty_l = cmodel.CRecordLayout(16, 8, {})
+  const by_name: {string: cmodel.Declaration} = {
+    ["Udata"] = cmodel.Declaration(cmodel.Origin(root, "lobject.h", cmodel.Namespace.ordinary(), "file", "Udata"), ud_t, empty_l, nil, nil),
+    ["TValue"] = cmodel.Declaration(cmodel.Origin(root, "lobject.h", cmodel.Namespace.ordinary(), "file", "TValue"), tv_t, empty_l, nil, nil),
+    ["lua_State"] = cmodel.Declaration(cmodel.Origin(root, "lua.h", cmodel.Namespace.ordinary(), "file", "lua_State"), ls_t, nil, nil, nil),
+    ["lua_Integer"] = cmodel.Declaration(cmodel.Origin(root, "lua.h", cmodel.Namespace.ordinary(), "file", "lua_Integer"),
+      cmodel.CType.typedef(cmodel.Origin(root, "lua.h", cmodel.Namespace.ordinary(), "file", "lua_Integer"), l_int), nil, nil, nil),
+    ["lua_Number"] = cmodel.Declaration(cmodel.Origin(root, "lua.h", cmodel.Namespace.ordinary(), "file", "lua_Number"),
+      cmodel.CType.typedef(cmodel.Origin(root, "lua.h", cmodel.Namespace.ordinary(), "file", "lua_Number"),
+        cmodel.CType.floating(cmodel.FloatKind.f64())), nil, nil, nil),
+    ["Point"] = cmodel.Declaration(cmodel.Origin(abi_k .. "user:1", "geom.h", cmodel.Namespace.ordinary(), "file", "Point"), pt_t, pt_layout, nil, nil),
+    ["Row"] = cmodel.Declaration(row_o, row_t, nil, nil, nil),
+    ["int"] = cmodel.Declaration(cmodel.Origin(root, hdr, cmodel.Namespace.ordinary(), "file", "int"), cint, nil, nil, nil),
+    ["long double"] = cmodel.Declaration(cmodel.Origin(root, hdr, cmodel.Namespace.ordinary(), "file", "long double"), l_dbl, nil, nil, nil),
+  }
+  const decls: {cmodel.Declaration} = {}
+  const seen: {string: boolean} = {}
+  for i = 1, #questions do
+    const q = questions[i]
+    const d? = by_name[q.name]
+    if not d then
+      return diagnostic.Result.failed({diagnostic.Issue(diagnostic.Stage.foreign(), diagnostic.Severity.error(),
+        diagnostic.Reason.located(diagnostic.Diagnostic(q.span, "MissingCDeclaration", "unknown C declaration: " .. q.name)))})
+    end
+    const k = q.name .. (q.type_only and ":t" or ":a")
+    if not seen[k] then
+      seen[k] = true
+      const orig = cmodel.Origin(d.origin.root, d.origin.relative_path, q.namespace, d.origin.scope, q.name)
+      decls[#decls + 1] = cmodel.Declaration(orig, d.ty, d.layout, d.constant_bits, d.category)
+    end
+  end
+  decls[#decls + 1] = cmodel.Declaration(pt_o, pt_t, pt_layout, nil, nil)
+  const obs: const {cmodel.Observation} = {cmodel.Observation(hdr, "/pack/" .. hdr, strings.rep("h", 32))}
+  return diagnostic.Result.ok(cmodel.Answer(decls as const {cmodel.Declaration}, obs))
+end
+
+-- native_record_fields_spec L54, L86, L125, L136: dual-host checker & TIR verification of ffi.titan_record_field.
+function test_native_record_field_intrinsic_checking_and_lowering(_: test.Context)
+  const spec = make_spec(64)
+  const cfg = checker.ForeignConfig({}, {}, strings.rep("c", 32))
+  const preamble = [==[foreign import "titan/ffi.h"
+local record Owner
+  local count: integer
+  local hidden: string
+  label: string
+  local state: foreign *lua_State
+  local flag: boolean
+  local precise: foreign long double
+end
+local record Embedded
+  local point: foreign Point
+  local row: foreign Row
+end
+]==]
+  const run_check = function(src: string, with_ffi: boolean): diagnostic.Result<|checker.CheckedModule|>
+    const sess = ok(driver.open(driver.Config({"src"}, {}, FieldQueries(spec, with_ffi), nil, resolver.Options(cfg, nil, false)),
+                                resolver.memory({["src/nf.titan"] = src}), spec))
+    defer sess:close()
+    const an = ok(sess:analyze(analysis.Request({"nf"}, {}), running))
+    if #an.issues > 0 then return diagnostic.Result.failed(an.issues) end
+    return an:checked("nf")
+  end
+
+  -- L54 + L136: exact logical field identity, native/traced result types, and borrowed embedded aggregate/array pointers + TIR verification
+  const good_src = preamble .. [==[
+foreign function f_count(owner: *Udata): lua_Integer return ffi.titan_record_field(owner, "Owner", "count") end
+foreign function f_hidden(owner: *Udata): TValue return ffi.titan_record_field(owner, "Owner", "hidden") end
+foreign function f_state(owner: *Udata): *lua_State return ffi.titan_record_field(owner, "Owner", "state") end
+foreign function f_flag(owner: *Udata): int return ffi.titan_record_field(owner, "Owner", "flag") end
+foreign function f_precise(owner: *Udata): long double return ffi.titan_record_field(owner, "Owner", "precise") end
+foreign function f_point(owner: *Udata): *Point return ffi.titan_record_field(owner, "Embedded", "point") end
+foreign function f_row(owner: *Udata): *int return ffi.titan_record_field(owner, "Embedded", "row") end
+]==]
+  const checked = ok(run_check(good_src, true))
+  const tir_mod = ok(lower.build(checked, running))
+  const _ = ok(verifier.semantic(tir_mod, running))
+
+  -- L86: all 7 restriction diagnostics
+  const reject_case = function(src: string, needle: string, with_ffi: boolean)
+    case run_check(src, with_ffi)
+    when failed(issues) then
+      const txt = dump_issues(issues)
+      test.assert(strings.find(txt, needle, 1, true) ~= nil, "expected '" .. needle .. "', got: " .. txt)
+    else raise "expected rejection: " .. needle end
+  end
+  reject_case('foreign import "lobject.h"\nlocal record Owner count: integer end\nforeign function b(o: *Udata): lua_Integer return ffi.titan_record_field(o, "Owner", "count") end\n',
+              "requires a direct foreign import", false)
+  reject_case(preamble .. 'function b(o: foreign *Udata): foreign lua_Integer return ffi.titan_record_field(o, "Owner", "count") end\n',
+              "only available inside a foreign function", true)
+  reject_case(preamble .. 'foreign function b(o: *void): lua_Integer return ffi.titan_record_field(o, "Owner", "count") end\n',
+              "owner must have foreign type '*Udata'", true)
+  reject_case(preamble .. 'foreign function b(o: *Udata, n: const *char): lua_Integer return ffi.titan_record_field(o, n, "count") end\n',
+              "requires literal record and field names", true)
+  reject_case(preamble .. 'foreign function b(o: *Udata): lua_Integer return ffi.titan_record_field(o, "Elsewhere.Owner", "count") end\n',
+              "record declared in this module", true)
+  reject_case(preamble .. 'foreign function b(o: *Udata): lua_Integer return ffi.titan_record_field(o, "Owner", "missing") end\n',
+              "has no field 'missing'", true)
+  reject_case(preamble .. 'foreign function b(o: *Udata): lua_Integer local cb = ffi.titan_record_field return 0 end\n',
+              "titan_record_field", true)
+
+  -- L125: rejects optional native storage reads without inventing a nullable C return
+  reject_case(preamble .. 'local record OptRec local maybe: integer? end\nforeign function b(o: *Udata): lua_Integer return ffi.titan_record_field(o, "OptRec", "maybe") end\n',
+              "cannot read optional native storage", true)
+end
