@@ -20,7 +20,7 @@ import {
   readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync,
   unlinkSync, writeFileSync,
 } from 'node:fs';
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, parse, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { auditWorkerWasm, buildPlaygroundLlvmWorker } from './playground_llvm_worker.mjs';
@@ -472,28 +472,69 @@ function tryStat(p) {
   try { return statSync(p); } catch { return null; }
 }
 
-function physical(rawPath) {
-  const abs = isAbsolute(rawPath) ? rawPath : resolve(rawPath);
-  const missing = [];
-  let cursor = abs;
-  while (!tryLstat(cursor)) {
-    const leaf = basename(cursor);
-    const parent = dirname(cursor);
-    if (parent === cursor) break;
-    if (leaf === '.' || leaf === '..') {
-      fail(`ambiguous non-existent path traversal in '${rawPath}'`);
-    }
-    missing.unshift(leaf);
-    cursor = parent;
+// Resolve a CLI path left-to-right against the real filesystem WITHOUT calling
+// `path.resolve()` first (which would lexically erase `symlink/..` before
+// consulting the filesystem). Returns `{ path, finalIsSymlink }`.
+function physicalInfo(rawPath, label = '') {
+  if (typeof rawPath !== 'string' || rawPath.length === 0) {
+    fail(`${label || 'path'} cannot be empty`);
   }
-  let real;
+  const isWin = process.platform === 'win32';
+  const sepRe = isWin ? /[\\/]+/ : /\/+/;
+  const combined = isAbsolute(rawPath) ? rawPath : `${process.cwd()}${isWin ? '\\' : '/'}${rawPath}`;
+  const rootPart = parse(combined).root;
+  const rest = combined.slice(rootPart.length);
+  const rawSegs = rest.split(sepRe);
+  const segs = [];
+  for (const s of rawSegs) {
+    if (s === '' || s === '.') continue;
+    segs.push(s);
+  }
+  let cur;
   try {
-    real = realpathSync(cursor);
+    cur = realpathSync(rootPart || '/');
   } catch (err) {
     fail(`cannot resolve '${rawPath}': ${err.message}`);
   }
-  for (const seg of missing) real = join(real, seg);
-  return real;
+  let missing = false;
+  let finalIsSymlink = false;
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i];
+    const isLast = i === segs.length - 1;
+    if (seg === '..') {
+      if (missing) {
+        fail(`ambiguous non-existent path traversal in '${rawPath}'`);
+      }
+      cur = dirname(cur);
+      continue;
+    }
+    if (missing) {
+      cur = join(cur, seg);
+      continue;
+    }
+    const curSt = tryStat(cur);
+    if (!curSt || !curSt.isDirectory()) {
+      fail(`'${rawPath}' has non-directory parent '${cur}'`);
+    }
+    const candidate = join(cur, seg);
+    const st = tryLstat(candidate);
+    if (!st) {
+      cur = candidate;
+      missing = true;
+      continue;
+    }
+    if (isLast && st.isSymbolicLink()) finalIsSymlink = true;
+    try {
+      cur = realpathSync(candidate);
+    } catch (err) {
+      fail(`cannot resolve '${rawPath}': ${err.message}`);
+    }
+  }
+  return { path: cur, finalIsSymlink };
+}
+
+function physical(rawPath, label = '') {
+  return physicalInfo(rawPath, label).path;
 }
 
 function sortedEntries(dir) {
@@ -732,14 +773,14 @@ function extractEnvelopesFromArchive(archivePath, arBin, workDir, expectedAbiKey
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
   execFileSync(arBin, ['x', resolve(archivePath)], { cwd: dir, stdio: 'pipe' });
-  const envs = {};
+  const envs = Object.create(null);
   for (const name of sortedEntries(dir)) {
     if (!name.endsWith('.o')) continue;
     const buf = readFileSync(join(dir, name));
     const meta = extractTitanMetaSegment(buf, name);
     if (!meta) continue; // Plain C support / --c-source object with no .titan.meta segment.
     const modName = validateTtmdEnvelope(meta, name, expectedAbiKey);
-    if (envs[modName]) fail(`duplicate TTMD owner '${modName}' in '${archivePath}'`);
+    if (envs[modName] !== undefined) fail(`duplicate TTMD owner '${modName}' in '${archivePath}'`);
     envs[modName] = Buffer.from(meta);
   }
   return envs;
@@ -769,25 +810,67 @@ function verifyPublishedCatalog(catalogBytes, expectedAbiKey, expectedArchiveSha
   }
 }
 
-async function auditRunnerWasm(wasmBytes, repoDir, runnerMjsText, outDir) {
-  const mod = await WebAssembly.compile(wasmBytes);
+const MAX_RUNNER_RAW_BYTES = 128 * 1024 * 1024;
+const ALLOWED_RUNNER_IMPORT_CLASSES = new Set(['entry', 'vfs']);
+const REQUIRED_RUNNER_EXPORTS = [
+  ['memory', 'memory'],
+  ['_initialize', 'function'],
+  ['__indirect_function_table', 'table'],
+  ['__stack_pointer', 'global'],
+  ['__stack_low', 'global'],
+  ['__stack_high', 'global'],
+  ['__set_stack_limits', 'function'],
+  ['malloc', 'function'],
+  ['free', 'function'],
+  ['titan_browser_trace_identity', 'function'],
+  ['titan_browser_initialize', 'function'],
+  ['titan_browser_entry', 'function'],
+  ['titan_browser_close', 'function'],
+];
+
+async function auditRunnerWasm(wasmBytes, repoDir, runnerMjsText, companionDir) {
+  if (!(wasmBytes instanceof Uint8Array) || wasmBytes.length === 0) {
+    fail('playground runner Wasm payload is empty');
+  }
+  if (wasmBytes.length > MAX_RUNNER_RAW_BYTES) {
+    fail(`playground runner Wasm (${wasmBytes.length} bytes) exceeds 128 MiB decoded cap`);
+  }
+  let mod;
+  try {
+    mod = await WebAssembly.compile(wasmBytes);
+  } catch (err) {
+    fail(`invalid playground runner Wasm: ${err.message}`);
+  }
+  const exportsByName = new Map(WebAssembly.Module.exports(mod).map((e) => [e.name, e.kind]));
+  for (const [expName, expKind] of REQUIRED_RUNNER_EXPORTS) {
+    const actual = exportsByName.get(expName);
+    if (actual !== expKind) {
+      fail(`playground runner Wasm is missing required export '${expName}' (${expKind})`);
+    }
+  }
   const imports = WebAssembly.Module.imports(mod);
   const invPath = join(repoDir, 'scripts', 'browser_imports.lua');
   const invText = readFileSync(invPath, 'utf8');
   const allow = new Map();
   for (const m of invText.matchAll(/\{\s*"([^"]+)"\s*,\s*"([^"]+)"\s*,\s*"([^"]+)"/g)) {
-    allow.set(`${m[2]}.${m[3]}`, m[1]);
+    const key = `${m[2]}.${m[3]}`;
+    let classes = allow.get(key);
+    if (!classes) { classes = new Set(); allow.set(key, classes); }
+    classes.add(m[1]);
   }
   let usesVfs = false;
   for (const imp of imports) {
-    if (imp.module === 'wasi_snapshot_preview1') continue;
     const key = `${imp.module}.${imp.name}`;
-    const cls = allow.get(key);
-    if (!cls) fail(`playground runner Wasm has unreviewed import '${key}'`);
-    if (cls === 'process' || cls === 'thread' || cls === 'sql') {
-      fail(`playground runner Wasm unexpectedly imports ${cls} symbol '${key}'`);
+    const classes = allow.get(key);
+    if (!classes) fail(`playground runner Wasm has unreviewed import '${key}'`);
+    let permitted = false;
+    for (const cls of classes) {
+      if (ALLOWED_RUNNER_IMPORT_CLASSES.has(cls)) permitted = true;
     }
-    if (cls === 'vfs') usesVfs = true;
+    if (!permitted) {
+      fail(`playground runner Wasm imports disallowed symbol '${key}' (classes: ${[...classes].sort(bytewiseLess).join(', ')})`);
+    }
+    if (!classes.has('entry') && classes.has('vfs')) usesVfs = true;
   }
   const referenced = new Set();
   for (const m of runnerMjsText.matchAll(/"(titanc\.runner\.(?:worker\.mjs|sqlite3\.wasm))"/g)) {
@@ -797,17 +880,17 @@ async function auditRunnerWasm(wasmBytes, repoDir, runnerMjsText, outDir) {
     fail('playground runner Wasm imports VFS symbols without a matching titanc.runner.worker.mjs companion');
   }
   for (const dep of referenced) {
-    const st = tryLstat(join(outDir, dep));
+    const st = tryLstat(join(companionDir, dep));
     if (!st || !st.isFile() || st.nlink > 1) {
-      fail(`playground runner loader references '${dep}', which is missing or aliased in '${outDir}'`);
+      fail(`playground runner loader references '${dep}', which is missing or aliased in '${companionDir}'`);
     }
   }
-  return { importCount: imports.length, usesVfs, companions: [...referenced].sort(bytewiseLess) };
+  return { importCount: imports.length, exportCount: exportsByName.size, usesVfs, companions: [...referenced].sort(bytewiseLess) };
 }
 
 function collectStdlibSources(repoDir, catalogNames) {
   const wanted = new Set(catalogNames);
-  const sources = {};
+  const sources = Object.create(null);
   const titanDir = join(repoDir, 'titan');
   function walk(dir, relPrefix) {
     for (const name of sortedEntries(dir)) {
@@ -1095,12 +1178,27 @@ async function main() {
       : join(prefixDir, 'bin', `titanc${exe}`);
   const wasiSdk = opts.wasiSdk ? physical(opts.wasiSdk) : null;
 
-  // 1. Strict physical directory ownership & overlap preflight BEFORE writing or deleting anything!
-  const physBuild = physical(opts.buildDir);
-  const physOut = physical(opts.outDir);
+  // 1. Resolve all CLI paths physically left-to-right ONCE, then run EVERY
+  //    overlap, final-symlink, ownership, hardlink, and publication operation
+  //    against those exact same resolved paths.
+  const buildInfo = physicalInfo(opts.buildDir, 'the build directory');
+  const outInfo = physicalInfo(opts.outDir, 'the output directory');
+  const treeInfo = opts.provider ? physicalInfo(opts.provider.tree, 'the provider source tree') : null;
+  const buildDir = buildInfo.path;
+  const outDir = outInfo.path;
+  const playgroundRunnerDir = opts.playgroundRunnerDir ? physical(opts.playgroundRunnerDir) : null;
+  const llvmWorkerPath = opts.llvmWorker ? physical(opts.llvmWorker) : null;
+  const llvmBuildDir = opts.llvmBuild ? physical(opts.llvmBuild) : null;
+  const providerReq = opts.provider ? {
+    bundle: physical(opts.provider.bundle),
+    name: opts.provider.name,
+    tree: treeInfo.path,
+    paths: opts.provider.paths.map((p) => physical(p)),
+    cSources: opts.provider.cSources,
+  } : null;
 
   function refuseOverlaps(protectedList) {
-    for (const [label, owned] of [['the build directory', physBuild], ['the output directory', physOut]]) {
+    for (const [label, owned] of [['the build directory', buildDir], ['the output directory', outDir]]) {
       for (const [inputLabel, inputPath] of protectedList) {
         if (within(owned, inputPath) || within(inputPath, owned)) {
           fail(`${label} '${owned}' overlaps ${inputLabel} '${inputPath}'`);
@@ -1117,32 +1215,34 @@ async function main() {
   ];
   if (wasiSdk) protectedDirs.push(['wasi-sdk', wasiSdk]);
   refuseOverlaps(protectedDirs);
-  if (within(physBuild, physOut) || within(physOut, physBuild)) {
-    fail(`the build directory '${physBuild}' and the output directory '${physOut}' overlap`);
+  if (within(buildDir, outDir) || within(outDir, buildDir)) {
+    fail(`the build directory '${buildDir}' and the output directory '${outDir}' overlap`);
   }
 
-  if (opts.provider) {
+  if (providerReq) {
     const provInputs = [
-      ['the input playground bundle', physical(opts.provider.bundle)],
-      ['the provider source tree', physical(opts.provider.tree)],
+      ['the input playground bundle', providerReq.bundle],
+      ['the provider source tree', providerReq.tree],
     ];
-    for (const dep of opts.provider.paths) {
-      provInputs.push(['a dependency provider directory', physical(dep)]);
+    for (const dep of providerReq.paths) {
+      provInputs.push(['a dependency provider directory', dep]);
     }
     refuseOverlaps(provInputs);
-    const treeSt = tryLstat(opts.provider.tree);
-    if (!treeSt) fail(`the provider source tree '${opts.provider.tree}' does not exist`);
-    if (treeSt.isSymbolicLink()) {
+    if (treeInfo.finalIsSymlink) {
       fail(`the provider source tree '${opts.provider.tree}' is a symbolic link; name the directory itself`);
     }
+    const treeSt = tryLstat(providerReq.tree);
+    if (!treeSt) fail(`the provider source tree '${opts.provider.tree}' does not exist`);
     if (!treeSt.isDirectory()) fail(`the provider source tree '${opts.provider.tree}' is not a directory`);
   }
 
-  for (const [label, dirPath] of [['the build directory', opts.buildDir], ['the output directory', opts.outDir]]) {
-    const st = tryLstat(dirPath);
-    if (st && st.isSymbolicLink()) {
-      fail(`${label} '${dirPath}' is a symbolic link; name the directory itself`);
-    }
+  if (buildInfo.finalIsSymlink) {
+    fail(`the build directory '${opts.buildDir}' is a symbolic link; name the directory itself`);
+  }
+  if (outInfo.finalIsSymlink) {
+    fail(`the output directory '${opts.outDir}' is a symbolic link; name the directory itself`);
+  }
+  for (const dirPath of [buildDir, outDir]) {
     const dst = tryStat(dirPath);
     if (dst && !dst.isDirectory()) fail(`'${dirPath}' is not a directory`);
   }
@@ -1156,58 +1256,43 @@ async function main() {
     return !mst || !mst.isFile();
   };
 
-  if (unowned(opts.buildDir, BUILD_MARKER)) {
-    fail(`the build directory '${opts.buildDir}' holds files playground-sdk did not create; choose another TITAN_PLAYGROUND_BUILD_DIR`);
+  if (unowned(buildDir, BUILD_MARKER)) {
+    fail(`the build directory '${buildDir}' holds files playground-sdk did not create; choose another TITAN_PLAYGROUND_BUILD_DIR`);
   }
-  const outputMarker = opts.provider ? PROVIDER_MARKER : OUT_MARKER;
-  if (unowned(opts.outDir, outputMarker)) {
-    fail(`the output directory '${opts.outDir}' is not empty and is not an earlier ${opts.provider ? 'provider package' : 'playground bundle'}; choose an empty or missing ${opts.provider ? 'PROVIDER_OUT' : 'PLAYGROUND_OUT'}`);
-  }
-
-  if (tryLstat(opts.buildDir)?.isDirectory()) {
-    refuseSymlinks(opts.buildDir, `the build directory '${opts.buildDir}'`, true);
-  }
-  if (opts.provider) {
-    refuseSymlinks(opts.provider.tree, `the provider source tree '${opts.provider.tree}'`, false);
+  const outputMarker = providerReq ? PROVIDER_MARKER : OUT_MARKER;
+  if (unowned(outDir, outputMarker)) {
+    fail(`the output directory '${outDir}' is not empty and is not an earlier ${providerReq ? 'provider package' : 'playground bundle'}; choose an empty or missing ${providerReq ? 'PROVIDER_OUT' : 'PLAYGROUND_OUT'}`);
   }
 
-  const noticeNames = opts.provider ? [] : sortedEntries(join(repoDir, 'LICENSES'));
-  if (tryStat(opts.outDir)?.isDirectory()) {
-    if (opts.provider) {
-      validateProviderOutputTree(opts.outDir);
+  if (tryLstat(buildDir)?.isDirectory()) {
+    refuseSymlinks(buildDir, `the build directory '${buildDir}'`, true);
+  }
+  if (providerReq) {
+    refuseSymlinks(providerReq.tree, `the provider source tree '${providerReq.tree}'`, false);
+  }
+
+  const noticeNames = providerReq ? [] : sortedEntries(join(repoDir, 'LICENSES'));
+  if (tryStat(outDir)?.isDirectory()) {
+    if (providerReq) {
+      validateProviderOutputTree(outDir);
     } else {
       const expectedRoot = { ...BUNDLE_ENTRIES, ...LEGACY_BUNDLE, [OUT_MARKER]: 'file', [PROVIDER_STAGE]: 'file' };
       const expectedNotices = Object.fromEntries(noticeNames.map((n) => [n, 'file']));
-      for (const [dirPath, allowed] of [[opts.outDir, expectedRoot], [join(opts.outDir, 'LICENSES'), expectedNotices]]) {
+      for (const [dirPath, allowed] of [[outDir, expectedRoot], [join(outDir, 'LICENSES'), expectedNotices]]) {
         if (!tryLstat(dirPath)) continue;
         for (const name of sortedEntries(dirPath)) {
           const st = lstatSync(join(dirPath, name));
           const kind = st.isSymbolicLink() ? 'link' : st.isDirectory() ? 'directory' : st.isFile() ? 'file' : 'other';
           if (kind !== allowed[name]) {
-            fail(`the output directory '${opts.outDir}' holds '${name}', which is not a bundle file`);
+            fail(`the output directory '${outDir}' holds '${name}', which is not a bundle file`);
           }
           if (st.isFile() && st.nlink > 1) {
-            fail(`the output directory '${opts.outDir}' holds hardlinked file '${name}' (nlink=${st.nlink}); refusing to overwrite aliased path`);
+            fail(`the output directory '${outDir}' holds hardlinked file '${name}' (nlink=${st.nlink}); refusing to overwrite aliased path`);
           }
         }
       }
     }
   }
-
-  // Normalize all validated paths to canonical absolute paths ONCE before any
-  // `cwd` change so relative `--build-dir` / `--out` / `--tree` stay exact.
-  const buildDir = physBuild;
-  const outDir = physOut;
-  const playgroundRunnerDir = opts.playgroundRunnerDir ? physical(opts.playgroundRunnerDir) : null;
-  const llvmWorkerPath = opts.llvmWorker ? physical(opts.llvmWorker) : null;
-  const llvmBuildDir = opts.llvmBuild ? physical(opts.llvmBuild) : null;
-  const providerReq = opts.provider ? {
-    bundle: physical(opts.provider.bundle),
-    name: opts.provider.name,
-    tree: physical(opts.provider.tree),
-    paths: opts.provider.paths.map(physical),
-    cSources: opts.provider.cSources,
-  } : null;
 
   // Validate provider archive name & root prefix BEFORE claiming any directory!
   if (providerReq) {
@@ -1273,7 +1358,16 @@ async function main() {
     return;
   }
 
-  // 3. Bundle mode: audit any prebuilt/SDK worker BEFORE claiming directories or publishing!
+  // 3. Bundle mode: audit any prebuilt runner AND prebuilt/SDK LLVM worker BEFORE claiming directories!
+  if (playgroundRunnerDir) {
+    const preMjs = join(playgroundRunnerDir, 'titanc.runner.mjs');
+    const preWasm = join(playgroundRunnerDir, 'titanc.runner.wasm');
+    if (!existsSync(preMjs) || !existsSync(preWasm)) {
+      fail(`--playground-runner directory '${opts.playgroundRunnerDir}' missing titanc.runner.{mjs,wasm}`);
+    }
+    await auditRunnerWasm(readFileSync(preWasm), repoDir, readFileSync(preMjs, 'utf8'), playgroundRunnerDir);
+  }
+
   let llvmRawBytes;
   if (llvmWorkerPath) {
     const srcBytes = readFileSync(llvmWorkerPath);

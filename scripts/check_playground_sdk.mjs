@@ -169,7 +169,7 @@ const cases = [
       assert.match(rHLB.out, /hardlinked/);
       assert.equal(readFileSync(unrelatedBundle, 'utf8'), 'do not touch bundle');
 
-      // B6: --skip-smoke MUST still audit --llvm-worker and reject an 8-byte empty Wasm module!
+      // B6: --skip-smoke MUST audit BOTH --llvm-worker AND --playground-runner and reject 8-byte empty Wasm!
       const emptyWasm = join(ws, 'empty.wasm');
       writeFileSync(emptyWasm, Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]));
       const badWorkerOut = join(ws, 'bad-worker-out');
@@ -183,6 +183,20 @@ const cases = [
       assert.notEqual(rBadW.status, 0);
       assert.match(rBadW.out, /missing required Wasm worker export/);
       assert.equal(existsSync(join(badWorkerOut, 'link-plan.json')), false);
+
+      const badRunnerDir = join(ws, 'bad-runner');
+      writeFile(join(badRunnerDir, 'titanc.runner.mjs'), 'export default function create() {}\n');
+      writeFile(join(badRunnerDir, 'titanc.runner.wasm'), Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]));
+      const badRunnerOut = join(ws, 'bad-runner-out');
+      const rBadR = runSdk([
+        '--build-dir', join(ws, 'bad-runner-build'), '--out', badRunnerOut,
+        '--sdk', sdkDir, '--repo', REPO_ROOT, '--titanc', titanc, '--skip-smoke',
+        '--playground-runner', badRunnerDir,
+        'titan.math',
+      ]);
+      assert.notEqual(rBadR.status, 0);
+      assert.match(rBadR.out, /missing required export 'memory'/);
+      assert.equal(existsSync(join(badRunnerOut, 'link-plan.json')), false);
 
       // Confirm preflight refusals never created unused build/out directories!
       assert.equal(existsSync(join(ws, 'build-unused')), false);
@@ -273,15 +287,36 @@ const cases = [
       assert.notEqual(r6.status, 0);
       assert.match(r6.out, /overlaps a dependency provider directory/);
 
-      // B7 (L2598): symlink-then-`..` physical overlap control (`link_sub -> real/sub`, tree `link_sub/..`)!
-      const realDir = join(ws, 'real');
+      // B4 + B7 (L2598): lexically disjoint symlink-then-`..` controls using literal `${...}/..`
+      // (never Node `path.join` which collapses `..` before the CLI sees it)!
+      const disjointWs = join(ws, 'disjoint');
+      const realDir = join(disjointWs, 'real');
+      const viaDir = join(disjointWs, 'via');
       mkdirSync(join(realDir, 'sub'), { recursive: true });
+      mkdirSync(viaDir, { recursive: true });
       writeFile(join(realDir, 'demo.titan'), 'function answer(): integer return 42 end\n');
-      const linkSub = join(ws, 'link_sub');
+      const linkSub = join(viaDir, 'link');
       symlinkSync(join(realDir, 'sub'), linkSub);
-      const r7 = runProv(join(realDir, 'build'), join(ws, 'out-phys'), bundle, join(linkSub, '..'));
+      // 1. Absolute literal `${linkSub}/..` overlapping `real/build`
+      const r7 = runProv(join(realDir, 'build'), join(ws, 'out-phys'), bundle, `${linkSub}/..`);
       assert.notEqual(r7.status, 0);
       assert.match(r7.out, /overlaps the provider source tree/);
+      // 2. Relative literal `via/link/..` and `via/link/../b-symlink` from disjointWs!
+      const r7Rel1 = runSdk([
+        '--provider', bundle, '--build-dir', 'real/b-raw', '--out', 'rel-raw', '--sdk', sdkDir,
+        '--repo', REPO_ROOT, '--titanc', titanc, '--name', 'demo.a', '--tree', 'via/link/..', 'demo',
+      ], {}, disjointWs);
+      assert.notEqual(r7Rel1.status, 0);
+      assert.match(r7Rel1.out, /overlaps the provider source tree/);
+      assert.equal(existsSync(join(realDir, 'b-raw')), false);
+      const r7Rel2 = runSdk([
+        '--provider', bundle, '--build-dir', 'via/link/../b-symlink', '--out', 'symlinked', '--sdk', sdkDir,
+        '--repo', REPO_ROOT, '--titanc', titanc, '--name', 'demo.a', '--tree', 'real', 'demo',
+      ], {}, disjointWs);
+      assert.notEqual(r7Rel2.status, 0);
+      assert.match(r7Rel2.out, /overlaps the provider source tree/);
+      assert.equal(existsSync(join(realDir, 'b-symlink')), false);
+      assert.equal(existsSync(join(viaDir, 'b-symlink')), false);
 
       // B3: invalid archive names and wrong-prefix root are refused BEFORE claiming directories!
       for (const [badName, pat] of [
@@ -385,6 +420,37 @@ const cases = [
       const rawDemoA = gunzipSync(readFileSync(join(absOut2, 'demo.a.gz')));
       assert.equal(rawDemoA.includes(Buffer.from(absBuild2, 'utf8')), false, `demo.a.gz leaked '${absBuild2}'`);
       assert.equal(rawDemoA.includes(Buffer.from(workRoot, 'utf8')), false, `demo.a.gz leaked '${workRoot}'`);
+
+      // B4: relative `--out via/link/../sentinel` resolves physically to `real/sentinel` without
+      // touching unmarked unrelated `via/sentinel/demo.lock.json`!
+      const relSentWs = join(workRoot, 'rel-sentinel');
+      mkdirSync(join(relSentWs, 'via', 'sentinel'), { recursive: true });
+      mkdirSync(join(relSentWs, 'real', 'sub'), { recursive: true });
+      symlinkSync(join(relSentWs, 'real', 'sub'), join(relSentWs, 'via', 'link'));
+      writeFile(join(relSentWs, 'via', 'sentinel', 'demo.lock.json'), 'unrelated original\n');
+      const rSent = runSdk([
+        '--provider', oDir, '--build-dir', 'b-sent', '--out', 'via/link/../sentinel', '--sdk', sdkDir,
+        '--repo', REPO_ROOT, '--titanc', titanc, '--name', 'demo.a', '--tree', provTree,
+        '--c-source', 'demo_c.c', 'demo',
+      ], {}, relSentWs);
+      assert.equal(rSent.status, 0, `relative symlink --out failed:\n${rSent.out}`);
+      assert.equal(readFileSync(join(relSentWs, 'via', 'sentinel', 'demo.lock.json'), 'utf8'), 'unrelated original\n');
+      assert.ok(lstatSync(join(relSentWs, 'real', 'sentinel', 'demo.lock.json')).isFile());
+
+      // B3: Object.prototype property names (`constructor`, `toString`, `hasOwnProperty`, `__proto__`)
+      // succeed as ordinary Titan module names in `extractEnvelopesFromArchive`!
+      for (const protoMod of ['constructor', 'toString', 'hasOwnProperty', '__proto__']) {
+        const pTree = join(workRoot, `proto-${protoMod}`);
+        writeFile(join(pTree, `${protoMod}.titan`), 'function val(): integer return 19 end\n');
+        const pOut = join(workRoot, `proto-out-${protoMod}`);
+        const pRes = runSdk([
+          '--provider', oDir, '--build-dir', join(workRoot, `proto-b-${protoMod}`), '--out', pOut,
+          '--sdk', sdkDir, '--repo', REPO_ROOT, '--titanc', titanc, '--name', `${protoMod}.a`,
+          '--tree', pTree, protoMod,
+        ]);
+        assert.equal(pRes.status, 0, `Object.prototype module '${protoMod}' failed:\n${pRes.out}`);
+        assert.ok(lstatSync(join(pOut, `${protoMod}.lock.json`)).isFile());
+      }
     },
   ],
 ];
