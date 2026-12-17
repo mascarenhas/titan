@@ -11,6 +11,47 @@ const limit = 512 * 1024 * 1024;
 function word(n) { const bytes = Buffer.alloc(4); bytes.writeUInt32LE(n); return bytes; }
 function field(data) { return [word(data.length), data]; }
 
+// compiler.wasm runs in a POSIX WASI VFS whose paths must start with '/'.
+// On POSIX hosts this is the identity; on Windows it maps X:\a\b <-> /__titan_win__/X/a/b.
+export function toGuestPath(file, platform = process.platform) {
+  if (platform !== 'win32') return file;
+  const slash = file.replace(/\\/g, '/');
+  const match = slash.match(/^([A-Za-z]):(?:\/(.*))?$/);
+  if (!match) return slash;
+  const tail = (match[2] || '').replace(/\/+$/, '');
+  return tail ? `/__titan_win__/${match[1].toUpperCase()}/${tail}` : `/__titan_win__/${match[1].toUpperCase()}`;
+}
+
+export function fromGuestPath(text) {
+  return text.replace(/\/__titan_win__\/([A-Za-z])(?=\/|$)/g, '$1:');
+}
+
+export function rewriteWinTcq6(frameBytes) {
+  const bytes = Buffer.from(frameBytes.buffer, frameBytes.byteOffset, frameBytes.byteLength);
+  if (bytes.length < 44 || bytes.toString('latin1', 4, 8) !== 'TCQ\x06') return bytes;
+  const declared = bytes.readUInt32LE(0);
+  if (declared + 4 !== bytes.length) return bytes;
+  let at = 44;
+  const take = n => { const s = bytes.subarray(at, at + n); at += n; return s; };
+  const u32 = () => take(4).readUInt32LE();
+  const str = () => take(u32()).toString('utf8');
+  const out = [bytes.subarray(4, 44)];
+  const putStr = s => { const b = Buffer.from(s, 'utf8'); out.push(word(b.length), b); };
+  putStr(fromGuestPath(str())); // clang
+  putStr(str());                // triple
+  putStr(str());                // data_layout
+  putStr(str());                // module.ffi.h
+  putStr(fromGuestPath(str())); // probes (#include paths)
+  for (let listIdx = 0; listIdx < 2; listIdx++) {
+    const count = u32();
+    out.push(word(count));
+    for (let i = 0; i < count; i++) putStr(fromGuestPath(str()));
+  }
+  out.push(bytes.subarray(at)); // questions
+  const body = Buffer.concat(out);
+  return Buffer.concat([word(body.length), body]);
+}
+
 // Inspect only known successful upstream outputs. Framing and hashes are
 // independently checked here; the guest still performs all container checks.
 export function providerManifest(bytes) {
@@ -85,24 +126,25 @@ export async function openCompiler(bundleDir, manifestPath, expectedDigest, work
 
 async function runner({ default: create, compile }, worker, legacy) {
   const bundle = await compile();
-  async function invoke({ pack, inputs, approved = [], args, sdk, query, clang, resources, systemIncludes = [], cwd, onTransfer }, inspect, onArchive) {
+  async function invoke({ pack, inputs, approved = [], args, sdk, query, clang, ar, extraLinkFlags, resources, systemIncludes = [], cwd, onTransfer }, inspect, onArchive) {
     if (!legacy && approved.length) throw new Error('legacy approvals require the private S1 compiler');
     // Clang jobs share the host's approved header roots. The guest sees
     // authored files and a manifest, not a filesystem bridge to those roots.
-    const files = new Map(inputs);
-    const manifestRoot = query ? resolve(pack) : '/pack';
+    const files = new Map();
+    for (const [k, v] of inputs) files.set(toGuestPath(k), v);
+    const manifestRoot = query ? toGuestPath(resolve(pack)) : '/pack';
     const env = {};
     if (cwd !== undefined) {
       if (typeof cwd !== 'string' || cwd.includes('\0')) throw new Error('invalid compiler working directory');
-      env.TITAN_JOB_CWD = cwd;
+      env.TITAN_JOB_CWD = toGuestPath(cwd);
     }
     if (query) {
       if (!clang || !resources) throw new Error('Clang queries require a driver and resource directory');
-      env.TITAN_CLANG = clang;
-      env.TITAN_CLANG_RESOURCES = resources;
+      env.TITAN_CLANG = toGuestPath(clang);
+      env.TITAN_CLANG_RESOURCES = toGuestPath(resources);
       if (systemIncludes.length) {
         if (systemIncludes.some(path => /[;\0]/.test(path))) throw new Error('invalid system include directory');
-        env.TITAN_SYSTEM_INCLUDES = systemIncludes.join(';');
+        env.TITAN_SYSTEM_INCLUDES = systemIncludes.map(p => toGuestPath(p)).join(';');
       }
     }
     files.set(`${manifestRoot}/target.tpk`, readFileSync(join(pack, 'target.tpk')));
@@ -112,8 +154,16 @@ async function runner({ default: create, compile }, worker, legacy) {
     }
     const input = frame(files, approved);
     const binding = executable => bytes => execFileSync(executable, [], { input: bytes, maxBuffer: limit });
-    const bindings = inspect ? {} : { 'compiler.llvm': binding(worker), 'compiler.link': compilerLink(pack, { onArchive }) };
-    if (query) bindings['compiler.clang'] = binding(query);
+    const linkOptions = { onArchive };
+    if (clang) linkOptions.clang = clang;
+    if (ar) linkOptions.ar = ar;
+    if (extraLinkFlags) linkOptions.extraLinkFlags = extraLinkFlags;
+    const bindings = inspect ? {} : { 'compiler.llvm': binding(worker), 'compiler.link': compilerLink(pack, linkOptions) };
+    if (query) {
+      bindings['compiler.clang'] = process.platform === 'win32'
+        ? bytes => execFileSync(query, [], { input: rewriteWinTcq6(bytes), maxBuffer: limit })
+        : binding(query);
+    }
     let sent = false, size = 0;
     const chunks = [];
     const instance = create({ ...bundle, bindings, env, requireTrace: true,
@@ -152,7 +202,7 @@ async function runner({ default: create, compile }, worker, legacy) {
   };
   run.inspect = ({ pack, inputs, approved, root, supportOnly = false, planned, cwd, onTransfer }) => {
     const args = [];
-    if (root) args.push('--provider-root', root);
+    if (root) args.push('--provider-root', toGuestPath(root));
     if (supportOnly) args.push('--support-only');
     const files = planned ? new Map(inputs) : inputs;
     if (planned) {
@@ -164,7 +214,7 @@ async function runner({ default: create, compile }, worker, legacy) {
         args.push('--planned-member', path);
       }
     }
-    args.push('--', ...inputs.keys());
+    args.push('--', ...[...inputs.keys()].map(p => toGuestPath(p)));
     return invoke({ pack, inputs: files, approved, args, cwd, onTransfer }, true);
   };
   return run;

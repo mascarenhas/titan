@@ -38,7 +38,8 @@ function readPack(dir) {
   const factsReader = cursor(facts);
   expect(factsReader.word() === 3, 'wrong ABI');
   const label = factsReader.text();
-  expect(label === 'linux' || label === 'browser', 'unsupported seed destination');
+  expect(label === 'linux' || label === 'darwin' || label === 'windows' || label === 'browser',
+    'unsupported seed destination');
   const build = cursor(settings);
   const profile = build.text();
   expect(profile === 'production' || profile === 'validation', 'wrong profile');
@@ -74,10 +75,16 @@ const optimize = ['--debuginfo', '--stack-check', '--enable-exception-handling',
   '--enable-bulk-memory', '--enable-mutable-globals', '--enable-sign-ext', '--enable-nontrapping-float-to-int',
   '--enable-reference-types'];
 
+const coffDefPattern = /^EXPORTS\n(?:  [A-Za-z0-9_.]+\n)+$/;
+
 export function compilerLink(dir, { clang = 'clang', ar = 'llvm-ar', wasi = process.env.WASI_SDK_PATH,
-  optimizer = process.env.WASM_OPT || 'wasm-opt', onArchive } = {}) {
+  optimizer = process.env.WASM_OPT || 'wasm-opt', extraLinkFlags = [], onArchive } = {}) {
   const pack = readPack(dir);
   const browser = pack.label === 'browser';
+  const linux = pack.label === 'linux';
+  const darwin = pack.label === 'darwin';
+  const windows = pack.label === 'windows';
+  const exe = process.platform === 'win32' ? '.exe' : '';
   let lease, archive;
   return bytes => {
     expect(bytes instanceof Uint8Array && bytes.length <= limit + (1 << 20), 'invalid request extent');
@@ -109,15 +116,17 @@ export function compilerLink(dir, { clang = 'clang', ar = 'llvm-ar', wasi = proc
     const stage = mkdtempSync(join(tmpdir(), 'titan-seed-'));
     try {
       const inputs = [];
-      const capture = op === 1 && onArchive ? new Map() : null;
+      const capture = (op === 1 || (windows && op === 2)) && onArchive ? new Map() : null;
       const paired = op === 2 && archive ? archive.entries() : null;
       if (paired) expect(count === archive.size, 'shared provider input count mismatch');
       for (let i = 0; i < count; i++) {
         const name = job.text();
-        expect(/^[A-Za-z0-9_][A-Za-z0-9_.-]*\.(?:a|o|in)$/.test(name), 'invalid link input');
+        const isDef = windows && op === 2 && name === 'provider.def';
+        expect(isDef || /^[A-Za-z0-9_][A-Za-z0-9_.-]*\.(?:a|o|in)$/.test(name), 'invalid link input');
         if (op !== 4) expect(!name.endsWith('.in'), 'invalid link input');
         const file = join(stage, name);
         const data = job.field();
+        if (isDef) expect(coffDefPattern.test(Buffer.from(data).toString('utf8')), 'invalid COFF export definition');
         if (op === 1) expect(name.endsWith('.o'), 'archive input is not a flat object');
         if (paired) {
           const [prior, payload] = paired.next().value;
@@ -125,7 +134,7 @@ export function compilerLink(dir, { clang = 'clang', ar = 'llvm-ar', wasi = proc
         }
         writeFileSync(file, data, { flag: 'wx' });
         // A Wasm binding owns its input only for the duration of this call.
-        if (capture) capture.set(name, Buffer.from(data));
+        if (capture && !isDef) capture.set(name, Buffer.from(data));
         inputs.push(file);
       }
       const extra = [];
@@ -134,8 +143,10 @@ export function compilerLink(dir, { clang = 'clang', ar = 'llvm-ar', wasi = proc
       for (let i = 0; i < length; i++) {
         const kind = job.take(1)[0];
         const name = job.text();
-        expect(kind === 1 && /^[A-Za-z0-9_][A-Za-z0-9_.+-]{0,63}$/.test(name), 'invalid exported library');
-        extra.push(`-l${name}`);
+        expect((kind === 1 || (kind === 2 && darwin)) && /^[A-Za-z0-9_][A-Za-z0-9_.+-]{0,63}$/.test(name),
+          'invalid exported library');
+        if (kind === 2) extra.push('-framework', name);
+        else extra.push(`-l${name}`);
       }
       job.end();
       const output = join(stage, browser && op === 3 ? 'image.wasm.in' : 'result');
@@ -143,21 +154,34 @@ export function compilerLink(dir, { clang = 'clang', ar = 'llvm-ar', wasi = proc
       if (op === 1) run(ar, ['rcsD', output, ...inputs]);
       if (op === 2) {
         expect(!browser, 'Wasm shared provider');
-        run(clang, ['-target', 'x86_64-unknown-linux-gnu', '-shared', '-o', output, '-fuse-ld=lld', ...inputs,
-          '-Wl,--exclude-libs,ALL', ...pack.runtime, ...extra, ...pack.libs]);
+        if (linux) {
+          run(clang, ['-target', 'x86_64-unknown-linux-gnu', '-shared', '-o', output, '-fuse-ld=lld', ...inputs,
+            '-Wl,--exclude-libs,ALL', ...pack.runtime, ...extra, ...extraLinkFlags, ...pack.libs]);
+        } else if (darwin) {
+          run(clang, ['-target', 'arm64-apple-macosx14.0.0', '-shared', '-o', output, ...inputs,
+            '-Wl,-undefined,dynamic_lookup', ...pack.runtime, ...extra, ...extraLinkFlags, ...pack.libs]);
+        } else {
+          expect(windows, `unsupported shared provider target: ${pack.label}`);
+          expect(inputs.some(file => basename(file) === 'provider.def'), 'Windows shared provider requires provider.def');
+          run(clang, ['-target', 'x86_64-w64-windows-gnu', '-shared', '-o', output,
+            '-Wl,--exclude-all-symbols,--no-insert-timestamp', ...inputs,
+            ...pack.runtime, ...extra, ...extraLinkFlags, ...pack.libs]);
+        }
       }
       if (op === 3) {
         const target = browser ? ['-target', 'wasm32-unknown-wasip1', `--sysroot=${pack.sysroot}`, ...wasmFlags]
-          : ['-target', 'x86_64-unknown-linux-gnu', '-fuse-ld=lld', '-Wl,--gc-sections',
-            '-Wl,--export-dynamic-symbol=lua_*', '-Wl,--export-dynamic-symbol=luaL_*'];
+          : linux ? ['-target', 'x86_64-unknown-linux-gnu', '-fuse-ld=lld', '-Wl,--gc-sections',
+            '-Wl,--export-dynamic-symbol=lua_*', '-Wl,--export-dynamic-symbol=luaL_*']
+          : darwin ? ['-target', 'arm64-apple-macosx14.0.0', '-Wl,-dead_strip']
+          : ['-target', 'x86_64-w64-windows-gnu', '-Wl,--gc-sections'];
         const isProvider = file => file.endsWith('.a') && !basename(file).startsWith('0-');
-        const archives = browser ? [] : inputs.filter(isProvider);
+        const archives = linux ? inputs.filter(isProvider) : [];
         const payload = archives.length ? [...inputs.filter(file => !isProvider(file)),
           '-Wl,--start-group', ...archives, '-Wl,--end-group',
           '-Wl,--start-group', pack.runtime[0], ...archives, '-Wl,--end-group', ...pack.runtime.slice(1)]
           : [...inputs, ...pack.runtime];
-        run(browser ? join(wasi, 'bin', 'clang') : clang,
-          [...target, '-o', output, ...pack.startup, ...payload, ...extra, ...pack.libs]);
+        run(browser ? join(wasi, 'bin', `clang${exe}`) : clang,
+          [...target, '-o', output, ...pack.startup, ...payload, ...extra, ...extraLinkFlags, ...pack.libs]);
       }
       if (op === 4) {
         expect(browser && inputs.length === 1, 'invalid optimizer inputs');
@@ -166,9 +190,11 @@ export function compilerLink(dir, { clang = 'clang', ar = 'llvm-ar', wasi = proc
       const result = readFileSync(output);
       expect(result.length > 0 && result.length <= limit, 'invalid result extent');
       if (capture) {
-        expect(!archive, 'more than one archive in a provider job');
-        archive = capture;
-        onArchive(archive);
+        if (op === 1) {
+          expect(!archive, 'more than one archive in a provider job');
+          archive = capture;
+        }
+        onArchive(capture);
       }
       return result;
     } finally { rmSync(stage, { recursive: true, force: true }); }

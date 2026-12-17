@@ -30,7 +30,7 @@ function compiler_root(override: string?): (string?, string?)
   return "/sdk", nil
 end
 
-function default_system_includes(_: resolver.Files): (const {string})?
+function default_system_includes(_: resolver.Files, _: string): (const {string})?
   return nil
 end
 

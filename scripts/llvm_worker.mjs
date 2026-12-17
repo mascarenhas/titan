@@ -19,13 +19,15 @@ export function buildQuery(root) {
 
 function buildTool(root, name, sources) {
   mkdirSync(root, { recursive: true });
-  const config = (...args) => execFileSync('llvm-config', args, { encoding: 'utf8' }).trim().split(/\s+/);
+  const llvmConfig = process.env.LLVM_CONFIG || 'llvm-config';
+  const config = (...args) => execFileSync(llvmConfig, args, { encoding: 'utf8' }).trim().split(/\s+/);
   const [version] = config('--version');
   assert.match(version, /^23\.1\./);
   const [bin] = config('--bindir');
-  const clang = join(bin, 'clang');
-  const clangxx = join(bin, 'clang++');
-  const out = join(root, name);
+  const exe = process.platform === 'win32' ? '.exe' : '';
+  const clang = join(bin, `clang${exe}`);
+  const clangxx = join(bin, `clang++${exe}`);
+  const out = join(root, `${name}${exe}`);
   const warnings = ['-Wall', '-Wextra', '-Werror'];
   const objects = [];
   for (const unit of [...sources, 'clang', 'query']) {
@@ -37,8 +39,9 @@ function buildTool(root, name, sources) {
       `src/bridge/${unit}.${cxx ? 'cpp' : 'c'}`, '-o', obj]);
     objects.push(obj);
   }
+  const rpath = process.platform === 'win32' ? [] : [`-Wl,-rpath,${config('--libdir')[0]}`];
   execFileSync(clangxx, [...objects, ...config('--ldflags'), '-lclang-cpp',
-    ...config('--libs', '--system-libs'), `-Wl,-rpath,${config('--libdir')[0]}`, '-o', out]);
+    ...config('--libs', '--system-libs'), ...rpath, '-o', out]);
   console.log(`LLVM ${version}, Node ${process.version}`);
   return out;
 }

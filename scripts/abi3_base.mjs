@@ -1,11 +1,11 @@
-// From the source root: node scripts/abi3_base.mjs NEW_DIR linux|browser validation|production DISTFILES [LAYOUT_PROBE]
+// From the source root: node scripts/abi3_base.mjs NEW_DIR linux|darwin|windows|browser validation|production DISTFILES [LAYOUT_PROBE]
 // Build the target's C inputs first, seal the empty-provider pack, then bind
 // the private stdlib members to its build key. No compiler SDK is an input.
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {copyFileSync, cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
-  realpathSync, renameSync, rmSync, writeFileSync} from 'node:fs';
+import {copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync,
+  renameSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -62,12 +62,35 @@ function sources(ctx, names) {
 }
 
 function nativeLua(ctx, lua) {
-  const {base, bin, cc, jobs, run, ld} = ctx;
+  const {base, bin, cc, jobs, run, ld, darwin, windows, exe} = ctx;
   const src = join(lua, 'src');
-  run('make', ['-C', src, `-j${jobs}`, 'linux', 'ALL=liblua.a', `CC=${cc} -std=gnu99`,
+  const headers = join(base, 'src/lua-5.5.1');
+  if (windows) {
+    const res = join(src, 'lua-windows.res');
+    run(join(bin, `llvm-rc${exe}`), ['/FO', res, resolve('vendor/lua/lua-5.5.1-windows.rc')],
+      {cwd: resolve('vendor/lua')});
+    // Match Makefile.win: lua-5.5.1's `mingw` target uses AR as the DLL linker
+    // rule, so never override AR/RANLIB on the Make command line.
+    run(process.env.MAKE || 'mingw32-make', ['-j1', '-C', src, 'mingw', `CC=${cc} -std=c99`,
+      'MYCFLAGS=-DLUA_BUILD_AS_DLL -fno-lto -ffunction-sections -fdata-sections -fdebug-compilation-dir=.',
+      'MYLDFLAGS=-Xlinker --no-insert-timestamp', 'MYDLLFLAGS=-Xlinker --no-insert-timestamp',
+      'LUA_IMPLIB=liblua55.a', 'MYLUAOBJS=lua-windows.res', 'MINGW_STRIP=']);
+    for (const name of readdirSync(src)) if (name.endsWith('.h')) copy(join(src, name), join(headers, name));
+    copy(join(src, 'liblua55.a'), join(base, 'lib/liblua55.a'));
+    copy(join(src, 'lua55.dll'), join(base, 'bin/lua55.dll'));
+    const module = join(base, 'lib/lua/5.5/titan.dll');
+    mkdir(dirname(module));
+    const def = join(ctx.work, 'titan-support.def');
+    writeFileSync(def, 'EXPORTS\n  luaopen_titan\n');
+    run(cc, [...ctx.flags, '-std=c99', '-DLUA_BUILD_AS_DLL', '-DLUAI_FUNC=__declspec(dllimport) extern',
+      '-DLUAI_DDEC(dec)=__declspec(dllimport) extern dec', '-DLUAI_DDEF=', '-DTITAN_BUILD_ABI3',
+      '-Ititan-runtime', `-I${headers}`, '-shared', '-Wl,--exclude-all-symbols,--no-insert-timestamp',
+      'titan-runtime/ltitanlib.c', 'titan-runtime/titan_path.c', def, join(base, 'lib/liblua55.a'), '-o', module]);
+    return headers;
+  }
+  run('make', ['-C', src, `-j${jobs}`, darwin ? 'macosx' : 'linux', 'ALL=liblua.a', `CC=${cc} -std=gnu99`,
     `AR=${bin}/llvm-ar rcsD`, `RANLIB=${bin}/llvm-ranlib`,
     'MYCFLAGS=-fno-lto -ffunction-sections -fdata-sections -fdebug-compilation-dir=.']);
-  const headers = join(base, 'src/lua-5.5.1');
   for (const name of readdirSync(src)) if (name.endsWith('.h')) copy(join(src, name), join(headers, name));
   copy(join(src, 'liblua.a'), join(base, 'lib/liblua.a'));
 
@@ -75,16 +98,23 @@ function nativeLua(ctx, lua) {
   // export only its opener; do not interpose another copy of titan_path.
   const module = join(base, 'lib/lua/5.5/titan.so');
   mkdir(dirname(module));
-  run(cc, [...ctx.flags, '-std=c99', '-D_GNU_SOURCE', '-DLUA_USE_LINUX', '-DTITAN_BUILD_ABI3',
-    '-Ititan-runtime', `-I${headers}`, '-shared', ld, '-Wl,--version-script=scripts/titan_support_exports.map',
-    'titan-runtime/ltitanlib.c', 'titan-runtime/titan_path.c', '-ldl', '-o', module]);
+  if (darwin) {
+    run(cc, [...ctx.flags, '-std=c99', '-D_DARWIN_C_SOURCE', '-DLUA_USE_MACOSX', '-DTITAN_BUILD_ABI3',
+      '-Ititan-runtime', `-I${headers}`, '-bundle', '-undefined', 'dynamic_lookup',
+      '-Wl,-exported_symbol,_luaopen_titan', 'titan-runtime/ltitanlib.c', 'titan-runtime/titan_path.c', '-o', module]);
+  } else {
+    run(cc, [...ctx.flags, '-std=c99', '-D_GNU_SOURCE', '-DLUA_USE_LINUX', '-DTITAN_BUILD_ABI3',
+      '-Ititan-runtime', `-I${headers}`, '-shared', ld, '-Wl,--version-script=scripts/titan_support_exports.map',
+      'titan-runtime/ltitanlib.c', 'titan-runtime/titan_path.c', '-ldl', '-o', module]);
+  }
   return headers;
 }
 
 function backtrace(ctx, cwd) {
-  const {base, bin, cc, jobs, run, ld} = ctx;
+  const {base, bin, cc, jobs, run, ld, darwin} = ctx;
+  const ldFlags = darwin ? [] : [`LDFLAGS=${ld}`];
   run('./configure', ['--disable-shared', '--enable-static', `CC=${cc}`, `AR=${bin}/llvm-ar`,
-    `RANLIB=${bin}/llvm-ranlib`, `CFLAGS=${ctx.nativeFlags.join(' ')}`, `LDFLAGS=${ld}`], {cwd});
+    `RANLIB=${bin}/llvm-ranlib`, `CFLAGS=${ctx.nativeFlags.join(' ')}`, ...ldFlags], {cwd});
   run('make', [`-j${jobs}`, 'libbacktrace.la'], {cwd});
   copy(join(cwd, '.libs/libbacktrace.a'), join(base, 'lib/libbacktrace.a'));
   for (const name of ['backtrace.h', 'backtrace-supported.h']) copy(join(cwd, name), join(base, 'include', name));
@@ -105,20 +135,53 @@ function patchSpawn(uv) {
 }
 
 function libuv(ctx, src) {
-  const {base, bin, cc, jobs, run, work, ld} = ctx;
+  const {base, bin, cc, jobs, run, work, ld, darwin} = ctx;
   patchSpawn(src);
   const out = join(work, 'uv-build');
   // Keep internal uv__* symbols hidden while preserving uv.h's UV_EXTERN
   // default visibility so titan.so exports public uv_* APIs (installation.md).
   const flags = [...ctx.nativeFlags, '-fno-strict-aliasing', '-fvisibility=hidden'];
+  const linkArg = darwin ? [] : [`-DCMAKE_EXE_LINKER_FLAGS=${ld}`];
   run('cmake', ['-S', src, '-B', out, `-DCMAKE_C_COMPILER=${cc}`, `-DCMAKE_AR=${bin}/llvm-ar`,
-    `-DCMAKE_RANLIB=${bin}/llvm-ranlib`, `-DCMAKE_EXE_LINKER_FLAGS=${ld}`, '-DLIBUV_BUILD_SHARED=OFF',
+    `-DCMAKE_RANLIB=${bin}/llvm-ranlib`, ...linkArg, '-DLIBUV_BUILD_SHARED=OFF',
     '-DBUILD_TESTING=OFF', '-DCMAKE_POSITION_INDEPENDENT_CODE=ON', `-DCMAKE_C_FLAGS=${flags.join(' ')}`,
     `-DCMAKE_BUILD_TYPE=${ctx.profile === 'validation' ? 'Debug' : 'Release'}`,
     '-DCMAKE_C_FLAGS_DEBUG=', '-DCMAKE_C_FLAGS_RELEASE=-DNDEBUG']);
   run('cmake', ['--build', out, '--target', 'uv_a', '--parallel', jobs]);
   cpSync(join(src, 'include'), join(base, 'include'), {recursive: true});
   return join(out, 'libuv.a');
+}
+
+function windowsNativeSdk(ctx) {
+  const {base, work, run, profile, jobs, distfiles} = ctx;
+  const winDist = join(work, 'win-dist');
+  const winBuild = join(work, 'win-build');
+  const winSrc = join(winBuild, 'native-src');
+  mkdir(winDist);
+  mkdir(winBuild);
+  for (const lock of ['vendor/libbacktrace/dependencies.tsv', 'vendor/windows-native/dependencies.tsv']) {
+    for (const line of readFileSync(lock, 'utf8').trimEnd().split(/\r?\n/)) {
+      const [name, , file, expected] = line.split('\t');
+      if (!['libbacktrace', 'libuv', 'llhttp', 'sqlite3'].includes(name)) continue;
+      const bytes = read(join(distfiles, file));
+      assert.equal(sha256(bytes), expected, `distfile digest mismatch: ${file}`);
+      writeFileSync(join(winDist, file), bytes, {flag: 'wx'});
+    }
+  }
+  const winEnv = {TITAN_BUILD_PROFILE: profile, TITAN_JOBS: jobs, OPENSSL_MODE: 'system',
+    MSYSTEM: process.env.MSYSTEM || 'CLANG64'};
+  for (const lock of ['vendor/windows-native/dependencies.tsv', 'vendor/libbacktrace/dependencies.tsv']) {
+    run('perl', [resolve('scripts/prepare_windows_native.pl'), winSrc, resolve(lock), 'system'],
+      {cwd: winDist, env: winEnv});
+  }
+  run('bash', [resolve('scripts/build_windows_native.sh'), winBuild, base], {env: winEnv});
+  const btDir = readdirSync(winSrc).find(name => name.startsWith('libbacktrace-'));
+  assert(btDir, 'missing prepared Windows libbacktrace source');
+  run('bash', [resolve('scripts/build_windows_libbacktrace.sh'), join(winSrc, btDir), join(winBuild, 'bt'), base],
+    {env: winEnv});
+  const dlls = readFileSync(join(winBuild, 'native/openssl-dlls'), 'utf8').trim().split(/\s+/);
+  assert.equal(dlls.length, 2, 'expected libcrypto and libssl DLL names');
+  return {mode: 'system', dlls};
 }
 
 function openssl(ctx) {
@@ -128,16 +191,28 @@ function openssl(ctx) {
   const flags = option => (pkg(option).match(/(?:\\.|[^\s\\])+/g) || []).map(word => word.replace(/\\(.)/g, '$1'));
   const cflags = [...flags('--cflags'), '-DOPENSSL_API_COMPAT=30000'];
   const libs = flags('--libs');
-  // The stdlib records only ssl, crypto and rt, never a machine-local -L
-  // path. Refuse a pkg-config installation the ordinary link cannot find.
-  const resolveLibs = inputs => {
-    const trace = ctx.run(ctx.cc, [ctx.ld, ...cflags, '-Wl,-t', '-x', 'c', '-', ...inputs,
-      '-o', join(ctx.work, 'openssl-probe')], {input: `#include <openssl/ssl.h>
+  const probeInput = `#include <openssl/ssl.h>
 #if OPENSSL_VERSION_MAJOR < 3 || OPENSSL_API_LEVEL != 30000
 #error incompatible OpenSSL API
 #endif
 int main(void) { return !TLS_method() || OpenSSL_version_num() != OPENSSL_VERSION_NUMBER; }
-`});
+`;
+  if (ctx.darwin) {
+    const trace = ctx.run(ctx.cc, [...cflags, '-Wl,-t', '-x', 'c', '-', ...libs,
+      '-o', join(ctx.work, 'openssl-probe')], {input: probeInput});
+    const paths = trace.trim().split(/\r?\n/).filter(p => /\/lib(?:ssl|crypto)(?:\.[\d.]+)?\.dylib$/.test(p));
+    assert.equal(paths.length, 2, 'expected the macOS OpenSSL dynamic libraries');
+    const incDir = pkg('--variable=includedir');
+    assert(incDir && existsSync(join(incDir, 'openssl/ssl.h')), 'missing macOS OpenSSL headers');
+    cpSync(join(incDir, 'openssl'), join(ctx.base, 'include/openssl'), {recursive: true});
+    const libDirs = libs.filter(flag => flag.startsWith('-L'));
+    return {version, cflags, libs, libDirs, libraries: paths.map(p => realpathSync(p))};
+  }
+  // The stdlib records only ssl, crypto and rt, never a machine-local -L
+  // path. Refuse a pkg-config installation the ordinary link cannot find.
+  const resolveLibs = inputs => {
+    const trace = ctx.run(ctx.cc, [ctx.ld, ...cflags, '-Wl,-t', '-x', 'c', '-', ...inputs,
+      '-o', join(ctx.work, 'openssl-probe')], {input: probeInput});
     const paths = trace.trim().split(/\r?\n/).filter(path => /\/lib(?:ssl|crypto)\.so(?:\.[\d.]+)?$/.test(path));
     assert.equal(paths.length, 2, 'expected the system OpenSSL shared libraries');
     return paths.map(path => realpathSync(path));
@@ -208,14 +283,17 @@ function supportInputs(ctx, dirs, headers) {
   const groups = [];
   const compile = (owner, source, ...extra) => {
     const file = join(work, `${owner}.${groups.length + 1}.o`);
-    run(cc, [...ctx.flags, '-std=c99', '-fvisibility=hidden', ...extra, '-c', source, '-o', file]);
+    const vis = ctx.windows ? [] : ['-fvisibility=hidden'];
+    run(cc, [...ctx.flags, '-std=c99', ...vis, ...extra, '-c', source, '-o', file]);
     groups.push({owner, file});
   };
   copy('vendor/lpeglabel/titan_lpeglabel.h', join(base, 'include/titan_lpeglabel.h'));
   for (const name of ['lplcap', 'lplcode', 'lplprint', 'lpltree', 'lplvm']) {
     compile('titan.peg', `vendor/lpeglabel/${name}.c`, `-I${headers}`, '-Ivendor/lpeglabel');
   }
-  if (ctx.wasi) return groups;
+  // Browser confines SQLite to its reactor and omits native UV/HTTP; Windows
+  // links its 5-DLL native SDK (libuv-1, libllhttp-9.4, libsqlite3-0, SSL).
+  if (ctx.wasi || ctx.windows) return groups;
   groups.push({owner: 'titan.uv', file: libuv(ctx, dirs.libuv)});
   copy(join(dirs.llhttp, 'include/llhttp.h'), join(base, 'include/llhttp.h'));
   for (const name of ['llhttp', 'http', 'api']) {
@@ -227,13 +305,19 @@ function supportInputs(ctx, dirs, headers) {
 }
 
 export function createAbi3Base(root, label, profile, distfiles, probe) {
-  assert(label === 'browser' || (label === 'linux' && process.platform === 'linux' && process.arch === 'x64'),
-    'expected browser or a native Linux x64 host');
+  const okHost = label === 'browser' ||
+    (label === 'linux' && process.platform === 'linux' && process.arch === 'x64') ||
+    (label === 'darwin' && process.platform === 'darwin' && process.arch === 'arm64') ||
+    (label === 'windows' && process.platform === 'win32' && process.arch === 'x64');
+  assert(okHost, 'expected browser or the matching native host (linux x64, darwin arm64, or windows x64)');
   assert(profile === 'validation' || profile === 'production', 'invalid base profile');
   const jobs = process.env.TITAN_JOBS || '4';
   assert.match(jobs, /^[1-9]\d*$/);
   if (label === 'browser') assert(process.env.WASI_SDK_PATH, 'browser base requires WASI_SDK_PATH');
   const wasi = label === 'browser' ? resolve(process.env.WASI_SDK_PATH) : null;
+  const darwin = label === 'darwin';
+  const windows = label === 'windows';
+  const exe = process.platform === 'win32' ? '.exe' : '';
   root = resolve(root);
   assert(!lstatSync(root, {throwIfNoEntry: false}), `base destination exists: ${root}`);
   const stage = mkdtempSync(`${root}.stage-`);
@@ -243,22 +327,34 @@ export function createAbi3Base(root, label, profile, distfiles, probe) {
     work = mkdtempSync(join(tmpdir(), 'titan-base-'));
     const env = {PATH: process.env.PATH, TZ: 'UTC', LC_ALL: 'C', HOME: work, TMPDIR: work,
       SOURCE_DATE_EPOCH: process.env.SOURCE_DATE_EPOCH || '0'};
+    if (process.platform === 'win32') {
+      env.TEMP = work;
+      env.TMP = work;
+      for (const key of ['SystemRoot', 'WINDIR', 'COMSPEC', 'PATHEXT', 'USERPROFILE',
+        'MSYSTEM', 'MINGW_PREFIX', 'OPENSSL_PREFIX']) {
+        if (process.env[key]) env[key] = process.env[key];
+      }
+    }
     const run = (tool, args, options = {}) => execFileSync(tool, args, {encoding: 'utf8',
       maxBuffer: 16 << 20, ...options, env: {...env, ...options.env}});
-    const bin = wasi ? join(wasi, 'bin') : run('llvm-config', ['--bindir']).trim();
-    const cc = join(bin, 'clang');
+    const bin = wasi ? join(wasi, 'bin') : run(process.env.LLVM_CONFIG || 'llvm-config', ['--bindir']).trim();
+    const cc = join(bin, `clang${exe}`);
     const ld = process.env.LD_LLD ? `--ld-path=${process.env.LD_LLD}` : '-fuse-ld=lld';
-    const nativeFlags = ['-fPIC', '-march=x86-64', '-fno-lto', '-gdwarf-4', '-fdebug-compilation-dir=.',
+    const archFlags = darwin ? ['-fPIC'] : windows ? ['-march=x86-64'] : ['-fPIC', '-march=x86-64'];
+    const nativeFlags = [...archFlags, '-fno-lto', '-gdwarf-4', '-fdebug-compilation-dir=.',
       '-ffunction-sections', '-fdata-sections', profile === 'validation' ? '-O0' : '-O2', `-ffile-prefix-map=${work}=.`];
     const flags = wasi ? ['--target=wasm32-wasip1', '-gdwarf-4', '-gline-tables-only', '-fdebug-compilation-dir=.',
       '-ffunction-sections', '-fdata-sections', profile === 'validation' ? '-O0' : '-O2'] : [...nativeFlags];
     flags.push(`-ffile-prefix-map=${resolve('.')}=.`, `-ffile-prefix-map=${base}=.`);
-    const ctx = {base, work, run, jobs, profile, bin, cc, ld, wasi, flags, nativeFlags, distfiles: resolve(distfiles)};
+    const ctx = {base, work, run, jobs, profile, bin, cc, ld, wasi, darwin, windows, exe,
+      flags, nativeFlags, distfiles: resolve(distfiles)};
     const lua = stageLua(work);
-    const dirs = sources(ctx, wasi ? ['sqlite3'] : ['libbacktrace', 'libuv', 'llhttp', 'sqlite3']);
+    const dirs = windows ? {} : sources(ctx, wasi ? ['sqlite3'] : ['libbacktrace', 'libuv', 'llhttp', 'sqlite3']);
     const headers = wasi ? browserLua(ctx, lua) : nativeLua(ctx, lua);
     if (wasi) sqliteService(ctx, dirs.sqlite3);
-    else {
+    else if (windows) {
+      writeFileSync(join(stage, 'openssl.json'), JSON.stringify(windowsNativeSdk(ctx)) + '\n');
+    } else {
       backtrace(ctx, dirs.libbacktrace);
       // Local provenance only: machine paths are not part of the sealed pack.
       writeFileSync(join(stage, 'openssl.json'), JSON.stringify(openssl(ctx)) + '\n');
@@ -266,7 +362,7 @@ export function createAbi3Base(root, label, profile, distfiles, probe) {
     const groups = supportInputs(ctx, dirs, headers);
     const layout = probe ? resolve(probe) : buildLayoutProbe(join(work, 'probe'));
     const {abiKey, buildKey} = createTargetPack(pack, label, profile, layout, resolve('titan-runtime'), base);
-    const members = providerSupport(pack, groups, join(bin, 'llvm-ar'));
+    const members = providerSupport(pack, groups, join(bin, `llvm-ar${exe}`));
     mkdir(support);
     for (const [name, bytes] of members) writeFileSync(join(support, name), bytes, {flag: 'wx'});
     renameSync(stage, root);
@@ -280,7 +376,7 @@ export function createAbi3Base(root, label, profile, distfiles, probe) {
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const [, , root, label, profile, distfiles, probe] = process.argv;
   assert(distfiles && process.argv.length <= 7,
-    'usage: node scripts/abi3_base.mjs NEW_DIR linux|browser validation|production DISTFILES [LAYOUT_PROBE]');
+    'usage: node scripts/abi3_base.mjs NEW_DIR linux|darwin|windows|browser validation|production DISTFILES [LAYOUT_PROBE]');
   const result = createAbi3Base(root, label, profile, distfiles, probe);
   console.log(join(result.pack, 'target.tpk'));
   console.log(join(result.support, 'provider.tps'));

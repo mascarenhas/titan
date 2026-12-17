@@ -111,16 +111,6 @@ local function is_directory(files: resolver.Files, dir: string): boolean
   return false
 end
 
-function default_system_includes(files: resolver.Files): (const {string})?
-  if not is_directory(files, "/usr/include") then return nil end
-  const found: {string} = {}
-  for i = 1, #linux_system_dirs do
-    const dir = linux_system_dirs[i]
-    if is_directory(files, dir) then found[#found + 1] = dir end
-  end
-  return found as const {string}
-end
-
 local function drain_task(task: async.Task<|nil, nil|>)
   if task:status():has_finished() then return end
   local remove: (function (): ())?
@@ -142,39 +132,38 @@ local const browser_ambient_env: const {string} = {
   "COMPILER_PATH",
 }
 
-local function spawn_resource_probe(program: string, browser: boolean?): os.Process
-  if not browser then return os.spawn(program, {"-print-resource-dir"}) end
-  const present: {string} = {}
-  for i = 1, #browser_ambient_env do
-    const name = browser_ambient_env[i]
-    if os.getenv(name) ~= nil then present[#present + 1] = name end
-  end
-  if #present == 0 then return os.spawn(program, {"-print-resource-dir"}) end
-  if path.separator == "/" then
-    local env_ok = false
-    do
-      const st? = fs.stat("/usr/bin/env")
-      env_ok = st ~= nil and st.kind == "file"
-    catch
+local function probe_stdout_path(program: string, args: {string}, browser: boolean?): string
+  const spawn = function(): os.Process
+    if not browser then return os.spawn(program, args) end
+    const present: {string} = {}
+    for i = 1, #browser_ambient_env do
+      const name = browser_ambient_env[i]
+      if os.getenv(name) ~= nil then present[#present + 1] = name end
     end
-    if env_ok then
-      const args: {string} = {}
-      for i = 1, #present do
-        args[#args + 1] = "-u"
-        args[#args + 1] = present[i]
+    if #present == 0 then return os.spawn(program, args) end
+    if path.separator == "/" then
+      local env_ok = false
+      do
+        const st? = fs.stat("/usr/bin/env")
+        env_ok = st ~= nil and st.kind == "file"
+      catch
       end
-      args[#args + 1] = program
-      args[#args + 1] = "-print-resource-dir"
-      return os.spawn("/usr/bin/env", args)
+      if env_ok then
+        const wrapped: {string} = {}
+        for i = 1, #present do
+          wrapped[#wrapped + 1] = "-u"
+          wrapped[#wrapped + 1] = present[i]
+        end
+        wrapped[#wrapped + 1] = program
+        for i = 1, #args do wrapped[#wrapped + 1] = args[i] end
+        return os.spawn("/usr/bin/env", wrapped)
+      end
     end
+    const opts: {os.SpawnOption} = {}
+    for i = 1, #present do opts[#opts + 1] = os.with_env(present[i], "") end
+    return os.spawn(program, args, ...opts)
   end
-  const opts: {os.SpawnOption} = {}
-  for i = 1, #present do opts[#opts + 1] = os.with_env(present[i], "") end
-  return os.spawn(program, {"-print-resource-dir"}, ...opts)
-end
-
-local function probe_resource_dir(program: string, browser: boolean?): string
-  const child = spawn_resource_probe(program, browser)
+  const child = spawn()
   defer do if child:is_running() then child:kill("kill"); child:wait() end end
   child.stdin:close()
   const stdout, stderr = child.stdout, child.stderr
@@ -214,9 +203,39 @@ catch
   return ""
 end
 
+function default_system_includes(files: resolver.Files, target_label: string): (const {string})?
+  if target_label == "linux" then
+    if not is_directory(files, "/usr/include") then return nil end
+    const found: {string} = {}
+    for i = 1, #linux_system_dirs do
+      const dir = linux_system_dirs[i]
+      if is_directory(files, dir) then found[#found + 1] = dir end
+    end
+    return found as const {string}
+  end
+  if target_label == "darwin" then
+    local sdk = os.getenv("SDKROOT") or ""
+    if #sdk == 0 or not path.is_absolute(sdk) then
+      sdk = probe_stdout_path("xcrun", {"--show-sdk-path"}, false)
+    end
+    if #sdk == 0 then sdk = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk" end
+    const inc = path.join(sdk, "usr", "include")
+    if is_directory(files, inc) then return {inc} end
+    return nil
+  end
+  if target_label == "windows" then
+    local mingw = os.getenv("MINGW_PREFIX") or ""
+    if #mingw == 0 or not path.is_absolute(mingw) then mingw = "C:/msys64/clang64" end
+    const inc = path.join(mingw, "include")
+    if is_directory(files, inc) then return {inc} end
+    return nil
+  end
+  return nil
+end
+
 function clang_resources(cc: string, browser: boolean?): string
-  const first = probe_resource_dir(cc, browser)
+  const first = probe_stdout_path(cc, {"-print-resource-dir"}, browser)
   if #first > 0 then return first end
-  if cc == "clang" then return probe_resource_dir("cc", browser) end
+  if cc == "clang" then return probe_stdout_path("cc", {"-print-resource-dir"}, browser) end
   return ""
 end

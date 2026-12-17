@@ -522,15 +522,13 @@ local function system_roots(pack: target.TargetPack, files: resolver.Files): (co
   append_env_include_paths(roots, seen, "C_INCLUDE_PATH")
   const setting? = variable("TITAN_SYSTEM_INCLUDES")
   if not setting then
-    if label(pack.spec) == "linux" then
-      const defaults? = installation.default_system_includes(files)
-      if defaults then
-        for i = 1, #defaults do
-          const dir = defaults[i]
-          if not seen[dir] then
-            seen[dir] = true
-            roots[#roots + 1] = dir
-          end
+    const defaults? = installation.default_system_includes(files, label(pack.spec))
+    if defaults then
+      for i = 1, #defaults do
+        const dir = defaults[i]
+        if not seen[dir] then
+          seen[dir] = true
+          roots[#roots + 1] = dir
         end
       end
     end
@@ -569,15 +567,18 @@ end
 
 local function inputs(config: Options, pack: target.TargetPack, files: resolver.Files, root: string): Inputs
   const tool = path.join(root, "libexec", "titan", "0.7")
-  const browser = label(pack.spec) == "browser"
+  const exe_ext = path.separator == "\\" and ".exe" or ""
+  const target_label = label(pack.spec)
+  const browser = target_label == "browser"
   const sdk? = variable("WASI_SDK_PATH")
-  const cc = browser and sdk and path.join(sdk, "bin", "clang") or variable("TITAN_CLANG") or "clang"
-  const linker = browser and sdk and path.join(sdk, "bin", "wasm-ld") or variable("TITAN_LLD") or "ld.lld"
-  const ar = variable("TITAN_AR") or (browser and sdk and path.join(sdk, "bin", "llvm-ar")) or "llvm-ar"
+  const cc = browser and sdk and path.join(sdk, "bin", "clang" .. exe_ext) or variable("TITAN_CLANG") or "clang"
+  const default_linker = target_label == "linux" and "ld.lld" or ""
+  const linker = browser and sdk and path.join(sdk, "bin", "wasm-ld" .. exe_ext) or variable("TITAN_LLD") or default_linker
+  const ar = variable("TITAN_AR") or (browser and sdk and path.join(sdk, "bin", "llvm-ar" .. exe_ext)) or "llvm-ar"
   const system? = system_roots(pack, files)
   local resources = variable("TITAN_CLANG_RESOURCES") or ""
   if #resources == 0 then resources = installation.clang_resources(cc, browser) end
-  const chain = target.Toolchain(cc, variable("TITAN_CLANG_WORKER") or path.join(tool, "query"), linker,
+  const chain = target.Toolchain(cc, variable("TITAN_CLANG_WORKER") or path.join(tool, "query" .. exe_ext), linker,
       ar, "llvm-ranlib", resources, pack.build_key, system)
   const browser_root = variable("TITAN_BROWSER_SDK") or path.join(root, "lib", "titan-browser", "0.7")
   const binaries: {string} = {}
@@ -639,11 +640,12 @@ local function lint_roots(config: Options, pack: target.TargetPack, files: resol
 end
 
 local function service(config: Options, pack: target.TargetPack, files: resolver.Files, root: string, job: Inputs): driver.Session
-  const worker = variable("TITAN_LLVM_WORKER") or path.join(root, "libexec", "titan", "0.7", "llvm-worker")
+  const exe_ext = path.separator == "\\" and ".exe" or ""
+  const worker = variable("TITAN_LLVM_WORKER") or path.join(root, "libexec", "titan", "0.7", "llvm-worker" .. exe_ext)
   const emitter = llvm.open(pack, llvm.worker(pack, worker, job.chain), config.emit_ir)
   const queries = clang.open(pack, job.chain)
   const binaryen? = variable("BINARYEN_ROOT")
-  const optimizer = variable("WASM_OPT") or (binaryen and path.join(binaryen, "bin", "wasm-opt")) or "wasm-opt"
+  const optimizer = variable("WASM_OPT") or (binaryen and path.join(binaryen, "bin", "wasm-opt" .. exe_ext)) or "wasm-opt"
   const tools = build.tools(pack, job.chain, optimizer, job.browser_root)
   local transferred = false
   defer do if not transferred then queries:close(); emitter:close(); tools:close() end end

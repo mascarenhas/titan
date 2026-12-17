@@ -92,19 +92,31 @@ local function Transaction:execute(command: Command, inputs: const {string}, out
       end
     end
   end
+  local coff_def: string? = nil
+  case command
+  when shared() then
+    case self.host.pack.spec.object_format
+    when coff() then coff_def = self:coff_exports_def()
+    end
+  end
+  const total_inputs = #inputs + #providers + (coff_def and 1 or 0)
   const out = strings.writer()
   defer out:close()
-  out:write(strings.pack("<c4Bc32I4", "TLK\2", code(command), self.host.pack.build_key, #inputs + #providers))
+  out:write(strings.pack("<c4Bc32I4", "TLK\2", code(command), self.host.pack.build_key, total_inputs))
   local remaining = file_limit
   const files = resolver.filesystem()
   const seen_names: {string: boolean} = {}
-  const emit_input = function(filename: string, base: string)
+  const emit_bytes = function(base: string, bytes: string)
     if seen_names[base] then fail("LinkProtocol", "duplicate link input basename in browser compiler host: " .. base) end
     seen_names[base] = true
-    const bytes = take(files:read(filename, remaining))
+    if #bytes > remaining then fail("LinkProtocol", "link payload exceeds limit") end
     remaining = remaining - #bytes
     out:write(strings.pack("<s4I4", base, #bytes))
     out:write(bytes)
+  end
+  const emit_input = function(filename: string, base: string)
+    const bytes = take(files:read(filename, remaining))
+    emit_bytes(base, bytes)
   end
   for i = 1, #inputs do
     checkpoint(cancel)
@@ -118,6 +130,7 @@ local function Transaction:execute(command: Command, inputs: const {string}, out
     checkpoint(cancel)
     emit_input(providers[i], path.basename(providers[i]))
   end
+  if coff_def then emit_bytes("provider.def", coff_def) end
   out:write(strings.pack("<I4", #exports))
   for i = 1, #exports do
     case exports[i]

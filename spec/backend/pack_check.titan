@@ -41,6 +41,14 @@ local function check(pack: target.TargetPack, label: string)
     if pack.includes[#pack.includes] ~= "/moved/sysroot/include/wasm32-wasip1" then
       raise "missing relocated target C include directory"
     end
+  elseif label == "darwin" then
+    if pointer ~= 8 or strings.find(spec.triple, "arm64-apple-macosx") ~= 1 or pack.sysroot ~= "" then
+      raise "wrong darwin destination"
+    end
+  elseif label == "windows" then
+    if pointer ~= 8 or spec.triple ~= "x86_64-w64-windows-gnu" or pack.sysroot ~= "" then
+      raise "wrong windows destination"
+    end
   elseif pointer ~= 8 or spec.triple ~= "x86_64-unknown-linux-gnu" or pack.sysroot ~= "" then
     raise "wrong native destination"
   end

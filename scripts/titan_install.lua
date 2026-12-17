@@ -276,6 +276,13 @@ local function sdk_pack(relative)
        tool == "libexec/titan/0.7/llvm-worker" or tool == "libexec/titan/0.7/query" then
         return native_pack
     end
+    if relative == "bin/libuv-1.dll" or relative == "bin/libllhttp-9.4.dll" or
+       relative == "bin/libsqlite3-0.dll" or
+       relative:match("^bin/libcrypto%-[A-Za-z0-9_.-]+%.dll$") or
+       relative:match("^bin/libssl%-[A-Za-z0-9_.-]+%.dll$") or
+       relative == "bin/libcrypto.dll" or relative == "bin/libssl.dll" then
+        return native_pack
+    end
     if relative == "bin/titan-browser-job.exe" then return browser_pack end
 end
 

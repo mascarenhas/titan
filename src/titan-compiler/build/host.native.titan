@@ -107,7 +107,6 @@ local function worker_limit(requested: integer): integer
   return requested
 end
 
-local const provider_exports: const {string} = {"_abi", "_abi_value", "_types", "_layouts", "_runtime", "_init", "_symbols"}
 
 local function Transaction:pack_assets(args: {string}, assets: const {target.Asset}, first: integer?, last: integer?)
   const files = resolver.filesystem()
@@ -473,22 +472,8 @@ local function Transaction:execute(command: Command, inputs: const {string}, out
     when elf() then args[#args + 1] = "-Wl,--exclude-libs,ALL"
     when macho() then args[#args + 1] = "-Wl,-undefined,dynamic_lookup"
     when coff() then
-      const exports = strings.writer()
-      defer exports:close()
-      exports:write("EXPORTS\n")
-      for i = 1, #self.providers do
-        const view = self.providers[i]
-        const stem = mangle(view.name)
-        for j = 1, #provider_exports do exports:write("  " .. stem .. provider_exports[j] .. "\n") end
-        exports:write("  luaopen_" .. stem .. "\n")
-        for j = 1, #view.exports do
-          case view.exports[j]
-          when raw(entry) then exports:write("  " .. cmodel.public_entry(entry.module, entry.name) .. "\n")
-          end
-        end
-      end
       const filename = path.join(path.dirname(output), "provider.def")
-      fs.write_file(filename, exports:drain())
+      fs.write_file(filename, self:coff_exports_def())
       args[#args + 1] = "-Wl,--exclude-all-symbols,--no-insert-timestamp"
       args[#args + 1] = filename
     end

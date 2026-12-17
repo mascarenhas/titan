@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { accessSync, closeSync, constants, copyFileSync, cpSync, fstatSync, mkdirSync, mkdtempSync,
+import { accessSync, closeSync, constants, copyFileSync, cpSync, existsSync, fstatSync, mkdirSync, mkdtempSync,
   openSync, readFileSync, readdirSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
@@ -92,17 +92,36 @@ export function sealProviders(root, names) {
 }
 
 function executable(tool) {
-  if (tool.includes('/') || tool.includes('\\')) return realpathSync(tool);
+  const candidates = process.platform === 'win32' && !/\.exe$/i.test(tool) ? [tool, `${tool}.exe`] : [tool];
+  if (tool.includes('/') || tool.includes('\\')) {
+    for (const item of candidates) if (existsSync(item)) return realpathSync(item);
+    return realpathSync(tool);
+  }
   for (const path of process.env.PATH.split(delimiter)) {
-    const file = join(path, tool);
-    try {
-      accessSync(file, constants.X_OK);
-      return realpathSync(file);
-    } catch (error) {
-      if (error.code !== 'ENOENT' && error.code !== 'EACCES' && error.code !== 'ENOTDIR') throw error;
+    for (const name of candidates) {
+      const file = join(path, name);
+      try {
+        accessSync(file, process.platform === 'win32' ? constants.R_OK : constants.X_OK);
+        return realpathSync(file);
+      } catch (error) {
+        if (error.code !== 'ENOENT' && error.code !== 'EACCES' && error.code !== 'ENOTDIR') throw error;
+      }
     }
   }
   throw new Error(`executable not found: ${tool}`);
+}
+
+function toolBanner(tool) {
+  try {
+    return execFileSync(tool, ['--version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).split(/\r?\n/)[0];
+  } catch (error) {
+    // Apple ld reports its version with -v on stderr instead of --version.
+    if (process.platform === 'darwin') {
+      const out = execFileSync(tool, ['-v'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+      return out.split(/\r?\n/)[0];
+    }
+    throw error;
+  }
 }
 
 // Preserve argv[0] for multicall binaries like lld; only byte hashing is
@@ -112,7 +131,7 @@ function toolIdentity(tools) {
   return list(tools, tool => {
     const file = executable(tool);
     if (!digests.has(file)) digests.set(file, digest(readFileSync(file)));
-    const banner = execFileSync(tool, ['--version'], { encoding: 'utf8' }).split('\n')[0];
+    const banner = toolBanner(tool);
     return Buffer.concat([bytes(banner), digests.get(file)]);
   });
 }
@@ -142,23 +161,57 @@ export function writePack(root, facts, build) {
   return publish(root, abi, settings);
 }
 
+const hostSpecs = {
+  linux: {
+    check: () => process.platform === 'linux' && process.arch === 'x64',
+    triple: 'x86_64-unknown-linux-gnu', cpu: 'x86-64',
+    crt: 'glibc', osMinimum: 'linux-gnu', callABI: 'sysv64', unwindABI: 'dwarf', loaderABI: 'elf',
+    defines: ['_GNU_SOURCE', 'LUA_USE_LINUX'],
+    flags: ['-fPIC', '-march=x86-64', '-gdwarf-4'],
+    linkInputs: ['-lm', '-ldl', '-pthread'],
+  },
+  darwin: {
+    check: () => process.platform === 'darwin' && process.arch === 'arm64',
+    triple: 'arm64-apple-macosx14.0.0', cpu: 'apple-m1',
+    crt: 'libSystem', osMinimum: 'macosx14.0', callABI: 'aapcs64-darwin', unwindABI: 'compact-unwind', loaderABI: 'macho',
+    defines: ['_DARWIN_C_SOURCE', 'LUA_USE_MACOSX'],
+    flags: ['-fPIC', '-gdwarf-4'],
+    linkInputs: ['-lm', '-pthread'],
+  },
+  windows: {
+    check: () => process.platform === 'win32' && process.arch === 'x64',
+    triple: 'x86_64-w64-windows-gnu', cpu: 'x86-64',
+    crt: 'ucrt', osMinimum: 'windows10', callABI: 'win64', unwindABI: 'seh', loaderABI: 'coff',
+    defines: ['LUA_BUILD_AS_DLL', 'LUAI_FUNC=__declspec(dllimport) extern',
+      'LUAI_DDEC(dec)=__declspec(dllimport) extern dec', 'LUAI_DDEF=', 'USING_UV_SHARED=1'],
+    flags: ['-march=x86-64', '-gdwarf-4'],
+    linkInputs: ['-lm', '-lws2_32', '-ladvapi32', '-ldbghelp', '-lole32', '-lshell32',
+      '-luserenv', '-lpsapi', '-liphlpapi', '-lcrypt32', '-lbcrypt'],
+  },
+};
+
 export function createTargetPack(root, label, profile, probe, runtimeDir = resolve('titan-runtime'), basePrefix) {
   const { WASI_SDK_PATH: wasi, LIBBT_DIR = 'libbacktrace' } = process.env;
   // Component tests may borrow their base from S0. An ABI 3 staging job
   // supplies its complete prefix; never mix the two inventories.
   const sdk = basePrefix === undefined ? process.env.TITAN_S0_PREFIX : basePrefix;
   const wasm = label === 'browser';
-  assert(wasm || (label === 'linux' && process.platform === 'linux' && process.arch === 'x64'),
-    'this builder requires the Linux x64 base or the browser base');
+  const linux = label === 'linux';
+  const darwin = label === 'darwin';
+  const windows = label === 'windows';
+  const host = hostSpecs[label];
+  assert(wasm || (host && host.check()),
+    'this builder requires browser or the matching native host (linux x64, darwin arm64, or windows x64)');
   assert(profile === 'validation' || profile === 'production', 'unknown pack profile');
   assert(sdk && (!wasm || wasi), 'set TITAN_S0_PREFIX and, for browser, WASI_SDK_PATH');
-  const triple = wasm ? 'wasm32-unknown-wasip1' : 'x86_64-unknown-linux-gnu';
-  const cpu = wasm ? 'generic' : 'x86-64';
+  const exe = process.platform === 'win32' ? '.exe' : '';
+  const triple = wasm ? 'wasm32-unknown-wasip1' : host.triple;
+  const cpu = wasm ? 'generic' : host.cpu;
   let features = [];
-  const bin = execFileSync('llvm-config', ['--bindir'], { encoding: 'utf8' }).trim();
-  const driver = join(bin, 'clang');
-  const cc = wasm ? join(wasi, 'bin/clang') : driver;
-  const ar = wasm ? join(wasi, 'bin/llvm-ar') : join(bin, 'llvm-ar');
+  const bin = execFileSync(process.env.LLVM_CONFIG || 'llvm-config', ['--bindir'], { encoding: 'utf8' }).trim();
+  const driver = join(bin, `clang${exe}`);
+  const cc = wasm ? join(wasi, `bin/clang${exe}`) : driver;
+  const ar = wasm ? join(wasi, `bin/llvm-ar${exe}`) : join(bin, `llvm-ar${exe}`);
   const source = wasm ? join(sdk, 'lib/browser/include') : join(sdk, 'src/lua-5.5.1');
   const lib = wasm ? join(sdk, 'lib/browser') : join(sdk, 'lib');
   const sysroot = wasm ? 'sysroot' : '';
@@ -186,6 +239,12 @@ export function createTargetPack(root, label, profile, probe, runtimeDir = resol
       const uv = join(root, 'include/deps/uv');
       cpSync(join(basePrefix, 'include/uv'), uv, { recursive: true });
       inventory(uv, headers, 'include/deps/uv');
+      const sslInc = join(basePrefix, 'include/openssl');
+      if ((darwin || windows) && existsSync(sslInc)) {
+        const dst = join(root, 'include/deps/openssl');
+        cpSync(sslInc, dst, { recursive: true });
+        inventory(dst, headers, 'include/deps/openssl');
+      }
     }
     includes.push('include/deps');
   }
@@ -212,18 +271,22 @@ export function createTargetPack(root, label, profile, probe, runtimeDir = resol
     includes.push('sysroot/include/wasm32-wasip1');
     flags.push(`--sysroot=${join(root, sysroot)}`, '-mexception-handling', '-gdwarf-4', '-gline-tables-only');
   } else {
-    defines.push('_GNU_SOURCE', 'LUA_USE_LINUX');
+    defines.push(...host.defines);
     if (basePrefix !== undefined) defines.push('OPENSSL_API_COMPAT=30000');
-    flags.push('-fPIC', '-march=x86-64', '-gdwarf-4');
+    flags.push(...host.flags);
+    if (darwin) {
+      const sdkRoot = process.env.SDKROOT || execFileSync('xcrun', ['--show-sdk-path'], { encoding: 'utf8' }).trim();
+      if (sdkRoot) flags.push('-isysroot', sdkRoot);
+    }
     if (basePrefix === undefined) flags.push(`-I${resolve(LIBBT_DIR)}`);
   }
   flags.push(...defines.map(d => `-D${d}`), ...includes.map(dir => `-I${join(root, dir)}`));
   const layout = execFileSync(probe, [driver, triple, ...flags]);
   const facts = {
     label, cpu, features, luaConfig, layout,
-    crt: wasm ? 'wasi-libc' : 'glibc', osMinimum: wasm ? 'wasip1' : 'linux-gnu',
-    callABI: wasm ? 'wasm32' : 'sysv64', unwindABI: wasm ? 'wasm-exnref' : 'dwarf',
-    loaderABI: wasm ? 'reactor' : 'elf',
+    crt: wasm ? 'wasi-libc' : host.crt, osMinimum: wasm ? 'wasip1' : host.osMinimum,
+    callABI: wasm ? 'wasm32' : host.callABI, unwindABI: wasm ? 'wasm-exnref' : host.unwindABI,
+    loaderABI: wasm ? 'reactor' : host.loaderABI,
   };
   const runtime = ['lib/titan-runtime.a'];
   mkdirSync(join(root, 'lib'), { recursive: true });
@@ -243,27 +306,40 @@ export function createTargetPack(root, label, profile, probe, runtimeDir = resol
     execFileSync(ar, ['rcsD', archive, ...objects]);
     copy(archive, runtime[0]);
   } finally { rmSync(scratch, { recursive: true }); }
-  runtime.push(copy(join(lib, 'liblua.a'), 'lib/liblua.a'));
+  const luaArchive = windows ? 'liblua55.a' : 'liblua.a';
+  runtime.push(copy(join(lib, luaArchive), `lib/${luaArchive}`));
   if (!wasm) {
-    // S0's GCC archive may use ELFCOMPRESS_ZLIB. A WebAssembly-only SDK's
-    // sibling ld.lld lacks zlib; retain all native DWARF uncompressed.
     const backtrace = 'lib/libbacktrace.a';
-    execFileSync(join(bin, 'llvm-objcopy'), ['--decompress-debug-sections',
-      join(lib, 'libbacktrace.a'), join(root, backtrace)]);
-    runtime.push(backtrace);
+    if (linux) {
+      // S0's GCC archive may use ELFCOMPRESS_ZLIB. A WebAssembly-only SDK's
+      // sibling ld.lld lacks zlib; retain all native DWARF uncompressed.
+      execFileSync(join(bin, 'llvm-objcopy'), ['--decompress-debug-sections',
+        join(lib, 'libbacktrace.a'), join(root, backtrace)]);
+      runtime.push(backtrace);
+    } else {
+      runtime.push(copy(join(lib, 'libbacktrace.a'), backtrace));
+    }
+    if (windows && basePrefix !== undefined) {
+      for (const imp of ['libuv.dll.a', 'libllhttp.dll.a', 'libsqlite3.dll.a', 'libssl.dll.a', 'libcrypto.dll.a']) {
+        runtime.push(copy(join(lib, imp), `lib/${imp}`));
+      }
+    }
   }
-  const linker = wasm ? join(wasi, 'bin/wasm-ld') : (process.env.LD_LLD || 'ld.lld');
-  const tools = [driver, cc, ar, linker, wasm ? (process.env.WASM_OPT || 'wasm-opt') : join(bin, 'llvm-objcopy')];
+  const linker = wasm ? join(wasi, `bin/wasm-ld${exe}`)
+    : darwin ? (process.env.LD_LLD || execFileSync('xcrun', ['-f', 'ld'], { encoding: 'utf8' }).trim())
+    : (process.env.LD_LLD || `ld.lld${exe}`);
+  const tools = [driver, cc, ar, linker,
+    wasm ? (process.env.WASM_OPT || `wasm-opt${exe}`) : join(bin, `llvm-objcopy${exe}`)];
   const identity = toolIdentity(tools);
   return writePack(root, facts, {
     profile, identity, sysroot, includes, defines, startup: [], runtime, providers: [], headers: Buffer.concat(headers),
-    linkInputs: wasm ? ['-lc-printscan-long-double', '-lsetjmp', '-lwasi-emulated-process-clocks'] : ['-lm', '-ldl', '-pthread'],
+    linkInputs: wasm ? ['-lc-printscan-long-double', '-lsetjmp', '-lwasi-emulated-process-clocks'] : host.linkInputs,
   });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const [, , dir, label, profile = 'validation'] = process.argv;
-  assert(dir && label, 'usage: node scripts/target_pack.mjs OUTPUT_DIR linux|browser [validation|production]');
+  assert(dir && label, 'usage: node scripts/target_pack.mjs OUTPUT_DIR linux|darwin|windows|browser [validation|production]');
   const root = resolve(dir);
   const scratch = mkdtempSync(join(tmpdir(), 'titan-probe-'));
   try {

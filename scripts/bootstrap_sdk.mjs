@@ -8,13 +8,16 @@ import {chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readF
 import {basename, dirname, join, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {createAbi3Base} from './abi3_base.mjs';
-import {openCompiler, openSeed, providerManifest} from './compiler_seed.mjs';
+import {openCompiler, openSeed, providerManifest, toGuestPath} from './compiler_seed.mjs';
 import {buildLayoutProbe, buildQuery, buildWorker} from './llvm_worker.mjs';
 import {verifySeed} from './seed_integrity.mjs';
 import {sealProviders} from './target_pack.mjs';
 
+const nativeStdlib = 'coroutine uv async timer io fs net ssl url http websocket os path peg string math lua iteration gc test reflect sqlite3 json protobuf transfer thread';
 const stdlib = {
-  linux: 'coroutine uv async timer io fs net ssl url http websocket os path peg string math lua iteration gc test reflect sqlite3 json protobuf transfer thread',
+  linux: nativeStdlib,
+  darwin: nativeStdlib,
+  windows: nativeStdlib,
   browser: 'test coroutine gc math iteration reflect json protobuf transfer peg string url path browser async timer os io fs lua sqlite3 http websocket thread',
 };
 const compiler = ('source diagnostic sha256 target syntax parser cmodel bridge clang types checker analysis abi tir verifier ' +
@@ -34,7 +37,7 @@ export function files(root) {
   const names = [];
   const walk = prefix => {
     for (const entry of readdirSync(join(root, prefix), {withFileTypes: true})) {
-      const path = join(prefix, entry.name);
+      const path = prefix ? `${prefix}/${entry.name}` : entry.name;
       if (entry.isDirectory()) walk(path);
       else {
         assert(entry.isFile(), `not an ordinary file: ${join(root, path)}`);
@@ -55,18 +58,25 @@ export function snapshot(root) {
 // and copied into a source distribution. Do not traverse an SDK or a cache.
 export function sourceFiles() {
   const result = ['LICENSE', 'THIRD_PARTY_NOTICES.md', 'titan-0.7.0-1.rockspec', 'titan-browser-0.7.0-1.rockspec',
-    'vendor/libuv/libuv-1.53.0-spawn-close.patch', 'vendor/libbacktrace/dependencies.tsv',
-    'vendor/windows-native/dependencies.tsv', 'lua-5.5.1/Makefile', 'lua-5.5.1/README.md',
+    'vendor/libuv/libuv-1.53.0-spawn-close.patch', 'vendor/libuv/libuv-1.53.0-windows-write-reentry.patch',
+    'vendor/libbacktrace/dependencies.tsv', 'vendor/libbacktrace/libbacktrace-0b9b49c-alloc-growth.patch',
+    'vendor/libbacktrace/libbacktrace-0b9b49c-windows-images.patch',
+    'vendor/lua/lua-5.5.1-windows.manifest', 'vendor/lua/lua-5.5.1-windows.rc',
+    'vendor/windows-compiler/titanc.manifest', 'vendor/windows-compiler/titanc.rc',
+    'vendor/windows-native/CMakeLists.txt', 'vendor/windows-native/dependencies.tsv',
+    'lua-5.5.1/Makefile', 'lua-5.5.1/README.md',
     'lua-5.5.1/tools/install-browser.sh', 'lua-5.5.1/tools/wasm-target-features.awk'];
   for (const script of ['abi3.mk', 'abi3_base.mjs', 'bootstrap_stage.mjs', 'bootstrap_sdk.mjs', 'pack_source_rocks.mjs',
     'bootstrap_inputs.tsv', 'bootstrap_mirror.lua', 'browser_imports.lua', 'lua_browser.sh', 'compiler_seed.mjs',
     'compiler_link.mjs', 'llvm_worker.mjs', 'provider_support.mjs', 'target_pack.mjs', 'seed_integrity.mjs',
-    'seed_manifest.lua', 'titan_install.lua', 'titan-install', 'titan-uninstall', 'titan-dts-gen', 'titan_support_exports.map']) {
+    'seed_manifest.lua', 'titan_install.lua', 'titan-install', 'titan-uninstall', 'titan-dts-gen',
+    'titan_support_exports.map', 'WindowsLibbacktraceAllocator.pm', 'prepare_windows_native.pl',
+    'windows_build_profile.sh', 'build_windows_native.sh', 'build_windows_libbacktrace.sh', 'windows_openssl.sh']) {
     result.push('scripts/' + script);
   }
   result.push('titan-compiler/dts.lua', 'titan-compiler/path.lua');
   const select = (root, pattern) => {
-    for (const name of files(root)) if (pattern.test(name)) result.push(join(root, name));
+    for (const name of files(root)) if (pattern.test(name)) result.push(`${root}/${name}`);
   };
   for (const name of ['bootstrap/s1', 'titan', 'src/titan-compiler']) select(name, /\.(?:titan|h)$/);
   select('src/bridge', /\.(?:cpp|hpp|c|h)$/);
@@ -203,6 +213,14 @@ function verifyNames(names, expected) {
 
 async function audit(runner, pack, root, name, modules, planned, approved, onTransfer) {
   const archive = join(root, name + '.a');
+  const dll = join(root, name + '.dll');
+  if (!existsSync(archive) && existsSync(dll)) {
+    // Windows publishes DLL-only providers; objects.check_provider accepts
+    // planned members only for archives, matching host.native.titan.
+    const inputs = new Map([[dll, readFileSync(dll)]]);
+    verifyNames(await runner.inspect({pack, root, inputs, approved, onTransfer}), modules);
+    return;
+  }
   const inputs = new Map([[archive, readFileSync(archive)]]);
   const request = {pack, root, inputs, approved, onTransfer};
   verifyNames(await runner.inspect({...request, planned}), modules);
@@ -220,6 +238,9 @@ export class Destination {
   constructor(root, target, profile, producer) {
     this.root = root;
     this.browser = target === 'browser';
+    this.linux = target === 'linux';
+    this.darwin = target === 'darwin';
+    this.windows = target === 'windows';
     this.target = target;
     this.profile = profile;
     this.producer = producer;
@@ -241,8 +262,8 @@ export class Destination {
   }
 
   async open(distfiles) {
-    const {root, producer, browser} = this;
-    assert(['linux', 'browser'].includes(this.target));
+    const {root, producer, browser, linux, darwin, windows} = this;
+    assert(['linux', 'darwin', 'windows', 'browser'].includes(this.target));
     assert.equal([producer.image, producer.seed, producer.native].filter(Boolean).length, 1, 'select exactly one producer');
     const host = dir(join(root, 'host'));
     if (producer.seed) verifySeed(join(producer.seed, 'bundle'), join(producer.seed, 'manifest.json'), producer.lock);
@@ -255,21 +276,32 @@ export class Destination {
     this.pack = pack;
     cpSync(pack, this.sdk, {recursive: true});
     put(join(this.sdk, 'build-profile'), this.profile + '\n');
-    const bindir = text('llvm-config', ['--bindir']);
-    const clang = join(bindir, 'clang');
+    const exe = process.platform === 'win32' ? '.exe' : '';
+    const bindir = text(process.env.LLVM_CONFIG || 'llvm-config', ['--bindir']);
+    const clang = join(bindir, `clang${exe}`);
+    const ar = join(bindir, `llvm-ar${exe}`);
     this.toolInventory = inventoryTools([this.worker, query, layout]);
-    this.tools = {query, clang, resources: text(clang, ['-print-resource-dir']),
-      systemIncludes: browser ? [] : ['/usr/include/x86_64-linux-gnu', '/usr/include'].filter(existsSync)};
+    const systemIncludes = browser ? []
+      : linux ? ['/usr/include/x86_64-linux-gnu', '/usr/include'].filter(existsSync)
+      : darwin ? [join(process.env.SDKROOT || text('xcrun', ['--show-sdk-path']), 'usr/include')].filter(existsSync)
+      : [join(process.env.MINGW_PREFIX || 'C:/msys64/clang64', 'include')].filter(existsSync);
+    const opensslMeta = !browser ? JSON.parse(readFileSync(join(root, 'inputs/openssl.json'), 'utf8')) : null;
+    this.tools = {query, clang, ar, resources: text(clang, ['-print-resource-dir']), systemIncludes,
+      ...(darwin && opensslMeta?.libDirs?.length ? {extraLinkFlags: opensslMeta.libDirs} : {})};
     if (browser) {
       assert.match(text(process.env.WASM_OPT, ['--version']), /\bversion 133\b/);
       for (const name of browserAssets) copy(join('titan-runtime/browser', name), join(this.sdk, name));
       copy(join(base, 'lib/titan-browser/0.7/titan-sqlite3-service.wasm'), join(this.sdk, 'titan-sqlite3-service.wasm'));
       this.tools.sdk = this.sdk;
     } else {
-      const support = 'lib/lua/5.5/titan.so';
+      const support = `lib/lua/5.5/titan.${windows ? 'dll' : 'so'}`;
       copy(join(base, support), join(this.prefix, support));
       const helpers = join(this.prefix, 'libexec/titan/0.7');
       for (const tool of [this.worker, query]) copy(tool, join(helpers, basename(tool)));
+      if (windows) {
+        const winDlls = ['libuv-1.dll', 'libllhttp-9.4.dll', 'libsqlite3-0.dll', ...opensslMeta.dlls];
+        for (const dll of winDlls) copy(join(base, 'bin', dll), join(this.prefix, 'bin', dll));
+      }
     }
     if (producer.image) {
       assert(browser && !producer.seed && !producer.native, 'S1 may only produce W2');
@@ -277,14 +309,15 @@ export class Destination {
     } else if (producer.seed) {
       this.runner = await openCompiler(join(producer.seed, 'bundle'), join(producer.seed, 'manifest.json'), producer.lock, this.worker);
     } else {
-      const driver = join(producer.native, 'bin/titanc');
+      const driver = join(producer.native, `bin/titanc${exe}`);
       const empty = dir(join(root, 'empty'));
+      const lld = linux ? (process.env.LD_LLD || 'ld.lld') : (process.env.LD_LLD || '');
       this.native = (args, cwd) => runNative(driver, ['--target-pack', pack, ...args], {cwd, env: {
         ...process.env, TITAN_ROOT: empty, TITAN_PATH_0_7: empty, TITAN_BROWSER_SDK: this.sdk,
-        TITAN_CLANG: clang, TITAN_AR: join(bindir, 'llvm-ar'), TITAN_LLD: process.env.LD_LLD || 'ld.lld',
+        TITAN_CLANG: clang, TITAN_AR: ar, TITAN_LLD: lld,
         TITAN_CLANG_RESOURCES: this.tools.resources, TITAN_SYSTEM_INCLUDES: this.tools.systemIncludes.join(';'),
         TITAN_LLVM_WORKER: this.worker, TITAN_CLANG_WORKER: query,
-        LUA_CPATH_5_5: join(producer.native, 'lib/lua/5.5/?.so'),
+        LUA_CPATH_5_5: join(producer.native, `lib/lua/5.5/?.${windows ? 'dll' : 'so'}`),
       }});
     }
   }
@@ -295,12 +328,15 @@ export class Destination {
     const src = dir(join(cwd, tree));
     for (const [name, path] of sources) copy(path, join(src, name));
     const out = join(cwd, 'out');
+    const pathArg = p => this.runner ? toGuestPath(p) : p;
     const flags = ['--no-source-records', '-t', tree];
     if (this.ir) flags.push('--emit-llvm');
-    if (this.layers.length) flags.push('--binary-root', this.providers);
+    if (this.layers.length) flags.push('--binary-root', pathArg(this.providers));
     if (support) {
-      flags.push('--provider-support', join(this.base.support, 'provider.tps'));
-      if (!this.browser) for (const name of ['ssl', 'crypto', 'rt']) flags.push('--export-lib', name);
+      flags.push('--provider-support', pathArg(join(this.base.support, 'provider.tps')));
+      if (this.linux) for (const name of ['ssl', 'crypto', 'rt']) flags.push('--export-lib', name);
+      else if (this.darwin) for (const name of ['ssl', 'crypto']) flags.push('--export-lib', name);
+      else if (this.windows) flags.push('--export-lib', 'ws2_32');
     }
     if (this.runner) {
       const inputs = new Map();
@@ -312,15 +348,22 @@ export class Destination {
       const {files: products, planned} = library ? await this.runner.provider(request) : {files: await this.runner(request)};
       for (const [path, data] of products) {
         const name = path.slice('/out/'.length);
-        if (library ? name === tag + '.a' || name === tag + '.so' : !name.includes('/') && !name.startsWith('.')) {
+        if (library ? name === tag + '.a' || name === tag + '.so' || name === tag + '.dll'
+            : !name.includes('/') && !name.startsWith('.')) {
           put(join(out, name), data);
         }
         if (this.ir && name.endsWith('.ll')) put(join(this.root, 'ir', tag, name), data);
       }
       return {out, planned};
     }
+    const extraNative = [];
+    if (this.darwin && this.tools.extraLinkFlags) {
+      for (const flag of this.tools.extraLinkFlags) {
+        if (flag.startsWith('-L')) extraNative.push('-L', flag.slice(2));
+      }
+    }
     const argv = args.map(arg => arg.startsWith('/out/') ? join(out, arg.slice(5)) : arg);
-    this.native(['-o', out, ...flags, ...argv], cwd);
+    this.native(['-o', out, ...flags, ...extraNative, ...argv], cwd);
     if (this.ir) for (const name of files(out)) if (name.endsWith('.ll')) copy(join(out, name), join(this.root, 'ir', tag, name));
     return {out};
   }
@@ -329,7 +372,7 @@ export class Destination {
     console.log(`${this.target}: compiling ${name} (${modules.length} roots)`);
     const sources = files(subtree).filter(path => /\.(?:titan|h)$/.test(path)).map(path => [join(name, path), join(subtree, path)]);
     const {out, planned} = await this.compile(name, 'src', sources, ['--source-first', ...modules], true, support);
-    const names = this.browser ? [name + '.a'] : [name + '.a', name + '.so'];
+    const names = this.browser ? [name + '.a'] : this.windows ? [name + '.dll'] : [name + '.a', name + '.so'];
     const planDir = join(this.root, 'plans', name);
     let plan;
     if (this.runner) {
@@ -349,13 +392,17 @@ export class Destination {
         const {stderr} = this.native(['--check-provider', '-v', '--provider-root', out, ...args], out);
         verifyNames([...stderr.matchAll(/^checked (.+)$/gm)].map(hit => hit[1]), modules);
       };
-      const members = plan.flatMap(member => {
-        const file = join(baseline, 'plans', name, member.name);
-        assert.deepEqual(row(member.name, readFileSync(file)), member, 'changed reference plan');
-        return ['--planned-member', file];
-      });
-      check([...members, '--', join(out, names[0])]);
-      if (!this.browser) check(['--', ...names.map(file => join(out, file))]);
+      if (this.windows) {
+        check(['--', join(out, names[0])]);
+      } else {
+        const members = plan.flatMap(member => {
+          const file = join(baseline, 'plans', name, member.name);
+          assert.deepEqual(row(member.name, readFileSync(file)), member, 'changed reference plan');
+          return ['--planned-member', file];
+        });
+        check([...members, '--', join(out, names[0])]);
+        if (!this.browser) check(['--', ...names.map(file => join(out, file))]);
+      }
     }
     put(join(this.root, 'plans', name + '.json'), JSON.stringify(plan) + '\n');
     for (const file of names) {
@@ -367,8 +414,8 @@ export class Destination {
 
   async program(tag, sources, main, program, shared = false) {
     const {out} = await this.compile(tag, 'tools', sources,
-      ['--exe', `/out/${program}`, ...(this.browser || shared ? [] : ['--static']), main], false);
-    if (!this.browser) chmodSync(join(out, program), 0o755);
+      ['--exe', `/out/${program}`, ...(this.browser || this.windows || shared ? [] : ['--static']), main], false);
+    if (!this.browser && !this.windows) chmodSync(join(out, program), 0o755);
     return join(out, program);
   }
 
@@ -392,12 +439,33 @@ function inventoryTools(paths) {
 }
 
 function launcher(stage) {
-  const start = join(dir(join(stage.prefix, 'bin')), 'titanc');
-  execFileSync(stage.tools.clang, ['-std=c11', '-D_GNU_SOURCE', '-DLUA_USE_LINUX', '-DTITAN_BUILD_ABI3',
-    '-ffunction-sections', '-fdata-sections', '-Wl,--gc-sections',
-    process.env.LD_LLD ? `--ld-path=${process.env.LD_LLD}` : '-fuse-ld=lld', '-O2',
-    `-I${stage.pack}/include/runtime`, `-I${stage.pack}/include/lua`, 'tools/titanc_start.c',
-    join(stage.pack, 'lib/titan-runtime.a'), join(stage.pack, 'lib/liblua.a'), '-lm', '-ldl', '-o', start]);
+  const start = join(dir(join(stage.prefix, 'bin')), stage.windows ? 'titanc.exe' : 'titanc');
+  if (stage.windows) {
+    const res = join(dir(join(stage.root, 'launcher')), 'titanc.res');
+    execFileSync(join(dirname(stage.tools.clang), 'llvm-rc.exe'),
+      ['/FO', res, resolve('vendor/windows-compiler/titanc.rc')], {cwd: resolve('vendor/windows-compiler')});
+    execFileSync(stage.tools.clang, ['-std=c11', '-municode', '-DLUA_BUILD_AS_DLL',
+      '-DLUAI_FUNC=__declspec(dllimport) extern', '-DLUAI_DDEC(dec)=__declspec(dllimport) extern dec',
+      '-DLUAI_DDEF=', '-DTITAN_BUILD_ABI3', '-ffunction-sections', '-fdata-sections', '-Wl,--gc-sections', '-O2',
+      `-I${stage.pack}/include/runtime`, `-I${stage.pack}/include/lua`, 'tools/titanc_start.c', res,
+      join(stage.pack, 'lib/titan-runtime.a'), join(stage.pack, 'lib/liblua55.a'), '-lm', '-o', start]);
+    const env = {PATH: join(stage.base.base, 'bin'), SystemRoot: process.env.SystemRoot || 'C:\\Windows'};
+    assert.equal(resolve(text(start, ['--print-root'], {env})).toLowerCase(), resolve(stage.prefix).toLowerCase());
+    assert.match(runNative(start, [''], {env}, 1).stderr, /cannot start '[^']*\\titanc-driver\.exe'/);
+    return;
+  }
+  if (stage.darwin) {
+    execFileSync(stage.tools.clang, ['-std=c11', '-D_DARWIN_C_SOURCE', '-DLUA_USE_MACOSX', '-DTITAN_BUILD_ABI3',
+      '-ffunction-sections', '-fdata-sections', '-Wl,-dead_strip', '-O2',
+      `-I${stage.pack}/include/runtime`, `-I${stage.pack}/include/lua`, 'tools/titanc_start.c',
+      join(stage.pack, 'lib/titan-runtime.a'), join(stage.pack, 'lib/liblua.a'), '-lm', '-o', start]);
+  } else {
+    execFileSync(stage.tools.clang, ['-std=c11', '-D_GNU_SOURCE', '-DLUA_USE_LINUX', '-DTITAN_BUILD_ABI3',
+      '-ffunction-sections', '-fdata-sections', '-Wl,--gc-sections',
+      process.env.LD_LLD ? `--ld-path=${process.env.LD_LLD}` : '-fuse-ld=lld', '-O2',
+      `-I${stage.pack}/include/runtime`, `-I${stage.pack}/include/lua`, 'tools/titanc_start.c',
+      join(stage.pack, 'lib/titan-runtime.a'), join(stage.pack, 'lib/liblua.a'), '-lm', '-ldl', '-o', start]);
+  }
   // --print-root must work before there is a sibling, a provider or a PATH
   // from which to load one. Every other invocation needs the private driver.
   const env = {PATH: dir(join(stage.root, 'empty'))};
@@ -406,8 +474,9 @@ function launcher(stage) {
 }
 
 function checkLua(stage) {
-  const lua = process.env.LUA || 'lua';
-  const script = `package.path = ''; package.cpath = arg[1] .. '/lib/lua/5.5/?.so'
+  const lua = process.env.LUA || (stage.windows ? 'lua.exe' : 'lua');
+  const ext = stage.windows ? 'dll' : 'so';
+  const script = `package.path = ''; package.cpath = arg[1] .. '/lib/lua/5.5/?.${ext}'
     require 'titan'
     local syntax = require 'titan-compiler.syntax'
     local name, required = syntax.normalize_import('string.titan')
@@ -415,8 +484,11 @@ function checkLua(stage) {
     assert(type(require('titan-compiler.driver').open) == 'function')
     collectgarbage('collect')
     assert(require('titan-compiler.syntax') == syntax)`;
-  execFileSync(lua, ['-E', '-', stage.prefix], {input: script,
-    env: {PATH: join(stage.root, 'empty'), LD_BIND_NOW: '1', TITAN_PATH_0_7: stage.sdk}});
+  const env = {PATH: stage.windows ? `${join(stage.prefix, 'bin')};${join(stage.base.base, 'bin')}` : join(stage.root, 'empty'),
+    TITAN_PATH_0_7: stage.sdk};
+  if (stage.linux) env.LD_BIND_NOW = '1';
+  if (stage.windows && process.env.SystemRoot) env.SystemRoot = process.env.SystemRoot;
+  execFileSync(lua, ['-E', '-', stage.prefix], {input: script, env});
 }
 
 async function checkDestination(stage, locked) {
@@ -449,17 +521,24 @@ end\n`;
     await runBrowser(join(app, 'run.mjs'), 37);
   } else {
     checkLua(stage);
-    const tool = join(prefix, 'bin/titanc');
-    const linker = process.env.LD_LLD || process.env.PATH.split(':').map(dir => join(dir, 'ld.lld')).find(existsSync);
-    assert(linker, 'native destination requires LLD');
-    const env = {PATH: dir(join(root, 'empty')), HOME: process.env.HOME, TMPDIR: process.env.TMPDIR,
+    const exeExt = stage.windows ? '.exe' : '';
+    const tool = join(prefix, `bin/titanc${exeExt}`);
+    const linker = stage.linux
+      ? (process.env.LD_LLD || process.env.PATH.split(':').map(dir => join(dir, 'ld.lld')).find(existsSync))
+      : (process.env.LD_LLD || '');
+    if (stage.linux) assert(linker, 'native Linux destination requires LLD');
+    const emptyPath = dir(join(root, 'empty'));
+    const runPath = stage.windows ? `${join(prefix, 'bin')};${join(stage.base.base, 'bin')}` : emptyPath;
+    const env = {PATH: runPath, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR,
       TITAN_CLANG: stage.tools.clang, TITAN_CLANG_RESOURCES: stage.tools.resources,
       TITAN_SYSTEM_INCLUDES: stage.tools.systemIncludes.join(';'), TITAN_LLD: linker,
-      TITAN_AR: join(dirname(stage.tools.clang), 'llvm-ar')};
-    for (const mode of ['static', 'dynamic']) {
-      const exe = join(app, mode, 'run');
+      TITAN_AR: stage.tools.ar,
+      ...(stage.windows && process.env.SystemRoot ? {SystemRoot: process.env.SystemRoot} : {})};
+    for (const mode of stage.windows ? ['dynamic'] : ['static', 'dynamic']) {
+      const exe = join(app, mode, `run${exeExt}`);
       runNative(tool, ['-t', '.', '-o', mode, ...(mode === 'static' ? ['--static'] : []), '--exe', exe, 'main'], {env, cwd: app});
-      const execution = {cwd: app, env: {PATH: env.PATH, TITAN_PATH_0_7: sdk}};
+      const execution = {cwd: app, env: {PATH: runPath, TITAN_PATH_0_7: sdk,
+        ...(stage.windows && process.env.SystemRoot ? {SystemRoot: process.env.SystemRoot} : {})}};
       runNative(exe, [], execution, 37);
       const strict = runNative(exe, ['--bad-tag'], execution, 1).stderr;
       assert.match(strict, /expected (?:an )?integer/);
@@ -478,7 +557,7 @@ export async function buildSdk(root, target, profile, distfiles, producer) {
   await stage.open(distfiles);
   await stage.library('titan', stdlib[target].split(' ').map(name => `titan.${name}`), true);
   await stage.library('titan-compiler', compiler, false);
-  const tool = stage.browser ? 'compiler.mjs' : 'titanc-driver';
+  const tool = stage.browser ? 'compiler.mjs' : stage.windows ? 'titanc-driver.exe' : 'titanc-driver';
   const sources = files('tools').filter(name => name.endsWith('.titan')).map(name => [name, join('tools', name)]);
   const program = await stage.program('compiler', sources, stage.browser ? 'titanc_runner' : 'titanc', tool);
   let locked;
@@ -511,11 +590,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     assert.equal(job.source, sourceDigest(), 'the selected stage sources differ from the bootstrap inventory');
   } else {
     assert(action === 'build' && output && /^[a-f0-9]{64}$/.test(digest),
-      'usage: bootstrap_sdk.mjs build linux|browser NEW_DIR EXPECTED_SEED_SHA256');
+      'usage: bootstrap_sdk.mjs build native|linux|darwin|windows|browser NEW_DIR EXPECTED_SEED_SHA256');
+    const resolvedTarget = input === 'native'
+      ? (process.platform === 'darwin' ? 'darwin' : process.platform === 'win32' ? 'windows' : 'linux')
+      : input;
     const root = resolve(output);
     dir(dirname(root));
     mkdirSync(root, {mode: 0o700});
-    job = {root, target: input, profile: process.env.TITAN_BUILD_PROFILE || 'production', source: sourceDigest(),
+    job = {root, target: resolvedTarget, profile: process.env.TITAN_BUILD_PROFILE || 'production', source: sourceDigest(),
       distfiles: resolve('distfiles'), producer: {seed: resolve('bootstrap/verified'), lock: digest}};
   }
   const {root, target, profile, distfiles, producer} = job;

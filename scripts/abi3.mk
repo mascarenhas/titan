@@ -8,25 +8,41 @@ ABI3_OUTPUT ?= .abi3
 ABI3_BUILDER ?= scripts/bootstrap_sdk.mjs
 export TITAN_BUILD_PROFILE TITAN_JOBS
 
+ifeq ($(OS),Windows_NT)
+  SHELL := bash.exe
+  ABI3_NATIVE_LABEL := windows
+  ABI3_SUPPORT_EXT := dll
+else
+  ABI3_HOST_OS := $(shell uname -s)
+  ifeq ($(ABI3_HOST_OS),Darwin)
+    ABI3_NATIVE_LABEL := darwin
+  else ifneq (,$(filter MINGW% MSYS% CYGWIN%,$(ABI3_HOST_OS)))
+    ABI3_NATIVE_LABEL := windows
+  else
+    ABI3_NATIVE_LABEL := linux
+  endif
+  ABI3_SUPPORT_EXT := $(if $(filter windows,$(ABI3_NATIVE_LABEL)),dll,so)
+endif
+
 .PHONY: all browser-sdk install install-browser-sdk bootstrap-full bootstrap-check bootstrap-update
-all: private label := linux
+all: private label := $(ABI3_NATIVE_LABEL)
 browser-sdk: private label := browser
 all browser-sdk:
 	@test -n "$(SEED_SHA256)" || { echo 'Missing seed lock: use a verified source rock or make bootstrap-full' >&2; exit 1; }
 	LUA="$(ROCK_LUA)" "$(TITAN_NODE)" "$(ABI3_BUILDER)" build "$(label)" "$(ABI3_OUTPUT)/$(label)" "$(SEED_SHA256)"
 
-install: private label := linux
+install: private label := $(ABI3_NATIVE_LABEL)
 install-browser-sdk: private label := browser
 install install-browser-sdk:
 	@test -n "$(INST_PREFIX)" && test -s "$(ABI3_OUTPUT)/$(label)/receipt.json"
 	mkdir -p "$(INST_PREFIX)/installer" "$(INST_PREFIX)/titan-sdk"
 	install -m 0644 scripts/titan_install.lua "$(INST_PREFIX)/installer/titan_install.lua"
 	cp -R "$(ABI3_OUTPUT)/$(label)/prefix/." "$(INST_PREFIX)/titan-sdk/"
-	@if test "$(label)" = linux; then \
+	@if test "$(label)" != browser; then \
 	  set -e; test -n "$(INST_BINDIR)" && test -n "$(INST_LIBDIR)"; \
 	  mkdir -p "$(INST_BINDIR)" "$(INST_LIBDIR)"; \
 	  install -m 0755 scripts/titan-install scripts/titan-uninstall "$(INST_BINDIR)/"; \
-	  mv "$(INST_PREFIX)/titan-sdk/lib/lua/5.5/titan.so" "$(INST_LIBDIR)/titan.so"; \
+	  mv "$(INST_PREFIX)/titan-sdk/lib/lua/5.5/titan.$(ABI3_SUPPORT_EXT)" "$(INST_LIBDIR)/titan.$(ABI3_SUPPORT_EXT)"; \
 	  rmdir "$(INST_PREFIX)/titan-sdk/lib/lua/5.5" "$(INST_PREFIX)/titan-sdk/lib/lua"; \
 	else \
 	  set -e; test -n "$(INST_BINDIR)" && test -n "$(INST_LUADIR)"; \

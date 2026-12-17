@@ -128,21 +128,36 @@ export function auditRocks(rocks, seed, lock, rehearsal = false) {
 }
 
 function rockTools(root, prefix, mirror) {
+  const win = process.platform === 'win32';
+  const exe = win ? '.exe' : '';
+  const sep = win ? ';' : ':';
   const home = dir(join(root, 'home'));
-  const lua = join(prefix, 'bin/lua');
-  const env = {HOME: home, TMPDIR: dir(join(root, 'tmp')), XDG_CACHE_HOME: dir(join(home, 'cache')),
-    PATH: `${prefix}/bin:${process.env.BOOTSTRAP_PATH || '/usr/bin:/bin'}`, TZ: 'UTC', LC_ALL: 'C',
+  const tmp = dir(join(root, 'tmp'));
+  const lua = join(prefix, `bin/lua${exe}`);
+  const env = {HOME: home, TMPDIR: tmp, XDG_CACHE_HOME: dir(join(home, 'cache')),
+    PATH: `${join(prefix, 'bin')}${sep}${process.env.BOOTSTRAP_PATH || (win ? process.env.PATH : '/usr/bin:/bin')}`,
+    TZ: 'UTC', LC_ALL: 'C',
     SOURCE_DATE_EPOCH: process.env.SOURCE_DATE_EPOCH || '0', TITAN_JOBS: process.env.TITAN_JOBS || '4',
     TITAN_BUILD_PROFILE: process.env.TITAN_BUILD_PROFILE || 'production', TITAN_NODE: process.execPath,
     GIT_ALLOW_PROTOCOL: 'file', GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0'};
-  for (const name of ['LD_LLD', 'OPENSSL_PKG_CONFIG']) if (process.env[name]) env[name] = resolve(process.env[name]);
+  for (const name of ['LD_LLD', 'OPENSSL_PKG_CONFIG', 'LLVM_CONFIG', 'SDKROOT']) {
+    if (process.env[name]) env[name] = resolve(process.env[name]);
+  }
+  if (win) {
+    env.TEMP = tmp;
+    env.TMP = tmp;
+    for (const name of ['SystemRoot', 'WINDIR', 'COMSPEC', 'PATHEXT', 'USERPROFILE',
+      'MSYSTEM', 'MINGW_PREFIX', 'OPENSSL_PREFIX']) {
+      if (process.env[name]) env[name] = process.env[name];
+    }
+  }
   const browser = {...env};
   for (const name of ['WASI_SDK_PATH', 'WASM_OPT', 'BINARYEN_ROOT']) if (process.env[name]) browser[name] = resolve(process.env[name]);
   const invoke = (args, cwd, portable = false) => {
     const fd = openSync(join(root, 'luarocks.log'), 'a');
     try {
       writeFileSync(fd, JSON.stringify({cwd, args}) + '\n');
-      execFileSync(join(prefix, 'bin/luarocks'), ['--lua-version', '5.5', '--lua-dir', prefix, '--tree', prefix,
+      execFileSync(join(prefix, `bin/luarocks${exe}`), ['--lua-version', '5.5', '--lua-dir', prefix, '--tree', prefix,
         '--only-server', pathToFileURL(mirror).href, ...args], {cwd, env: portable ? browser : env, stdio: ['ignore', fd, fd]});
     } finally { closeSync(fd); }
   };
@@ -159,8 +174,15 @@ function installBoth(output, prefix, tools, rows, rehearsal) {
     const sdk = join(prefix, 'lib', pkg, '0.7');
     const list = readFileSync(join(sdk, 'sdk-files'), 'utf8').trimEnd().split('\n');
     assert.deepEqual(list, [...new Set(list)].sort());
-    for (const name of ['target.tpk', 'lib/titan-runtime.a', 'lib/liblua.a', 'titan.a', 'titan-compiler.a',
-      ...(browser ? ['titan-browser-run', 'titan-sqlite3-service.wasm'] : ['titan.so', 'titan-compiler.so'])]) {
+    const win = process.platform === 'win32';
+    const expectedAssets = browser
+      ? ['target.tpk', 'lib/titan-runtime.a', 'lib/liblua.a', 'titan.a', 'titan-compiler.a',
+        'titan-browser-run', 'titan-sqlite3-service.wasm']
+      : win
+      ? ['target.tpk', 'lib/titan-runtime.a', 'lib/liblua55.a', 'titan.dll', 'titan-compiler.dll']
+      : ['target.tpk', 'lib/titan-runtime.a', 'lib/liblua.a', 'titan.a', 'titan-compiler.a',
+        'titan.so', 'titan-compiler.so'];
+    for (const name of expectedAssets) {
       assert(list.includes(`lib/${pkg}/0.7/${name}`), 'unowned SDK asset: ' + name);
     }
     const payload = join(prefix, 'lib/luarocks/rocks-5.5', pkg, version, 'titan-sdk');
@@ -168,12 +190,15 @@ function installBoth(output, prefix, tools, rows, rehearsal) {
       assert(readFileSync(join(payload, name)).equals(readFileSync(join(prefix, name))), 'post-install changed ' + name);
     }
     if (!browser) {
+      const ext = win ? 'dll' : 'so';
       const check = rehearsal ? `assert(require('titan-compiler.scanner').digit(53) == 5)` :
         `assert(type(require('titan-compiler.driver').open) == 'function')`;
-      execFileSync(tools.lua, ['-E', '-', prefix], {cwd: tools.env.TMPDIR, env: {HOME: tools.env.HOME, PATH: '/usr/bin:/bin',
-        TITAN_PATH_0_7: sdk}, input: `package.path=''; package.cpath=arg[1]..'/lib/lua/5.5/?.so'; require 'titan'; ${check}`});
+      const runPath = win ? join(prefix, 'bin') : '/usr/bin:/bin';
+      execFileSync(tools.lua, ['-E', '-', prefix], {cwd: tools.env.TMPDIR, env: {HOME: tools.env.HOME, PATH: runPath,
+        TITAN_PATH_0_7: sdk}, input: `package.path=''; package.cpath=arg[1]..'/lib/lua/5.5/?.${ext}'; require 'titan'; ${check}`});
       if (!rehearsal) {
-        const root = execFileSync(join(prefix, 'bin/titanc'), ['--print-root'], {env: {PATH: ''}, encoding: 'utf8'});
+        const root = execFileSync(join(prefix, win ? 'bin/titanc.exe' : 'bin/titanc'), ['--print-root'],
+          {env: {PATH: win ? join(prefix, 'bin') : ''}, encoding: 'utf8'});
         assert.equal(realpathSync(root.trim()), prefix);
       }
     } else {
@@ -191,7 +216,9 @@ async function pack(output, seed, lock, distfiles, prefix, mirror, rehearsal) {
   const proof = rehearsal ? undefined : lock;
   if (rehearsal) verifySeed(join(seed, 'bundle'), join(seed, 'manifest.json'), lock);
   else lock = (await verifyProof(seed, proof)).manifest;
-  for (const path of ['bin/titanc', 'lib/lua/5.5/titan.so', 'lib/titan', 'lib/titan-browser']) {
+  const win = process.platform === 'win32';
+  for (const path of [win ? 'bin/titanc.exe' : 'bin/titanc', `lib/lua/5.5/titan.${win ? 'dll' : 'so'}`,
+    'lib/titan', 'lib/titan-browser']) {
     assert(!lstatSync(join(prefix, path), {throwIfNoEntry: false}), `use a fresh LuaRocks prefix: ${path} already exists`);
   }
   mkdirSync(output, {mode: 0o700});
@@ -259,9 +286,13 @@ function main(_: {string}):integer
   ${stage.browser ? '' : 'if uv.version() ~= 0x013500 or sql.version() ~= 3054001 or http.get() ~= "GET" then return 2 end'}
   return d.value(s.digit(51),s.digit(55))
 end\n`);
-  const exe = await stage.program('consumer', [['app.titan', app]], 'app', stage.browser ? 'run.mjs' : 'run');
+  const exeName = stage.browser ? 'run.mjs' : stage.windows ? 'run.exe' : 'run';
+  const exe = await stage.program('consumer', [['app.titan', app]], 'app', exeName);
   if (stage.browser) await runBrowser(exe, 37);
-  else {
+  else if (stage.windows) {
+    const winEnv = {PATH: `${join(stage.prefix, 'bin')};${join(stage.base.base, 'bin')}`, TITAN_PATH_0_7: stage.providers};
+    assert.equal(spawnSync(exe, [], {env: winEnv, stdio: 'inherit'}).status, 37);
+  } else {
     assert.equal(spawnSync(exe, [], {env: {PATH: ''}, stdio: 'inherit'}).status, 37);
     const dynamic = await stage.program('dynamic', [['app.titan', app]], 'app', 'run', true);
     assert.equal(spawnSync(dynamic, [], {env: {PATH: '', TITAN_PATH_0_7: stage.providers}, stdio: 'inherit'}).status, 37);

@@ -15,7 +15,7 @@ description = {
    homepage = "https://titan-lang.dev",
    license = "MIT"
 }
-supported_platforms = { "linux" }
+supported_platforms = { "linux", "macosx", "windows" }
 dependencies = {
    "lua ~> 5.5",
    "titan == 0.7.0-1",
@@ -23,7 +23,12 @@ dependencies = {
    "argparse >= 0.7.0"
 }
 hooks = {
-   post_install = '"$(LUA)" "$(PREFIX)/installer/titan_install.lua" publish "$(PREFIX)" "$(SCRIPTS_DIR)/.." "$(LUA_DIR)" "$(LUA_BINDIR)/luarocks"'
+   post_install = '"$(LUA)" "$(PREFIX)/installer/titan_install.lua" publish "$(PREFIX)" "$(SCRIPTS_DIR)/.." "$(LUA_DIR)" "$(LUA_BINDIR)/luarocks"',
+   platforms = {
+      windows = {
+         post_install = '"$(LUA)" "$(PREFIX)/installer/titan_install.lua" publish "$(PREFIX)" "$(SCRIPTS_DIR)/.." "$(LUA_DIR)" "$(LUA_BINDIR)/luarocks.exe"'
+      }
+   }
 }
 build = {
    type = "make",
