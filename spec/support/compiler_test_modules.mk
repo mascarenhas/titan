@@ -21,6 +21,7 @@
 TITAN_COMPILER_TEST_PORTABLE_NATIVE_ONLY_ROOTS := \
 	compiler_tests.depfile_test \
 	compiler_tests.driver_stdlib_test \
+	compiler_tests.execution.cffi_core_native_test \
 	compiler_tests.execution.closures_ffi_file_test \
 	compiler_tests.execution.variadic_deep_test \
 	compiler_tests.path_surface_test
