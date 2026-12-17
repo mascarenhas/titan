@@ -116,7 +116,12 @@ end
 -- Source-only jobs and disposable completions need no binary planning pass.
 local function Job:open(name: string, edge: Import?)
   self.selected[name] = State.visiting()
-  const selection = self.plan[name] or self:load(name, nil, nil, edge == nil and self.probe == nil)
+  local selection = self.plan[name] or self:load(name, nil, nil, edge == nil and self.probe == nil)
+  if self.probe and not (edge and edge.source_required) then
+    case selection
+    when missing() then selection = self.catalog:dormant(name, self.cancel)
+    end
+  end
   case selection
   when missing() then
     self.selected[name] = State.failed()
@@ -317,7 +322,7 @@ function resolve(files: Files, roots: const {string}, destination: target.Target
   for i = 1, #request.roots do current:visit(request.roots[i]) end
   if providers then
     providers:validate(current.bindings, cancel)
-    providers:capture_siblings(current.bindings, catalog.siblings, cancel)
+    providers:capture_archives(current.bindings, catalog.archives)
   end
   checkpoint(cancel)
   return diagnostic.Result.ok({ ordered = current.ordered as const {SourceModule}, bindings = current.bindings as const {Binding},
@@ -344,9 +349,9 @@ function Graph:extend_synthetic(files: Files, name: string, file: source.SourceF
   for k, v in iteration.pairs(base.files.bytes) do captured.bytes[k] = v end
   const owners: {string: string} = {}
   for k, v in iteration.pairs(base.owners) do owners[k] = v end
-  const siblings: {string: Provider} = {}
-  for k, v in iteration.pairs(base.siblings) do siblings[k] = v end
-  const catalog = Catalog(base.roots, base.target, base.overlays, owners, captured, base.options, siblings)
+  const archives: {DormantArchive} = {}
+  for i = 1, #base.archives do archives[i] = base.archives[i] end
+  const catalog = Catalog(base.roots, base.target, base.overlays, owners, captured, base.options, archives)
   const inputs = take(sources(Recording(files, catalog.files), base.roots, base.target.source_label,
                               base.overlays, base.options.installed_source), cancel)
   const current = job(inputs, catalog, cancel, queries, nil, name)
@@ -374,7 +379,7 @@ function Graph:extend_synthetic(files: Files, name: string, file: source.SourceF
   current:visit(name)
   if providers then
     providers:validate(current.bindings, cancel)
-    providers:capture_siblings(current.bindings, catalog.siblings, cancel)
+    providers:capture_archives(current.bindings, catalog.archives)
   end
   checkpoint(cancel)
   return diagnostic.Result.ok({ ordered = current.ordered as const {SourceModule},

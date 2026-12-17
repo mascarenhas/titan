@@ -68,7 +68,29 @@ local record Catalog
   const owners: {string: string}
   const files: Captured
   const options: Options
-  const siblings: {string: Provider}
+  const archives: {DormantArchive}
+end
+
+-- Lazily plan one dormant archive sibling for closed-world completion without
+-- disk/Clang I/O so its public_edges are still checked against the captured catalog.
+local function Catalog:dormant(name: string, cancel: diagnostic.Cancel): Planned
+  for i = 1, #self.archives do
+    checkpoint(cancel)
+    const archive = self.archives[i]
+    case take(archive.image.index:lookup(name), cancel)
+    when public(envelope) then
+      const view = take(metadata.read_public(envelope, name, self.target, metadata.reader(), cancel), cancel)
+      const provider = Provider(view, archive.relative_path, archive.canonical_path, archive.image.digest, false)
+      return Planned.frame(Frame(name, Input.compiled(provider), public_edges(view), {}, {}, 1))
+    end
+  end
+  return Planned.missing()
+catch
+  if not (error is Stop) then raise end
+  case error as Stop
+  when failed(issues) then return Planned.failed(issues)
+  when cancelled() then raise
+  end
 end
 
 local record Probe
@@ -149,11 +171,6 @@ local function Graph:seed(current: Job, owner: string, edits: const {analysis.Ov
     end
     if not changed[module.name] then current.selected[module.name] = State.checked(module) end
   end
-  for name, provider in iteration.pairs(self.catalog.siblings) do
-    if not current.selected[name] and not changed[name] then
-      current.selected[name] = State.compiled(provider)
-    end
-  end
 end
 
 local function Catalog:revision(base: analysis.Analysis, filename: string): source.SourceFile?
@@ -194,7 +211,7 @@ function Graph:complete(request: analysis.CompletionRequest, cancel: diagnostic.
   end
   const probe = Probe(owner, prepared.hole, previous, nil)
   -- Never modify the snapshot during a speculative request.
-  const ephemeral = Catalog(base.roots, base.target, edits, {}, base.files, base.options, base.siblings)
+  const ephemeral = Catalog(base.roots, base.target, edits, {}, base.files, base.options, base.archives)
   const current = job(inputs, ephemeral, cancel, nil, probe)
   self:seed(current, owner, request.overlays)
   current:visit(owner)

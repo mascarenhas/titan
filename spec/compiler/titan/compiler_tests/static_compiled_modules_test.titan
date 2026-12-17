@@ -26,14 +26,6 @@ local record Active end
 function Active:cancelled(): boolean return false end
 local const active = Active()
 
-local record CancelAfter
-  remaining: integer
-end
-function CancelAfter:cancelled(): boolean
-  if self.remaining <= 0 then return true end
-  self.remaining = self.remaining - 1
-  return false
-end
 
 local function issue_label(issue: diagnostic.Issue): string
   case issue.reason
@@ -243,6 +235,7 @@ function CountingFiles:read(filename: string, max_bytes: integer): diagnostic.Re
   const key = path.to_slash(filename)
   self.reads[key] = (self.reads[key] or 0) + 1
   const err? = self.fail_read[key]
+  if err == "cancel" then return diagnostic.Result.cancelled() end
   if err then
     return diagnostic.Result.failed({diagnostic.Issue(diagnostic.Stage.resolve(), diagnostic.Severity.error(),
       diagnostic.Reason.external(filename, "FileAccess", err))})
@@ -301,6 +294,62 @@ function test_captured_catalog_completes_unimported_archive_sibling(_: test.Cont
   const req2 = analysis.CompletionRequest(base, {analysis.Overlay.replace(sf2)}, analysis.Point(canon, 2, #src_prefix + 1))
   const comp2 = expect_ok(g:complete(req2, active))
   test.assert(find_candidate(comp2, "answer") == nil, "source-required .titan import must not complete from binary sibling")
+
+  -- #2370 B2(a): unrelated unsaved overlay must NOT lose captured archive siblings.
+  const un_file = "src/unrelated.titan"
+  const un_canon = path.normalize(un_file)
+  const un_sf = source.SourceFile(un_file, un_canon, "function noop(): integer return 0 end\n", 1)
+  const req_un = analysis.CompletionRequest(base, {analysis.Overlay.replace(sf), analysis.Overlay.replace(un_sf)},
+    analysis.Point(canon, 1, #prefix + 1))
+  const comp_un = expect_ok(g:complete(req_un, active))
+  test.assert(find_candidate(comp_un, "answer") ~= nil, "unrelated overlay must not hide captured sibling")
+
+  -- #2370 B2(b): legitimate source overlay for pkg.sibling overrides dormant binary sibling.
+  const ov_file = "src/pkg/sibling.titan"
+  const ov_canon = path.normalize(ov_file)
+  const ov_sf = source.SourceFile(ov_file, ov_canon, "from_overlay: string = \"hi\"\n", 1)
+  const req_ov = analysis.CompletionRequest(base, {analysis.Overlay.replace(sf), analysis.Overlay.replace(ov_sf)},
+    analysis.Point(canon, 1, #prefix + 1))
+  const comp_ov = expect_ok(g:complete(req_ov, active))
+  test.assert(find_candidate(comp_ov, "from_overlay") ~= nil and find_candidate(comp_ov, "answer") == nil,
+    "source overlay must take precedence over dormant binary sibling")
+
+  -- #2370 B2(c): dormant sibling whose own dependency `dep` is absent from the captured universe
+  -- must NOT complete (doc/implementation/completion.md:145); when `dep` IS carried in the captured
+  -- archive, completion succeeds with zero disk/Clang I/O.
+  const dep_sources = {
+    ["src/dep.titan"] = "record Box n: integer end\n",
+    ["src/pkg/api.titan"] = "function ping(): integer return 1 end\n",
+    ["src/pkg/sibling.titan"] = 'local d = import "dep"\ntype Stored = d.Box\nfunction answer(): d.Box return d.Box(1) end\n',
+  }
+  const missing_dep_a = compile_archive(spec, dep_sources, {"pkg.api", "pkg.sibling"})
+  const store_miss = CountingFiles(resolver.memory({
+    ["bin/pkg.a"] = missing_dep_a,
+    [app_file] = initial,
+  }), {}, {}, false)
+  const g_miss = expect_ok(resolver.resolve(store_miss, {"src"}, spec, analysis.Request({"consumer"}, {}), nil, active,
+    resolver.Providers(store_miss, {"bin"}, spec, true, metadata.reader())))
+  test.assert(#g_miss:diagnostics() == 0, dump_issues(g_miss:diagnostics()))
+  store_miss.locked = true
+  const comp_miss = expect_ok(g_miss:complete(
+    analysis.CompletionRequest(g_miss:snapshot(1), {analysis.Overlay.replace(sf)}, analysis.Point(canon, 1, #prefix + 1)), active))
+  test.assert(find_candidate(comp_miss, "answer") == nil,
+    "dormant sibling with missing dep must stay unresolved in closed catalog")
+
+  const full_dep_a = compile_archive(spec, dep_sources, {"pkg.api", "pkg.sibling", "dep"})
+  const store_full = CountingFiles(resolver.memory({
+    ["bin/pkg.a"] = full_dep_a,
+    [app_file] = initial,
+  }), {}, {}, false)
+  const g_full = expect_ok(resolver.resolve(store_full, {"src"}, spec, analysis.Request({"consumer"}, {}), nil, active,
+    resolver.Providers(store_full, {"bin"}, spec, true, metadata.reader())))
+  test.assert(#g_full:diagnostics() == 0 and binding_of(g_full, "dep") == nil and binding_of(g_full, "pkg.sibling") == nil)
+  store_full.locked = true
+  const comp_full = expect_ok(g_full:complete(
+    analysis.CompletionRequest(g_full:snapshot(1), {analysis.Overlay.replace(sf)}, analysis.Point(canon, 1, #prefix + 1)), active))
+  const cand_full? = find_candidate(comp_full, "answer")
+  test.assert(cand_full ~= nil and strings.find((cand_full as analysis.Candidate).detail, "dep.Box", 1, true) ~= nil,
+    "dormant sibling with captured transitive dep must complete cleanly")
 end
 
 -- L408: typechecks a rich exported surface from archive metadata (module var,
@@ -489,9 +538,17 @@ function test_provider_recovery_precedence_chains_and_reachability(_: test.Conte
     end
   end
   test.assert(saw_io379, "expected FileAccess diagnostic from recursive owner load, got: " .. dump_issues(i379))
-  const c379 = resolver.resolve(f379, {"src"}, spec, analysis.Request({"use"}, {}), nil, CancelAfter(1),
-    resolver.Providers(f379, {"bin"}, spec, true, metadata.reader()))
-  case c379 when cancelled() then else raise "expected cancellation propagation" end
+  -- #2371 B3: trigger cancellation specifically when reading the recursive owner archive.
+  const f379c = CountingFiles(resolver.memory({
+    ["bin/failure/facade.a"] = fail_fac_a,
+    ["bin/failure/owner.a"] = "placeholder",
+    ["src/use.titan"] = 'local f = import "failure.facade"\nfunction id(b: f.Box): f.Box return b end\n',
+  }), {}, {["bin/failure/owner.a"] = "cancel"}, false)
+  const c379 = resolver.resolve(f379c, {"src"}, spec, analysis.Request({"use"}, {}), nil, active,
+    resolver.Providers(f379c, {"bin"}, spec, true, metadata.reader()))
+  case c379 when cancelled() then else raise "expected cancellation at recursive owner read" end
+  test.assert(f379c.reads["bin/failure/facade.a"] == 1 and f379c.reads["bin/failure/owner.a"] == 1,
+    "recursive owner cancellation must occur during owner read after facade read")
 
   -- L569: recursive nominal recovery preserves exposing provider bin/left.a and never reads bin/right.a.
   const chain569 = {
@@ -682,7 +739,9 @@ function test_replacement_multi_view_overlap_and_mangling_collisions(_: test.Con
   end
   test.assert(saw1001, dump_issues(i1001))
 
-  -- L1049: source owner is checked against EVERY compiled contextual view (both import orders!).
+  -- L1049 & #2369 B1: source owner is checked against EVERY compiled contextual view across ALL 6
+  -- root permutations, including when the source upgrade arrives via an extra hop before the first
+  -- contextual demand is dequeued.
   const left_so = compile_dso(spec, {
     ["src/views/owner.titan"] = "record Box old: integer end\n",
     ["src/left/facade.titan"] = 'local o = import "views.owner"\ntype Box = o.Box\n',
@@ -692,14 +751,15 @@ function test_replacement_multi_view_overlap_and_mangling_collisions(_: test.Con
     ["src/right/facade.titan"] = 'local o = import "views.owner"\ntype Box = o.Box\n',
   }, {"right.facade", "views.owner"})
   const check_1049 = function(roots: const {string})
-    const f1049 = resolver.memory({
+    const f1049 = CountingFiles(resolver.memory({
       ["bin/left.so"] = left_so,
       ["bin/right.so"] = right_so,
       ["src/views/owner.titan"] = "record Box current: string end\n",
       ["src/use_left.titan"] = 'local l = import "left.facade"\nfunction id(b: l.Box): l.Box return b end\n',
       ["src/use_right.titan"] = 'local r = import "right.facade"\nfunction id(b: r.Box): r.Box return b end\n',
+      ["src/use_hop.titan"] = 'local t = import "use_src"\nfunction k(): integer return 1 end\n',
       ["src/use_src.titan"] = 'local o = import "views.owner.titan"\nfunction id(b: o.Box): o.Box return b end\n',
-    })
+    }), {}, {}, false)
     const g1049 = expect_ok(resolver.resolve(f1049, {"src"}, spec, analysis.Request(roots, {}), nil, active,
       resolver.Providers(f1049, {"bin"}, spec, false, metadata.reader())))
     local saw = false
@@ -710,11 +770,19 @@ function test_replacement_multi_view_overlap_and_mangling_collisions(_: test.Con
         saw = true
       end
     end
-    test.assert(saw, "expected InconsistentSelection for order; got: " .. dump_issues(issues))
+    test.assert(saw, "expected InconsistentSelection for " .. roots[1] .. "," .. roots[2] .. "," .. roots[3] .. "; got: " .. dump_issues(issues))
+    test.assert((f1049.reads["bin/left.so"] or 0) == 1 and (f1049.reads["bin/right.so"] or 0) == 1,
+      "contextual providers must be read at most once")
   end
   check_1049({"use_left", "use_right", "use_src"})
   check_1049({"use_right", "use_left", "use_src"})
   check_1049({"use_src", "use_right", "use_left"})
+  check_1049({"use_left", "use_right", "use_hop"})
+  check_1049({"use_right", "use_left", "use_hop"})
+  check_1049({"use_hop", "use_right", "use_left"})
+  check_1049({"use_left", "use_hop", "use_right"})
+  check_1049({"use_right", "use_hop", "use_left"})
+  check_1049({"use_hop", "use_left", "use_right"})
 
   -- L1169: rejects a producer-dynamic owner physically carried by another selected archive.
   const b1169 = {

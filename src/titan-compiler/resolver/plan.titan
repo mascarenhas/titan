@@ -63,6 +63,7 @@ end
 local record Demand
   const name: string
   const origin: Provider?
+  const origins: {Provider}
   source_required: boolean
 end
 
@@ -73,11 +74,31 @@ local function record_previous(previous: {string: {types.InterfaceSnapshot}}, na
   (list as {types.InterfaceSnapshot})[#(list as {types.InterfaceSnapshot}) + 1] = view
 end
 
+local function has_origin(origins: {Provider}, canonical_path: string): boolean
+  for i = 1, #origins do
+    if origins[i].canonical_path == canonical_path then return true end
+  end
+  return false
+end
+
 local function Job:plan_demands(initial: const {Demand}, explicit: {string: boolean}, providers: Providers)
   if providers.destination.abi_key ~= self.target.abi_key or providers.destination.triple ~= self.target.triple then
     raise Stop.failed({issue(nil, "ProviderTarget", "provider search and source destination disagree")})
   end
   const demands: {string: Demand}, queue: {Demand} = {}, {}
+  const seen_origins: {string: {string: boolean}} = {}
+  const mark_origin = function(name: string, canonical_path: string): boolean
+    local by_file? = seen_origins[name]
+    if not by_file then by_file = {}; seen_origins[name] = by_file end
+    if (by_file as {string: boolean})[canonical_path] then return false end
+    (by_file as {string: boolean})[canonical_path] = true
+    return true
+  end
+  const record_origin = function(name: string, origin: Provider)
+    if not mark_origin(name, origin.canonical_path) then return end
+    const carried? = providers:claim(name, origin.relative_path, origin.canonical_path, origin.shared, self.cancel)
+    if carried then record_previous(self.previous, name, carried.view) end
+  end
   const request = function(name: string, required: boolean, origin: Provider?)
     if self.reserved and name == self.reserved then
       raise Stop.failed({issue(nil, "ReservedTestModule", "logical module '" .. self.reserved .. "' is reserved by --test")})
@@ -85,9 +106,9 @@ local function Job:plan_demands(initial: const {Demand}, explicit: {string: bool
     if self.selected[name] then return end
     const prior? = demands[name]
     if prior then
-      if origin and (not prior.origin or prior.origin.canonical_path ~= origin.canonical_path) then
-        const carried? = providers:claim(name, origin.relative_path, origin.canonical_path, origin.shared, self.cancel)
-        if carried then record_previous(self.previous, name, carried.view) end
+      if origin and not has_origin(prior.origins, origin.canonical_path) then
+        prior.origins[#prior.origins + 1] = origin
+        if prior.source_required then record_origin(name, origin) end
       end
       if required and not prior.source_required then
         prior.source_required = true
@@ -97,14 +118,19 @@ local function Job:plan_demands(initial: const {Demand}, explicit: {string: bool
           when frame(frame) then
             case frame.input
             when compiled(provider) then
-              record_previous(self.previous, name, provider.view)
+              if mark_origin(name, provider.canonical_path) then
+                record_previous(self.previous, name, provider.view)
+              end
               queue[#queue + 1] = prior
             end
           end
         end
+        for i = 1, #prior.origins do record_origin(name, prior.origins[i]) end
       end
     else
-      const next = Demand(name, origin, required)
+      const origins: {Provider} = {}
+      if origin then origins[1] = origin end
+      const next = Demand(name, origin, origins, required)
       demands[name], queue[#queue + 1] = next, next
     end
   end
@@ -136,7 +162,7 @@ end
 local function Job:plan_imports(roots: const {string}, providers: Providers)
   const initial: {Demand}, explicit: {string: boolean} = {}, {}
   for i = 1, #roots do
-    initial[i] = Demand(roots[i], nil, true)
+    initial[i] = Demand(roots[i], nil, {}, true)
     explicit[roots[i]] = true
   end
   self:plan_demands(initial as const {Demand}, explicit, providers)
@@ -144,6 +170,6 @@ end
 
 local function Job:plan_edges(edges: const {Import}, providers: Providers)
   const initial: {Demand} = {}
-  for i = 1, #edges do initial[i] = Demand(edges[i].name, nil, edges[i].source_required) end
+  for i = 1, #edges do initial[i] = Demand(edges[i].name, nil, {}, edges[i].source_required) end
   self:plan_demands(initial as const {Demand}, {}, providers)
 end
