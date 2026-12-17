@@ -774,6 +774,52 @@ end
   fs.write_file(app_sql, orig_svc)
 
   -- 5b. L1428 / Item 34: dropping SQLite retires app.sqlite3.wasm; dropping VFS retires app.worker.mjs.
+  -- Verify commit-point order (retirements happen BEFORE final app.mjs rename) via live fs.watch,
+  -- and prove interruption before the final app.mjs commit recovers cleanly with zero orphaned SQLite.
+  const prev_sql_mjs = fs.read_file(app_mjs)
+  const watch_script = path.join(dir, "watch_retire.mjs")
+  fs.write_file(watch_script, [[
+import { spawn } from 'node:child_process';
+import { watch } from 'node:fs';
+import { once } from 'node:events';
+const [outDir, exe, ...argv] = process.argv.slice(2);
+const events = [];
+const w = watch(outDir, (evt, name) => { if (evt === 'rename' && name && name.startsWith('app.')) events.push(name); });
+const child = spawn(exe, argv, { stdio: ['ignore', 'pipe', 'pipe'] });
+let stderr = '';
+child.stderr.on('data', d => { stderr += d.toString(); });
+const [code] = await once(child, 'exit');
+w.close();
+if (code !== 0) { console.error(stderr); process.exit(code || 1); }
+console.log('EVENTS:' + events.join(','));
+]])
+  const w_res = run_checked(proc.node_bin(), {
+    watch_script, out_dir, titanc, "-v", "-T", "browser", "--incremental", "-t", src_dir,
+    "-o", out_dir, "--exe", app_mjs, "pure",
+  }, env, dir)
+  const ev_line = w_res.stdout
+  test.assert(fs.lstat(app_worker) == nil and fs.lstat(app_sql) == nil,
+              "withsql -> pure must retire both storage companions")
+  const ev_m? = strings.match(ev_line, "EVENTS:([^\n]+)")
+  test.assert(ev_m ~= nil, ev_line)
+  const ev_s? = ev_m:group(1)
+  test.assert(ev_s ~= nil, ev_line)
+  -- app.mjs must be the final commit-point event (strictly after worker & sqlite3 retirements).
+  test.assert(strings.sub(ev_s, -7) == "app.mjs", "app.mjs was not the final commit point: " .. ev_s)
+  test.assert(strings.find(ev_s, "app.worker.mjs") ~= nil and strings.find(ev_s, "app.sqlite3.wasm") ~= nil,
+              "missing companion retirement events: " .. ev_s)
+
+  -- Reconstruct interruption during SQL->pure after retiring app.worker.mjs (or before retiring either)
+  -- while predecessor withsql app.mjs is still the committed loader: next pure retires cleanly and
+  -- subsequent withsql succeeds with zero unowned-file conflict!
+  fs.write_file(app_mjs, prev_sql_mjs)
+  fs.write_file(app_sql, orig_svc)
+  test.assert(not compile_app("pure", nil), "interrupted pre-commit pure must miss and retire sqlite3")
+  test.assert(fs.lstat(app_worker) == nil and fs.lstat(app_sql) == nil,
+              "interrupted SQL->pure recovery left orphan sqlite3.wasm")
+  test.assert(not compile_app("withsql", "sql_probe.c"), "subsequent withsql after interrupted recovery must succeed")
+  test.assert(fs.lstat(app_worker) ~= nil and fs.lstat(app_sql) ~= nil)
+
   test.assert(not compile_app("withlua", nil))
   test.assert(fs.lstat(app_sql) == nil, "dropping SQLite must retire Titan-owned sqlite3.wasm")
   test.assert(fs.lstat(app_worker) ~= nil, "withlua keeps app.worker.mjs")

@@ -203,7 +203,7 @@ local function Transaction:browser(filename: string, optimized: string, key: str
   fs.write_file(self:reserve(wasm .. ".map"), assets.map)
   fs.write_file(self:reserve(wasm .. ".trace.gz"), assets.trace_gzip)
   fs.write_file(self:reserve(wasm), assets.wasm)
-  fs.write_file(self:reserve(filename), loader)
   if retire_worker then self:retire(worker_path) end
   if retire_sql then self:retire(sqlite_path) end
+  fs.write_file(self:reserve(filename), loader)
 end

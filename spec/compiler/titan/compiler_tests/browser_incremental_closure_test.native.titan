@@ -342,9 +342,21 @@ end
       test.assert(strings.match(padded, "[^A-Za-z0-9_]" .. legacy .. "[^A-Za-z0-9_]") == nil,
                   "legacy Wasm EH emitted: " .. legacy)
     end
+    proc.check_browser_imports(lua_bin(), amb_mjs, {"entry"}, nil, true)
     const ran = run_checked(runner, {"--engine", "node", "--grace", "0", "--root", amb_out, amb_mjs}, abi3_browser_env())
     test.assert(ran.code == 0)
   end
+
+  -- Negative control: a Wasm module importing a function-manifest name (env.titan_browser_relinquish)
+  -- with wrong kind (global) must be strictly rejected by the shared import checker.
+  const bad_wasm = path.join(dir, "wrong-kind.wasm")
+  const imp_entry = "\3env\24titan_browser_relinquish\3\127\0"
+  const imp_sec = "\2" .. strings.char(#imp_entry + 1) .. "\1" .. imp_entry
+  fs.write_file(bad_wasm, "\0asm\1\0\0\0" .. imp_sec)
+  const bad_r = proc.check_browser_imports_raw(lua_bin(), bad_wasm, {"entry", "fixture:scheduler"},
+                                               "titan_browser_relinquish", false)
+  test.assert(bad_r.code ~= 0 and strings.find(bad_r.stdout .. bad_r.stderr, "import kind/signature mismatch") ~= nil,
+              "wrong-kind Wasm import unexpectedly accepted:\n" .. bad_r.stdout .. bad_r.stderr)
 end
 
 -- ===========================================================================
