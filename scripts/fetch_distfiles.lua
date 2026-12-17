@@ -109,8 +109,8 @@ local function fetch_libbacktrace_bundle(bundle_path)
             quote_arg(libbacktrace_ref))
     end
     if ok then
-        ok = os.execute(git_bin .. " -C " .. quote_arg(tmp_dir) .. " bundle create " ..
-            quote_arg(tmp_bundle) .. " HEAD")
+        ok = os.execute(git_bin .. " --git-dir=" .. quote_arg(join_path(tmp_dir, ".git")) ..
+            " bundle create " .. quote_arg(tmp_bundle) .. " HEAD")
     end
     remove_tree(tmp_dir)
     if not ok or not verify_libbacktrace_bundle(tmp_bundle) then

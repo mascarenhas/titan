@@ -51,7 +51,7 @@ jobs:
             | sudo tee /etc/apt/sources.list.d/llvm-23.list >/dev/null
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang-23 lld-23 llvm-23 llvm-23-dev libclang-cpp23-dev libclang-rt-23-dev
+            clang-23 lld-23 llvm-23 llvm-23-dev libclang-23-dev libclang-cpp23-dev libclang-rt-23-dev
           for tool in clang clang++ ld.lld llvm-ar llvm-ranlib llvm-nm llvm-objcopy llvm-objdump llvm-readelf llvm-config; do
             sudo ln -sf "/usr/bin/${tool}-23" "/usr/local/bin/${tool}"
           done
@@ -183,7 +183,7 @@ jobs:
             | sudo tee /etc/apt/sources.list.d/llvm-23.list >/dev/null
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang-23 lld-23 llvm-23 llvm-23-dev libclang-cpp23-dev libclang-rt-23-dev
+            clang-23 lld-23 llvm-23 llvm-23-dev libclang-23-dev libclang-cpp23-dev libclang-rt-23-dev
           for tool in clang clang++ ld.lld llvm-ar llvm-ranlib llvm-nm llvm-objcopy llvm-objdump llvm-readelf llvm-config; do
             sudo ln -sf "/usr/bin/${tool}-23" "/usr/local/bin/${tool}"
           done
@@ -292,7 +292,7 @@ jobs:
             | sudo tee /etc/apt/sources.list.d/llvm-23.list >/dev/null
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang-23 lld-23 llvm-23 llvm-23-dev libclang-cpp23-dev libclang-rt-23-dev
+            clang-23 lld-23 llvm-23 llvm-23-dev libclang-23-dev libclang-cpp23-dev libclang-rt-23-dev
           for tool in clang clang++ ld.lld llvm-ar llvm-ranlib llvm-nm llvm-objcopy llvm-objdump llvm-readelf llvm-config; do
             sudo ln -sf "/usr/bin/${tool}-23" "/usr/local/bin/${tool}"
           done
@@ -444,7 +444,7 @@ jobs:
             | sudo tee /etc/apt/sources.list.d/llvm-23.list >/dev/null
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang-23 lld-23 llvm-23 llvm-23-dev libclang-cpp23-dev
+            clang-23 lld-23 llvm-23 llvm-23-dev libclang-23-dev libclang-cpp23-dev
           for tool in clang clang++ ld.lld llvm-ar llvm-ranlib llvm-nm llvm-objcopy llvm-objdump llvm-readelf llvm-config; do
             sudo ln -sf "/usr/bin/${tool}-23" "/usr/local/bin/${tool}"
           done
@@ -821,7 +821,7 @@ jobs:
             | sudo tee /etc/apt/sources.list.d/llvm-23.list >/dev/null
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang-23 lld-23 llvm-23 llvm-23-dev libclang-cpp23-dev
+            clang-23 lld-23 llvm-23 llvm-23-dev libclang-23-dev libclang-cpp23-dev
           for tool in clang clang++ ld.lld llvm-ar llvm-ranlib llvm-nm llvm-objcopy llvm-objdump llvm-readelf llvm-config; do
             sudo ln -sf "/usr/bin/${tool}-23" "/usr/local/bin/${tool}"
           done

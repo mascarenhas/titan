@@ -22,6 +22,7 @@ TITAN_COMPILER_TEST_PORTABLE_NATIVE_ONLY_ROOTS := \
 	compiler_tests.depfile_test \
 	compiler_tests.driver_stdlib_test \
 	compiler_tests.execution.closures_ffi_file_test \
+	compiler_tests.execution.variadic_deep_test \
 	compiler_tests.path_surface_test
 
 TITAN_COMPILER_TEST_FFI_HARNESS_ROOTS := \
@@ -33,10 +34,14 @@ TITAN_COMPILER_TEST_POSIX_HOST_ROOTS := \
 	compiler_tests.build_coordination_test \
 	compiler_tests.compiler_io_migration_test \
 	compiler_tests.discovery_migration_test \
+	compiler_tests.execution.backtrace_parity_test \
 	compiler_tests.execution.backtrace_test \
 	compiler_tests.execution.cli_apps_test \
+	compiler_tests.execution.da_dso_test \
 	compiler_tests.execution.dense_arrays_cli_test \
-	compiler_tests.execution.error_native_test
+	compiler_tests.execution.error_native_test \
+	compiler_tests.execution.nom_provider_test \
+	compiler_tests.execution.patch066_cli_test
 
 TITAN_COMPILER_TEST_LINUX_HOST_ROOTS := \
 	compiler_tests.abi_runtime_test \
@@ -55,6 +60,7 @@ TITAN_COMPILER_TEST_BROWSER_GATE_ROOTS := \
 	compiler_tests.browser_images_test \
 	compiler_tests.browser_incremental_closure_test \
 	compiler_tests.browser_providers_test \
+	compiler_tests.browser_runtime_gates_test \
 	compiler_tests.browser_sdk_test \
 	compiler_tests.browser_stdlib_audit_test \
 	compiler_tests.browser_toolchain_test \
