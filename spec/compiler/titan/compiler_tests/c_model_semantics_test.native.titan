@@ -564,19 +564,19 @@ function bad(): foreign int return -ffi.v_ush end
   -- L841, L863, L921, L973, L1097, L1111: pointer/array/aggregate/operator rejections
   -- (Unrelated object-pointer == in L900/L941 is held pending Item 46; nominal tags tested on < and -)
   check_fail(linux.spec, lclient, lcfg, "bad_void_arith", src_path,
-    'foreign import "sem_a.h"\nfunction f() local _ = ffi.p_void + 1 end\n', {}, "invalid C pointer operands for '+'")
+    'foreign import "sem_a.h"\nfunction f() local _ = ffi.p_void + 1 end\n', {}, "pointer arithmetic requires a complete")
   check_fail(linux.spec, lclient, lcfg, "bad_fn_arith", src_path,
-    'foreign import "sem_a.h"\nfunction f() local _ = ffi.fp_a + 1 end\n', {}, "invalid C pointer operands for '+'")
+    'foreign import "sem_a.h"\nfunction f() local _ = ffi.fp_a + 1 end\n', {}, "pointer arithmetic requires a complete")
   check_fail(linux.spec, lclient, lcfg, "bad_inc_arith", src_path,
-    'foreign import "sem_a.h"\nfunction f() local _ = ffi.p_opaque + 1 end\n', {}, "incomplete C type")
+    'foreign import "sem_a.h"\nfunction f() local _ = ffi.p_opaque + 1 end\n', {}, "definition is incomplete")
   check_fail(linux.spec, lclient, lcfg, "bad_void_lt", src_path,
     'foreign import "sem_a.h"\nfunction f(): boolean return ffi.p_int < ffi.p_void end\n', {}, "pointer ordering requires qualification")
   check_fail(linux.spec, lclient, lcfg, "bad_pdiff_void", src_path,
-    'foreign import "sem_a.h"\nfunction f() local _ = ffi.p_void - ffi.p_cvoid end\n', {}, "invalid C pointer operands for '-'")
+    'foreign import "sem_a.h"\nfunction f() local _ = ffi.p_void - ffi.p_cvoid end\n', {}, "pointer subtraction requires compatible complete")
   check_fail(linux.spec, lclient, lcfg, "bad_pdiff_inc", src_path,
-    'foreign import "sem_a.h"\nfunction f() local _ = ffi.p_opaque - ffi.p_opaque end\n', {}, "incomplete C type")
+    'foreign import "sem_a.h"\nfunction f() local _ = ffi.p_opaque - ffi.p_opaque end\n', {}, "definition is incomplete")
   check_fail(linux.spec, lclient, lcfg, "bad_pdiff_unrel", src_path,
-    'foreign import "sem_a.h"\nfunction f() local _ = ffi.p_int - ffi.p_dbl end\n', {}, "invalid C pointer operands for '-'")
+    'foreign import "sem_a.h"\nfunction f() local _ = ffi.p_int - ffi.p_dbl end\n', {}, "pointer subtraction requires compatible complete")
   const m_tag_a = check_ok(linux.spec, lclient, lcfg, "mod_tag_a", path.join(work, "mod_tag_a.titan"),
     'foreign import "sem_a.h"\nfunction get_a(): foreign *SameTag return ffi.p_tag_a end\n', {})
   check_fail(linux.spec, lclient, lcfg, "bad_nom_tags_lt", path.join(work, "mod_tag_b.titan"),
@@ -584,12 +584,12 @@ function bad(): foreign int return -ffi.v_ush end
     {checker.Imported.source(m_tag_a:declared_interface(), {}, {}, {}, {})}, "pointer ordering requires qualification")
   check_fail(linux.spec, lclient, lcfg, "bad_nom_tags_sub", path.join(work, "mod_tag_b.titan"),
     'local a = import "mod_tag_a.titan"\nforeign import "sem_b.h"\nfunction f() local _ = a.get_a() - ffi.p_tag_b end\n',
-    {checker.Imported.source(m_tag_a:declared_interface(), {}, {}, {}, {})}, "invalid C pointer operands for '-'")
+    {checker.Imported.source(m_tag_a:declared_interface(), {}, {}, {}, {})}, "pointer subtraction requires compatible complete")
   check_fail(linux.spec, lclient, lcfg, "bad_fp_mismatch", src_path,
     'foreign import "sem_a.h"\nfunction f(): boolean return ffi.fp_a == ffi.fp_other end\n', {}, "only matching function pointers support equality")
   check_fail(linux.spec, lclient, lcfg, "bad_agg_eq", src_path,
     'foreign import "sem_a.h"\nfunction f(): boolean return ffi.s_agg == ffi.s_agg end\n', {},
-    "C operator '==' requires arithmetic or compatible pointer operands")
+    "requires arithmetic operands, object pointers, a pointer and nil, or matching function pointers")
   check_fail(linux.spec, lclient, lcfg, "bad_idiv_excluded", src_path,
     'foreign import "sem_a.h"\nfunction f() local _ = ffi.v_i // ffi.v_i end\n', {}, "instead of a number")
   check_fail(linux.spec, lclient, lcfg, "bad_pow_excluded", src_path,
