@@ -901,4 +901,63 @@ function test_query_prefers_longest_root_and_keeps_tie_order(_: test.Context)
     "duplicate equal-length -I roots must pick include:1: " .. dup_ans.declarations[1].origin.root)
   test.assert(dup_ans.declarations[1].origin.relative_path == "lua.h",
     dup_ans.declarations[1].origin.relative_path)
+
+  -- 5. Synthetic quoted source:* anchors must NOT override a controlling umbrella -I
+  --    (reproduces #2881 order-check and #2882 conflict), and -I order is preserved.
+  const work = proc.temp_dir()
+  defer proc.remove_tree(work)
+  const orig = path.join(work, "orig")
+  const nested = path.join(orig, "nested")
+  const subdir = path.join(nested, "subdir")
+  const dir_a = path.join(orig, "a")
+  const dir_b = path.join(orig, "b")
+  proc.mkdir_p(subdir)
+  proc.mkdir_p(dir_a)
+  proc.mkdir_p(dir_b)
+  const rec_bytes = "struct SharedRec { int n; };\nstruct SharedRec create_shared(int n);\n"
+  fs.write_file(path.join(nested, "shared.h"), rec_bytes)
+  fs.write_file(path.join(subdir, "extra.h"), "struct Extra { int x; };\n")
+  fs.write_file(path.join(dir_a, "shared.h"), rec_bytes)
+  fs.write_file(path.join(dir_b, "shared.h"), rec_bytes)
+  const ord_key = strings.rep("O", 32)
+  const own_env = c.Environment("nested.owner",
+    {c.Header(path.join(nested, "owner.titan"), "shared.h", true)}, {}, {orig}, ord_key)
+  const oth_env = c.Environment("nested.other",
+    {
+      c.Header(path.join(nested, "other.titan"), "subdir/extra.h", true),
+      c.Header(path.join(nested, "other.titan"), "shared.h", true),
+    }, {}, {orig}, ord_key)
+  const own_ans = resolve_ok(client, p, own_env, {q_tag("SharedRec")})
+  const oth_ans = resolve_ok(client, p, oth_env, {q_tag("SharedRec")})
+  test.assert(own_ans.declarations[1].origin.root == ord_key .. "include:1" and
+              own_ans.declarations[1].origin.relative_path == "nested/shared.h",
+    own_ans.declarations[1].origin.root .. "/" .. own_ans.declarations[1].origin.relative_path)
+  test.assert(oth_ans.declarations[1].origin.root == ord_key .. "include:1" and
+              oth_ans.declarations[1].origin.relative_path == "nested/shared.h",
+    "synthetic source:* anchor overrode umbrella -I: " ..
+    oth_ans.declarations[1].origin.root .. "/" .. oth_ans.declarations[1].origin.relative_path)
+
+  -- Byte-identical distinct a/shared.h and b/shared.h must retain distinct include:1 paths.
+  const cnf_key = strings.rep("P", 32)
+  const a_env = c.Environment("a.owner",
+    {c.Header(path.join(dir_a, "owner.titan"), "shared.h", true)}, {}, {orig}, cnf_key)
+  const b_env = c.Environment("b.client",
+    {c.Header(path.join(dir_b, "client.titan"), "shared.h", true)}, {}, {orig}, cnf_key)
+  const a_ans = resolve_ok(client, p, a_env, {q_tag("SharedRec")})
+  const b_ans = resolve_ok(client, p, b_env, {q_tag("SharedRec")})
+  test.assert(a_ans.declarations[1].origin.root == cnf_key .. "include:1" and
+              a_ans.declarations[1].origin.relative_path == "a/shared.h",
+    a_ans.declarations[1].origin.root .. "/" .. a_ans.declarations[1].origin.relative_path)
+  test.assert(b_ans.declarations[1].origin.root == cnf_key .. "include:1" and
+              b_ans.declarations[1].origin.relative_path == "b/shared.h",
+    b_ans.declarations[1].origin.root .. "/" .. b_ans.declarations[1].origin.relative_path)
+
+  -- Order among explicit -I roots is preserved even when a later -I is more specific.
+  const multi_key = strings.rep("Q", 32)
+  const multi_env = c.Environment("nested.multi",
+    {c.Header(path.join(nested, "multi.titan"), "shared.h", true)}, {}, {orig, nested}, multi_key)
+  const multi_ans = resolve_ok(client, p, multi_env, {q_tag("SharedRec")})
+  test.assert(multi_ans.declarations[1].origin.root == multi_key .. "include:1" and
+              multi_ans.declarations[1].origin.relative_path == "nested/shared.h",
+    multi_ans.declarations[1].origin.root .. "/" .. multi_ans.declarations[1].origin.relative_path)
 end
