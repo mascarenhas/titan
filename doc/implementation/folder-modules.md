@@ -286,18 +286,18 @@ logical module with contributors for callbacks, constants, data records,
 addresses, descriptors, streams, TCP/UDP, DNS, processes, threading,
 synchronization, dynamic libraries, startup, and utilities. Exported records
 and functions live in their semantic contributors, so member order follows
-contributor order; `spec/fixtures/libuv/titan_uv_types.lua` pins the resulting
-public interface. Moving private records or constants among contributors
+contributor order. Moving private records or constants among contributors
 changes private initialization order without changing the public schema. The
-one `titan.uv` object owns the callback-bearing `titan/uv/uv.titan.h`
-companion; consumers such as `titan.async` and `titan.fs` use its public
-declarations through ordinary imports, without explicit source imports.
+one `titan.uv` compiled object carries its embedded `TTMD` interface metadata
+and compiled foreign callbacks directly inside the standard provider; consumers
+such as `titan.async` and `titan.fs` use its public declarations through
+ordinary imports, without explicit source imports.
 
 `titan.http`, like `titan.uv`, keeps public declarations with their semantic
-contributors and owns one callback-bearing `titan/http/http.titan.h`
-companion. The `titan.peg` and `titan.string` mains instead own their complete
-public APIs, and their contributors have only module-local top-level
-declarations; neither needs a foreign companion.
+contributors and carries its public interface and foreign callbacks in the
+compiled provider. The `titan.peg` and `titan.string` mains instead own their
+complete public APIs, and their contributors have only module-local top-level
+declarations.
 
 `titan.async` is the standard library's first folder with per-target
 contributors. Its shared main `async.titan` keeps the scheduling core and the
