@@ -83,6 +83,7 @@ function maybe_box(n: integer, present: boolean): Box?
 end
 function map_box(b: Box?): Getter? return b end
 function force_box(b: Box?): Getter return b end
+function force_float(n: integer?): float return n end
 function make_holder(n: integer): Holder return Holder(Box(n)) end
 function make_getter_array(n: integer): {Getter}
   const getters: {Getter} = { Box(n) }

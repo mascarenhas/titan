@@ -22,14 +22,8 @@ local function Image:component(fn: Function, state: integer, module: integer, fr
         case absent
         when require_present() then
           const from_req, to_req = from:required(), to:required()
-          local expected = from_req
-          case from_req
-          when value() then expected = to_req
-          when array(_, item) then
-            case item when value() then
-              case to_req when value() then else expected = to_req end
-            end
-          end
+          local expected = to_req
+          case to_req when value() then expected = from_req end
           const nil_box = self:boxed(state, types.Type.nil_type(), self:int(0))
           if span then
             const line, column = span:line_column()
