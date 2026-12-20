@@ -104,5 +104,18 @@ local function Image:truth(state: integer, ty: types.Type, value: integer): inte
     end
     return self:cast(zext,present,i32)
   end
+  case ty
+  when foreign(ct) then
+    case abi.parameter(ty)
+    when boxed() then
+    else
+      case cmodel.normalized(ct)
+      when c_bool() then return value
+      when pointer() then return self:cast(zext, self:binary(ne, value, self:none()), i32)
+      when function_type() then return self:cast(zext, self:binary(ne, value, self:none()), i32)
+      when array() then return self:cast(zext, self:binary(ne, value, self:none()), i32)
+      else return self:int(1) end
+    end
+  end
   return self:external("titan_value_truth",i32,{ptr},{self:boxed(state,ty,value)})
 end

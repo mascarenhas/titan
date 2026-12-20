@@ -122,14 +122,6 @@ local function guardable_value(ty: types.Type): boolean
   else return true end
 end
 
-local function unguardable_boundary(ty: types.Type): boolean
-  case ty:required()
-  when array() then return not guardable_value(ty)
-  when map() then return not guardable_value(ty)
-  when callable() then return not guardable_value(ty)
-  else return false end
-end
-
 local function Image:reject_unavailable(fn: Function, state: integer, ty: types.Type, strict: boolean?,
                                         span: source.Span?, scope: integer?)
   const verb = strict and "strict observation of " or "dynamic coercion to "
@@ -192,7 +184,8 @@ local function Image:strict(fn: Function, state: integer, module: integer, from:
 end
 
 local function Image:dynamic(fn: Function, state: integer, module: integer, ty: types.Type,
-                             value: integer, span: source.Span?, scope: integer?, scratch: integer?): integer
+                             value: integer, span: source.Span?, scope: integer?,
+                             scratch: integer?, written: boolean?): integer
   const kind = lua_result_kind(ty)
   if kind ~= 0 then
     local out = scratch or 0
@@ -201,13 +194,13 @@ local function Image:dynamic(fn: Function, state: integer, module: integer, ty: 
     self:external("titan_dynamic_scalar", i32, {ptr, i32, ptr}, {value, self:int(kind), out})
     value = out
   end
-  return self:checked(fn, state, module, ty, value, span, scope, false, true)
+  return self:checked(fn, state, module, ty, value, span, scope, false, true, written)
 end
 
 local function Image:checked(fn: Function, state: integer, module: integer, ty: types.Type,
                              value: integer, span: source.Span?, scope: integer?,
-                             strict: boolean?, dynamic: boolean?): integer
-  if unguardable_boundary(ty) then
+                             strict: boolean?, dynamic: boolean?, written: boolean?): integer
+  if (strict or (dynamic and not written)) and not guardable_value(ty) then
     self:reject_unavailable(fn, state, ty, strict, span, scope)
     case abi.parameter(ty)
     when boxed() then return self:result_slot(ty)
@@ -363,7 +356,7 @@ local function Flow:managed(inst: tir.Inst): integer
     when test() then return image:truth(state,input.ty,values[input])
     when present() then return image:require_item(self.fn,state,module,input.ty,values[input],inst.span,self.body_scope)
     when strict(ty) then return image:strict(self.fn, state, module, input.ty, ty, values[input], inst.span, self.body_scope)
-    when dynamic(ty) then return image:dynamic(self.fn, state, module, ty, values[input], inst.span, self.body_scope)
+    when dynamic(ty) then return image:dynamic(self.fn, state, module, ty, values[input], inst.span, self.body_scope, nil, true)
     end
   when adjust(input, ty, plan) then
     return image:component(self.fn, state, module, input.ty, ty, values[input], plan, inst.span)

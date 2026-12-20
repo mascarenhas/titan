@@ -67,6 +67,12 @@ end
 
 local function Wrapper:input(ty: types.Type, index: integer, module: integer): integer
   const image, state = self.image, self.state
+  if not guardable_value(ty) then
+    image:reject_unavailable(self.fn, state, ty, self.strict, self.span, self.scope)
+    case abi.parameter(ty)
+    when boxed() then return image:result_slot(ty)
+    else return image:none() end
+  end
   const arg = image:int(index)
   case ty
   when foreign(ct) then
@@ -74,11 +80,6 @@ local function Wrapper:input(ty: types.Type, index: integer, module: integer): i
       return image:checked(self.fn,state,module,ty,image:copy(state,self:argument(index)),self.span,self.scope)
     end
     case cmodel.normalized(ct)
-    when array() then
-      self:tag(index, 2, "C pointer")
-      return image:external("lua_touserdata", ptr, {ptr, i32}, {state, arg})
-    when pointer() then
-      return image:external("titan_checked_pointer",ptr,{ptr,ptr},{state,self:argument(index)})
     when c_bool() then
       const line, column = self.span:line_column()
       return image:helper(abi.Helper.checked_c_bool(),
@@ -112,10 +113,6 @@ local function Wrapper:input(ty: types.Type, index: integer, module: integer): i
     return image:external("lua_tonumberx", f64, {ptr, i32, ptr}, {state, arg, image:none()})
   when string() then self:tag(index, 4, "string"); return image:pointer(self:argument(index), 0)
   when map() then
-    if unguardable_boundary(ty) then
-      image:reject_unavailable(self.fn, state, ty, self.strict, self.span, self.scope)
-      return image:none()
-    end
     self:tag(index, 5, "table")
     return image:pointer(self:argument(index), 0)
   when nominal(id) then
@@ -132,17 +129,8 @@ local function Wrapper:input(ty: types.Type, index: integer, module: integer): i
   when value() then return image:copy(state, self:argument(index))
   when owned() then
     return image:checked(self.fn, state, module, ty, image:copy(state, self:argument(index)), self.span, self.scope)
-  when callable() then
-    if unguardable_boundary(ty) then
-      image:reject_unavailable(self.fn, state, ty, self.strict, self.span, self.scope)
-      return image:snapshot()
-    end
-    return image:copy(state, self:argument(index))
+  when callable() then return image:copy(state, self:argument(index))
   when option(base) then
-    if unguardable_boundary(ty) then
-      image:reject_unavailable(self.fn, state, ty, self.strict, self.span, self.scope)
-      return image:result_slot(ty)
-    end
     const value = image:copy(state, self:argument(index))
     case base
     when nominal(owner) then
@@ -160,10 +148,6 @@ local function Wrapper:input(ty: types.Type, index: integer, module: integer): i
     if not self.strict then return image:dynamic(self.fn, state, module, ty, value, self.span, self.scope) end
     return image:checked(self.fn, state, module, ty, value, self.span, self.scope, true)
   when array(q) then
-    if unguardable_boundary(ty) then
-      image:reject_unavailable(self.fn, state, ty, self.strict, self.span, self.scope)
-      return image:none()
-    end
     const input = image:copy(state, self:argument(index))
     return image:check_array(self.fn, state, input, q, self.span, self.scope)
   else raise located(self.span, "unsupported input boundary: " .. ty:display())

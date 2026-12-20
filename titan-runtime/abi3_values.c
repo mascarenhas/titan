@@ -284,16 +284,9 @@ int titan_checked_c_bool(lua_State *L, const TValue *value, int dynamic,
     if (ttisinteger(value)) {
         lua_Integer n = ivalue(value);
         if (n == 0 || n == 1) return (int)n;
-        if (file) titan_c_conversion_error(L, file, line, column, "type error, numeric value is outside the range of foreign _Bool");
-        luaL_error(L, "type error, numeric value is outside the range of foreign _Bool");
-    }
-    if (dynamic) {
+    } else if (dynamic) {
         lua_Integer n;
-        if (luaV_tointegerns(value, &n, F2Ieq)) {
-            if (n == 0 || n == 1) return (int)n;
-            if (file) titan_c_conversion_error(L, file, line, column, "type error, numeric value is outside the range of foreign _Bool");
-            luaL_error(L, "type error, numeric value is outside the range of foreign _Bool");
-        }
+        if (luaV_tointegerns(value, &n, F2Ieq) && (n == 0 || n == 1)) return (int)n;
     }
     if (file) titan_value_failure(L, value, "representable C-integer", file, line, column);
     luaL_error(L, "type error, expected representable C-integer but found %s",
@@ -301,76 +294,113 @@ int titan_checked_c_bool(lua_State *L, const TValue *value, int dynamic,
     return 0;
 }
 
-static void read_i128_words(const void *input, uint64_t *lo, uint64_t *hi) {
-    memcpy(lo, input, sizeof(*lo));
-    memcpy(hi, (const unsigned char *)input + sizeof(*lo), sizeof(*hi));
+typedef __int128 titan_i128;
+typedef unsigned __int128 titan_u128;
+
+static titan_u128 read_u128(const void *input) {
+    titan_u128 value;
+    memcpy(&value, input, sizeof(value));
+    return value;
+}
+
+static titan_i128 read_i128(const void *input) {
+    titan_i128 value;
+    memcpy(&value, input, sizeof(value));
+    return value;
 }
 
 int titan_c_i128_fits_float(const void *input, int is_signed) {
-    if (is_signed) return 1;
-    uint64_t lo, hi;
-    read_i128_words(input, &lo, &hi);
-    (void)lo;
-    return hi < UINT64_C(0xFFFFFF8000000000);
+    float f = is_signed ? (float)read_i128(input) : (float)read_u128(input);
+    return isfinite(f) ? 1 : 0;
 }
 
 double titan_c_i128_to_double(const void *input, int is_signed) {
-    uint64_t lo, hi;
-    read_i128_words(input, &lo, &hi);
-    if (is_signed && (hi & (UINT64_C(1) << 63))) {
-        uint64_t mag_lo = ~lo + 1u;
-        uint64_t mag_hi = ~hi + (mag_lo == 0 ? 1u : 0u);
-        return -(ldexp((double)mag_hi, 64) + (double)mag_lo);
-    }
-    return ldexp((double)hi, 64) + (double)lo;
+    return is_signed ? (double)read_i128(input) : (double)read_u128(input);
 }
 
 uint32_t titan_c_i128_to_float_bits(const void *input, int is_signed) {
-    uint64_t lo, hi;
-    read_i128_words(input, &lo, &hi);
-    int neg = is_signed && (hi & (UINT64_C(1) << 63)) != 0;
-    if (neg) {
-        lo = ~lo + 1u;
-        hi = ~hi + (lo == 0 ? 1u : 0u);
-    }
-    /* Collapse low sticky bits so single rounding to binary32 has no double-rounding. */
-    if (hi != 0) {
-        if ((lo & UINT64_C(0xFFFFFFFF)) != 0) lo |= UINT64_C(0x100000000);
-        lo &= ~UINT64_C(0xFFFFFFFF);
-    }
-    double d = ldexp((double)hi, 64) + (double)lo;
-    float f = (float)(neg ? -d : d);
+    float f = is_signed ? (float)read_i128(input) : (float)read_u128(input);
     uint32_t bits = 0;
     memcpy(&bits, &f, sizeof(bits));
     return bits;
 }
 
+void titan_c_i128_to_long_double(void *out, const void *input, int is_signed) {
+    long double result = is_signed ? (long double)read_i128(input) : (long double)read_u128(input);
+    memcpy(out, &result, sizeof(result));
+}
+
 int titan_c_i128_fits_int(const void *input, int is_signed, int dest_bits, int dest_signed) {
-    uint64_t lo, hi;
-    read_i128_words(input, &lo, &hi);
-    if (is_signed && (hi & (UINT64_C(1) << 63))) {
-        if (!dest_signed) return 0;
-        if (hi != UINT64_MAX) return 0;
-        if (dest_bits >= 64) return (lo & (UINT64_C(1) << 63)) != 0;
-        uint64_t min_u = UINT64_MAX << (dest_bits - 1);
-        return lo >= min_u;
+    if (is_signed) {
+        titan_i128 v = read_i128(input);
+        if (v < 0) {
+            if (!dest_signed) return 0;
+            titan_i128 min_v = -((titan_i128)1 << (dest_bits - 1));
+            return v >= min_v;
+        }
+        titan_u128 u = (titan_u128)v;
+        titan_u128 max_u = (dest_bits >= 64 && !dest_signed)
+            ? (titan_u128)UINT64_MAX
+            : (((titan_u128)1 << (dest_bits - (dest_signed ? 1 : 0))) - 1u);
+        return u <= max_u;
     }
-    if (hi != 0) return 0;
-    if (dest_bits >= 64) return dest_signed ? lo <= (uint64_t)INT64_MAX : 1;
-    uint64_t max_u = (UINT64_C(1) << (dest_bits - (dest_signed ? 1 : 0))) - 1u;
-    return lo <= max_u;
+    titan_u128 u = read_u128(input);
+    titan_u128 max_u = (dest_bits >= 64 && !dest_signed)
+        ? (titan_u128)UINT64_MAX
+        : (((titan_u128)1 << (dest_bits - (dest_signed ? 1 : 0))) - 1u);
+    return u <= max_u;
 }
 
 uint64_t titan_c_i128_low(const void *input) {
-    uint64_t lo;
-    memcpy(&lo, input, sizeof(lo));
-    return lo;
+    return (uint64_t)read_u128(input);
 }
 
 void titan_c_int_to_i128(void *out, uint64_t input, int is_signed) {
-    uint64_t hi = (is_signed && (input & (UINT64_C(1) << 63))) ? UINT64_MAX : 0;
-    memcpy(out, &input, sizeof(input));
-    memcpy((unsigned char *)out + sizeof(input), &hi, sizeof(hi));
+    titan_u128 value = is_signed ? (titan_u128)(titan_i128)(int64_t)input : (titan_u128)input;
+    memcpy(out, &value, sizeof(value));
+}
+
+int titan_c_i128_truth(const void *input) {
+    return read_u128(input) != 0 ? 1 : 0;
+}
+
+void titan_c_i128_unary(void *out, const void *input, int kind) {
+    titan_u128 v = read_u128(input);
+    titan_u128 result = kind == 1 ? ~v : (titan_u128)0 - v;
+    memcpy(out, &result, sizeof(result));
+}
+
+void titan_c_i128_binary(void *out, const void *a, const void *b, int op, int is_signed) {
+    titan_u128 x = read_u128(a), y = read_u128(b), result = 0;
+    switch (op) {
+        case 0: result = x + y; break;
+        case 1: result = x - y; break;
+        case 2: result = x * y; break;
+        case 3: result = is_signed ? (titan_u128)((titan_i128)x / (titan_i128)y) : (x / y); break;
+        case 4: result = is_signed ? (titan_u128)((titan_i128)x % (titan_i128)y) : (x % y); break;
+        case 5: result = x & y; break;
+        case 6: result = x | y; break;
+        case 7: result = x ^ y; break;
+        case 8: result = x << (unsigned)y; break;
+        case 9: result = is_signed ? (titan_u128)((titan_i128)x >> (unsigned)y) : (x >> (unsigned)y); break;
+        default: break;
+    }
+    memcpy(out, &result, sizeof(result));
+}
+
+int titan_c_i128_compare(const void *a, const void *b, int relation, int is_unsigned) {
+    if (is_unsigned) {
+        titan_u128 x = read_u128(a), y = read_u128(b);
+        return relation == 0 ? (x == y) : (relation == 1 ? (x < y) : (x <= y));
+    }
+    titan_i128 x = read_i128(a), y = read_i128(b);
+    return relation == 0 ? (x == y) : (relation == 1 ? (x < y) : (x <= y));
+}
+
+int titan_c_i128_for(const void *cursor, const void *limit, const void *step, int is_signed) {
+    if (!is_signed) return read_u128(cursor) <= read_u128(limit);
+    titan_i128 c = read_i128(cursor), l = read_i128(limit), s = read_i128(step);
+    return s < 0 ? (l <= c) : (c <= l);
 }
 
 double titan_c_long_double_cast(const void *input) {

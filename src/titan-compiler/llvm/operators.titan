@@ -85,6 +85,18 @@ local function Image:common_float(input: integer, bits: integer, signed: boolean
   if kind == 3 then return input end
   if kind == 1 then input = self:unary(43, input)
   elseif kind == 0 then
+    if bits == 128 then
+      if precision == 1 then
+        return self:unary(43, self:external("titan_c_i128_to_float_bits", i32, {ptr, i32}, {input, self:int(flag(signed))}))
+      elseif precision == 3 then
+        const scalar = self.spec.runtime_layout:scalar("long double")
+        const out = self:storage(scalar.bits // 8, scalar.alignment)
+        self:external("titan_c_i128_to_long_double", void, {ptr, ptr, i32}, {out, input, self:int(flag(signed))})
+        return out
+      else
+        return self:external("titan_c_i128_to_double", f64, {ptr, i32}, {input, self:int(flag(signed))})
+      end
+    end
     if precision == 1 then return self:unary(43, self:unary(signed and 47 or 48, input)) end
     if precision == 3 then
       const scalar = self.spec.runtime_layout:scalar("long double")
@@ -135,9 +147,25 @@ local function Image:scalar_comparison(a: types.Type, x: integer, b: types.Type,
     end
     return image:cast(zext, image:binary(relation == 0 and 58 or relation + 59, x, y), i32)
   end
+  const unsigned = (aw >= bw and not ax) or (bw >= aw and not bx)
+  if aw == 128 or bw == 128 then
+    if aw < 128 then
+      if aw < 64 then x = image:cast(ax and sext or zext, x, i64) end
+      const promoted = image:storage(16, 16)
+      image:external("titan_c_int_to_i128", void, {ptr, i64, i32}, {promoted, x, image:int(flag(ax))})
+      x = promoted
+    end
+    if bw < 128 then
+      if bw < 64 then y = image:cast(bx and sext or zext, y, i64) end
+      const promoted = image:storage(16, 16)
+      image:external("titan_c_int_to_i128", void, {ptr, i64, i32}, {promoted, y, image:int(flag(bx))})
+      y = promoted
+    end
+    return image:external("titan_c_i128_compare", i32, {ptr, ptr, i32, i32},
+                          {x, y, image:int(relation), image:int(flag(unsigned))})
+  end
   if aw < bw then x = image:cast(ax and sext or zext, x, i64) end
   if bw < aw then y = image:cast(bx and sext or zext, y, i64) end
-  const unsigned = (aw >= bw and not ax) or (bw >= aw and not bx)
   return image:cast(zext, image:integer_compare(relation,x,y,unsigned), i32)
 end
 

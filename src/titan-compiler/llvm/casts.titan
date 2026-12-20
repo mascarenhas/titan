@@ -171,17 +171,12 @@ local function Numeric:to_c(source_type: types.Type, value: integer, destination
             if test then return image:int(1) end
             const slot = image:c_object(destination)
             const out = image:storage(slot.size, slot.align)
-            const dbl = image:external("titan_c_i128_to_double", f64, {ptr, i32}, {value, image:int(flag(sign))})
-            image:external("titan_c_to_long_double", void, {ptr, f64}, {out, dbl})
+            image:external("titan_c_i128_to_long_double", void, {ptr, ptr, i32}, {out, value, image:int(flag(sign))})
             return out
           end
         when c_bool() then
-          const fits = image:external("titan_c_i128_fits_int", i32, {ptr, i32, i32, i32},
-                                      {value, image:int(flag(sign)), image:int(1), image:int(0)})
-          if test then return fits end
-          if checked then self:range(image:binary(ne, fits, image:int(0)), types.Type.foreign(destination), span) end
-          const lo = image:external("titan_c_i128_low", i64, {ptr}, {value})
-          return image:cast(zext, image:binary(ne, lo, image:integer(0)), i32)
+          if test then return image:int(1) end
+          return image:external("titan_c_i128_truth", i32, {ptr}, {value})
         end
         const dst = image:c_object(destination)
         if dst.size == 16 then

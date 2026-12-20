@@ -228,7 +228,13 @@ function wide_protect(): boolean
   return false
 end
 
-function missing_pointer(raw: foreign const *unsigned char): boolean return raw == nil end
+function missing_pointer(raw: value): boolean return (raw as foreign const *unsigned char) == nil end
+
+function bare_ptr_entry(_: foreign *void): integer return 1 end
+function bare_ptr_cb(): function (foreign *void): integer
+  return function (_: foreign *void): integer return 7 end
+end
+function strict_call_ptr(f: function (foreign int): foreign int): integer return f(3) as integer end
 
 function alias_bytes(): owned Byte[]
   local bytes: owned Byte[] = foreign Byte.new_array(2)
@@ -679,6 +685,38 @@ c_bool_global: foreign bool = false
 
 function c_bool_read_global(): integer
   return ffi.c_bool_as_int(c_bool_global) as integer
+end
+
+local foreign function raw_u128_truth(x: FfiU128): int
+  if x then return 1 end
+  return 0
+end
+
+function u128_ops_ok(): boolean
+  const a = ffi.u128_make(0x20000000000001, 1)
+  const b = ffi.u128_make(0, 5)
+  const hi_only = ffi.u128_make(1, 0)
+  const zero = ffi.u128_make(0, 0)
+  const sum = a + b
+  const shifted = (hi_only >> (64 as foreign int)) as integer
+  const neg_one = ffi.i128_make(-1, -1)
+  const pos_one = ffi.i128_make(0, 1)
+  const neg_dbl = (-pos_one) as foreign double
+  const single_round_dbl = a as foreign double
+  const exact_half_flt = ffi.u128_make(0x8000008000000001, 0) as foreign float
+  local hi_titan_truth, zero_titan_truth = false, false
+  if hi_only then hi_titan_truth = true end
+  if zero then zero_titan_truth = true end
+  return shifted == 1 and sum > a and not (b > a) and (neg_one < pos_one)
+         and (hi_only as foreign bool) and not (zero as foreign bool)
+         and raw_u128_truth(hi_only) == 1 and raw_u128_truth(zero) == 0
+         and hi_titan_truth and zero_titan_truth
+         and neg_dbl == -1.0 and single_round_dbl == 0x1.0000000000001p+117
+         and exact_half_flt == 0x1.000002p+127
+end
+
+function u128_float_overflow(): float
+  return ffi.u128_make(-1, -1) as foreign float
 end
 
 function main(_: {string}): integer return 37 end

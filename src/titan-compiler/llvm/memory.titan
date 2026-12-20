@@ -151,6 +151,7 @@ local function Flow:integer_operand(input: tir.Def, checked: boolean): integer
   when foreign(ct) then
     if checked then return self:numeric():from_c(ct, value, types.Type.integer(), input.span) end
     const object = image:c_object(ct)
+    if object.size == 16 then return image:external("titan_c_i128_low", i64, {ptr}, {value}) end
     if object.size < 8 then return image:cast(object.signed and sext or zext, value, i64) end
     return value
   else raise located(input.span, "expected an integer C operand") end

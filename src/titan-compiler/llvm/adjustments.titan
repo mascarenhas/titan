@@ -81,7 +81,7 @@ local function Image:component(fn: Function, state: integer, module: integer, fr
           return self:boxed(state, ty, checked)
         end
         return self:strict(fn, state, module, from, ty, input, span)
-      when dynamic(ty) then return self:dynamic(fn, state, module, ty, input, span)
+      when dynamic(ty) then return self:dynamic(fn, state, module, ty, input, span, nil, nil, true)
       when foreign(ct) then return Numeric(self, fn, state, nil, false):to_c(from, input, ct, span)
       when identity() then
       end

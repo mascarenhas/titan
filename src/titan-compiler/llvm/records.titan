@@ -241,17 +241,6 @@ local function Image:read_access(state: integer, object: integer, out: integer, 
   self:ret()
 end
 
-local function unassignable_pointer(ty: types.Type): boolean
-  case ty:required()
-  when foreign(ct) then
-    case cmodel.normalized(ct)
-    when pointer() then return true
-    when function_type() then return true
-    end
-  end
-  return false
-end
-
 local function Image:accessor(name: string, field: types.Field, storage: types.Storage): integer
   const fn = self:declare(name, internal, void, {ptr, ptr, ptr, ptr, i32})
   self:start(fn)
@@ -266,10 +255,6 @@ local function Image:accessor(name: string, field: types.Field, storage: types.S
     self:command(25, "")
   elseif nonboxable(field.ty) then
     self:helper(abi.Helper.value_error(), {state, self:c_string("cannot assign an embedded C object from Lua")})
-    self:command(25, "")
-  elseif unassignable_pointer(field.ty) then
-    self:helper(abi.Helper.value_error(),
-                {state, self:c_string("type error, dynamic coercion to " .. field.ty:display() .. " is unavailable")})
     self:command(25, "")
   else
     const item = self:dynamic(fn, state, module, field.ty, out)

@@ -48,4 +48,12 @@ typedef Sample SharedSampleArr[];
 static const enum { ANON_ENUM_VAL = 77 } anon_enum_object = ANON_ENUM_VAL;
 static struct { int number; } anon_struct_object = { 88 };
 static inline int c_bool_as_int(_Bool b) { return b ? 10 : 20; }
+typedef unsigned __int128 FfiU128;
+typedef __int128 FfiI128;
+static inline FfiU128 u128_make(long long hi, long long lo) {
+    return ((FfiU128)(unsigned long long)hi << 64) | (FfiU128)(unsigned long long)lo;
+}
+static inline FfiI128 i128_make(long long hi, long long lo) {
+    return (FfiI128)(((FfiU128)(unsigned long long)hi << 64) | (FfiU128)(unsigned long long)lo);
+}
 #endif

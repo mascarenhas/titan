@@ -171,6 +171,9 @@ int check(void) {
         "assert(m.c_integer(-9,4)==-7 and m.c_integer(0,4)==0)\n"
         "assert(m.pointer_roundtrip(19)==38 and m.pointer_roundtrip(-7)==-14)\n"
         "assert(m.missing_pointer(nil) and not pcall(m.missing_pointer,{}))\n"
+        "do local ok1,e1=pcall(m.bare_ptr_entry,nil); assert(not ok1 and e1:find('type error, dynamic coercion to foreign *void is unavailable',1,true),e1)\n"
+        "local ok2,e2=pcall(m.bare_ptr_cb(),nil); assert(not ok2 and e2:find('type error, dynamic coercion to foreign *void is unavailable',1,true),e2)\n"
+        "local ok3,e3=pcall(m.strict_call_ptr,m.bare_ptr_cb()); assert(not ok3 and e3:find('type error, strict observation of foreign *void is unavailable',1,true),e3) end\n"
         "do local calls=0; local function step() calls=calls+1;collectgarbage('collect');return 'ok' end\n"
         "assert(not pcall(m.fused,-1,step) and not pcall(m.fused,math.maxinteger,step) and calls==0)\n"
         "assert(m.fused(1,step)==42 and calls==1)\n"
@@ -255,15 +258,20 @@ int check(void) {
         "for _, name in ipairs({'c_bool_strict', 'c_bool_dynamic', 'c_bool_param'}) do\n"
         "  local fn = m[name]\n"
         "  assert(fn(true) == 10 and fn(false) == 20 and fn(1) == 10 and fn(0) == 20, name)\n"
-        "  assert(not pcall(fn, 2) and not pcall(fn, 'x') and not pcall(fn, nil), name)\n"
+        "  for _, bad in ipairs({2, -1}) do local ok,e=pcall(fn,bad); assert(not ok and e:find('type error, expected representable C-integer but found number',1,true), name..': '..tostring(e)) end\n"
+        "  local oks,es=pcall(fn,'x'); assert(not oks and es:find('expected representable C-integer but found string',1,true), name)\n"
+        "  local okn,en=pcall(fn,nil); assert(not okn and en:find('expected representable C-integer but found nil',1,true), name)\n"
         "end\n"
         "assert(not pcall(m.c_bool_strict, 1.0) and m.c_bool_dynamic(1.0) == 10 and m.c_bool_param(0.0) == 20)\n"
         "assert(m.c_bool_is(true) and m.c_bool_is(false) and m.c_bool_is(1) and m.c_bool_is(0))\n"
         "assert(not m.c_bool_is(2) and not m.c_bool_is('x') and not m.c_bool_is(nil))\n"
-        "assert(m.c_bool_lua_call(function() return true end) == 10 and m.c_bool_lua_call(function() return 1 end) == 10 and not pcall(m.c_bool_lua_call, function() return 2 end))\n"
+        "assert(m.c_bool_lua_call(function() return true end) == 10 and m.c_bool_lua_call(function() return 1 end) == 10)\n"
+        "do local ok,e=pcall(m.c_bool_lua_call, function() return 2 end); assert(not ok and e:find('expected representable C-integer but found number',1,true), e) end\n"
         "m.c_bool_global = true; assert(m.c_bool_read_global() == 10 and m.c_bool_global == 1)\n"
         "m.c_bool_global = 0; assert(m.c_bool_read_global() == 20 and m.c_bool_global == 0)\n"
-        "assert(not pcall(function() m.c_bool_global = 2 end))\n");
+        "do local ok,e=pcall(function() m.c_bool_global = 2 end); assert(not ok and e:find('expected representable C-integer but found number',1,true), e) end\n"
+        "assert(m.u128_ops_ok())\n"
+        "do local ok,e=pcall(m.u128_float_overflow); assert(not ok and e:find('numeric value is outside the range of foreign float',1,true), e) end\n");
     if (status != LUA_OK) {
         fprintf(stderr, "foreign client: %s\n", lua_tostring(L, -1));
     } else {
