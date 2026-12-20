@@ -42,16 +42,18 @@ local function has_flexible_member(layout: cmodel.CRecordLayout): boolean
 end
 
 -- The first aggregate reached by value that ends in a flexible array member.
-local function State:flexible_part(raw: cmodel.CType, at: source.Span): cmodel.CType?
+local function State:flexible_part(raw: cmodel.CType, at: source.Span,
+                                   seen: {cmodel.CRecordLayout: boolean}): cmodel.CType?
   case cmodel.normalized(raw)
-  when array(item) then return self:flexible_part(item, at)
+  when array(item) then return self:flexible_part(item, at, seen)
   when tag(_, kind) then
     case kind when c_enum() then return nil end
     const layout? = self:c_layout(raw, at)
-    if not layout then return nil end
+    if not layout or seen[layout] then return nil end
     if has_flexible_member(layout) then return raw end
+    seen[layout] = true
     for i = 1, layout:physical_count() do
-      const found? = self:flexible_part(layout.fields[i].ty, at)
+      const found? = self:flexible_part(layout.fields[i].ty, at, seen)
       if found then return found end
     end
   end
@@ -60,16 +62,18 @@ end
 
 -- The first Lua reference reached by value. C storage outside a Lua value's
 -- traced slots keeps it without the collector seeing it.
-local function State:gc_reference(raw: cmodel.CType, at: source.Span): cmodel.CType?
+local function State:gc_reference(raw: cmodel.CType, at: source.Span,
+                                  seen: {cmodel.CRecordLayout: boolean}): cmodel.CType?
   if lua_tag(raw, "TValue") or udata_pointer(raw) then return raw end
   case cmodel.normalized(raw)
-  when array(item) then return self:gc_reference(item, at)
+  when array(item) then return self:gc_reference(item, at, seen)
   when tag(_, kind) then
     case kind when c_enum() then return nil end
     const layout? = self:c_layout(raw, at)
-    if not layout then return nil end
+    if not layout or seen[layout] then return nil end
+    seen[layout] = true
     for i = 1, layout:physical_count() do
-      const found? = self:gc_reference(layout.fields[i].ty, at)
+      const found? = self:gc_reference(layout.fields[i].ty, at, seen)
       if found then return found end
     end
   end
@@ -93,13 +97,13 @@ local function State:embedded_storage(ty: types.Type, at: source.Span, subject: 
     end
   end
   if not embedded_type(ty) then return end
-  const flexible? = self:flexible_part(raw, at)
+  const flexible? = self:flexible_part(raw, at, {})
   if flexible then
     self:problem(at, "EmbeddedCStorage", subject .. ": embedded nominal storage cannot contain C type '" ..
                  types.Type.foreign(flexible):display() .. "' with a flexible array member")
     return
   end
-  const reference? = self:gc_reference(raw, at)
+  const reference? = self:gc_reference(raw, at, {})
   if reference then
     self:problem(at, "EmbeddedCStorage", subject .. ": embedded nominal storage of type '" .. ty:display() ..
                  "' transitively contains GC-bearing FFI storage '" .. types.Type.foreign(reference):display() ..
@@ -110,7 +114,7 @@ end
 -- Storage outside the Lua heap that would hold a Lua reference the collector
 -- cannot see: an automatic C object or a nominal value's fused tail.
 local function State:untraced(payload: cmodel.CType, at: source.Span, kind: string, place: string): boolean
-  const reference? = self:gc_reference(payload, at)
+  const reference? = self:gc_reference(payload, at, {})
   if not reference then return false end
   self:problem(at, "UntracedCStorage", kind .. " '" .. types.Type.foreign(payload):display() ..
                "' transitively contains GC-bearing FFI storage '" .. types.Type.foreign(reference):display() ..

@@ -3,6 +3,7 @@
 #include <clang/AST/Decl.h>
 #include <clang/AST/Expr.h>
 #include <clang/AST/RecordLayout.h>
+#include <clang/AST/RecursiveASTVisitor.h>
 #include <clang/AST/TypeLoc.h>
 #include <clang/Basic/Builtins.h>
 #include <clang/Basic/FileManager.h>
@@ -104,6 +105,8 @@ class Facts {
     std::string &error;
     std::vector<llvm::SmallString<128>> roots;
     size_t searchRootCount = 0;
+    mutable bool macroTagsIndexed = false;
+    mutable llvm::DenseMap<const TagDecl *, unsigned> macroTagOrdinal;
     llvm::DenseSet<const RecordDecl *> emittedTag, emittedNatural, customAligned, queued;
     std::vector<const RecordDecl *> pending;
     struct Dotted {
@@ -478,18 +481,80 @@ class Facts {
         text(name);
     }
 
+    struct MacroTagIndexer final : RecursiveASTVisitor<MacroTagIndexer> {
+        const SourceManager &sm;
+        llvm::DenseMap<const TagDecl *, unsigned> &ordinals;
+        llvm::DenseMap<unsigned, unsigned> counts;
+        llvm::DenseSet<const TagDecl *> traversed;
+        MacroTagIndexer(const SourceManager &sm, llvm::DenseMap<const TagDecl *, unsigned> &ordinals)
+            : sm(sm), ordinals(ordinals) {}
+        bool record(const TagDecl *decl) {
+            if (!decl) return true;
+            auto *canon = decl->getCanonicalDecl();
+            const auto raw = canon->getLocation();
+            if (raw.isMacroID() && ordinals.find(canon) == ordinals.end()) {
+                const auto top = sm.getExpansionLoc(raw);
+                ordinals[canon] = ++counts[top.getRawEncoding()];
+            }
+            return true;
+        }
+        bool visitRef(TagDecl *d) {
+            if (!d) return true;
+            auto *canon = d->getCanonicalDecl();
+            if (!canon->getLocation().isMacroID()) return true;
+            record(d);
+            // Compound literals and typeof expressions reference embedded TagDecls
+            // via TypeLoc/Type without placing them directly in a DeclContext.
+            if (auto *def = d->getDefinition(); def && traversed.insert(canon).second)
+                return TraverseDecl(def);
+            return true;
+        }
+        bool VisitTagDecl(TagDecl *d) {
+            if (!d) return true;
+            traversed.insert(d->getCanonicalDecl());
+            return record(d);
+        }
+        bool VisitTagType(TagType *t) { return visitRef(t->getDecl()); }
+        bool VisitTagTypeLoc(TagTypeLoc tl) { return visitRef(tl.getDecl()); }
+    };
+
+    std::string tagCoord(const TagDecl *canonical) {
+        auto &sm = ctx.getSourceManager();
+        const auto raw = canonical->getLocation();
+        const auto top = sm.getExpansionLoc(raw);
+        if (!raw.isMacroID()) return std::to_string(sm.getFileOffset(top));
+        if (!macroTagsIndexed) {
+            macroTagsIndexed = true;
+            MacroTagIndexer indexer(sm, macroTagOrdinal);
+            indexer.TraverseDecl(ctx.getTranslationUnitDecl());
+        }
+        auto it = macroTagOrdinal.find(canonical);
+        if (it == macroTagOrdinal.end()) {
+            error = "missing macro-expanded C tag ordinal";
+            return "";
+        }
+        return std::to_string(sm.getFileOffset(top)) + ":" + std::to_string(it->second);
+    }
+
     void tag(const TagDecl *decl) {
         auto *definition = decl->getDefinition();
         auto *canonical = decl->getCanonicalDecl();
         auto &sm = ctx.getSourceManager();
-        auto loc = sm.getExpansionLoc(canonical->getLocation());
+        const auto raw = canonical->getLocation();
+        const auto loc = sm.getExpansionLoc(raw);
         std::string scope = "file", name = canonical->getNameAsString();
+        std::string coord;
         if (name.empty()) {
             if (auto *alias = canonical->getTypedefNameForAnonDecl()) name = alias->getNameAsString();
-            else name = "@" + std::to_string(sm.getFileOffset(loc));
+            else {
+                coord = tagCoord(canonical);
+                name = "@" + coord;
+            }
         }
-        if (!canonical->getDeclContext()->isTranslationUnit())
-            scope = "local:" + std::to_string(sm.getFileOffset(loc));
+        if (!canonical->getDeclContext()->isTranslationUnit()) {
+            if (coord.empty()) coord = tagCoord(canonical);
+            scope = "local:" + coord;
+        }
         origin(loc, TITAN_CLANG_TAG, name, scope);
         byte(decl->isEnum() ? 2 : decl->isUnion() ? 1 : 0);
         byte(definition != nullptr);

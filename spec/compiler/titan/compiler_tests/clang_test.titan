@@ -485,9 +485,157 @@ local function nested(browser: boolean)
   test.assert(again.declarations[3].ty:same(facts[2].ty) and again.declarations[4].ty:same(facts[4].ty))
 end
 
+local function find_decl(decls: const {c.Declaration}, ty: c.CType): c.Declaration
+  for i = 1, #decls do
+    if decls[i].ty:same(ty) then return decls[i] end
+  end
+  raise "missing closure declaration for macro-expanded tag"
+end
+
+local function macro_tags(browser: boolean)
+  const p = pack(browser)
+  const client = service(p)
+  defer client:close()
+  const root = config("ROOT")
+  const env = c.Environment("macro_tags", {c.Header(root .. "/source.titan", "macro_tags.h", false)},
+                            {}, {root}, strings.rep("M", 32))
+  const where = query("TtyHandle", c.Namespace.ordinary()).span
+  const names: const {string} = {
+    "TtyHandle", "PipeHandle", "ReqHandle", "DupArg", "OuterSub",
+    "ForwardPair", "TwoStepPair", "ForwardComposite", "Pasted", "PlainAnon",
+  }
+  const qs: {c.Query} = {}
+  for i = 1, #names do qs[i] = c.Query.type_name(names[i], where) end
+  const decls = get(client:resolve(p.spec, env, qs as const {c.Query}, Cancel())).declarations
+
+  -- Every tag inside the closure must have a distinct (origin, kind) and live in macro_tags.h.
+  for i = 1, #decls do
+    test.assert(decls[i].origin.relative_path == "macro_tags.h", decls[i].origin.relative_path)
+    for j = i + 1, #decls do
+      test.assert(not decls[i].ty:same(decls[j].ty), "duplicate tag identity between " .. i .. " and " .. j)
+      test.assert(decls[i].origin.name ~= decls[j].origin.name or
+                  decls[i].origin.scope ~= decls[j].origin.scope,
+                  "colliding origin for " .. decls[i].origin.scope .. "/" .. decls[i].origin.name)
+    end
+  end
+
+  -- (a) TtyHandle: union -> struct -> union in one macro must stay acyclic with distinct types/layouts.
+  const tty_u = find_decl(decls, decls[1].layout:lookup("tty").ty)
+  const tty_rd = find_decl(decls, tty_u.layout:lookup("rd").ty)
+  const tty_mode = find_decl(decls, tty_rd.layout:lookup("mode").ty)
+  test.assert(not tty_u.ty:same(tty_mode.ty))
+  test.assert(tty_mode.layout:lookup("raw") ~= nil and tty_u.layout:lookup("rd") ~= nil)
+  test.assert(strings.find(tty_u.origin.name, ":", 1, true) ~= nil, tty_u.origin.name)
+  test.assert(strings.find(tty_mode.origin.name, ":", 1, true) ~= nil, tty_mode.origin.name)
+  test.assert(strings.find(tty_u.origin.scope, ":", 1, true) ~= nil, tty_u.origin.scope)
+
+  -- (b) PipeHandle: multi-level nested macros keep distinct origins/layouts.
+  const pipe_u = find_decl(decls, decls[2].layout:lookup("pipe").ty)
+  const pipe_conn = find_decl(decls, pipe_u.layout:lookup("conn").ty)
+  const pipe_frame = find_decl(decls, pipe_conn.layout:lookup("frame").ty)
+  test.assert(not pipe_u.ty:same(pipe_frame.ty))
+  test.assert(pipe_frame.layout:lookup("payload") ~= nil and pipe_conn.layout:lookup("tag") ~= nil)
+
+  -- (c) ReqHandle: sibling anonymous structs io and connect keep distinct origins/fields.
+  const req_io = find_decl(decls, decls[3].layout:lookup("io").ty)
+  const req_conn = find_decl(decls, decls[3].layout:lookup("connect").ty)
+  test.assert(not req_io.ty:same(req_conn.ty))
+  test.assert(req_io.layout:lookup("a") ~= nil and req_conn.layout:lookup("b") ~= nil)
+  test.assert(req_io.layout:lookup("b") == nil and req_conn.layout:lookup("a") == nil)
+
+  -- (d1) DUP(X): macro argument expanded twice gives distinct outer and inner tags.
+  const dup_first = find_decl(decls, decls[4].layout:lookup("first").ty)
+  const dup_second = find_decl(decls, decls[4].layout:lookup("second").ty)
+  const dup_inner1 = find_decl(decls, dup_first.layout:lookup("inner").ty)
+  const dup_inner2 = find_decl(decls, dup_second.layout:lookup("inner").ty)
+  test.assert(not dup_first.ty:same(dup_second.ty))
+  test.assert(not dup_inner1.ty:same(dup_inner2.ty))
+  test.assert(dup_inner1.layout:lookup("v") ~= nil and dup_inner2.layout:lookup("v") ~= nil)
+
+  -- (d2) OUTER using repeated helper SUB produces distinct origins.
+  const outer_s = find_decl(decls, decls[5].layout:lookup("outer").ty)
+  const sub_a = find_decl(decls, outer_s.layout:lookup("a").ty)
+  const sub_b = find_decl(decls, outer_s.layout:lookup("b").ty)
+  test.assert(not sub_a.ty:same(sub_b.ty))
+  test.assert(sub_a.layout:lookup("x") ~= nil and sub_b.layout:lookup("x") ~= nil)
+
+  -- #2912: forwarded macro-argument expansions preserve intermediate helper offsets.
+  const fp_first = find_decl(decls, decls[6].layout:lookup("first").ty)
+  const fp_second = find_decl(decls, decls[6].layout:lookup("second").ty)
+  test.assert(not fp_first.ty:same(fp_second.ty))
+  test.assert(fp_first.layout:lookup("first") ~= nil and fp_second.layout:lookup("second") ~= nil)
+
+  const ts_first = find_decl(decls, decls[7].layout:lookup("first").ty)
+  const ts_second = find_decl(decls, decls[7].layout:lookup("second").ty)
+  test.assert(not ts_first.ty:same(ts_second.ty))
+  test.assert(ts_first.layout:lookup("first") ~= nil and ts_second.layout:lookup("second") ~= nil)
+
+  const fc_first = find_decl(decls, decls[8].layout:lookup("first").ty)
+  const fc_second = find_decl(decls, decls[8].layout:lookup("second").ty)
+  test.assert(not fc_first.ty:same(fc_second.ty))
+  test.assert(fc_first.layout:lookup("value") ~= nil and fc_second.layout:lookup("value") ~= nil)
+
+  -- #2913: token-pasted struct tags stay distinct without scratch-space offset dependence.
+  const paste_x = find_decl(decls, decls[9].layout:lookup("x").ty)
+  const paste_y = find_decl(decls, decls[9].layout:lookup("y").ty)
+  test.assert(not paste_x.ty:same(paste_y.ty))
+  test.assert(paste_x.layout:lookup("x") ~= nil and paste_y.layout:lookup("y") ~= nil)
+
+  -- Non-macro anonymous nested tag keeps bare @<offset> (no extra ':' in name).
+  const plain_inner = find_decl(decls, decls[10].layout:lookup("inner").ty)
+  test.assert(strings.sub(plain_inner.origin.name, 1, 1) == "@", plain_inner.origin.name)
+  test.assert(strings.find(plain_inner.origin.name, ":", 1, true) == nil, plain_inner.origin.name)
+
+  -- #2913: token-pasted struct tags stay identical across clean vs prior-token-paste TUs.
+  const paste_key = strings.rep("K", 32)
+  const clean_env = c.Environment("paste_clean",
+    {c.Header(root .. "/source.titan", "macro_tags_clean.h", false)}, {}, {root}, paste_key)
+  const noisy_env = c.Environment("paste_noisy",
+    {c.Header(root .. "/source.titan", "macro_tags_noisy.h", false)}, {}, {root}, paste_key)
+  const cq = c.Query.type_name("Pasted", where)
+  const clean_decls = get(client:resolve(p.spec, clean_env, {cq}, Cancel())).declarations
+  const noisy_decls = get(client:resolve(p.spec, noisy_env, {cq}, Cancel())).declarations
+  const cx = find_decl(clean_decls, clean_decls[1].layout:lookup("x").ty)
+  const cy = find_decl(clean_decls, clean_decls[1].layout:lookup("y").ty)
+  const nx = find_decl(noisy_decls, noisy_decls[1].layout:lookup("x").ty)
+  const ny = find_decl(noisy_decls, noisy_decls[1].layout:lookup("y").ty)
+  test.assert(cx.origin.name == nx.origin.name and cx.origin.scope == nx.origin.scope,
+    "scratch-space drift on Pasted.x: " .. cx.origin.name .. " vs " .. nx.origin.name)
+  test.assert(cy.origin.name == ny.origin.name and cy.origin.scope == ny.origin.scope,
+    "scratch-space drift on Pasted.y: " .. cy.origin.name .. " vs " .. ny.origin.name)
+  test.assert(cx.origin.name ~= cy.origin.name)
+
+  -- #2919/#2920: anonymous compound-literal macros inside __titan_query_probe keep distinct ordinals.
+  const val_env = c.Environment("macro_vals",
+    {c.Header(root .. "/source.titan", "macro_tags_value.h", false)}, {}, {root}, strings.rep("V", 32))
+  const val_decls = get(client:resolve(p.spec, val_env,
+    {c.Query.value_name("ANON_CELL", where), c.Query.value_name("ANON_ROW", where)}, Cancel())).declarations
+  const v_cell = find_decl(val_decls, val_decls[1].ty)
+  const v_row = find_decl(val_decls, val_decls[2].ty)
+  const v_inner = find_decl(val_decls, v_row.layout:lookup("inner").ty)
+  test.assert(not v_row.ty:same(v_inner.ty))
+  test.assert(v_cell.layout:lookup("value") ~= nil and v_inner.layout:lookup("id") ~= nil)
+  case v_cell.ty
+  when tag(cell_orig) then
+    test.assert(strings.find(cell_orig.name, ":", 1, true) ~= nil, cell_orig.name)
+    test.assert(strings.find(cell_orig.scope, ":", 1, true) ~= nil, cell_orig.scope)
+  else raise "ANON_CELL is not a tag" end
+  case v_row.ty
+  when tag(row_orig) then
+    test.assert(strings.find(row_orig.name, ":", 1, true) ~= nil, row_orig.name)
+    case v_inner.ty
+    when tag(in_orig) then
+      test.assert(strings.find(in_orig.name, ":", 1, true) ~= nil, in_orig.name)
+      test.assert(row_orig.name ~= in_orig.name, row_orig.name .. " vs " .. in_orig.name)
+    else raise "ANON_ROW.inner is not a tag" end
+  else raise "ANON_ROW is not a tag" end
+end
+
 function test_nested_layout_closure(_: test.Context)
   nested(false)
   nested(true)
+  macro_tags(false)
+  macro_tags(true)
 end
 
 function test_character_identity(_: test.Context)
