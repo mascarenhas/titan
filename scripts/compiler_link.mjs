@@ -104,6 +104,11 @@ export function compilerLink(dir, { clang = 'clang', ar = 'llvm-ar', linker = pr
   const darwin = pack.label === 'darwin';
   const windows = pack.label === 'windows';
   const exe = process.platform === 'win32' ? '.exe' : '';
+  const darwinSdk = darwin
+    ? (process.env.SDKROOT || (process.platform === 'darwin'
+        ? execFileSync('xcrun', ['--show-sdk-path'], { encoding: 'utf8' }).trim() : ''))
+    : '';
+  const darwinSdkFlags = darwinSdk ? ['-isysroot', darwinSdk] : [];
   const ldFlag = darwin ? [] : linker ? [`--ld-path=${linker}`] : (linux || windows) ? ['-fuse-ld=lld'] : [];
   let lease, archive;
   return bytes => {
@@ -190,7 +195,7 @@ export function compilerLink(dir, { clang = 'clang', ar = 'llvm-ar', linker = pr
           run(clang, ['-target', 'x86_64-unknown-linux-gnu', '-shared', '-o', output, ...ldFlag, ...inputs,
             '-Wl,--exclude-libs,ALL', ...pack.runtime, ...extra, ...extraLinkFlags, ...pack.libs]);
         } else if (darwin) {
-          run(clang, ['-target', 'arm64-apple-macosx14.0.0', '-shared', '-o', output, ...ldFlag, ...inputs,
+          run(clang, ['-target', 'arm64-apple-macosx14.0.0', '-shared', '-o', output, ...darwinSdkFlags, ...ldFlag, ...inputs,
             '-Wl,-undefined,dynamic_lookup', ...pack.runtime, ...extra, ...extraLinkFlags, ...pack.libs]);
         } else {
           expect(windows, `unsupported shared provider target: ${pack.label}`);
@@ -204,7 +209,7 @@ export function compilerLink(dir, { clang = 'clang', ar = 'llvm-ar', linker = pr
         const target = browser ? ['-target', 'wasm32-unknown-wasip1', `--sysroot=${pack.sysroot}`, ...wasmFlags]
           : linux ? ['-target', 'x86_64-unknown-linux-gnu', ...ldFlag, '-Wl,--gc-sections',
             '-Wl,--export-dynamic-symbol=lua_*', '-Wl,--export-dynamic-symbol=luaL_*']
-          : darwin ? ['-target', 'arm64-apple-macosx14.0.0', ...ldFlag, '-Wl,-dead_strip']
+          : darwin ? ['-target', 'arm64-apple-macosx14.0.0', ...darwinSdkFlags, ...ldFlag, '-Wl,-dead_strip']
           : ['-target', 'x86_64-w64-windows-gnu', ...ldFlag, '-Wl,--gc-sections'];
         const isProvider = file => file.endsWith('.a') && !basename(file).startsWith('0-');
         const archives = linux ? inputs.filter(isProvider) : [];

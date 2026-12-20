@@ -53,11 +53,20 @@ jobs:
       - name: Install LLVM 23, CMake, OpenSSL 3, and Node 26
         run: |
           set -euo pipefail
-          brew install llvm cmake openssl@3
+          brew install llvm cmake openssl@3 pkgconf
           llvm_prefix="$(brew --prefix llvm)"
           ssl_prefix="$(brew --prefix openssl@3)"
+          sdk_root="$(xcrun --show-sdk-path)"
           echo "$llvm_prefix/bin" >> "$GITHUB_PATH"
+          echo "LLVM_PREFIX=$llvm_prefix" >> "$GITHUB_ENV"
+          echo "CC=$llvm_prefix/bin/clang" >> "$GITHUB_ENV"
+          echo "AR=$llvm_prefix/bin/llvm-ar" >> "$GITHUB_ENV"
+          echo "RANLIB=$llvm_prefix/bin/llvm-ranlib" >> "$GITHUB_ENV"
+          echo "TITAN_CLANG=$llvm_prefix/bin/clang" >> "$GITHUB_ENV"
+          echo "TITAN_AR=$llvm_prefix/bin/llvm-ar" >> "$GITHUB_ENV"
           echo "OPENSSL_PREFIX=$ssl_prefix" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$ssl_prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
+          echo "SDKROOT=$sdk_root" >> "$GITHUB_ENV"
           "$llvm_prefix/bin/clang" --version
           "$llvm_prefix/bin/llvm-config" --version
 

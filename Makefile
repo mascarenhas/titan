@@ -450,6 +450,7 @@ compiler-posix-test: compiler-test-inventory | check-titan-test-sdk ## Build and
 	TITAN_EXEC_TITANC=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)/bin/titanc) \
 	TITAN_ABI3_PREFIX=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)) \
 	TITAN_LUA_PREFIX=$(call make_shell_quote,$(PREFIX)) \
+	TITAN_CLANG="$$(command -v $(call make_shell_quote,$(CC)) || printf '%s' $(call make_shell_quote,$(CC)))" \
 	bash -o pipefail -c '"$$1" -v | tee "$$2"' -- "$$out/compiler_posix_tests" "$$out/posix.log"; \
 	$(call make_shell_quote,$(TEST_LUA)) -E scripts/check_compiler_tests.lua output "$$out/posix.log"
 

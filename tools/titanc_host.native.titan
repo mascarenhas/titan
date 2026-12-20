@@ -239,7 +239,8 @@ catch
   return ""
 end
 
-function default_system_includes(files: resolver.Files, target_label: string): (const {string})?
+function default_system_includes(files: resolver.Files, target_label: string,
+                                 cc: string, resources: string): (const {string})?
   if target_label == "linux" then
     if not is_directory(files, "/usr/include") then return nil end
     const found: {string} = {}
@@ -260,10 +261,21 @@ function default_system_includes(files: resolver.Files, target_label: string): (
     return nil
   end
   if target_label == "windows" then
-    local mingw = os.getenv("MINGW_PREFIX") or ""
-    if #mingw == 0 or not path.is_absolute(mingw) then mingw = "C:/msys64/clang64" end
-    const inc = path.join(mingw, "include")
-    if is_directory(files, inc) then return {inc} end
+    const mingw? = os.getenv("MINGW_PREFIX")
+    if mingw and #mingw > 0 and path.is_absolute(mingw) then
+      const inc = path.join(mingw, "include")
+      if is_directory(files, inc) then return {inc} end
+    end
+    if #cc > 0 and path.is_absolute(cc) then
+      const inc = path.join(path.dirname(path.dirname(cc)), "include")
+      if is_directory(files, inc) then return {inc} end
+    end
+    if #resources > 0 and path.is_absolute(resources) then
+      const inc = path.join(path.dirname(path.dirname(path.dirname(resources))), "include")
+      if is_directory(files, inc) then return {inc} end
+    end
+    const fallback = "C:/msys64/clang64/include"
+    if is_directory(files, fallback) then return {fallback} end
     return nil
   end
   return nil

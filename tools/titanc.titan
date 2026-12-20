@@ -559,7 +559,8 @@ end
 
 -- Only a native pack without a sysroot may use host libc headers. Never pass
 -- the running machine's default search to a cross-target Clang job.
-local function system_roots(pack: target.TargetPack, files: resolver.Files): (const {string})?
+local function system_roots(pack: target.TargetPack, files: resolver.Files,
+                            cc: string, resources: string): (const {string})?
   if pack.sysroot ~= "" or label(pack.spec) == "browser" then return nil end
   const roots: {string} = {}
   const seen: {string: boolean} = {}
@@ -567,7 +568,7 @@ local function system_roots(pack: target.TargetPack, files: resolver.Files): (co
   append_env_include_paths(roots, seen, "C_INCLUDE_PATH")
   const setting? = variable("TITAN_SYSTEM_INCLUDES")
   if not setting then
-    const defaults? = installation.default_system_includes(files, label(pack.spec))
+    const defaults? = installation.default_system_includes(files, label(pack.spec), cc, resources)
     if defaults then
       for i = 1, #defaults do
         const dir = defaults[i]
@@ -620,9 +621,9 @@ local function inputs(config: Options, pack: target.TargetPack, files: resolver.
   const default_linker = target_label == "linux" and "ld.lld" or ""
   const linker = browser and sdk and path.join(sdk, "bin", "wasm-ld" .. exe_ext) or variable("TITAN_LLD") or default_linker
   const ar = variable("TITAN_AR") or (browser and sdk and path.join(sdk, "bin", "llvm-ar" .. exe_ext)) or "llvm-ar"
-  const system? = system_roots(pack, files)
   local resources = variable("TITAN_CLANG_RESOURCES") or ""
   if #resources == 0 then resources = installation.clang_resources(cc, browser) end
+  const system? = system_roots(pack, files, cc, resources)
   const chain = target.Toolchain(cc, variable("TITAN_CLANG_WORKER") or path.join(tool, "query" .. exe_ext), linker,
       ar, "llvm-ranlib", resources, pack.build_key, system)
   const browser_root = variable("TITAN_BROWSER_SDK") or path.join(root, "lib", "titan-browser", "0.7")

@@ -143,12 +143,12 @@ browser-stdlib-audit: ## Verify ABI 3 native-vs-browser TTMD provider inventory 
 	    compiler_tests.browser_stdlib_audit_test; \
 	  TITAN_ABI3_PREFIX=$(call make_shell_quote,$(call BROWSER_NATIVE_PATH,$(BROWSER_INSTALL_TREE))) \
 	  TITAN_LUA_PREFIX=$(call make_shell_quote,$(call BROWSER_NATIVE_PATH,$(PREFIX))) \
-	  TITAN_CLANG=$(call make_shell_quote,$(CC)) \
+	  TITAN_CLANG="$$(command -v $(call make_shell_quote,$(CC)) || printf '%s' $(call make_shell_quote,$(CC)))" \
 	  TITAN_NODE=$(call make_shell_quote,$(TITAN_NODE)) \
 	  "$$audit_dir/browser_stdlib_audit$(BROWSER_EXE_SUFFIX)" -v; \
 	fi
 
-BROWSER_NATIVE_PARITY ?= $(MAKE) --no-print-directory browser-stdlib-audit
+BROWSER_NATIVE_PARITY ?= $(MAKE) -f $(firstword $(MAKEFILE_LIST)) --no-print-directory browser-stdlib-audit
 
 titan-stdlib-browser-test: ## Build one complete ABI 3 browser stdlib image, audit closure/imports/inventory & output, and run on each test engine
 	+@$(strip $(TITAN_STDLIB_BROWSER_TEST_ROOTS_CHECK)) $(RECURSIVE_WRAPPER_GUARD) $(TITAN_JOBS_CHECK) set -e; \

@@ -169,7 +169,8 @@ function windowsNativeSdk(ctx) {
     }
   }
   const winEnv = {TITAN_BUILD_PROFILE: profile, TITAN_JOBS: jobs, OPENSSL_MODE: 'system',
-    MSYSTEM: process.env.MSYSTEM || 'CLANG64'};
+    MSYSTEM: process.env.MSYSTEM || 'CLANG64',
+    MAKE: process.env.MAKE || 'mingw32-make'};
   for (const lock of ['vendor/windows-native/dependencies.tsv', 'vendor/libbacktrace/dependencies.tsv']) {
     run('perl', [resolve('scripts/prepare_windows_native.pl'), winSrc, resolve(lock), 'system'],
       {cwd: winDist, env: winEnv});
@@ -247,7 +248,7 @@ export function checkSqliteService(file) {
   const expected = execFileSync(process.env.LUA || 'lua', ['-E', '-e', `
     for _, row in ipairs(dofile('scripts/browser_imports.lua').imports) do
       if row[1] == 'service:sqlite3' then print(row[2], row[3], row[4]) end
-    end`], {encoding: 'utf8'}).trim().split('\n').sort();
+    end`], {encoding: 'utf8'}).trim().split(/\r?\n/).sort();
   const [imports, exports] = JSON.parse(execFileSync(process.execPath, ['--experimental-wasm-type-reflection', '-e', `
     const m = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));
     console.log(JSON.stringify([WebAssembly.Module.imports(m), WebAssembly.Module.exports(m)]));`, file]));
@@ -268,7 +269,7 @@ function sqliteService(ctx, sqlite) {
     run(cc, ['--target=wasm32-wasip1', '-O2', '-std=c99', '-DSQLITE_THREADSAFE=0',
       '-DSQLITE_OMIT_LOAD_EXTENSION=1', '-DSQLITE_TEMP_STORE=3', `-I${sqlite}`,
       `-ffile-prefix-map=${resolve('.')}=.`, `-ffile-prefix-map=${sqlite}=sqlite3`, '-c', source, '-o', obj]);
-    const undefinedSymbols = run(join(bin, 'llvm-nm'), ['--undefined-only', '-j', obj]);
+    const undefinedSymbols = run(join(bin, `llvm-nm${ctx.exe}`), ['--undefined-only', '-j', obj]).replace(/\r/g, '');
     assert.doesNotMatch(undefinedSymbols, /^(?:dlopen|dlsym|dlclose|dlerror|getentropy|__wasi_random_get|lua[L_].*)$/m);
     objects.push(obj);
   }
@@ -330,9 +331,23 @@ export function createAbi3Base(root, label, profile, distfiles, probe) {
     if (process.platform === 'win32') {
       env.TEMP = work;
       env.TMP = work;
+      env.OS = process.env.OS || 'Windows_NT';
+      env.MAKE = process.env.MAKE || 'mingw32-make';
       for (const key of ['SystemRoot', 'WINDIR', 'COMSPEC', 'PATHEXT', 'USERPROFILE',
         'MSYSTEM', 'MINGW_PREFIX', 'OPENSSL_PREFIX']) {
         if (process.env[key]) env[key] = process.env[key];
+      }
+    }
+    if (darwin) {
+      const sdkRoot = process.env.SDKROOT || (process.platform === 'darwin'
+        ? execFileSync('xcrun', ['--show-sdk-path'], {encoding: 'utf8'}).trim() : '');
+      if (sdkRoot) env.SDKROOT = sdkRoot;
+      if (process.env.OPENSSL_PREFIX) {
+        env.OPENSSL_PREFIX = process.env.OPENSSL_PREFIX;
+        const sslPkg = join(process.env.OPENSSL_PREFIX, 'lib/pkgconfig');
+        env.PKG_CONFIG_PATH = process.env.PKG_CONFIG_PATH ? `${sslPkg}:${process.env.PKG_CONFIG_PATH}` : sslPkg;
+      } else if (process.env.PKG_CONFIG_PATH) {
+        env.PKG_CONFIG_PATH = process.env.PKG_CONFIG_PATH;
       }
     }
     const run = (tool, args, options = {}) => execFileSync(tool, args, {encoding: 'utf8',

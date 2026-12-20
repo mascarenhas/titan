@@ -282,10 +282,15 @@ export class Destination {
     const clang = join(bindir, `clang${exe}`);
     const ar = join(bindir, `llvm-ar${exe}`);
     this.toolInventory = inventoryTools([this.worker, query, layout]);
+    const sdkRoot = darwin
+      ? (process.env.SDKROOT || (process.platform === 'darwin' ? text('xcrun', ['--show-sdk-path']) : ''))
+      : '';
+    if (darwin) this.darwinSdkRoot = sdkRoot;
+    const winInclude = windows ? windowsIncludeDir(clang) : '';
     const systemIncludes = browser ? []
       : linux ? ['/usr/include/x86_64-linux-gnu', '/usr/include'].filter(existsSync)
-      : darwin ? [join(process.env.SDKROOT || text('xcrun', ['--show-sdk-path']), 'usr/include')].filter(existsSync)
-      : [join(process.env.MINGW_PREFIX || 'C:/msys64/clang64', 'include')].filter(existsSync);
+      : darwin ? (sdkRoot ? [join(sdkRoot, 'usr/include')].filter(existsSync) : [])
+      : (winInclude ? [winInclude] : []);
     const opensslMeta = !browser ? JSON.parse(readFileSync(join(root, 'inputs/openssl.json'), 'utf8')) : null;
     this.tools = {query, clang, ar, resources: text(clang, ['-print-resource-dir']), systemIncludes,
       ...(darwin && opensslMeta?.libDirs?.length ? {extraLinkFlags: opensslMeta.libDirs} : {})};
@@ -299,14 +304,14 @@ export class Destination {
           'Windows browser SDK requires an installed native titanc.exe (set PREFIX or TITAN_NATIVE_PREFIX)');
         const jobOut = dir(join(root, 'windows-job'));
         const jobExe = join(dir(join(root, 'windows-job-bin')), 'titan-browser-job.exe');
-        const mingwInc = join(process.env.MINGW_PREFIX || 'C:/msys64/clang64', 'include');
+        const mingwInc = windowsIncludeDir(clang);
         const jobEnv = {
           PATH: `${join(nativePrefix, 'bin')};${dirname(clang)}`,
           TITAN_ROOT: nativePrefix,
           TITAN_PATH_0_7: join(nativePrefix, 'lib/titan/0.7'),
           TITAN_CLANG: clang, TITAN_AR: ar, TITAN_LLD: process.env.LD_LLD || join(dirname(clang), 'ld.lld.exe'),
           TITAN_CLANG_RESOURCES: this.tools.resources,
-          TITAN_SYSTEM_INCLUDES: existsSync(mingwInc) ? mingwInc : '',
+          TITAN_SYSTEM_INCLUDES: mingwInc,
           ...(process.env.TEMP ? {TEMP: process.env.TEMP} : {}),
           ...(process.env.TMP ? {TMP: process.env.TMP} : {}),
           ...(process.env.SystemRoot ? {SystemRoot: process.env.SystemRoot} : {}),
@@ -483,6 +488,15 @@ export class Destination {
   }
 }
 
+function windowsIncludeDir(clang) {
+  const candidates = [
+    process.env.MINGW_PREFIX && join(process.env.MINGW_PREFIX, 'include'),
+    clang && join(dirname(dirname(clang)), 'include'),
+    'C:/msys64/clang64/include',
+  ];
+  return candidates.find(dir => dir && existsSync(dir)) || '';
+}
+
 function inventoryTools(paths) {
   return paths.map(file => row(file, readFileSync(file)));
 }
@@ -504,8 +518,9 @@ function launcher(stage) {
     return;
   }
   if (stage.darwin) {
+    const sdkFlags = stage.darwinSdkRoot ? ['-isysroot', stage.darwinSdkRoot] : [];
     execFileSync(stage.tools.clang, ['-std=c11', '-D_DARWIN_C_SOURCE', '-DLUA_USE_MACOSX', '-DTITAN_BUILD_ABI3',
-      '-ffunction-sections', '-fdata-sections', '-Wl,-dead_strip', '-O2',
+      ...sdkFlags, '-ffunction-sections', '-fdata-sections', '-Wl,-dead_strip', '-O2',
       `-I${stage.pack}/include/runtime`, `-I${stage.pack}/include/lua`, 'tools/titanc_start.c',
       join(stage.pack, 'lib/titan-runtime.a'), join(stage.pack, 'lib/liblua.a'), '-lm', '-o', start]);
   } else {
@@ -599,6 +614,7 @@ end\n`;
       TITAN_CLANG: stage.tools.clang, TITAN_CLANG_RESOURCES: stage.tools.resources,
       TITAN_SYSTEM_INCLUDES: stage.tools.systemIncludes.join(';'), TITAN_LLD: linker,
       TITAN_AR: stage.tools.ar, ...darwinSsl,
+      ...(stage.darwin && stage.darwinSdkRoot ? {SDKROOT: stage.darwinSdkRoot} : {}),
       ...(stage.darwin && process.env.OPENSSL_PKG_CONFIG ? {OPENSSL_PKG_CONFIG: process.env.OPENSSL_PKG_CONFIG} : {}),
       ...(stage.windows && process.env.SystemRoot ? {SystemRoot: process.env.SystemRoot} : {})};
     for (const mode of stage.windows ? ['dynamic'] : ['static', 'dynamic']) {
