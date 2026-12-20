@@ -243,18 +243,53 @@ local function Builder:produce(plan: checker.CallPlan, span: source.Span, inheri
   local outputs: const {tir.Def}
   case plan.callee
   when direct(symbol) then
-    if symbol.module == "titan.gc" and symbol.name == "keep_alive" and not symbol.owner and
-       #plan.actuals == 1 and not plan.varargs then
-      const args = self:arguments(plan, span)
-      const kept = args[1]
-      self:emit(tir.Op.keep_alive(kept), {}, span)
-      local is_raw = false
-      case self.role when raw() then is_raw = true end
-      const actual? = plan.actuals[1]
-      if not is_raw and abi.traced(kept.ty) and (not actual or not self:keep_alive_pinned(actual.expr)) then
-        const slot = self:home(kept.ty, tir.HomeKind.root_slot(), span)
-        self:store(slot, kept, span)
-        self.anchors = Anchor(slot, self.anchors)
+    if symbol.module == "titan.gc" and symbol.name == "keep_alive" and not symbol.owner and not plan.varargs then
+      local kept_actual, kept_pos = 0, 0
+      if #plan.slots >= 1 then
+        case plan.slots[1]
+        when take(actual_index, position) then kept_actual, kept_pos = actual_index, position
+        end
+      end
+      const values: {tir.Def} = {}
+      local projected: (const {tir.Def})?
+      for i = 1, #plan.actuals do
+        const actual = plan.actuals[i]
+        local item: tir.Def?
+        if i == #plan.actuals then
+          local ka_slot: integer? = nil
+          if i == kept_actual then ka_slot = kept_pos end
+          const flat = self:flatten(actual.expr, nil, i, nil, true, ka_slot)
+          projected = flat
+          item = flat[1]
+        else
+          item = self:expression(actual.expr)
+        end
+        if item then
+          if i == kept_actual and kept_pos == 1 and skip_keep_alive_conversion(item.ty, actual.conversion) then
+            values[i] = item
+          else
+            values[i] = self:adjust(item, actual.conversion, actual.expr.span, true)
+          end
+        end
+      end
+      local kept: tir.Def?
+      local src: checker.Expression?
+      if kept_actual > 0 then
+        if kept_pos == 1 then
+          kept, src = values[kept_actual], plan.actuals[kept_actual].expr
+        elseif projected then
+          kept = projected[kept_pos]
+        end
+      end
+      if kept then
+        self:emit(tir.Op.keep_alive(kept), {}, span)
+        local is_raw = false
+        case self.role when raw() then is_raw = true end
+        if not is_raw and abi.traced(kept.ty) and (not src or not self:keep_alive_pinned(src)) then
+          const slot = self:home(kept.ty, tir.HomeKind.root_slot(), span)
+          self:store(slot, kept, span)
+          self.anchors = Anchor(slot, self.anchors)
+        end
       end
       return {}, nil
     end

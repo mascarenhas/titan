@@ -216,12 +216,86 @@ local function allocation_type(payload: cmodel.CType, storage: types.CStorage, t
   return false
 end
 
+local function c_integer_traits(ty: cmodel.CType): cmodel.CInteger?
+  case cmodel.normalized(ty)
+  when tag(_, _, _, _, carrier) then return carrier
+  when integer(rank, bits, signed) then return cmodel.CInteger(rank, bits, signed)
+  when plain_char(signed) then return cmodel.CInteger(1, 8, signed)
+  when c_bool() then return cmodel.CInteger(0, 1, false)
+  end
+  return nil
+end
+
+local function c_proof_fits(bits: integer, negative: boolean, target: cmodel.CInteger): boolean
+  const width = target.bits
+  if negative then
+    if not target.signed then return false end
+    if width >= 64 then return true end
+    const sign = 1 << (width - 1)
+    return -sign <= bits and bits < sign
+  end
+  if bits < 0 then return width > 64 or (width == 64 and not target.signed) end
+  if width >= 64 then return true end
+  if not target.signed then return bits < (1 << width) end
+  return bits < (1 << (width - 1))
+end
+
+local function Graph:c_proof(count: tir.Def): (integer?, boolean)
+  const op? = self:producer(count)
+  if not op then return nil, false end
+  case op
+  when c_global(decl) then
+    const data? = decl.constant_bits
+    const traits? = c_integer_traits(decl.ty)
+    if not data or not traits or #data == 0 or #data > 8 then return nil, false end
+    local bits = 0
+    for i = #data, 1, -1 do bits = (bits << 8) | strings.byte(data, i) end
+    const negative = traits.signed and strings.byte(data, #data) >= 128
+    if negative and #data < 8 then bits = bits | (-1 << (#data * 8)) end
+    if not c_proof_fits(bits, negative, traits) then return nil, false end
+    return bits, negative
+  when c_cast(input, target) then
+    const traits? = c_integer_traits(target)
+    if not traits then return nil, false end
+    const bits?, negative = self:c_proof(input)
+    if bits ~= nil and c_proof_fits(bits, negative, traits) then return bits, negative end
+    return nil, false
+  when convert(input, plan) then
+    case plan
+    when foreign(target) then
+      const traits? = c_integer_traits(target)
+      if not traits then return nil, false end
+      const bits?, negative = self:c_proof(input)
+      if bits ~= nil and c_proof_fits(bits, negative, traits) then return bits, negative end
+    end
+    return nil, false
+  when c_binary(kind, left, right) then
+    local mode = 0
+    case kind when bit_and() then mode = 1 when bit_or() then mode = 2 when bit_xor() then mode = 3 end
+    if mode == 0 then return nil, false end
+    local out_traits: cmodel.CInteger?
+    case count.ty when foreign(ct) then out_traits = c_integer_traits(ct) end
+    if not out_traits then return nil, false end
+    const a?, aneg = self:c_proof(left)
+    const b?, bneg = self:c_proof(right)
+    if a == nil or b == nil or aneg or bneg then return nil, false end
+    local res: integer
+    if mode == 1 then res = a & b elseif mode == 2 then res = a | b else res = a ~ b end
+    if not c_proof_fits(res, false, out_traits) then return nil, false end
+    return res, false
+  end
+  return nil, false
+end
+
 local function Graph:literal_count(count: tir.Def): integer?
   const op? = self:producer(count)
   if not op then return nil end
   case op
-  when constant(item) then case item when integer(n) then return n end
-  when c_constant(item) then case item when integer(n) then return n end
+  when constant(item) then case item when integer(n) then if n >= 0 then return n end end
+  when c_constant(item) then case item when integer(n) then if n >= 0 then return n end end
+  else
+    const bits?, negative = self:c_proof(count)
+    if bits ~= nil and not negative and bits >= 0 then return bits end
   end
   return nil
 end

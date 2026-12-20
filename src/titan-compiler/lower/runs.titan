@@ -79,9 +79,26 @@ end
 -- Exactly one call or spread supplies the finite prefix and optional rest.
 -- Convert finite projections in order; a subsequent open sink begins at the
 -- first as-yet-unconsumed dynamic position, never at the first fixed result.
+local function skip_keep_alive_conversion(ty: types.Type, plan: types.Conversion): boolean
+  case plan
+  when identity() then return true
+  when wrap() then return true
+  when strict() then return ty:same(types.Type.value())
+  else return false
+  end
+end
+
+local function skip_keep_alive_projection(ty: types.Type, plan: types.Adjustment): boolean
+  case plan
+  when scalar(conv) then return skip_keep_alive_conversion(ty, conv)
+  else return false
+  end
+end
+
 local function Builder:expand(expr: checker.Expression, input: checker.Expression, slots: const {types.Projection},
                                open: types.OpenRun?, bindings: (const {checker.Binding})?, offset: integer,
-                               inherit: tir.Home?, implicit: boolean?): (const {tir.Def}, tir.Append?)
+                               inherit: tir.Home?, implicit: boolean?,
+                               keep_alive_slot: integer?): (const {tir.Def}, tir.Append?)
   local fixed: const {tir.Def} = {}
   local run: tir.Run?
   case input.kind
@@ -99,6 +116,8 @@ local function Builder:expand(expr: checker.Expression, input: checker.Expressio
     const destination = offset + i - 1
     if inherit and destination > #self.results then
       self:emit(tir.Op.flex_push(inherit, value, projection), {}, expr.span)
+    elseif keep_alive_slot == i and skip_keep_alive_projection(value.ty, projection.adjustment) then
+      values[i] = value
     else
       const binding? = bindings and bindings[destination]
       values[i] = self:apply_projection(value, projection, binding and binding.borrow, expr.span, implicit)
@@ -109,9 +128,11 @@ local function Builder:expand(expr: checker.Expression, input: checker.Expressio
 end
 
 local function Builder:flatten(expr: checker.Expression, bindings: (const {checker.Binding})?, offset: integer,
-                                inherit: tir.Home?, implicit: boolean?): (const {tir.Def}, tir.Append?)
+                                inherit: tir.Home?, implicit: boolean?,
+                                keep_alive_slot: integer?): (const {tir.Def}, tir.Append?)
   case expr.kind
-  when expand(input, slots, open) then return self:expand(expr, input, slots, open, bindings, offset, inherit, implicit)
+  when expand(input, slots, open) then
+    return self:expand(expr, input, slots, open, bindings, offset, inherit, implicit, keep_alive_slot)
   when tail_value(input, plan) then
     const value = self:expression(input)
     self:emit(tir.Op.flex_push(inherit, value, plan), {}, expr.span)

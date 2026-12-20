@@ -1257,10 +1257,24 @@ function owned_fam(n: integer): integer
 end
 local foreign function raw_fam(): int
   local t = foreign ffi_tail.new(2)
+  local counted = foreign int.new_array(ffi.FFI_COUNT)
   t.items[1] = 11
-  return t.items[1]
+  counted[2] = 5
+  return t.items[1] + counted[2]
 end
-function call_raw_fam(): integer return raw_fam() as integer end]]
+local foreign function raw_masked(): int
+  local masked = foreign int.new_array(ffi.FFI_COUNT | ffi.FFI_COUNT)
+  masked[2] = 6
+  return masked[2]
+end
+function macro_fam(): integer
+  local t = foreign ffi_tail.new(ffi.FFI_COUNT)
+  local row = foreign int.new_array(ffi.FFI_COUNT)
+  t.items[2] = 13
+  row[2] = 4
+  return (t.items[2] as integer) + (row[2] as integer) + #t.items
+end
+function call_raw_fam(): integer return (raw_fam() + raw_masked()) as integer end]]
   const result = graph(text)
   const module = verified(result.ordered[1])
   const by_name = function(name: string): tir.Func
@@ -1365,4 +1379,200 @@ function call_raw_fam(): integer return raw_fam() as integer end]]
     when located(p) then test.assert(p.label == "IndexBounds", p.label)
     else raise "expected located IndexBounds" end
   else raise "verifier accepted mismatched flexible count 4 on stable_local(3)" end
+
+  -- Positive macro-count controls: macro_fam has stable_local(3) and automatic_array(3) backed by c_global(FFI_COUNT).
+  const mf = by_name("macro_fam")
+  local saw_macro_fam3 = false
+  for i = 1, #mf.homes do
+    case mf.homes[i].kind when stable_local(n) then if n == 3 then saw_macro_fam3 = true end end
+  end
+  test.assert(saw_macro_fam3)
+
+  -- Forged CExtent negative controls on macro_fam:
+  -- (a) mismatched automatic_array extent (4 vs FFI_COUNT=3),
+  -- (b) negative signed constant_bits (-1) on FFI_COUNT,
+  -- (c) non-constant c_global (constant_bits = nil),
+  -- (d) high-bit u64 overflow (0xFFFFFFFFFFFFFFFF) on unsigned decl,
+  -- (e) narrowing cast losing value (260 -> uint8_t).
+  const check_cextent_rejected = function(target_fn: tir.Func, decls: const {c.Declaration},
+                                          rewrite: function (tir.Inst, {tir.Def: tir.Def}): (tir.Inst, tir.Inst?))
+    const fb: {tir.Block} = {}
+    const rm: {tir.Block: tir.Block} = {}
+    const defs: {tir.Def: tir.Def} = {}
+    for i = 1, #target_fn.blocks do
+      const b = tir.Block(target_fn.blocks[i].span)
+      fb[i], rm[target_fn.blocks[i]] = b, b
+    end
+    const me = function(e: tir.Edge): tir.Edge return tir.Edge(rm[e.target], e.arguments) end
+    const mx = function(x: tir.ExitEdge?): tir.ExitEdge?
+      if not x then return nil end
+      return tir.ExitEdge(x.produced, me(x.continuation))
+    end
+    for i = 1, #target_fn.blocks do
+      const body = target_fn.blocks[i]:body()
+      const insts: {tir.Inst} = {}
+      for j = 1, #body.instructions do
+        const first, second? = rewrite(body.instructions[j], defs)
+        insts[#insts + 1] = first
+        if second then insts[#insts + 1] = second end
+      end
+      local term = body.terminator
+      case term
+      when jump(e) then term = tir.Term.jump(me(e))
+      when branch(cnd, y, n) then term = tir.Term.branch(cnd, me(y), me(n))
+      when invoke(op, normal, failure, abandon, sp) then
+        local mab: tir.Edge?
+        if abandon then mab = me(abandon) end
+        term = tir.Term.invoke(op, mx(normal) as tir.ExitEdge, mx(failure), mab, sp)
+      end
+      fb[i]:seal(tir.Body(body.parameters, insts as const {tir.Inst}, term, body.scope, body.inline_frame, body.root_frame))
+    end
+    const ffn = tir.Func(target_fn.symbol, target_fn.role, target_fn.signature, rm[target_fn.entry],
+                         fb as const {tir.Block}, target_fn.homes, target_fn.regions)
+    const ffs: {tir.Func} = {ffn}
+    for i = 1, #module.functions do
+      if module.functions[i] ~= target_fn then ffs[#ffs + 1] = module.functions[i] end
+    end
+    const fmod = tir.TirModule(module.name, module.target, module.phase, module.declared,
+                               module.requirements, ffs as const {tir.Func}, module.environment,
+                               module.adapters, module.local_entries, module.imported_layouts,
+                               module.local_layouts, decls, module.source_shapes,
+                               module.witnesses, module.method_sites, module.local_surface)
+    case verifier.semantic(fmod, active)
+    when failed(issues) then
+      case issues[1].reason
+      when located(p) then test.assert(p.label == "CExtent", p.label)
+      else raise "expected located CExtent" end
+    else raise "verifier accepted malformed automatic CExtent" end
+  end
+
+  -- Helper replacing FFI_COUNT's Declaration in module.c_declarations & c_global ops
+  const swap_count_decl = function(bits: string?, ty_override: c.CType?): (const {c.Declaration}, c.Declaration?)
+    const out: {c.Declaration} = {}
+    local swapped: c.Declaration?
+    for i = 1, #module.c_declarations do
+      const d = module.c_declarations[i]
+      if d.origin.name == "FFI_COUNT" then
+        const nd = c.Declaration(d.origin, ty_override or d.ty, d.layout, bits, d.category, d.macro, d.enum_owner)
+        out[i], swapped = nd, nd
+      else out[i] = d end
+    end
+    return out as const {c.Declaration}, swapped
+  end
+
+  -- (a) Mismatched count: FFI_COUNT=4 with automatic_fam(3)/automatic_array(3)
+  const four_decls, four_decl? = swap_count_decl("\4\0\0\0", nil)
+  test.assert(four_decl ~= nil)
+  check_cextent_rejected(mf, four_decls, function(inst: tir.Inst, _: {tir.Def: tir.Def}): (tir.Inst, tir.Inst?)
+    case inst.op
+    when c_global(d) then
+      if d.origin.name == "FFI_COUNT" then
+        return tir.Inst(inst.outputs, tir.Op.c_global(four_decl as c.Declaration), inst.span), nil
+      end
+    end
+    return inst, nil
+  end)
+
+  -- (b) Signed negative constant_bits (-1 in 4-byte int)
+  const neg_decls, neg_decl? = swap_count_decl("\255\255\255\255", nil)
+  test.assert(neg_decl ~= nil)
+  check_cextent_rejected(mf, neg_decls, function(inst: tir.Inst, _: {tir.Def: tir.Def}): (tir.Inst, tir.Inst?)
+    case inst.op
+    when c_global(d) then
+      if d.origin.name == "FFI_COUNT" then
+        return tir.Inst(inst.outputs, tir.Op.c_global(neg_decl as c.Declaration), inst.span), nil
+      end
+    end
+    return inst, nil
+  end)
+
+  -- (c) Non-constant c_global (constant_bits = nil)
+  const mut_decls, mut_decl? = swap_count_decl(nil, nil)
+  test.assert(mut_decl ~= nil)
+  check_cextent_rejected(mf, mut_decls, function(inst: tir.Inst, _: {tir.Def: tir.Def}): (tir.Inst, tir.Inst?)
+    case inst.op
+    when c_global(d) then
+      if d.origin.name == "FFI_COUNT" then
+        return tir.Inst(inst.outputs, tir.Op.c_global(mut_decl as c.Declaration), inst.span), nil
+      end
+    end
+    return inst, nil
+  end)
+
+  -- (d) High-bit u64 overflow (0xFFFFFFFFFFFFFFFF in unsigned 64-bit)
+  const u64_ty = c.CType.integer(3, 64, false)
+  const ovf_decls, ovf_decl? = swap_count_decl("\255\255\255\255\255\255\255\255", u64_ty)
+  test.assert(ovf_decl ~= nil)
+  check_cextent_rejected(mf, ovf_decls, function(inst: tir.Inst, defs: {tir.Def: tir.Def}): (tir.Inst, tir.Inst?)
+    case inst.op
+    when c_global(d) then
+      if d.origin.name == "FFI_COUNT" then
+        const nd = tir.Def(types.Type.foreign(u64_ty), nil, inst.span)
+        defs[inst.outputs[1]] = nd
+        return tir.Inst({nd}, tir.Op.c_global(ovf_decl as c.Declaration), inst.span), nil
+      end
+    when allocate_c(payload, count, storage) then
+      if count and defs[count] then
+        return tir.Inst(inst.outputs, tir.Op.allocate_c(payload, defs[count], storage), inst.span), nil
+      end
+    end
+    return inst, nil
+  end)
+
+  -- (e) Narrowing cast losing value (259 -> uint8_t, where 259 mod 256 == 3) in raw function rf
+  const big_decls, big_decl? = swap_count_decl("\3\1\0\0", nil)
+  test.assert(big_decl ~= nil)
+  const u8_ty = c.CType.integer(1, 8, false)
+  local big_def: tir.Def?
+  check_cextent_rejected(rf, big_decls, function(inst: tir.Inst, defs: {tir.Def: tir.Def}): (tir.Inst, tir.Inst?)
+    case inst.op
+    when c_global(d) then
+      if d.origin.name == "FFI_COUNT" then
+        const raw_out = tir.Def(inst.outputs[1].ty, nil, inst.span)
+        const cast_out = tir.Def(types.Type.foreign(u8_ty), nil, inst.span)
+        big_def = raw_out
+        defs[inst.outputs[1]] = cast_out
+        const first = tir.Inst({raw_out}, tir.Op.c_global(big_decl as c.Declaration), inst.span)
+        const second = tir.Inst({cast_out}, tir.Op.c_cast(raw_out, u8_ty), inst.span)
+        return first, second
+      end
+    when allocate_c(payload, count, storage) then
+      if count and defs[count] then
+        return tir.Inst(inst.outputs, tir.Op.allocate_c(payload, defs[count], storage), inst.span), nil
+      end
+    end
+    return inst, nil
+  end)
+  test.assert(big_def ~= nil)
+
+  -- (f) Oversized constant_bits on uint8_t declaration (260 in u8)
+  const over_u8_decls, over_u8_decl? = swap_count_decl("\4\1\0\0", u8_ty)
+  test.assert(over_u8_decl ~= nil)
+  check_cextent_rejected(mf, over_u8_decls, function(inst: tir.Inst, defs: {tir.Def: tir.Def}): (tir.Inst, tir.Inst?)
+    case inst.op
+    when c_global(d) then
+      if d.origin.name == "FFI_COUNT" then
+        const nd = tir.Def(types.Type.foreign(u8_ty), nil, inst.span)
+        defs[inst.outputs[1]] = nd
+        return tir.Inst({nd}, tir.Op.c_global(over_u8_decl as c.Declaration), inst.span), nil
+      end
+    when allocate_c(payload, count, storage) then
+      if count and defs[count] then
+        return tir.Inst(inst.outputs, tir.Op.allocate_c(payload, defs[count], storage), inst.span), nil
+      end
+    end
+    return inst, nil
+  end)
+
+  -- (g) Negative bitwise operand in c_binary(bit_or, -1, -1) on raw_masked
+  const rm_fn = by_name(c.raw_body("app", "raw_masked", "app"))
+  check_cextent_rejected(rm_fn, neg_decls, function(inst: tir.Inst, _: {tir.Def: tir.Def}): (tir.Inst, tir.Inst?)
+    case inst.op
+    when c_global(d) then
+      if d.origin.name == "FFI_COUNT" then
+        return tir.Inst(inst.outputs, tir.Op.c_global(neg_decl as c.Declaration), inst.span), nil
+      end
+    end
+    return inst, nil
+  end)
 end
