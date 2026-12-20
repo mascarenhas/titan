@@ -190,6 +190,8 @@ function test_soundness_methods_views_c_scalars_owned_tvalue_and_floats(_: test.
     local bi8, bf32 = m.read_c_box(cbox)
     assert(bi8 == 4 and bf32 == 4.0 and math.type(bf32) == "float")
     fails(function() cbox.i8 = 4.5 end); fails(function() cbox.f32 = "float" end)
+    bi8, bf32 = m.read_c_box(cbox)
+    assert(bi8 == 4 and bf32 == 4.0 and math.type(bf32) == "float")
     local i8v = m.new_i8_values(); i8v[1] = 5.0; fails(function() i8v[2] = 5.5 end)
     assert(#i8v == 1 and m.read_i8_values(i8v) == 5)
     local f32v = m.new_f32_values(); f32v[1] = 5; fails(function() f32v[2] = "float" end)

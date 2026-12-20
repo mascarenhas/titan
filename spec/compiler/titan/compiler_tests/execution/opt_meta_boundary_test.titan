@@ -14,19 +14,24 @@ function test_optional_metadata_unguardable_variadic_and_flexible_boundaries(_: 
   const chunk = lua.load([[
     local m = require("]] .. MOD .. [[")
     assert(m.accept() == 0, "zero-arg variadic call must succeed")
-    local ok_v, err_v = pcall(m.accept, {})
-    assert(not ok_v, "Lua variadic call to unguardable {foreign *void} must fail")
-    assert(tostring(err_v):find("dynamic coercion to", 1, true) and tostring(err_v):find("is unavailable", 1, true),
-           "unexpected variadic error: " .. tostring(err_v))
+    local titan_arr = m.empty_int_array()
+    for _, sample in ipairs({ {}, titan_arr }) do
+      local ok_v, err_v = pcall(m.accept, sample)
+      assert(not ok_v, "Lua variadic call to unguardable {foreign *void} must fail")
+      assert(tostring(err_v):find("dynamic coercion to { foreign *void } is unavailable", 1, true),
+             "unexpected variadic error: " .. tostring(err_v))
+    end
 
     local ok_f0, err_f0 = pcall(m.passthrough, function() end)
     assert(not ok_f0, "Lua callback for unguardable flexible return type must fail")
     assert(tostring(err_f0):find("dynamic coercion to", 1, true) and tostring(err_f0):find("is unavailable", 1, true),
            "unexpected flexible(0) error: " .. tostring(err_f0))
-    local ok_f, err_f = pcall(m.passthrough, function() return {} end)
-    assert(not ok_f, "Lua flexible-return callback to unguardable {foreign *void} must fail")
-    assert(tostring(err_f):find("dynamic coercion to", 1, true) and tostring(err_f):find("is unavailable", 1, true),
-           "unexpected flexible error: " .. tostring(err_f))
+    for _, sample in ipairs({ {}, titan_arr }) do
+      local ok_f, err_f = pcall(m.passthrough, function() return sample end)
+      assert(not ok_f, "Lua flexible-return callback to unguardable {foreign *void} must fail")
+      assert(tostring(err_f):find("dynamic coercion to", 1, true) and tostring(err_f):find("is unavailable", 1, true),
+             "unexpected flexible error: " .. tostring(err_f))
+    end
   ]], "opt_meta_boundary_test")
   const _ = chunk()
 end
