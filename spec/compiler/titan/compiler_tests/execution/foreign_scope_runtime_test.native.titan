@@ -1,6 +1,6 @@
 -- Linux host C runtime tests for spec/coder/foreign_scope_callback_spec.lua:
 --   L307: spec/fixtures/state_scopes/runtime_harness.c (10 allocation, hook, thread, and fault cases)
---   L391: C13 shared ABI-stable titan_scope_domain across -O0 and -O2 runtime images in both orders
+--   L391: C13 shared ABI-stable titan_scope_domain across -O0 and -O2 runtime images in both publish/adopt orders
 local fs = import "fs"
 local path = import "path"
 local proc = import "compiler_tests.process_support"

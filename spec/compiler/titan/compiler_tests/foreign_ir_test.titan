@@ -1,7 +1,6 @@
 -- Dual-host compiler IR, checker, and LLVM linkage tests for Batch 2f-B2:
--- covers foreign_scope_callback_spec.lua (L567, L581, L592, L602),
--- foreign_functions_spec.lua (L393 UCN entry family, L1318 linkage spelling in TITAN_NAMES_KEY),
--- and validation (-O0) + production (-O2) LLVM emission of foreign_const_return and state scopes.
+-- covers foreign_scope_callback_spec.lua (L567, L581, L592, L602 checking rejections + positive publish control)
+-- and foreign_functions_spec.lua (L393 UCN entry family; L1318 runtime TITAN_NAMES_KEY lookup lives in foreign_dso_test).
 local backend = import "titan-compiler.backend"
 local checker = import "titan-compiler.checker"
 local cmodel = import "titan-compiler.cmodel"
@@ -248,7 +247,7 @@ function g(): integer
 end
 ]], "needs a mutable 'titan_scope' local or record field")
 
-  -- Positive control: valid publish + adopt checks, lowers, and verifies cleanly at both validation (-O0) and production (-O2).
+  -- Positive control: valid publish + adopt checks cleanly under both validation and production target profiles.
   const valid_scope = [[
 local foreign function probe(tok: titan_scope_token): int
   in tok do
@@ -283,7 +282,7 @@ end
 end
 
 function test_foreign_linkage_ucn_and_trace_name_keys(_: test.Context)
-  -- foreign_functions_spec.lua@1318: linkage spelling (UTF-8 U+2133, never literal \u2133) in TITAN_NAMES_KEY.
+  -- Linkage spelling check (UTF-8 U+2133, never literal \u2133) in emitted LLVM payload.
   const cmd_vis = emit_payload("test", [[
 function visible(): integer
   return 1

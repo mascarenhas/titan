@@ -1,7 +1,8 @@
 -- POSIX native host tests for Batch 2f-B2:
 --   foreign_functions_spec.lua@175: shared provider foreign entry resolution + source-free relocation
 --   foreign_functions_spec.lua@393: llvm-nm verifies UTF-8 U+2133 linkage spelling in .o (no literal \u2133)
---   foreign_scope_callback_spec.lua@141: installed titan/scope.h matches repo titan-runtime/titan/scope.h
+--   foreign_functions_spec.lua@1318: real DSO TITAN_NAMES_KEY registry maps UTF-8 U+2133 linkage key to qualified name
+--   foreign_scope_callback_spec.lua@141: installed target-pack titan/scope.h matches repo titan-runtime/titan/scope.h
 --   foreign_scope_callback_spec.lua@149: deep 400/300/50 stack-growth nested state-scope adoption
 --   (foreign_functions_spec.lua@259 kept pending verifier/foreign.titan RawBinding propagation for copied local foreign bodies)
 local fs = import "fs"
@@ -128,24 +129,37 @@ end
   test.assert(strings.find(nm.stdout, "\\u2133", 1, true) == nil,
               "unexpected escaped \\u2133 in ucn_obj.o:\n" .. nm.stdout)
 
-  -- L141: installed SDK titan/scope.h matches repo titan-runtime/titan/scope.h verbatim.
+  -- L1318: compiled shared DSO registers real UTF-8 U+2133 linkage key in debug.getregistry()[TITAN_NAMES_KEY].
+  const src_t = path.join(dir, "l1318_src")
+  const out_t = path.join(dir, "l1318_out")
+  fs.mkdir(src_t)
+  fs.mkdir(out_t)
+  fs.write_file(path.join(src_t, "tracecheck.titan"), [[
+function visible(): integer
+  return 1
+end
+]])
+  const _ = run_ok(sup.titanc_bin(), {"-t", src_t, "-o", out_t, "tracecheck"}, nil)
+  const check_names = sup.run_lua_with_dir(out_t, [[
+    local m = require("tracecheck")
+    assert(m.visible() == 1)
+    local names = debug.getregistry()["a7c4e2f0-1d6b-4e3a-9c5f-8b2d7e0a4f16"]
+    assert(type(names) == "table", "missing TITAN_NAMES_KEY registry table")
+    local key = "tracecheck_\226\132\179_visible_titan"
+    assert(names[key] == "tracecheck.visible", "unexpected trace-name value: " .. tostring(names[key]))
+    assert(names["tracecheck_\\u2133_visible_titan"] == nil, "unexpected escaped \\u2133 registry key")
+  ]])
+  test.assert(check_names.code == 0, "l1318 registry check failed: " .. check_names.stdout .. check_names.stderr)
+
+  -- L141: active ABI 3 target-pack titan/scope.h matches repo titan-runtime/titan/scope.h verbatim.
   const repo_scope = fs.read_file("titan-runtime/titan/scope.h")
   const probe = proc.spawn_capture(sup.titanc_bin(), {"--print-root"}, nil, nil)
   local sdk_root = ""
   if probe.code == 0 and probe.signal_number == 0 then sdk_root = sup.trim_nl(probe.stdout) end
-  const candidates: const {string} = {
-    path.join(sdk_root, "lib", "titan", "0.7", "include", "runtime", "titan", "scope.h"),
-    path.join(sdk_root, "include", "titan", "scope.h"),
-    path.join(os.getenv("TITAN_ROOT") or "", "lib", "titan", "0.7", "include", "runtime", "titan", "scope.h"),
-  }
-  local installed_scope: string? = nil
-  for i = 1, #candidates do
-    if sup.file_exists(candidates[i]) then
-      installed_scope = fs.read_file(candidates[i])
-      break
-    end
-  end
-  test.assert(installed_scope ~= nil, "installed titan/scope.h not found under sdk_root=" .. sdk_root)
+  if #sdk_root == 0 then sdk_root = proc.abi3_prefix() end
+  const installed_path = path.join(sdk_root, "lib", "titan", "0.7", "include", "runtime", "titan", "scope.h")
+  test.assert(sup.file_exists(installed_path), "installed target-pack titan/scope.h not found at " .. installed_path)
+  const installed_scope = fs.read_file(installed_path)
   test.assert(installed_scope == repo_scope, "installed titan/scope.h disagrees with titan-runtime/titan/scope.h")
 
   -- L149: deep 400/300/50 stack growth + collection + nested/re-entrant adoption on native stack.
