@@ -142,10 +142,11 @@ There are two ways to build Titan 0.7.0 from source:
 2. **A bare Git checkout:** Git tracks only the minimal S1 bootstrap sources
    (`bootstrap/s1/`), never the compiled `bootstrap/verified/` bundle or
    downloaded `distfiles/`. On Linux x64 (with LLVM/Clang 23.1, LLD, `wasi-sdk`
-   34, Binaryen 133, and Node 26+ configured), run the out-of-tree 7-stage
-   bootstrap (`make bootstrap-full`) into an external temporary workspace, copy
-   and verify `bootstrap/verified/`, and pass its `SEED_SHA256` lock to
-   `make all` / `make install` (on macOS or Windows, supply a verified
+   34 in `WASI_SDK_PATH`, Binaryen 133 in `BINARYEN_ROOT`, and Node 26+
+   configured), export `WASI_SDK_PATH` and `WASM_OPT`, run the out-of-tree
+   7-stage bootstrap (`make bootstrap-full`) into an external temporary
+   workspace, copy and verify `bootstrap/verified/`, and pass its `SEED_SHA256`
+   lock to `make all` / `make install` (on macOS or Windows, supply a verified
    `bootstrap/verified/` bundle + `SEED_SHA256` + `make distfiles` instead, as
    in `.github/workflows/ci.yml`):
 
@@ -154,6 +155,8 @@ There are two ways to build Titan 0.7.0 from source:
 git clone --recurse-submodules https://github.com/mascarenhas/titan
 cd titan
 export PREFIX="$HOME/.local/titan/my-project"
+export WASI_SDK_PATH="${WASI_SDK_PATH:?set WASI_SDK_PATH to wasi-sdk 34}"
+export WASM_OPT="${WASM_OPT:-${BINARYEN_ROOT:?set BINARYEN_ROOT or WASM_OPT to Binaryen 133}/bin/wasm-opt}"
 make lua PREFIX="$PREFIX"
 export PATH="$PREFIX/bin:$PATH"
 make luarocks luarocks-deps luarocks-browser-deps PREFIX="$PREFIX"

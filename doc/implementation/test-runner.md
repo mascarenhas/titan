@@ -432,78 +432,44 @@ per-component optimization policy is in [build
 profiles](../language/toolchain.md#build-profiles). The test harness adds these flag
 rules:
 
-- The native aggregate and its fresh child compilers follow the active
-  `target.tpk` pack profile (`production` or `validation`) without ambient
-  flag overrides (legacy Make targets still pass `TITAN_TEST_CFLAGS` until
-  final M6 cutover, and
-  `TITAN_TEST_COMPILER_ENV`). The same environment reaches Busted workers.
-- When no `TITAN_BUILD_PROFILE` is set, `spec/support/helpers.lua` prepends
-  `-O0 -fno-lto` to the driver's extra compile and link flags for direct coder
-  fixtures.
-- `spec/coder/lto_spec.lua` clears the inherited profile and cheap overrides for
-  its subprocess, compiling and running cross-module providers and source-free
-  consumers with the unset production defaults (O3, with fat LTO on Linux).
-- The fat-object metadata reader, foreign-prototype diagnostics, nominal
-  array-boundary diagnostics and `setjmp`/`longjmp` value-survival fixtures
-  keep explicit optimization levels because optimization is part of their
-  oracle. Make's flag regression separately checks production/validation,
-  platform defaults and explicit flags. Benchmark scripts keep the profiles
-  recorded by their measurements.
+- The native aggregate, compiler test aggregates, and their fresh child
+  compilers follow the active `target.tpk` pack profile (`production` or
+  `validation`) without ambient optimization flag overrides.
+- Profile-sensitive fixtures (for example production vs. validation optimization
+  tests, foreign-prototype diagnostics, nominal array-boundary diagnostics, and
+  `setjmp`/`longjmp` value-survival fixtures) explicitly select both validation
+  and production packs where optimization level is part of the oracle.
 
 ## Regression placement
 
-Choose a test layer according to the behavior it proves. A large compiler
-feature gets a topical spec rather than expanding the generic checker/coder
-spec. All commands run from the repository root; the shared harness is
-`spec/support/helpers.lua`.
+Choose a test layer according to the behavior it proves. All compiler and
+standard-library suites are written in Titan (plus focused Node/Lua CLI and
+browser harnesses); Titan 0.7.0 uses **zero Busted** and **zero LuaCov**. All
+commands run from the repository root.
 
 | Behavior under test | Owning suite |
 | --- | --- |
-| Pure lexer/parser/location/symbol/type/preprocessor behavior and driver/metadata algorithms | Root `spec/*_spec.lua`; `cpp_spec.lua` drives preprocessing without the toolchain and bounds macro recursion with an instruction-count hook. |
-| Typechecking, plan construction, visibility, or rejection without executing generated code | `spec/checker/`. |
-| C generation, compilation, real native execution, or compiler boundary parity | `spec/coder/`. |
-| Public standard-library API/runtime behavior, including fresh-process host behavior | Module-owned Titan sources in `spec/stdlib/titan/`, through the aggregate executable; no Busted wrappers or Lua library suites. |
-| Native dependency builds and canonical standard-provider ownership | `spec/libuv_build_spec.lua` and `spec/rockspec_spec.lua`. |
-| Production bundled/system OpenSSL static consumers | `spec/support/ci_dependency_mode_smoke.sh`. |
-| Browser target mechanics: SDK build, source-map extensions, entry registration, images, incremental certification and rollback, providers, protocol check, entry gate, budgets, runtime fixtures, minicoro on WebAssembly/JSPI, the browser stdlib's dependency closure, subset parity gate, and initialization/fidelity gate | Busted files `spec/browser_sdk_spec.lua`, `spec/browser_trace_map_spec.lua`, `spec/browser_stdlib_spec.lua`, `spec/coder/browser_{trace_entries,images,incremental,providers,protocol,entry_gate,fixtures,budgets,stdlib_closure,stdlib_gate}_spec.lua`, and `spec/minicoro_spec.lua`, run with the real toolchain in the [`browser-toolchain`](continuous-integration.md#browser-toolchain-job) and [`browser-stdlib`](continuous-integration.md#browser-stdlib-job) jobs; Titan and C fixtures under `spec/fixtures/browser_runtime/` and `spec/fixtures/browser_stdlib/`. |
-| Browser loader, runner, and trace-adapter behavior | The portable `spec/browser/loader.test.mjs` (fixtures in `spec/fixtures/browser_loader/`) through the installed runner's `--js-test` on both engines, and the Node `node:test` suites `spec/browser/runner.test.mjs` (`spec/browser/runner-fixtures.mjs`) and `spec/browser/trace-adapter.test.mjs` (`spec/fixtures/browser_trace_adapter/`). |
-| Browser traceback behavior across engines | Native Titan cases in `spec/fixtures/browser_trace/` (`trace_cases`, `trace_uncaught` and `trace_async`), staged by `spec/browser/build-trace.lua` and driven through `spec/browser/trace.test.mjs` by `titan-browser-run` (Node) and `spec/browser/playwright-run.mjs` (Playwright Chromium, Firefox, and WebKit). |
-| Public behavior of the browser standard library on the browser target | The owning module tests in `spec/stdlib/titan/` named by `TITAN_STDLIB_BROWSER_TEST_ROOTS`, which import only browser-subset modules (including `io`, `os`, synchronous `lua`, `async`, `timer`, `http`, and `websocket`) and the portable helpers `support.common.titan`, `support.runtime.titan`, and `support.async.titan`; host-only cases go to native-only owners (`test.host_tests`, `reflect.lua_tests`, `json.lua_tests`, `protobuf.resource_tests`) or `.native.titan` contributors, and browser-only ones to `.browser.titan` contributors. `make titan-stdlib-browser-test` runs them on Node and Chromium ([browser test owners](browser-target.md#test-owners-and-the-browser-suite)); `spec/coder/browser_fixtures_spec.lua` also builds `coroutine.tests` and `gc.tests` and checks their selected case counts. The `async` driver's scheduler gate, including its timer cases, is the browser-only owner `async.browser_tests`, which needs JavaScript bindings and runs from `spec/coder/browser_scheduler_spec.lua`. The same spec drives `os.browser_tests` as a normal program with embedding stream/environment options; its private callbacks use `test.assert` without runner output, and the JavaScript driver counts and asserts every case. The `http` and `websocket` clients' network cases, which need live servers, are the browser owners `http.browser_tests` and `websocket.browser_tests`, run by `spec/coder/browser_net_spec.lua` against native peers ([live browser network harness](browser-target.md#the-live-browser-network-harness)). |
+| Lexer, parser, types, checker, TIR, verifier, lowering, physical allocation, LLVM emission, metadata, and portable execution | Portable Titan modules under `spec/compiler/titan/compiler_tests/` (`make compiler-test` on Linux/macOS/Windows and `make compiler-browser-test` on Node 26 JSPI with exact-ID parity). |
+| Live Clang 23.1 `TCQ\6` C-FFI header queries, `TLE\2` adapters, and FFI lowering | Dedicated FFI/bridge harnesses (`make compiler-ffi-test`: `scripts/check_frontend_ffi.mjs`, `scripts/check_clang_bridge.mjs`). |
+| POSIX symlinks/DSOs, Linux ELF/installer/packaging, and browser-SDK/WASI/DTS/minicoro compiler mechanics | Partitioned native compiler modules in `spec/support/compiler_test_modules.mk` (`make compiler-posix-test`, `make compiler-host-test`, `make compiler-browser-gates-test`) and end-to-end CLI harnesses (`make compiler-cli-test`, `scripts/check_*_cli.mjs`). |
+| Public standard-library API/runtime behavior, including fresh-process host behavior | Module-owned Titan sources in `spec/stdlib/titan/`, through the native aggregate executable (`make titan-stdlib-test`). |
+| Browser loader, runner, and trace-adapter behavior | Portable `spec/browser/loader.test.mjs` (fixtures in `spec/fixtures/browser_loader/`) through `titan-browser-run --js-test` on Node and Chromium, and Node `node:test` suites `spec/browser/runner.test.mjs`, `spec/browser/trace-adapter.test.mjs`, and `spec/browser/vfs-unit.test.mjs`. |
+| Browser traceback, bridge, durable storage, network, and thread behavior across engines | Staged by `spec/browser/build-{trace,bridge,net,thread}.lua` and driven through `spec/browser/playwright-run.mjs` across Chromium, Firefox, and WebKit. |
+| Public behavior of the browser standard library on the browser target | The owning module tests in `spec/stdlib/titan/` named by `TITAN_STDLIB_BROWSER_TEST_ROOTS`, run on Node and Chromium via `make titan-stdlib-browser-test` ([browser test owners](browser-target.md#test-owners-and-the-browser-suite)); `compiler_tests.browser_stdlib_audit_test` and `scripts/check_browser_gate.lua` keep the browser tree closed against native-only imports and check the browser subset's published surface. |
 
-Keep library behavior outside LuaCov. Compilation alone does not make a
-library integration a compiler test; add a small independent compiler case
-when it exposes a compiler coverage gap. Fresh-process behavior belongs to
-the native owner: a compiled parent can invoke a standalone fixture with
-argv-aware `support.command`, receive an explicit temporary result file, and
-remove it with `defer`. Authored C/H fixtures live in
-`spec/fixtures/stdlib/native/`, authored Titan children in
-`spec/fixtures/stdlib/titan/`. The remaining Lua async/process support is
-build/production-smoke infrastructure, not a library assertion suite.
+Compilation alone does not make a library integration a compiler test; add a
+small independent compiler case when it exposes a compiler coverage gap.
+Fresh-process behavior belongs to the native owner: a compiled parent can
+invoke a standalone fixture with argv-aware `support.command`, receive an
+explicit temporary result file, and remove it with `defer`. Authored C/H
+fixtures live in `spec/fixtures/stdlib/native/`, authored Titan children in
+`spec/fixtures/stdlib/titan/`.
 
-The following existing splits avoid duplicated provider/build scaffolding:
-
-| Contract | Existing regression homes |
-| --- | --- |
-| Type-relation laws / checker plans / generated boundary parity | `spec/types_spec.lua`, then the topical checker/coder `type_relations_soundness_spec.lua`. |
-| Union syntax / checker frontiers / generated representation / hostile metadata | Lexer/parser specs, checker/coder `unions_spec.lua`, and `spec/union_interface_spec.lua`; reflected payload readers in `spec/coder/unions_stdlib_spec.lua`; extend compiled-module suites for source/DSO/archive composition. |
-| Folder resolution and diagnostics / public artifacts and mixed-file traces | Filesystem cases in `spec/driver_spec.lua`, then `spec/coder/folder_modules_spec.lua`. |
-| Root-major metadata claims and provider lookup; compiler root, compile-time Titan path, `;;`/`!` expansion | `spec/driver_spec.lua`. |
-| Run-time Titan path, SDK fallback, Titan package searcher, canonical reuse, name guard, searcher installation in every state | `spec/coder/multi_module_path_runtime_spec.lua`; `titanc --print-root` in `spec/titanc_root_spec.lua`. |
-| Prefix-container compilation, promotion, paired publication, rollback, real macOS universal archives | `spec/coder/multi_module_libraries_spec.lua`, with packaging in `rockspec_spec.lua`. |
-| Bounded archive/ELF/Mach-O/COFF and synthetic universal parsing | `spec/staticmetadata_spec.lua`. |
-| Static format preference, occupied paths, claims, cache, source fallback | `spec/driver_spec.lua`. |
-| Direct/dynamic nominal-owner constraints | `spec/compiler/titan/compiler_tests/` and `scripts/check_objects.mjs`. |
-| Target derivation, `-X` classification, archive tools/construction, native archive validation | `scripts/check_objects.mjs`, `scripts/check_provider_support.mjs`, and `scripts/check_native_inputs.mjs`. |
-| DSO-selected imports and serialized rehydration | `scripts/check_runtime_views.mjs` and ABI 3 `titan-test` runtime suites; omit dependency source and paired archives and assert dynamic selection. |
-| Dense Array capacity/hash/GC representation | `spec/dense_array_runtime_spec.lua`; language and checker behavior stays in topical compiler specs. |
-| Source-object certification, depfile parsing, scheduler workers, native inputs, link certification, output locking, and automatic test-root discovery | `spec/incremental_spec.lua`, `spec/depfile_spec.lua`, and `spec/coder/{incremental_compilation,build_scheduler,link_certification,native_inputs,build_coordination,test_root_discovery,compiler_build_scenarios}_spec.lua`. |
-
-Regex dogfood stays under `spec/stdlib/titan/string/regex_test.titan` outside
-LuaCov. Standard-library tests must not rewrite production source, recreate
-retired callback transformers or reentrant loops, inspect generated objects
-to re-prove codegen, or invalidate shared Make-owned runtime/provider outputs.
-Public async tests observe outcomes, cancellation, listener delivery, buffering,
-and resource retirement through the current production modules. The canonical
+Standard-library tests must not rewrite production source, recreate retired
+callback transformers or reentrant loops, inspect generated objects to re-prove
+codegen, or invalidate shared Make-owned runtime/provider outputs. Public async
+tests observe outcomes, cancellation, listener delivery, buffering, and resource
+retirement through the current production modules. The canonical
 [async runtime chapter](libuv-runtime.md) specifies the token/FIFO protocol;
 HTTP deadline tests retain reader-cancel-and-join before connection/parser
 teardown when the deadline wins, and timer-only cancellation when the reader wins.
@@ -516,9 +482,9 @@ beginning with `TITAN_STDLIB_TEST_PROGRAM_ROOT := test.tests`) along with their
 measured validation durations and timing guards, and the browser-portable
 subset in `TITAN_STDLIB_BROWSER_TEST_ROOTS`. This manifest is runtime
 scheduling and output-audit metadata for Linux, macOS, and Windows, not a Make
-dependency graph or compiler input list (`spec/libuv_build_spec.lua` and
-`spec/coder/test_root_discovery_spec.lua` verify that `testroots.discover` over
-`spec/stdlib/titan` matches the native owner set exactly).
+dependency graph or compiler input list (`compiler_tests.discovery_migration_test`
+verifies that `--test-dir` discovery over `spec/stdlib/titan` matches the native
+owner set exactly).
 
 The browser roots are named explicitly rather than discovered with
 `--test-dir`, because native-only owners in the same tree (such as
@@ -600,34 +566,25 @@ Left to `PATH`, a user installation earlier on `PATH` can supply a
 different provider than the one the suite was built against.
 
 The Unix `Makefile` therefore sets `TITAN_ROOT` to `TITAN_TEST_INSTALL_ROOT`,
-the installation that `TEST_LUA` resolves, at every native-only launch:
+the installation that `TEST_TITANC --print-root` resolves, at every native-only
+launch:
 
 - `titan-stdlib-test-objects` and `titan-stdlib-test-build`;
-- the fixed fixture-object rules (`titan_test_native_rule`);
 - `titan-stdlib-test-run` and `titan-stdlib-test-run-parallel`.
 
 Fresh children inherit the root through `support.command`, so their own
 compiles and runs select the same SDK. `TITAN_TEST_SDK_ROOT`, set beside it, is
 test-helper metadata: it locates SDK tools for fixtures and selects nothing at
-run time. `TITAN_TEST_COMPILER_ENV` carries no root because Busted workers also
-receive it, and their specs choose their own provider paths.
+run time.
 
 The pin replaces only the PATH-derived fallback. Explicit `TITAN_PATH_0_7` or
-`TITAN_PATH` entries and executable-relative providers still come first, and
-helpers that select exact provider paths for their children
-(`spec/support/async_stdlib.lua`) still remove `TITAN_ROOT` deliberately. A
-`TEST_LUA` outside an SDK leaves the root empty, which the runtime treats as
+`TITAN_PATH` entries and executable-relative providers still come first. A
+`TEST_TITANC` outside an SDK leaves the root empty, which the runtime treats as
 unset.
 
 This is Make's own selection for its suite. A canonical run still starts
 without an ambient `TITAN_ROOT`, `TITANC`, or Titan path variable
 ([repository workflow](repository-workflow.md)).
-
-`spec/libuv_build_spec.lua` ("runs prepared native tests against the selected
-SDK, not a titanc on PATH") covers this behavior. It runs a one-case aggregate
-with a logging `titanc` first on `PATH`. With the SDK selected, the run passes
-and that `titanc` is never called. With an empty selection, the aggregate
-queries it.
 
 ### Concurrent filtered runs
 
@@ -660,25 +617,23 @@ of one workspace must stay sequential.
 
 ### Compiler and stdlib test partitions
 
-Titan 0.7.0 runs **zero Busted** and **zero LuaCov** suites. Compiler tests
-under `spec/compiler/titan/compiler_tests/` are partitioned in
+Titan 0.7.0 runs **zero Busted** and **zero LuaCov** suites. Compiler test
+modules under `spec/compiler/titan/compiler_tests/` are partitioned in
 `spec/support/compiler_test_modules.mk` (audited by
 `make compiler-test-inventory` so zero modules are dropped) into portable
 native/browser tests (`compiler-test`, `compiler-browser-test`), POSIX tests
 (`compiler-posix-test`), Linux host ELF/DSO/installer tests
 (`compiler-host-test`), browser-SDK/WASI/DTS/Chrome gates
-(`compiler-browser-gates-test`), dedicated FFI/Clang harnesses
-(`compiler-ffi-test`), and 3-shard ABI 3 CLI harnesses (`compiler-cli-test`,
-`TITAN_CLI_SHARD=batches|toolchain|browser`).
+(`compiler-browser-gates-test`), and dedicated FFI/Clang harnesses
+(`compiler-ffi-test`). Outside that module manifest, `make compiler-cli-test`
+runs the 19 standalone ABI 3 CLI harnesses (`scripts/check_*_cli.mjs` and
+companions) across 3 shards (`TITAN_CLI_SHARD=batches|toolchain|browser`).
 
-On POSIX, note that Lua's `os.tmpname()` (used by `fs.tmpname` in
-`build/stage.titan` and `build/link_cert.native.titan`) ignores `TMPDIR` and
-uses `/tmp/lua_XXXXXX` via `mkstemp`, so concurrent Unix test runs share the
-host `/tmp` namespace for unconfigured temp paths. `make rock-test` and
-`make test` run `compiler-lint`, `compiler-test`, `compiler-posix-test`,
-`compiler-host-test` (Linux), `titan-stdlib-lint`, `titan-stdlib-test`, and
-(when the browser SDK is installed) the browser lint, compiler, FFI, stdlib,
-and Chrome gate suites.
+`fs.tmpname` uses libuv (`uv.os_tmpdir` + `uv.fs_mkstemp`), so test runs
+respect `TMPDIR`. `make rock-test` and `make test` run `compiler-lint`,
+`compiler-test`, `compiler-posix-test`, `compiler-host-test` (Linux),
+`titan-stdlib-lint`, `titan-stdlib-test`, and (when the browser SDK is
+installed) the browser lint, compiler, FFI, stdlib, and Chrome gate suites.
 
 ### Parallel native aggregate runs
 
@@ -701,8 +656,8 @@ the run. The `fs.tests` workspaces and `uv.public_tests` filesystem scratch
 live below `TITAN_TEST_ROOT`, or the platform temporary directory when a run
 sets none, so the launcher's removal of its scratch tree also covers them.
 
-The guarded owners then run alone in one group, with no other group, Busted
-worker, or native build running. They are `timer.tests` (millisecond ticker
+The guarded owners then run alone in one group, with no other group or native
+build running. They are `timer.tests` (millisecond ticker
 cadence), `net.tests` (short transfer windows), `ssl.tests` (bounded
 backpressure turns), `http.tests` (30–200 ms TLS and idle deadlines),
 `websocket.tests` (continuous backpressure duration and read-step deadlines),

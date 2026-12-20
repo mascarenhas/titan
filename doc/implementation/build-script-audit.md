@@ -215,8 +215,9 @@ tools, flags, profile, or OpenSSL mode.
 
 `titan-stdlib-test-objects` and `titan-stdlib-test-build` are phony targets that
 run from `$(TITAN_TEST_BUILD_DIR)` (default `out/tests`) after
-`check-titan-test-sdk` verifies that `TEST_LUA` resolves an installed Titan SDK
-with `titan.so` and creates the output directory:
+`check-titan-test-sdk` verifies that `TEST_TITANC --print-root` resolves an
+installed ABI 3 Titan SDK with `lib/titan/0.7/target.tpk` and `titan.a`, and
+creates the output directory:
 
 ```sh
 TITAN_ROOT=$(TITAN_TEST_INSTALL_ROOT) \
