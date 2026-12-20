@@ -233,3 +233,51 @@ function test_iterator_setup_nil_and_protected_close(_: test.Context)
     test.assert(checks == (i == 4 and 1 or 2))
   end
 end
+
+function test_flexible_iterator_indirect_demand(_: test.Context)
+  const module = compile([[function flex_step(): (...: integer) return 1 end
+  function flex_close(): (...: integer) return 7, 8 end
+  function fixed_flex(): (integer?, ...: string) return 1, "a", "b" end
+  function consume_flex(): integer
+    local sum = 0
+    for n: integer, extra: integer? in flex_step, nil, nil, flex_close do
+      sum = sum + n + (extra or 0)
+    end
+    return sum
+  end
+  function consume_fixed_flex(): integer
+    local sum = 0
+    for n: integer, a: string?, b: string? in fixed_flex do
+      sum = sum + n + (a and #a or 0) + (b and #b or 0)
+    end
+    return sum
+  end]])
+  for idx = 4, 5 do
+    const fn = module.functions[idx]
+    local step_calls, close_calls, projections = 0, 0, 0
+    const want_step = idx == 4 and 2 or 3
+    for j = 1, #fn.blocks do
+      const body = fn.blocks[j]:body()
+      for k = 1, #body.instructions do
+        case body.instructions[k].op when run_read() then projections = projections + 1 end
+      end
+      case body.terminator
+      when invoke(op, normal) then
+        case op
+        when indirect(_, sig, _, wanted) then
+          if sig.flex then
+            if wanted == 0 then
+              test.assert(#normal.produced == 0)
+              close_calls = close_calls + 1
+            else
+              test.assert(wanted == want_step and #normal.produced == want_step)
+              step_calls = step_calls + 1
+            end
+          end
+        end
+      end
+    end
+    test.assert(step_calls == 2 and projections == 0)
+    test.assert(close_calls == (idx == 4 and 1 or 0))
+  end
+end

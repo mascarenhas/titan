@@ -61,6 +61,7 @@ local function Builder:iterator_call(callee: tir.Def, signature: types.Signature
   const values = args as const {tir.Def}
   const results: {tir.Def} = {}
   local count = tir.visible_results(signature, wanted)
+  local finite_indirect = false
   const output? = self:result_buffer(signature.flex, #signature.results, wanted, span, nil, nil)
   local op = tir.Op.indirect(callee, signature, values, wanted, nil, output)
   case callee.ty
@@ -75,12 +76,19 @@ local function Builder:iterator_call(callee: tir.Def, signature: types.Signature
       end
     end
   end
+  case op
+  when indirect(_, sig) then
+    if sig.flex and wanted >= 0 then
+      count = wanted
+      finite_indirect = true
+    end
+  end
   for i = 1, count do
     const ty = signature.results[i] or signature.flex:optional()
     results[i] = tir.Def(ty, nil, span)
   end
   self:emit(op, results as const {tir.Def}, span)
-  if output and output.want > 0 then
+  if not finite_indirect and output and output.want > 0 then
     const run = self:range(tir.RunSource.buffer(output.home), output.home.ty, nil, nil, span)
     for i = 1, output.want do results[count + i] = self:projection(run, i, true, span) end
   end
