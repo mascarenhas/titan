@@ -527,7 +527,8 @@ local function macro_tags(browser: boolean)
   test.assert(tty_mode.layout:lookup("raw") ~= nil and tty_u.layout:lookup("rd") ~= nil)
   test.assert(strings.find(tty_u.origin.name, ":", 1, true) ~= nil, tty_u.origin.name)
   test.assert(strings.find(tty_mode.origin.name, ":", 1, true) ~= nil, tty_mode.origin.name)
-  test.assert(strings.find(tty_u.origin.scope, ":", 1, true) ~= nil, tty_u.origin.scope)
+  test.assert(tty_u.origin.scope ~= tty_mode.origin.scope, tty_u.origin.scope .. " vs " .. tty_mode.origin.scope)
+  test.assert(strings.find(tty_u.origin.scope, ":", 7, true) ~= nil, tty_u.origin.scope)
 
   -- (b) PipeHandle: multi-level nested macros keep distinct origins/layouts.
   const pipe_u = find_decl(decls, decls[2].layout:lookup("pipe").ty)
@@ -559,7 +560,7 @@ local function macro_tags(browser: boolean)
   test.assert(not sub_a.ty:same(sub_b.ty))
   test.assert(sub_a.layout:lookup("x") ~= nil and sub_b.layout:lookup("x") ~= nil)
 
-  -- #2912: forwarded macro-argument expansions preserve intermediate helper offsets.
+  -- Forwarded macro-argument expansions receive distinct ordinals.
   const fp_first = find_decl(decls, decls[6].layout:lookup("first").ty)
   const fp_second = find_decl(decls, decls[6].layout:lookup("second").ty)
   test.assert(not fp_first.ty:same(fp_second.ty))
@@ -575,7 +576,7 @@ local function macro_tags(browser: boolean)
   test.assert(not fc_first.ty:same(fc_second.ty))
   test.assert(fc_first.layout:lookup("value") ~= nil and fc_second.layout:lookup("value") ~= nil)
 
-  -- #2913: token-pasted struct tags stay distinct without scratch-space offset dependence.
+  -- Token-pasted struct tags stay distinct without scratch-space offset dependence.
   const paste_x = find_decl(decls, decls[9].layout:lookup("x").ty)
   const paste_y = find_decl(decls, decls[9].layout:lookup("y").ty)
   test.assert(not paste_x.ty:same(paste_y.ty))
@@ -586,7 +587,7 @@ local function macro_tags(browser: boolean)
   test.assert(strings.sub(plain_inner.origin.name, 1, 1) == "@", plain_inner.origin.name)
   test.assert(strings.find(plain_inner.origin.name, ":", 1, true) == nil, plain_inner.origin.name)
 
-  -- #2913: token-pasted struct tags stay identical across clean vs prior-token-paste TUs.
+  -- Token-pasted struct tags stay identical across clean vs prior-token-paste TUs.
   const paste_key = strings.rep("K", 32)
   const clean_env = c.Environment("paste_clean",
     {c.Header(root .. "/source.titan", "macro_tags_clean.h", false)}, {}, {root}, paste_key)
@@ -605,7 +606,7 @@ local function macro_tags(browser: boolean)
     "scratch-space drift on Pasted.y: " .. cy.origin.name .. " vs " .. ny.origin.name)
   test.assert(cx.origin.name ~= cy.origin.name)
 
-  -- #2919/#2920: anonymous compound-literal macros inside __titan_query_probe keep distinct ordinals.
+  -- Anonymous compound-literal macros inside __titan_query_probe keep distinct ordinals.
   const val_env = c.Environment("macro_vals",
     {c.Header(root .. "/source.titan", "macro_tags_value.h", false)}, {}, {root}, strings.rep("V", 32))
   const val_decls = get(client:resolve(p.spec, val_env,
@@ -618,7 +619,7 @@ local function macro_tags(browser: boolean)
   case v_cell.ty
   when tag(cell_orig) then
     test.assert(strings.find(cell_orig.name, ":", 1, true) ~= nil, cell_orig.name)
-    test.assert(strings.find(cell_orig.scope, ":", 1, true) ~= nil, cell_orig.scope)
+    test.assert(strings.find(cell_orig.scope, ":", 7, true) ~= nil, cell_orig.scope)
   else raise "ANON_CELL is not a tag" end
   case v_row.ty
   when tag(row_orig) then
@@ -627,8 +628,32 @@ local function macro_tags(browser: boolean)
     when tag(in_orig) then
       test.assert(strings.find(in_orig.name, ":", 1, true) ~= nil, in_orig.name)
       test.assert(row_orig.name ~= in_orig.name, row_orig.name .. " vs " .. in_orig.name)
+      test.assert(row_orig.scope ~= in_orig.scope, row_orig.scope .. " vs " .. in_orig.scope)
     else raise "ANON_ROW.inner is not a tag" end
   else raise "ANON_ROW is not a tag" end
+
+  -- An earlier forward declaration of a named tag inside a macro must not shift anonymous tag ordinals.
+  const ord_key = strings.rep("F", 32)
+  const direct_env = c.Environment("ord_direct",
+    {c.Header(root .. "/source.titan", "macro_tags_direct.h", false)}, {}, {root}, ord_key)
+  const forward_env = c.Environment("ord_forward",
+    {c.Header(root .. "/source.titan", "macro_tags_forward.h", false)}, {}, {root}, ord_key)
+  const tqs: const {c.Query} = {c.Query.type_name("Twin", where), c.Query.type_name("ImplicitTwin", where)}
+  const d_decls = get(client:resolve(p.spec, direct_env, tqs, Cancel())).declarations
+  const f_decls = get(client:resolve(p.spec, forward_env, tqs, Cancel())).declarations
+  for idx = 1, 2 do
+    const df = find_decl(d_decls, d_decls[idx].layout:lookup("first").ty)
+    const ds = find_decl(d_decls, d_decls[idx].layout:lookup("second").ty)
+    const ff = find_decl(f_decls, f_decls[idx].layout:lookup("first").ty)
+    const fs = find_decl(f_decls, f_decls[idx].layout:lookup("second").ty)
+    test.assert(df.origin.name == ff.origin.name and df.origin.scope == ff.origin.scope,
+      "forward decl shifted first: " .. df.origin.name .. " vs " .. ff.origin.name)
+    test.assert(ds.origin.name == fs.origin.name and ds.origin.scope == fs.origin.scope,
+      "forward decl shifted second: " .. ds.origin.name .. " vs " .. fs.origin.name)
+    test.assert(df.origin.name ~= ds.origin.name and df.origin.name ~= fs.origin.name and ds.origin.name ~= ff.origin.name)
+    test.assert(df.layout:lookup("x") ~= nil and ff.layout:lookup("x") ~= nil)
+    test.assert(ds.layout:lookup("y") ~= nil and fs.layout:lookup("y") ~= nil)
+  end
 end
 
 function test_nested_layout_closure(_: test.Context)

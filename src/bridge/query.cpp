@@ -106,7 +106,7 @@ class Facts {
     std::vector<llvm::SmallString<128>> roots;
     size_t searchRootCount = 0;
     mutable bool macroTagsIndexed = false;
-    mutable llvm::DenseMap<const TagDecl *, unsigned> macroTagOrdinal;
+    mutable llvm::DenseMap<const TagDecl *, std::string> macroTagOrdinal;
     llvm::DenseSet<const RecordDecl *> emittedTag, emittedNatural, customAligned, queued;
     std::vector<const RecordDecl *> pending;
     struct Dotted {
@@ -483,37 +483,40 @@ class Facts {
 
     struct MacroTagIndexer final : RecursiveASTVisitor<MacroTagIndexer> {
         const SourceManager &sm;
-        llvm::DenseMap<const TagDecl *, unsigned> &ordinals;
-        llvm::DenseMap<unsigned, unsigned> counts;
-        llvm::DenseSet<const TagDecl *> traversed;
-        MacroTagIndexer(const SourceManager &sm, llvm::DenseMap<const TagDecl *, unsigned> &ordinals)
+        llvm::DenseMap<const TagDecl *, std::string> &ordinals;
+        llvm::DenseMap<unsigned, unsigned> anonCounts;
+        llvm::DenseMap<std::pair<unsigned, const IdentifierInfo *>, unsigned> namedCounts;
+        llvm::DenseSet<const TagDecl *> seenDecls;
+        MacroTagIndexer(const SourceManager &sm, llvm::DenseMap<const TagDecl *, std::string> &ordinals)
             : sm(sm), ordinals(ordinals) {}
         bool record(const TagDecl *decl) {
             if (!decl) return true;
+            const auto raw = decl->getLocation();
+            if (!raw.isMacroID() || !seenDecls.insert(decl).second) return true;
             auto *canon = decl->getCanonicalDecl();
-            const auto raw = canon->getLocation();
-            if (raw.isMacroID() && ordinals.find(canon) == ordinals.end()) {
-                const auto top = sm.getExpansionLoc(raw);
-                ordinals[canon] = ++counts[top.getRawEncoding()];
-            }
+            const auto top = sm.getExpansionLoc(raw);
+            // Separate anonymous tags (which never merge with prior declarations in C)
+            // from named/typedef'd tags, and key named tags by (expansion, name), so an
+            // earlier forward declaration or elaborated reference cannot shift ordinals.
+            const auto *alias = canon->getTypedefNameForAnonDecl();
+            const auto *id = canon->getIdentifier() ? canon->getIdentifier() : (alias ? alias->getIdentifier() : nullptr);
+            if (id && canon->getDeclContext()->isTranslationUnit()) return true;
+            const unsigned ord = id
+                ? ++namedCounts[{top.getRawEncoding(), id}]
+                : ++anonCounts[top.getRawEncoding()];
+            if (decl == canon)
+                ordinals.try_emplace(canon, (id ? "n" : "") + std::to_string(ord));
             return true;
         }
         bool visitRef(TagDecl *d) {
-            if (!d) return true;
-            auto *canon = d->getCanonicalDecl();
-            if (!canon->getLocation().isMacroID()) return true;
-            record(d);
-            // Compound literals and typeof expressions reference embedded TagDecls
-            // via TypeLoc/Type without placing them directly in a DeclContext.
-            if (auto *def = d->getDefinition(); def && traversed.insert(canon).second)
-                return TraverseDecl(def);
+            if (!d || !d->getLocation().isMacroID()) return true;
+            // Compound literals and typeof expressions reference embedded TagDecl
+            // definitions via TypeLoc/Type without placing them directly in a DeclContext.
+            if (d->isThisDeclarationADefinition() && seenDecls.find(d) == seenDecls.end())
+                return TraverseDecl(d);
             return true;
         }
-        bool VisitTagDecl(TagDecl *d) {
-            if (!d) return true;
-            traversed.insert(d->getCanonicalDecl());
-            return record(d);
-        }
+        bool VisitTagDecl(TagDecl *d) { return record(d); }
         bool VisitTagType(TagType *t) { return visitRef(t->getDecl()); }
         bool VisitTagTypeLoc(TagTypeLoc tl) { return visitRef(tl.getDecl()); }
     };
@@ -533,7 +536,7 @@ class Facts {
             error = "missing macro-expanded C tag ordinal";
             return "";
         }
-        return std::to_string(sm.getFileOffset(top)) + ":" + std::to_string(it->second);
+        return std::to_string(sm.getFileOffset(top)) + ":" + it->second;
     }
 
     void tag(const TagDecl *decl) {
