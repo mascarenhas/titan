@@ -289,7 +289,23 @@ int check(void) {
         "  assert(m.c_bool_view_value(true) == 1 and m.c_bool_view_value(false) == 0)\n"
         "  local erased = m.c_bool_erased_array(); assert(erased[1] == true and erased[2] == false)\n"
         "end\n"
-        "assert(m.indirect_aggregate_ok() == 250)\n");
+        "assert(m.indirect_aggregate_ok() == 250)\n"
+        "assert(m.read_bool_opt_global() == 'nil' and m.c_bool_opt_global == nil)\n"
+        "m.set_bool_opt_global(false); assert(m.c_bool_opt_global == 0 and m.read_bool_opt_global() == 'no')\n"
+        "m.set_bool_opt_global(true); assert(m.c_bool_opt_global == 1 and m.read_bool_opt_global() == 'yes')\n"
+        "m.set_bool_opt_global(nil); assert(m.c_bool_opt_global == nil and m.read_bool_opt_global() == 'nil')\n"
+        "m.c_bool_opt_global = false; assert(m.c_bool_opt_global == 0 and m.read_bool_opt_global() == 'no')\n"
+        "m.c_bool_opt_global = true; assert(m.c_bool_opt_global == 1 and m.read_bool_opt_global() == 'yes')\n"
+        "m.c_bool_opt_global = nil; assert(m.c_bool_opt_global == nil and m.read_bool_opt_global() == 'nil')\n"
+        "assert(m.priv_bool_opt_roundtrip() == 'no,yes,nil')\n"
+        "assert(m.read_int_opt_global() == -1)\n"
+        "m.set_int_opt_global(41); assert(m.c_int_opt_global == 41 and m.read_int_opt_global() == 41)\n"
+        "m.c_int_opt_global = 52; assert(m.read_int_opt_global() == 52)\n"
+        "m.c_int_opt_global = nil; assert(m.read_int_opt_global() == -1)\n"
+        "m.set_float_globals(1.25, 2.5)\n"
+        "do local a,b,c,d = m.read_float_globals(); assert(a==1.25 and b==1.25 and c==1.25 and d==2.5) end\n"
+        "m.c_float_global = 3.5; m.c_double_global = 4.5; m.c_ldbl_global = 5.5; m.c_double_opt_global = nil\n"
+        "do local a,b,c,d = m.read_float_globals(); assert(a==3.5 and b==4.5 and c==5.5 and d==-1.0) end\n");
     if (status != LUA_OK) {
         fprintf(stderr, "foreign client: %s\n", lua_tostring(L, -1));
     } else {

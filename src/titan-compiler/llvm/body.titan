@@ -306,7 +306,17 @@ local function Flow:operation(inst: tir.Inst): integer
   when global_read(module, name) then
     const _, address = image:global_slot(values[self.owner], module, name)
     const ty = inst.outputs[1].ty
-    case abi.parameter(ty) when boxed() then return image:copy(self.state, address) end
+    case abi.parameter(ty)
+    when boxed() then return image:copy(self.state, address)
+    when collectable() then return image:unbox(ty, address)
+    end
+    if image:native_option(ty) then
+      return image:checked(self.fn, self.state, values[self.owner], ty, address, inst.span, self.body_scope)
+    end
+    case ty
+    when foreign() then
+      return image:checked(self.fn, self.state, values[self.owner], ty, address, inst.span, self.body_scope)
+    end
     return image:unbox(ty, address)
   when global_write(module, name, input) then
     const owner, address = image:global_slot(values[self.owner], module, name)

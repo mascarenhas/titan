@@ -792,4 +792,51 @@ function indirect_aggregate_ok(): integer
          + (s2 as integer) + (ffi.const_pair_score(q1) as integer) + (ffi.const_pair_score(q2) as integer)
 end
 
+c_bool_opt_global: (foreign bool)? = nil
+local priv_bool_opt_global: (foreign bool)? = nil
+c_int_opt_global: (foreign int)? = nil
+c_double_opt_global: (foreign double)? = nil
+c_float_global: foreign float = 0.0
+c_double_global: foreign double = 0.0
+c_ldbl_global: foreign long double = 0.0
+
+function set_bool_opt_global(v: (foreign bool)?) c_bool_opt_global = v end
+function read_bool_opt_global(): string
+  const v? = c_bool_opt_global
+  if v == nil then return "nil" end
+  if v then return "yes" end
+  return "no"
+end
+
+function priv_bool_opt_roundtrip(): string
+  local out = ""
+  priv_bool_opt_global = false
+  out = out .. (priv_bool_opt_global == nil and "nil" or priv_bool_opt_global and "yes" or "no") .. ","
+  priv_bool_opt_global = true
+  out = out .. (priv_bool_opt_global == nil and "nil" or priv_bool_opt_global and "yes" or "no") .. ","
+  priv_bool_opt_global = nil
+  out = out .. (priv_bool_opt_global == nil and "nil" or priv_bool_opt_global and "yes" or "no")
+  return out
+end
+
+function set_int_opt_global(v: (foreign int)?) c_int_opt_global = v end
+function read_int_opt_global(): integer
+  const v? = c_int_opt_global
+  if v == nil then return -1 end
+  return v as integer
+end
+
+function set_float_globals(v: float, opt: (foreign double)?)
+  c_float_global = v as foreign float
+  c_double_global = v as foreign double
+  c_ldbl_global = v as foreign long double
+  c_double_opt_global = opt
+end
+
+function read_float_globals(): (float, float, float, float)
+  const opt? = c_double_opt_global
+  const ov = opt == nil and -1.0 or (opt as float)
+  return c_float_global as float, c_double_global as float, c_ldbl_global as float, ov
+end
+
 function main(_: {string}): integer return 37 end
