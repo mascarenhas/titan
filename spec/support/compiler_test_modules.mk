@@ -41,6 +41,7 @@ TITAN_COMPILER_TEST_POSIX_HOST_ROOTS := \
 	compiler_tests.execution.da_dso_test \
 	compiler_tests.execution.dense_arrays_cli_test \
 	compiler_tests.execution.error_native_test \
+	compiler_tests.execution.foreign_dso_test \
 	compiler_tests.execution.nom_provider_test \
 	compiler_tests.execution.patch066_cli_test
 
@@ -51,6 +52,7 @@ TITAN_COMPILER_TEST_LINUX_HOST_ROOTS := \
 	compiler_tests.container_real_test \
 	compiler_tests.dense_array_runtime_test \
 	compiler_tests.doc_check_test \
+	compiler_tests.execution.foreign_scope_runtime_test \
 	compiler_tests.installer_test \
 	compiler_tests.packaging_test \
 	compiler_tests.root_launcher_test \

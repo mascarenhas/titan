@@ -1,0 +1,185 @@
+-- Linux host C runtime tests for spec/coder/foreign_scope_callback_spec.lua:
+--   L307: spec/fixtures/state_scopes/runtime_harness.c (10 allocation, hook, thread, and fault cases)
+--   L391: C13 shared ABI-stable titan_scope_domain across -O0 and -O2 runtime images in both orders
+local fs = import "fs"
+local path = import "path"
+local proc = import "compiler_tests.process_support"
+local strings = import "string"
+local test = import "test"
+
+local function run_checked(program: string, args: {string},
+                           env: {string: string}?, cwd: string?): proc.RunResult
+  const res = proc.spawn_capture(program, args, env, cwd)
+  if res.code ~= 0 or res.signal_number ~= 0 then
+    raise program .. " failed (" .. res.code .. "): " .. res.stdout .. res.stderr
+  end
+  return res
+end
+
+function test_state_scope_runtime_harness_and_mixed_opt_domain(_: test.Context)
+  const ap = proc.abi3_prefix()
+  const sdk = path.join(ap, "lib", "titan", "0.7")
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+
+  const cc = proc.clang_bin()
+  const cc_env = proc.clean_env({["CCACHE_DISABLE"] = "1"})
+  const inc_rt = "-I" .. path.join(sdk, "include", "runtime")
+  const inc_lua = "-I" .. path.join(sdk, "include", "lua")
+  const inc_deps = "-I" .. path.join(sdk, "include", "deps")
+  const lib_rt = path.join(sdk, "lib", "titan-runtime.a")
+  const lib_lua = path.join(sdk, "lib", "liblua.a")
+  const lib_bt = path.join(sdk, "lib", "libbacktrace.a")
+
+  -- L307: compile and execute spec/fixtures/state_scopes/runtime_harness.c against ABI 3 titan-runtime.a.
+  const harness_exe = path.join(dir, "runtime_harness")
+  const _ = run_checked(cc, {
+    "-std=c99", "-g", "-O0",
+    "-DTITAN_BUILD_ABI3", "-D_GNU_SOURCE", "-DLUA_USE_LINUX",
+    inc_rt, inc_lua, inc_deps,
+    "spec/fixtures/state_scopes/runtime_harness.c",
+    lib_rt, lib_lua, lib_bt,
+    "-lm", "-ldl", "-pthread",
+    "-o", harness_exe,
+  }, cc_env, nil)
+  const harness_out = run_checked(harness_exe, {}, proc.clean_env(), nil).stdout
+  const expected_cases: const {string} = {
+    "first-callback", "extendci-refusal", "close-hook", "popped-entry",
+    "foreign-thread", "reentrant-domain-open", "nested-same-token",
+    "null-scope", "self-close", "hook-isolation",
+  }
+  for i = 1, #expected_cases do
+    const needle = "ok " .. expected_cases[i] .. "\n"
+    test.assert(strings.find(harness_out, needle, 1, true) ~= nil,
+                "missing '" .. expected_cases[i] .. "' in runtime_harness output:\n" .. harness_out)
+  end
+
+  -- L391 (C13): share one ABI-stable titan_scope_domain across -O0 and -O2 runtime images in both orders.
+  const wrap_c = path.join(dir, "rt_wrap.c")
+  fs.write_file(wrap_c, [[
+#include "lua.h"
+#include "lstate.h"
+#include "titan.h"
+#include "titan/ffi.h"
+#define EXP __attribute__((visibility("default")))
+EXP void wrap_pub(lua_State *L, Udata *m, titan_scope *s, const void *o, ptrdiff_t sl) {
+  titan_scope_publish(L, m, s, o, sl);
+}
+EXP void wrap_ret(lua_State *L, titan_scope *s, titan_scope_token t) {
+  titan_scope_retract(L, s, t);
+}
+EXP lua_State *wrap_ent(titan_scope_token t, const void *o, int r, titan_adopt_frame *f) {
+  return titan_adopt_enter(t, o, r, f);
+}
+EXP void wrap_lev(titan_adopt_frame *f) { titan_adopt_leave(f); }
+EXP int wrap_take(lua_State *L) { return titan_scope_test_take_fault(L); }
+]])
+  const rt0 = path.join(dir, "rt_o0.so")
+  const rt2 = path.join(dir, "rt_o2.so")
+  const opt_flags: const {string} = {"-O0", "-O2"}
+  const rt_outs: const {string} = {rt0, rt2}
+  for i = 1, 2 do
+    const _ = run_checked(cc, {
+      opt_flags[i], "-std=c99", "-fPIC", "-shared",
+      "-DTITAN_BUILD_ABI3", "-D_GNU_SOURCE", "-DLUA_USE_LINUX",
+      "-Ititan-runtime", inc_rt, inc_lua, inc_deps,
+      wrap_c,
+      "titan-runtime/titan.c",
+      "titan-runtime/ltitanlib.c",
+      "titan-runtime/titan_path.c",
+      "titan-runtime/abi3_values.c",
+      "titan-runtime/abi3_codecs.c",
+      "titan-runtime/minicoro.c",
+      lib_bt, lib_lua, "-lm", "-pthread",
+      "-o", rt_outs[i],
+    }, cc_env, nil)
+  end
+
+  const driver_c = path.join(dir, "mixed_opt.c")
+  fs.write_file(driver_c, [[
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "lua.h"
+#include "lauxlib.h"
+#include "lualib.h"
+#include "lstate.h"
+#include "titan.h"
+#include "titan/ffi.h"
+typedef void (*pub_fn)(lua_State *, Udata *, titan_scope *, const void *, ptrdiff_t);
+typedef void (*ret_fn)(lua_State *, titan_scope *, titan_scope_token);
+typedef lua_State *(*ent_fn)(titan_scope_token, const void *, int, titan_adopt_frame *);
+typedef void (*lev_fn)(titan_adopt_frame *);
+typedef int (*take_fn)(lua_State *);
+typedef struct {
+  void *h;
+  pub_fn pub; ret_fn ret; ent_fn ent; lev_fn lev; take_fn take;
+} rt_api;
+static rt_api load_rt(const char *path) {
+  rt_api api;
+  api.h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+  if (!api.h) { fprintf(stderr, "dlopen %s: %s\n", path, dlerror()); exit(1); }
+  api.pub = (pub_fn)dlsym(api.h, "wrap_pub");
+  api.ret = (ret_fn)dlsym(api.h, "wrap_ret");
+  api.ent = (ent_fn)dlsym(api.h, "wrap_ent");
+  api.lev = (lev_fn)dlsym(api.h, "wrap_lev");
+  api.take = (take_fn)dlsym(api.h, "wrap_take");
+  if (!api.pub || !api.ret || !api.ent || !api.lev || !api.take) {
+    fprintf(stderr, "missing symbol in %s\n", path); exit(2);
+  }
+  return api;
+}
+static int check_order(rt_api first, rt_api second) {
+  lua_State *L = luaL_newstate();
+  static const char anchor_a = 1, anchor_b = 2;
+  titan_scope s1, s2;
+  memset(&s1, 0, sizeof(s1));
+  memset(&s2, 0, sizeof(s2));
+  lua_newuserdatauv(L, 1, 0);
+  Udata *mod = uvalue(s2v(L->top.p - 1));
+  lua_pushnil(L); lua_pushnil(L);
+  ptrdiff_t slot1 = savestack(L, L->top.p - 2);
+  first.pub(L, mod, &s1, &anchor_a, slot1);
+  titan_scope_token t1 = s1.token;
+  lua_pushnil(L); lua_pushnil(L);
+  ptrdiff_t slot2 = savestack(L, L->top.p - 2);
+  second.pub(L, mod, &s2, &anchor_b, slot2);
+  titan_scope_token t2 = s2.token;
+  titan_adopt_frame f1, f2;
+  lua_State *cb1 = second.ent(t1, &anchor_a, 8, &f1);
+  if (cb1 == NULL) { fprintf(stderr, "cross-image adopt 1 failed\n"); return 1; }
+  lua_State *cb2 = first.ent(t2, &anchor_b, 8, &f2);
+  if (cb2 == NULL) { fprintf(stderr, "cross-image adopt 2 failed\n"); return 2; }
+  first.lev(&f2);
+  second.lev(&f1);
+  second.ret(L, &s2, t2);
+  first.ret(L, &s1, t1);
+  (void)first.take(L);
+  (void)second.take(L);
+  lua_close(L);
+  return 0;
+}
+int main(int argc, char **argv) {
+  (void)argc;
+  rt_api o0 = load_rt(argv[1]);
+  rt_api o2 = load_rt(argv[2]);
+  if (check_order(o0, o2) != 0) return 10;
+  if (check_order(o2, o0) != 0) return 20;
+  puts("ok mixed-opt-both-orders");
+  return 0;
+}
+]])
+  const mixed_exe = path.join(dir, "mixed_opt")
+  const _ = run_checked(cc, {
+    "-std=c99", "-O0", "-rdynamic",
+    "-DTITAN_BUILD_ABI3", "-D_GNU_SOURCE", "-DLUA_USE_LINUX",
+    "-Ititan-runtime", inc_rt, inc_lua, inc_deps,
+    driver_c,
+    "-Wl,--whole-archive", lib_lua, "-Wl,--no-whole-archive",
+    lib_bt, "-lm", "-ldl", "-pthread",
+    "-o", mixed_exe,
+  }, cc_env, nil)
+  const mixed_out = run_checked(mixed_exe, {rt0, rt2}, proc.clean_env(), nil).stdout
+  test.assert(strings.find(mixed_out, "ok mixed-opt-both-orders", 1, true) ~= nil, mixed_out)
+end
