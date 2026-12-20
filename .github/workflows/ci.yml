@@ -573,10 +573,10 @@ jobs:
           fi
 
   test-linux-stdlib:
-    name: Native stdlib lint, tests, and ABI 3 coverage (Linux x64)
+    name: Native stdlib lint and full suite (Linux x64)
     needs: [build-sdk]
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
@@ -616,6 +616,45 @@ jobs:
           set -euo pipefail
           make titan-stdlib-lint PREFIX="$PREFIX"
           make titan-stdlib-test PREFIX="$PREFIX"
+
+  test-linux-coverage:
+    name: ABI 3 built-in native source coverage (Linux x64)
+    needs: [build-sdk]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-abi3-sdk
+          path: ${{ runner.temp }}
+
+      - name: Extract Linux ABI 3 SDK with executable modes preserved
+        run: |
+          set -euo pipefail
+          rm -rf "$PREFIX" && mkdir -p "$PREFIX"
+          tar -xzf "$RUNNER_TEMP/linux-abi3-sdk.tar.gz" -C "$PREFIX"
+          test -x "$PREFIX/bin/titanc" && test -x "$PREFIX/bin/lua"
+          echo "$PREFIX/bin" >> "$GITHUB_PATH"
+
+      - name: Install Clang/LLVM 23, LLD, and OpenSSL
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates curl gnupg lsb-release libssl-dev make git
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-23.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-23 lld-23 llvm-23
+          for tool in clang lld ld.lld llvm-ar llvm-ranlib llvm-nm; do
+            sudo ln -sf "/usr/bin/${tool}-23" "/usr/local/bin/${tool}"
+          done
 
       - name: Run ABI 3 built-in native source coverage (zero gcovr/Python)
         run: |

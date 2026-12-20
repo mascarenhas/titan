@@ -4,8 +4,8 @@
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync,
-  renameSync, rmSync, writeFileSync} from 'node:fs';
+import {closeSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync,
+  readdirSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -51,8 +51,18 @@ function sources(ctx, names) {
       assert(!dirs[name] && /^[\w.-]+$/.test(directory) && file === `${directory}.tar.gz`, `bad pin: ${name}`);
       const archive = read(join(ctx.distfiles, file));
       assert.equal(sha256(archive), expected, `distfile digest mismatch: ${file}`);
-      // Extract the bytes just checked, not a second open of the user's path.
-      ctx.run('tar', ['-xzf', '-', '-C', ctx.work], {input: archive});
+      // Extract the bytes just checked via a regular file fd (not a second open
+      // of the user's path, and avoiding nodejs/node#67280 >64 KiB pipe EOF hang).
+      const staged = join(ctx.work, `${directory}.tar.gz`);
+      writeFileSync(staged, archive, {flag: 'wx'});
+      let fd;
+      try {
+        fd = openSync(staged, 'r');
+        ctx.run('tar', ['-xzf', '-', '-C', ctx.work], {stdio: [fd, 'pipe', 'pipe']});
+      } finally {
+        if (fd !== undefined) closeSync(fd);
+        unlinkSync(staged);
+      }
       dirs[name] = join(ctx.work, directory);
       assert(lstatSync(dirs[name]).isDirectory(), `missing source directory: ${directory}`);
     }

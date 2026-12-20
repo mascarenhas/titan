@@ -2,7 +2,8 @@
 // previously approved provider digests. Ordinary compilers meter every read.
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { closeSync, mkdtempSync, openSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { compilerLink } from './compiler_link.mjs';
@@ -192,7 +193,23 @@ async function runner({ default: create, compile }, worker, legacy) {
       files.set(`/sdk/lib/titan-browser/0.7/${name}`, readFileSync(join(sdk, name)));
     }
     const input = frame(files, approved);
-    const binding = executable => bytes => execFileSync(executable, [], { input: bytes, maxBuffer: limit });
+    let stdinDir, stdinSeq = 0;
+    // Pass worker frames via a regular file fd instead of a pipe to avoid
+    // nodejs/node#67280 (macOS arm64 execFileSync >64 KiB pipe EOF hang).
+    const execWithFileStdin = (executable, bytes) => {
+      if (!stdinDir) stdinDir = mkdtempSync(join(tmpdir(), 'titan-seed-in-'));
+      const file = join(stdinDir, `req-${++stdinSeq}.bin`);
+      writeFileSync(file, bytes, { flag: 'wx' });
+      let fd;
+      try {
+        fd = openSync(file, 'r');
+        return execFileSync(executable, [], { stdio: [fd, 'pipe', 'pipe'], maxBuffer: limit });
+      } finally {
+        if (fd !== undefined) closeSync(fd);
+        unlinkSync(file);
+      }
+    };
+    const binding = executable => bytes => execWithFileStdin(executable, bytes);
     const linkOptions = { onArchive };
     if (clang) linkOptions.clang = clang;
     if (ar) linkOptions.ar = ar;
@@ -202,12 +219,12 @@ async function runner({ default: create, compile }, worker, legacy) {
     if (onDsym) linkOptions.onDsym = onDsym;
     if (extraLinkFlags) linkOptions.extraLinkFlags = extraLinkFlags;
     const llvmBinding = process.platform === 'win32'
-      ? bytes => execFileSync(worker, [], { input: rewriteWinTle2(bytes), maxBuffer: limit })
+      ? bytes => execWithFileStdin(worker, rewriteWinTle2(bytes))
       : binding(worker);
     const bindings = inspect ? {} : { 'compiler.llvm': llvmBinding, 'compiler.link': compilerLink(pack, linkOptions) };
     if (query) {
       bindings['compiler.clang'] = process.platform === 'win32'
-        ? bytes => execFileSync(query, [], { input: rewriteWinTcq6(bytes), maxBuffer: limit })
+        ? bytes => execWithFileStdin(query, rewriteWinTcq6(bytes))
         : binding(query);
     }
     let sent = false, size = 0;
@@ -235,7 +252,10 @@ async function runner({ default: create, compile }, worker, legacy) {
       // only after the guest and the host agree on a successful publication.
       onTransfer?.({ input: input.length, output: size });
       return published;
-    } finally { await instance.dispose(); }
+    } finally {
+      try { await instance.dispose(); }
+      finally { if (stdinDir) rmSync(stdinDir, { recursive: true, force: true }); }
+    }
   }
   const run = request => invoke(request, false);
   // Keep actual pre-archive bytes as independent evidence, never recover a

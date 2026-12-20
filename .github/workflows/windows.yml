@@ -45,6 +45,7 @@ jobs:
           GIT_CONFIG_VALUE_0: "false"
         with:
           submodules: recursive
+          persist-credentials: false
 
       - name: Download verified ABI 3 seed artifact and distfiles
         if: ${{ inputs.seed_artifact != '' }}
@@ -93,7 +94,6 @@ jobs:
         run: |
           set -euo pipefail
           git config --global core.autocrlf false
-          git config --global protocol.file.allow always
           git config --global --add safe.directory C:/titan-ci
           git config --global --add safe.directory /c/titan-ci
           test ! -e /c/titan-ci
