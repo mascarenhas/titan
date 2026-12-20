@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {execFileSync, spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync,
-  writeFileSync} from 'node:fs';
+  rmSync, writeFileSync} from 'node:fs';
 import {basename, dirname, join, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {createAbi3Base} from './abi3_base.mjs';
@@ -351,7 +351,7 @@ export class Destination {
   }
 
   // Only successful, fully inspected providers become inputs of another job.
-  async compile(tag, tree, sources, args, library, support = false) {
+  async compile(tag, tree, sources, args, library, support = false, dsymName = null) {
     const cwd = dir(join(this.root, 'jobs', tag));
     const src = dir(join(cwd, tree));
     for (const [name, path] of sources) copy(path, join(src, name));
@@ -371,7 +371,13 @@ export class Destination {
       mounts(src, inputs, name => name.endsWith('.titan'));
       mounts(this.providers, inputs);
       if (support) mounts(this.base.support, inputs);
+      const onDsym = this.darwin && dsymName ? (dsymPath, bundleName) => {
+        const target = join(dir(out), bundleName);
+        rmSync(target, {recursive: true, force: true});
+        cpSync(dsymPath, target, {recursive: true});
+      } : undefined;
       const request = {pack: this.pack, cwd, ...this.tools, inputs, approved: this.approved,
+        ...(onDsym ? {dsymName, onDsym} : {}),
         args: [...flags, ...args], onTransfer: this.onTransfer};
       const {files: products, planned} = library ? await this.runner.provider(request) : {files: await this.runner(request)};
       for (const [path, data] of products) {
@@ -399,7 +405,8 @@ export class Destination {
   async library(name, modules, support, subtree = name === 'titan' ? 'titan' : 'src/titan-compiler') {
     console.log(`${this.target}: compiling ${name} (${modules.length} roots)`);
     const sources = files(subtree).filter(path => /\.(?:titan|h)$/.test(path)).map(path => [join(name, path), join(subtree, path)]);
-    const {out, planned} = await this.compile(name, 'src', sources, ['--source-first', ...modules], true, support);
+    const {out, planned} = await this.compile(name, 'src', sources, ['--source-first', ...modules], true, support,
+      this.darwin ? name + '.so' : null);
     const names = this.browser ? [name + '.a'] : this.windows ? [name + '.dll'] : [name + '.a', name + '.so'];
     const planDir = join(this.root, 'plans', name);
     let plan;
@@ -441,10 +448,13 @@ export class Destination {
       for (const file of names) {
         if (!file.endsWith('.so')) continue;
         const dsym = file + '.dSYM';
-        if (existsSync(join(out, dsym))) {
-          cpSync(join(out, dsym), join(this.providers, dsym), {recursive: true});
-          this.dsyms.push(dsym);
-        }
+        const dsymPath = join(out, dsym);
+        const dwarfPath = join(dsymPath, 'Contents', 'Resources', 'DWARF', file);
+        assert(existsSync(dsymPath) && lstatSync(dsymPath).isDirectory() &&
+          existsSync(dwarfPath) && lstatSync(dwarfPath).isFile(),
+          `missing or incomplete Darwin provider companion bundle: ${dsym}`);
+        cpSync(dsymPath, join(this.providers, dsym), {recursive: true});
+        this.dsyms.push(dsym);
       }
     }
     this.layers.push({name, modules, plan});

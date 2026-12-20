@@ -107,6 +107,10 @@ local function worker_limit(requested: integer): integer
   return requested
 end
 
+local function supports_native_dsym(): boolean
+  return true
+end
+
 
 local function Transaction:pack_assets(args: {string}, assets: const {target.Asset}, first: integer?, last: integer?)
   const files = resolver.filesystem()
@@ -459,16 +463,22 @@ end
 -- Resources/Relocations/<arch>/<leaf>.yml never embeds a transient stage path.
 local function Transaction:run_dsymutil(staged_bin: string, staged_dsym: string,
                                         cancel: diagnostic.Cancel, progress: Progress?)
-  const dsym = dsymutil_program(self.host, cancel)
+  const dsym = self.link_cert.dsymutil or dsymutil_program(self.host, cancel)
   const resolved? = resolve_posix_tool(dsym, cancel)
   const candidate = resolved or dsym
   const exe = strings.find(candidate, "/") ~= nil and absolute(candidate) or candidate
   const stage_dir = path.dirname(staged_bin)
   const leaf = path.basename(staged_bin)
-  execute(exe, {"-o", leaf .. ".dSYM", leaf}, cancel, false, progress, stage_dir)
+  const leaf_arg = strings.byte(leaf, 1) == 45 and ("./" .. leaf) or leaf
+  execute(exe, {"-o", leaf_arg .. ".dSYM", leaf_arg}, cancel, false, progress, stage_dir)
   const st? = fs.lstat(staged_dsym)
   if not st or st.kind ~= "directory" then
     fail("LinkFailed", "dsymutil did not create companion bundle: " .. staged_dsym)
+  end
+  const dwarf = path.join(staged_dsym, path.from_slash("Contents/Resources/DWARF/" .. leaf))
+  const dst? = fs.lstat(dwarf)
+  if not dst or dst.kind ~= "file" then
+    fail("LinkFailed", "dsymutil bundle missing DWARF payload: " .. dwarf)
   end
 end
 

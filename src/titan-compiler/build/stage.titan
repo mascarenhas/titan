@@ -74,15 +74,30 @@ local record LinkOutput
   const is_dir: boolean
 end
 
+local function path_contains(parent: string, child: string): boolean
+  if #parent == 0 or #parent >= #child then return false end
+  if strings.sub(child, 1, #parent) ~= parent then return false end
+  const last = strings.sub(parent, -1)
+  if last == "/" or last == path.separator then return true end
+  const sep = strings.sub(child, #parent + 1, #parent + 1)
+  return sep == "/" or sep == path.separator
+end
+
+local function paths_overlap(a: string, b: string): boolean
+  return a == b or path_contains(a, b) or path_contains(b, a)
+end
+
 local record LinkCertState
   target_id: string?
   cert_key: string?
+  dsymutil: string?
   reused: boolean
 end
 
 local function LinkCertState:reset(target: string?, key: string?, hit: boolean)
   self.target_id = target
   self.cert_key = key
+  self.dsymutil = nil
   self.reused = hit
 end
 
@@ -155,7 +170,10 @@ local record Transaction
   const pending: {Pending}
   const outputs: {string}
   const taken: {string: boolean}
+  const taken_list: {string}
+  const taken_dirs: {string}
   const protected: {string: boolean}
+  const protected_list: {string}
   const c_deps: {DepDigest}
   const c_dep_seen: {string: boolean}
   const c_tool_checks: {function(resolver.Files, diagnostic.Cancel)}
@@ -248,8 +266,8 @@ function Host:lock(output: string, product: Product, cancel: diagnostic.Cancel):
     end
     for i = 1, #domains do target_marker(domains[i], self.pack.spec.source_label, i == 1) end
     checkpoint(cancel)
-    const tx = Transaction(self, root, cancel, release, lock_ids, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
-                           LinkCertState(nil, nil, false), {}, {}, nil, false, false)
+    const tx = Transaction(self, root, cancel, release, lock_ids, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
+                           LinkCertState(nil, nil, nil, false), {}, {}, nil, false, false)
     committed = true
     return tx
   end)
@@ -281,13 +299,35 @@ local function check_c_dep(files: resolver.Files, entry: DepDigest)
   else fail("ChangedInput", "C source input changed during build: " .. entry.spelling) end
 end
 
+local function Transaction:check_dir_overlap(canon: string)
+  if canon == self.root or path_contains(canon, self.root) then
+    fail("OutputCollision", "output directory overlaps build output root: " .. canon)
+  end
+  for i = 1, #self.protected_list do
+    if paths_overlap(canon, self.protected_list[i]) then
+      fail("OutputCollision", "output directory overlaps a protected input: " .. canon)
+    end
+  end
+  for i = 1, #self.taken_list do
+    if paths_overlap(canon, self.taken_list[i]) then
+      fail("OutputCollision", "conflicting output path: " .. canon)
+    end
+  end
+end
+
 local function Transaction:protect_path(filename: string)
   const canon = canonical_output(filename)
   if self.protected[canon] then return end
   if self.taken[canon] then
     fail("OutputCollision", "output path overlaps a protected input: " .. canon)
   end
+  for i = 1, #self.taken_dirs do
+    if paths_overlap(self.taken_dirs[i], canon) then
+      fail("OutputCollision", "output directory overlaps a protected input: " .. canon)
+    end
+  end
   self.protected[canon] = true
+  self.protected_list[#self.protected_list + 1] = canon
 end
 
 function Transaction:protect(filename: string): diagnostic.Result<|boolean|>
@@ -297,15 +337,26 @@ function Transaction:protect(filename: string): diagnostic.Result<|boolean|>
   end)
 end
 
-local function Transaction:claim_existing(final: string)
+local function Transaction:claim_existing(final: string, is_dir: boolean?)
   const canon = canonical_output(final)
-  if self.protected[canon] then
-    fail("OutputCollision", "output path overlaps a protected input: " .. final)
-  end
-  if self.taken[canon] then
-    fail("OutputCollision", "conflicting output path: " .. final)
+  if is_dir == true then
+    self:check_dir_overlap(canon)
+  else
+    if self.protected[canon] then
+      fail("OutputCollision", "output path overlaps a protected input: " .. final)
+    end
+    for i = 1, #self.taken_dirs do
+      if paths_overlap(self.taken_dirs[i], canon) then
+        fail("OutputCollision", "conflicting output path: " .. final)
+      end
+    end
+    if self.taken[canon] then
+      fail("OutputCollision", "conflicting output path: " .. final)
+    end
   end
   self.taken[canon] = true
+  self.taken_list[#self.taken_list + 1] = canon
+  if is_dir == true then self.taken_dirs[#self.taken_dirs + 1] = canon end
 end
 
 local function Transaction:track_c_dep(dep: DepDigest)
@@ -351,26 +402,40 @@ local function staged_name(leaf: string): string
   return "new"
 end
 
-local function Transaction:plan_target(final: string): (string, string)
+local function Transaction:plan_target(final: string, is_dir: boolean?): (string, string)
   const raw = absolute(final)
   const parent_raw = raw_parent(raw)
   const leaf = path.basename(raw)
   const canon = canonical_output(raw)
-  if self.protected[canon] then
-    fail("OutputCollision", "output path overlaps a protected input: " .. raw)
-  end
   const id? = stat_file_identity(raw)
-  if self.taken[canon] or leaf == lock_name or leaf == marker_name or (id and self.lock_ids[id]) then
+  if leaf == lock_name or leaf == marker_name or (id and self.lock_ids[id]) then
     fail("OutputCollision", "conflicting output path: " .. raw)
   end
+  if is_dir == true then
+    self:check_dir_overlap(canon)
+  else
+    if self.protected[canon] then
+      fail("OutputCollision", "output path overlaps a protected input: " .. raw)
+    end
+    for i = 1, #self.taken_dirs do
+      if paths_overlap(self.taken_dirs[i], canon) then
+        fail("OutputCollision", "conflicting output path: " .. raw)
+      end
+    end
+    if self.taken[canon] then
+      fail("OutputCollision", "conflicting output path: " .. raw)
+    end
+  end
   self.taken[canon] = true
+  self.taken_list[#self.taken_list + 1] = canon
+  if is_dir == true then self.taken_dirs[#self.taken_dirs + 1] = canon end
   const dir = self:scratch(parent_raw)
   const parent_real = try_realpath(parent_raw) or path.normalize(parent_raw)
   return dir, path.join(parent_real, leaf)
 end
 
 local function Transaction:reserve(final: string): string
-  const dir, destination = self:plan_target(final)
+  const dir, destination = self:plan_target(final, false)
   const staged = path.join(dir, staged_name(path.basename(destination)))
   self.pending[#self.pending + 1] = Pending(staged, destination, path.join(dir, "old"), false, false, false)
   self.outputs[#self.outputs + 1] = destination
@@ -380,22 +445,23 @@ end
 -- Stage a Mach-O binary under its real leaf basename inside a private `new/`
 -- subdirectory alongside `<leaf>.dSYM` so dsymutil records `<leaf>` instead of
 -- a transient `.titan-stage-*` name and backups at `old` never collide.
+-- Companion moves first so the binary rename remains the commit point.
 local function Transaction:reserve_macho(final: string): (string, string)
-  const dir, destination = self:plan_target(final)
+  const dir, destination = self:plan_target(final, false)
+  const dsym_dir, dsym_dest = self:plan_target(final .. ".dSYM", true)
   const leaf = path.basename(destination)
   const stage_sub = path.join(dir, "new")
   fs.mkdir(stage_sub)
   const staged_bin = path.join(stage_sub, leaf)
-  const dsym_dir, dsym_dest = self:plan_target(final .. ".dSYM")
   const staged_dsym = path.join(stage_sub, leaf .. ".dSYM")
-  self.pending[#self.pending + 1] = Pending(staged_bin, destination, path.join(dir, "old"), false, false, false)
   self.pending[#self.pending + 1] = Pending(staged_dsym, dsym_dest, path.join(dsym_dir, "old"), true, false, false)
+  self.pending[#self.pending + 1] = Pending(staged_bin, destination, path.join(dir, "old"), false, false, false)
   self.outputs[#self.outputs + 1] = destination
   return staged_bin, staged_dsym
 end
 
 local function Transaction:retire(final: string)
-  const dir, destination = self:plan_target(final)
+  const dir, destination = self:plan_target(final, false)
   self.pending[#self.pending + 1] = Pending(nil, destination, path.join(dir, "old"), false, false, false)
 end
 
@@ -453,9 +519,19 @@ function Transaction:publish(cancel: diagnostic.Cancel): diagnostic.Result<|cons
       end
     end
     for i = 1, #self.pending do
-      const dest = self.pending[i].final
-      if self.protected[canonical_output(dest)] then
-        fail("OutputCollision", "output path overlaps a protected input: " .. dest)
+      const item = self.pending[i]
+      const canon = canonical_output(item.final)
+      if item.is_dir then
+        if canon == self.root or path_contains(canon, self.root) then
+          fail("OutputCollision", "output directory overlaps build output root: " .. item.final)
+        end
+        for p = 1, #self.protected_list do
+          if paths_overlap(canon, self.protected_list[p]) then
+            fail("OutputCollision", "output directory overlaps a protected input: " .. item.final)
+          end
+        end
+      elseif self.protected[canon] then
+        fail("OutputCollision", "output path overlaps a protected input: " .. item.final)
       end
     end
     const target_id? = self.link_cert.target_id

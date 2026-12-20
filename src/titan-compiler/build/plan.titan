@@ -650,6 +650,8 @@ local function Job:plan()
       reserved[2] = canonical_output(stem .. ".wasm")
       reserved[3] = canonical_output(stem .. ".wasm.map")
       reserved[4] = canonical_output(stem .. ".wasm.trace.gz")
+    when macho() then
+      reserved[2] = canonical_output(filename .. ".dSYM")
     end
   when library() then
     output_kind = "library output"
@@ -657,6 +659,10 @@ local function Job:plan()
     case spec.object_format
     when coff() then reserved[1] = canonical_output(stem .. ".dll")
     when wasm() then reserved[1] = canonical_output(stem .. ".a")
+    when macho() then
+      reserved[1] = canonical_output(stem .. ".a")
+      reserved[2] = canonical_output(stem .. ".so")
+      reserved[3] = canonical_output(stem .. ".so.dSYM")
     else
       reserved[1] = canonical_output(stem .. ".a")
       reserved[2] = canonical_output(stem .. ".so")

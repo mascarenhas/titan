@@ -577,16 +577,25 @@ function test_macho_dsymutil_and_directory_link_certification(_: test.Context)
   else raise "lock failed" end
   fs.unlink(extra_file)
 
-  -- 5. Changing executable mode inside .dSYM invalidates the cert.
-  run_cmd("chmod", {"755", plist_file})
+  -- 5. Changing ANY permission mode bit inside .dSYM (e.g. 644 -> 600, or root/subdir mode) invalidates the cert (B4).
+  run_cmd("chmod", {"600", plist_file})
   case tools:lock(out_dir, prod, active)
   when ok(st) then
     defer st:close()
     case st:link_reuse(prod, {"old"}, key, true, active)
-    when ok(r) then test.assert(r == nil, "mode change inside .dSYM must miss cert")
+    when ok(r) then test.assert(r == nil, "file mode 644->600 inside .dSYM must miss cert")
     else raise "mode dsym reuse check failed" end
   else raise "lock failed" end
   run_cmd("chmod", {"644", plist_file})
+  run_cmd("chmod", {"700", dsym_out})
+  case tools:lock(out_dir, prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link_reuse(prod, {"old"}, key, true, active)
+    when ok(r) then test.assert(r == nil, "root dir mode change on .dSYM must miss cert")
+    else raise "root mode dsym reuse check failed" end
+  else raise "lock failed" end
+  run_cmd("chmod", {"755", dsym_out})
 
   -- 6. Replacing a member with a symlink invalidates the cert.
   const plist_bak = path.join(root, "plist.bak")
@@ -624,7 +633,8 @@ function test_macho_dsymutil_and_directory_link_certification(_: test.Context)
   test.assert(fs.read_file(dwarf_file) == "dwarf-old-v2")
   test.assert(fs.read_file(plist_file) == "plist-v2")
 
-  -- 9. Failing dsymutil (exit 9) or omitting .dSYM preserves prior `old` and `old.dSYM` with zero stage leftovers.
+  -- 9. Failing dsymutil (exit 9), omitting .dSYM, or creating an empty .dSYM dir missing Contents/Resources/DWARF/<leaf>
+  --    preserves prior `old` and `old.dSYM` with zero stage leftovers (B3).
   fs.write_file(dsym_fail, "1")
   case tools:lock(out_dir, prod, active)
   when ok(st) then
@@ -643,6 +653,18 @@ function test_macho_dsymutil_and_directory_link_certification(_: test.Context)
     else raise "expected LinkFailed when dsymutil omits bundle" end
   else raise "lock failed" end
   fs.unlink(dsym_empty)
+  const dsym_blank = path.join(bin_dir, "blank-dsymutil")
+  fs.write_file(dsym_blank, "#!/bin/sh\nif [ \"$1\" = '--version' ]; then echo 'dsymutil 23.1'; exit 0; fi\nmkdir -p \"$2\"\n")
+  run_cmd("chmod", {"+x", dsym_blank})
+  os.setenv("TITAN_DSYMUTIL", dsym_blank)
+  case tools:lock(out_dir, prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link(prod, {"old"}, {obj1}, active, nil, {})
+    when failed(issues) then test.assert(issue_label(issues[1]) == "LinkFailed")
+    else raise "expected LinkFailed when dsymutil leaves empty bundle" end
+  else raise "lock failed" end
+  os.setenv("TITAN_DSYMUTIL", fake_dsym)
   test.assert(fs.read_file(dwarf_file) == "dwarf-old-v2")
   const out_entries = fs.list(out_dir)
   for i = 1, #out_entries do
@@ -727,4 +749,83 @@ function test_macho_dsymutil_and_directory_link_certification(_: test.Context)
     when ok(r) then test.assert(r == nil, "missing pkg.so.dSYM member must miss cert")
     else raise "macho library missing dsym check failed" end
   else raise "macho library missing dsym lock failed" end
+
+  -- 13. B2: protect() on a descendant inside `.dSYM` refuses replacing the enclosing directory (both orders)
+  --     and refuses placing the output root inside `.dSYM`.
+  os.setenv("TITAN_DSYMUTIL", fake_dsym)
+  const prot_dir = path.join(root, "prot-out")
+  fs.mkdir(prot_dir)
+  const prot_exe = path.join(prot_dir, "app")
+  const prot_dsym = prot_exe .. ".dSYM"
+  const prot_keep = path.join(prot_dsym, "caller.titan")
+  fs.mkdir(prot_dsym)
+  fs.write_file(prot_keep, "keep-me")
+  const prot_prod = build.Product.program(prot_exe, false)
+  case tools:lock(prot_dir, prot_prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:protect(prot_keep) when ok() then else raise "protect descendant failed" end
+    case st:link(prot_prod, {"app"}, {obj1}, active, nil, {})
+    when failed(issues) then test.assert(issue_label(issues[1]) == "OutputCollision")
+    else raise "expected OutputCollision protecting .dSYM descendant" end
+  else raise "protect lock failed" end
+  test.assert(fs.read_file(prot_keep) == "keep-me")
+  case tools:lock(prot_dir, prot_prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link(prot_prod, {"app"}, {obj1}, active, nil, {})
+    when ok() then else raise "reverse order link failed" end
+    case st:protect(prot_keep)
+    when failed(issues) then test.assert(issue_label(issues[1]) == "OutputCollision")
+    else raise "expected OutputCollision on late protect inside taken .dSYM" end
+  else raise "reverse order lock failed" end
+  test.assert(fs.read_file(prot_keep) == "keep-me")
+  const nested_root = path.join(root, "nested.dSYM/out")
+  const nested_exe = path.join(root, "nested")
+  const nested_prod = build.Product.program(nested_exe, false)
+  case tools:lock(nested_root, nested_prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link(nested_prod, {"nested"}, {obj1}, active, nil, {})
+    when failed(issues) then test.assert(issue_label(issues[1]) == "OutputCollision")
+    else raise "expected OutputCollision when output root lies inside .dSYM" end
+  else raise "nested lock failed" end
+
+  -- 14. B5: switching TITAN_DSYMUTIL between link_reuse and link still executes the pinned first tool.
+  const pin_dir = path.join(root, "pin-out")
+  fs.mkdir(pin_dir)
+  const pin_exe = path.join(pin_dir, "pin")
+  const pin_prod = build.Product.program(pin_exe, false)
+  const pin_key = sha256.digest("dsym-pin-key")
+  os.setenv("TITAN_DSYMUTIL", fake_dsym)
+  case tools:lock(pin_dir, pin_prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link_reuse(pin_prod, {"pin"}, pin_key, true, active)
+    when ok(r) then test.assert(r == nil)
+    else raise "pin reuse failed" end
+    os.setenv("TITAN_DSYMUTIL", sibling_dsym)
+    case st:link(pin_prod, {"pin"}, {obj1}, active, nil, {})
+    when ok() then else raise "pin link failed" end
+    case st:publish(active) when ok() then else raise "pin publish failed" end
+  else raise "pin lock failed" end
+  test.assert(fs.lstat(path.join(pin_exe .. ".dSYM", "Contents/Info.plist")) ~= nil,
+              "must execute pinned fake_dsym, not switched sibling_dsym")
+
+  -- 15. B3: leading-dash Mach-O leaf `-dash` invokes dsymutil with `./-dash` and `./-dash.dSYM`.
+  os.setenv("TITAN_DSYMUTIL", fake_dsym)
+  const dash_dir = path.join(root, "dash-out")
+  fs.mkdir(dash_dir)
+  const dash_exe = path.join(dash_dir, "-dash")
+  const dash_prod = build.Product.program(dash_exe, false)
+  case tools:lock(dash_dir, dash_prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link(dash_prod, {"dash"}, {obj1}, active, nil, {})
+    when ok() then else raise "leading-dash link failed" end
+    case st:publish(active) when ok() then else raise "leading-dash publish failed" end
+  else raise "leading-dash lock failed" end
+  const dash_log = fs.read_file(dsym_log)
+  test.assert(strings.find(dash_log, "a1=-o\na2=./-dash.dSYM\na3=./-dash\n", 1, true) ~= nil, dash_log)
+  test.assert(fs.read_file(path.join(dash_exe .. ".dSYM", "Contents/Resources/DWARF/-dash")) == "dwarf-./-dash-v2")
 end

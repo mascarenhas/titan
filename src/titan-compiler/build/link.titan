@@ -97,8 +97,12 @@ local function Transaction:library(roots: const {string}, inputs: const {string}
   when macho() then
     const archive = self:reserve(stem .. ".a")
     self:execute(Command.archive(audit), inputs, archive, cancel, progress)
-    const shared, dsym = self:reserve_macho(stem .. ".so")
-    self:execute(Command.shared(exported, native_links, audit, archive, dsym), inputs, shared, cancel, progress)
+    if supports_native_dsym() then
+      const shared, dsym = self:reserve_macho(stem .. ".so")
+      self:execute(Command.shared(exported, native_links, audit, archive, dsym), inputs, shared, cancel, progress)
+    else
+      self:execute(Command.shared(exported, native_links, audit, archive, nil), inputs, self:reserve(stem .. ".so"), cancel, progress)
+    end
   else
     const archive = self:reserve(stem .. ".a")
     self:execute(Command.archive(audit), inputs, archive, cancel, progress)
@@ -121,8 +125,12 @@ local function Transaction:program(name: string, inputs: const {string}, cancel:
     self:browser(filename, optimized, image_key, cancel)
     return
   when macho() then
-    const exe, dsym = self:reserve_macho(filename)
-    self:execute(Command.program(exported, native_links, providers, dsym), inputs, exe, cancel, progress)
+    if supports_native_dsym() then
+      const exe, dsym = self:reserve_macho(filename)
+      self:execute(Command.program(exported, native_links, providers, dsym), inputs, exe, cancel, progress)
+    else
+      self:execute(Command.program(exported, native_links, providers, nil), inputs, self:reserve(filename), cancel, progress)
+    end
     return
   when coff() then if strings.lower(strings.sub(filename, -4)) ~= ".exe" then filename = filename .. ".exe" end
   end
@@ -144,19 +152,25 @@ function Transaction:link(product: Product, roots: const {string}, inputs: const
     const extra = native_links or {}
     const external = providers or {}
     local native_exec = false
+    local exec_path = ""
     case product
     when library() then self:library(roots, files, cancel, exported, extra, support ~= nil, progress)
     when program(filename) then
       case self.host.pack.spec.object_format
-      when elf() then native_exec = true
-      when macho() then native_exec = true
+      when elf() then
+        native_exec = true
+        exec_path = canonical_leaf(filename)
+      when macho() then
+        native_exec = true
+        exec_path = canonical_leaf(filename)
       end
       self:program(filename, files, cancel, image_key, exported, extra, test_image == true, external, progress)
     else fail("InvalidProduct", "linking requires a program or provider") end
     for i = start, #self.pending do
       const entry = self.pending[i]
       if entry.staged then
-        self.link_outputs[#self.link_outputs + 1] = LinkOutput(entry.final, native_exec and not entry.is_dir and i == start, entry.is_dir)
+        self.link_outputs[#self.link_outputs + 1] =
+          LinkOutput(entry.final, native_exec and not entry.is_dir and entry.final == exec_path, entry.is_dir)
       end
     end
     checkpoint(cancel)

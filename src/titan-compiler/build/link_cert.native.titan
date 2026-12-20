@@ -261,7 +261,9 @@ local function Transaction:resolve_link_tools(files: resolver.Files, product: Pr
       if #host.tools.linker > 0 then
         if not self:record_link_tool(files, hash, "ld", host.tools.linker, cancel) then return nil end
       end
-      if not self:record_link_tool(files, hash, "dsymutil", dsymutil_program(host, cancel), cancel) then return nil end
+      const dsym_tool? = self:record_link_tool(files, hash, "dsymutil", dsymutil_program(host, cancel), cancel)
+      if not dsym_tool then return nil end
+      self.link_cert.dsymutil = dsym_tool.selected
     else
       if not self:record_link_tool(files, hash, "ar", host.tools.archiver, cancel) then return nil end
       if not self:record_link_tool(files, hash, "cc", host.tools.clang, cancel) then return nil end
@@ -301,7 +303,9 @@ local function Transaction:resolve_link_tools(files: resolver.Files, product: Pr
       if #host.tools.linker > 0 then
         if not self:record_link_tool(files, hash, "ld", host.tools.linker, cancel) then return nil end
       end
-      if not self:record_link_tool(files, hash, "dsymutil", dsymutil_program(host, cancel), cancel) then return nil end
+      const dsym_tool? = self:record_link_tool(files, hash, "dsymutil", dsymutil_program(host, cancel), cancel)
+      if not dsym_tool then return nil end
+      self.link_cert.dsymutil = dsym_tool.selected
     else
       if #host.tools.linker > 0 then
         if not self:record_link_tool(files, hash, "ld", host.tools.linker, cancel) then return nil end
@@ -347,6 +351,8 @@ local function hash_dir_entries(files: resolver.Files, hash: sha256.Context, dir
     if info.kind == "directory" then
       token(hash, "d")
       token(hash, rel)
+      const mode_bytes = strings.pack("<I4", info.mode & 0xfff)
+      hash:write(mode_bytes, 1, #mode_bytes)
       if not hash_dir_entries(files, hash, full, rel, budget, cancel) then return false end
     elseif info.kind == "file" then
       if info.size > budget.remaining then return false end
@@ -357,8 +363,8 @@ local function hash_dir_entries(files: resolver.Files, hash: sha256.Context, dir
         budget.remaining = budget.remaining - #data
         token(hash, "f")
         token(hash, rel)
-        const flag = strings.char(is_executable_mode(full, info.mode) and 1 or 0)
-        hash:write(flag, 1, 1)
+        const mode_bytes = strings.pack("<I4", info.mode & 0xfff)
+        hash:write(mode_bytes, 1, #mode_bytes)
         const file_digest = sha256.digest(data)
         hash:write(file_digest, 1, #file_digest)
       end
@@ -370,14 +376,16 @@ local function hash_dir_entries(files: resolver.Files, hash: sha256.Context, dir
 end
 
 -- Hash a companion directory bundle (e.g. Mach-O .dSYM) recursively in
--- locale-independent bytewise order, binding member paths, kinds, executable
--- bits, and file digests while rejecting symlinks and non-regular entries.
+-- locale-independent bytewise order, binding root/dir/file permission modes,
+-- member paths, kinds, and file digests while rejecting symlinks and non-regular entries.
 local function digest_directory(files: resolver.Files, root_dir: string, cancel: diagnostic.Cancel): string?
   checkpoint(cancel)
   const info? = fs.lstat(root_dir)
   if not info or info.kind ~= "directory" then return nil end
   const hash = sha256.Context()
   token(hash, "titan.link.dir.1")
+  const root_mode = strings.pack("<I4", info.mode & 0xfff)
+  hash:write(root_mode, 1, #root_mode)
   const budget = DirBudget(file_limit)
   if not hash_dir_entries(files, hash, root_dir, "", budget, cancel) then return nil end
   return hash:finish()
@@ -476,10 +484,10 @@ local function Transaction:verify_link_cert(files: resolver.Files, cert_file: st
   for i = 1, #rows do
     const row = rows[i]
     const canon = canonical_output(row.path)
-    if self.protected[canon] then
+    if not row.is_dir and self.protected[canon] then
       fail("OutputCollision", "output path overlaps a protected input: " .. row.path)
     end
-    self:claim_existing(row.path)
+    self:claim_existing(row.path, row.is_dir)
     self:track_linked(row.path, row.digest, row.is_dir)
   end
   return verified as const {string}
@@ -512,7 +520,7 @@ function Transaction:link_reuse(product: Product, roots: const {string}, image_k
       if archive_members then strings_key(hash, archive_members) end
     end
     const cert_key = hash:finish()
-    self.link_cert:reset(target_id, cert_key, false)
+    self.link_cert.cert_key = cert_key
     const cert_file = link_cert_path(self.root, target_id)
     const reused? = self:verify_link_cert(files, cert_file, cert_key, product, roots, cancel)
     if reused then

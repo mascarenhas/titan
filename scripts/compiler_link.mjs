@@ -2,9 +2,9 @@
 // Only opaque object bytes and a closed operation code cross this boundary.
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 
 const limit = 512 * 1024 * 1024;
 const sha = data => createHash('sha256').update(data).digest();
@@ -77,9 +77,27 @@ const optimize = ['--debuginfo', '--stack-check', '--enable-exception-handling',
 
 const coffDefPattern = /^EXPORTS\n(?:  [A-Za-z0-9_.]+\n)+$/;
 
+function resolveDsymutil(clang, override) {
+  if (override) return override.includes('/') ? resolve(override) : override;
+  if (clang.includes('/')) {
+    const dir1 = dirname(clang);
+    const cand1 = join(dir1, 'dsymutil');
+    if (existsSync(cand1)) return cand1;
+    try {
+      const dir2 = dirname(realpathSync(clang));
+      if (dir2 !== dir1) {
+        const cand2 = join(dir2, 'dsymutil');
+        if (existsSync(cand2)) return cand2;
+      }
+    } catch {}
+  }
+  return 'dsymutil';
+}
+
 export function compilerLink(dir, { clang = 'clang', ar = 'llvm-ar', linker = process.env.LD_LLD || '',
   wasi = process.env.WASI_SDK_PATH, optimizer = process.env.WASM_OPT || 'wasm-opt',
-  extraLinkFlags = [], onArchive } = {}) {
+  dsymutil = process.env.TITAN_DSYMUTIL || '', dsymName = null,
+  extraLinkFlags = [], onArchive, onDsym } = {}) {
   const pack = readPack(dir);
   const browser = pack.label === 'browser';
   const linux = pack.label === 'linux';
@@ -151,12 +169,20 @@ export function compilerLink(dir, { clang = 'clang', ar = 'llvm-ar', linker = pr
         else extra.push(`-l${name}`);
       }
       job.end();
-      const outputName = browser && op === 3 ? 'image.wasm.in'
+      const wantDsym = darwin && Boolean(onDsym) && (op === 2 || op === 3);
+      let leaf = null;
+      if (wantDsym) {
+        leaf = dsymName || (op === 2 ? 'provider.so' : 'program');
+        expect(typeof leaf === 'string' && leaf.length > 0 && leaf !== '.' && leaf !== '..' &&
+          !/[/\\\0]/.test(leaf), 'invalid dSYM output name');
+      }
+      const outputName = wantDsym ? leaf
+        : browser && op === 3 ? 'image.wasm.in'
         : windows && op === 2 ? 'result.dll'
         : windows && op === 3 ? 'result.exe'
         : 'result';
       const output = join(stage, outputName);
-      const run = (program, args) => execFileSync(program, args, { stdio: ['ignore', 'ignore', 'inherit'] });
+      const run = (program, args, options = {}) => execFileSync(program, args, { stdio: ['ignore', 'ignore', 'inherit'], ...options });
       if (op === 1) run(ar, ['rcsD', output, ...inputs]);
       if (op === 2) {
         expect(!browser, 'Wasm shared provider');
@@ -195,6 +221,17 @@ export function compilerLink(dir, { clang = 'clang', ar = 'llvm-ar', linker = pr
       }
       const result = readFileSync(output);
       expect(result.length > 0 && result.length <= limit, 'invalid result extent');
+      if (wantDsym) {
+        const dsymExe = resolveDsymutil(clang, dsymutil);
+        const inputArg = leaf.startsWith('-') ? `./${leaf}` : leaf;
+        run(dsymExe, ['-o', `${inputArg}.dSYM`, inputArg], { cwd: stage });
+        const dsymPath = join(stage, `${leaf}.dSYM`);
+        const dwarfPath = join(dsymPath, 'Contents', 'Resources', 'DWARF', leaf);
+        expect(existsSync(dsymPath) && lstatSync(dsymPath).isDirectory() &&
+          existsSync(dwarfPath) && lstatSync(dwarfPath).isFile(),
+          `dsymutil did not produce complete companion bundle: ${leaf}.dSYM`);
+        onDsym(dsymPath, `${leaf}.dSYM`);
+      }
       if (capture) {
         if (op === 1) {
           expect(!archive, 'more than one archive in a provider job');
