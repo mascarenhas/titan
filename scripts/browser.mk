@@ -144,7 +144,7 @@ browser-stdlib-audit: ## Verify ABI 3 native-vs-browser TTMD provider inventory 
 	  TITAN_ABI3_PREFIX=$(call make_shell_quote,$(call BROWSER_NATIVE_PATH,$(BROWSER_INSTALL_TREE))) \
 	  TITAN_LUA_PREFIX=$(call make_shell_quote,$(call BROWSER_NATIVE_PATH,$(PREFIX))) \
 	  TITAN_CLANG="$$(command -v $(call make_shell_quote,$(CC)) || printf '%s' $(call make_shell_quote,$(CC)))" \
-	  TITAN_NODE=$(call make_shell_quote,$(TITAN_NODE)) \
+	  TITAN_NODE="$$(command -v $(call make_shell_quote,$(TITAN_NODE)) || printf '%s' $(call make_shell_quote,$(TITAN_NODE)))" \
 	  "$$audit_dir/browser_stdlib_audit$(BROWSER_EXE_SUFFIX)" -v; \
 	fi
 

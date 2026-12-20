@@ -74,9 +74,15 @@ local function scope_header(browser: boolean)
   const includes: {string} = {runtime}
   if browser then includes[2] = sysroot .. "/include/wasm32-wasip1" end
   const selected = target.TargetPack(p.spec, p.root, sysroot, includes as const {string}, {}, {}, {}, {}, {}, p.build_key)
-  const system: const {string} = {"/usr/include"}
+  const raw_env? = os.getenv("TITAN_QUERY_SYSTEM")
+  local raw_system = "/usr/include"
+  if raw_env and #raw_env > 0 then raw_system = raw_env end
+  const system: {string} = {}
+  for item in strings.split(raw_system, ";") do
+    if #item > 0 then system[#system + 1] = item end
+  end
   const tools = target.Toolchain(config("DRIVER"), config("WORKER"), "", "", "", config("RESOURCES"),
-                                config("VERSION"), system)
+                                config("VERSION"), system as const {string})
   const service = clang.open(selected, tools)
   defer service:close()
   const headers: const {c.Header} = {
@@ -90,19 +96,24 @@ local function scope_header(browser: boolean)
     c.Query("sin", c.Namespace.ordinary(), where), c.Query.value_name("errno", where),
     c.Query.value_name("EIO", where), c.Query.value_name("SIZE_MAX", where)}
   local previous: c.CType?
-  local prev_sys_root: string?
+  const prev_sys_roots: {string} = {}
   local prev_errno_root: string?
   for i = 1, 2 do
     const env = c.Environment("unit", headers, {}, {}, strings.rep(i == 1 and "A" or "B", 32))
     const unit = env:unit(selected, tools)
-    test.assert(#unit.roles == 3)
     test.assert(unit.roles[1] == p.spec.abi_key .. "pack:1")
     test.assert(unit.roles[2] == p.spec.abi_key .. "resource:1")
-    if browser then test.assert(unit.roles[3] == p.spec.abi_key .. "pack:2")
+    if browser then
+      test.assert(#unit.roles == 3)
+      test.assert(unit.roles[3] == p.spec.abi_key .. "pack:2")
     else
-      test.assert(strings.sub(unit.roles[3], 33) == "system:1")
-      if prev_sys_root then test.assert(unit.roles[3] == prev_sys_root) end
-      prev_sys_root = unit.roles[3]
+      test.assert(#unit.roles == 2 + #system)
+      for j = 1, #system do
+        const role = unit.roles[2 + j]
+        test.assert(strings.sub(role, 33) == "system:" .. j)
+        if i == 1 then prev_sys_roots[j] = role
+        else test.assert(role == prev_sys_roots[j]) end
+      end
     end
     const response = get(service:resolve(p.spec, env, questions, Cancel()))
     const decls = response.declarations

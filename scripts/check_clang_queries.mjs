@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -33,6 +33,8 @@ export async function checkQueries(root, worker, driver, version) {
     TITAN_QUERY_WASI: realpathSync(join(process.env.WASI_SDK_PATH, 'share/wasi-sysroot')),
     TITAN_QUERY_CHOICE_SHA256: createHash('sha256').update(readFileSync('spec/backend/queries/second/choice.h')).digest('hex'),
     TITAN_QUERY_RESOURCES: execFileSync(driver, ['-print-resource-dir'], { encoding: 'utf8' }).trim(),
+    TITAN_QUERY_SYSTEM: process.env.TITAN_SYSTEM_INCLUDES ||
+      ['/usr/include/x86_64-linux-gnu', '/usr/include'].filter(existsSync).join(';'),
     TITAN_QUERY_LINUX_LAYOUT: dataLayout(driver, 'x86_64-unknown-linux-gnu'),
     TITAN_QUERY_WASM_LAYOUT: dataLayout(driver, 'wasm32-unknown-wasip1'),
   };

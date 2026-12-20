@@ -64,7 +64,7 @@ local function abi3_browser_env(prefix: string): {string: string}
     ["TITAN_CLANG"] = cc,
     ["WASI_SDK_PATH"] = wasi,
     ["TITAN_NODE"] = node,
-    ["TITAN_SYSTEM_INCLUDES"] = "/usr/local/include;/usr/include",
+    ["TITAN_SYSTEM_INCLUDES"] = "/usr/local/include;/usr/include/x86_64-linux-gnu;/usr/include",
   })
   if wasm_opt and #wasm_opt > 0 then env["WASM_OPT"] = wasm_opt end
   if lld and #lld > 0 then env["TITAN_LLD"] = lld end

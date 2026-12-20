@@ -8,6 +8,7 @@ local os = import "os"
 local path = import "path"
 local strings = import "string"
 local _bt_mod = import "compiler_tests.execution.backtrace_mod"
+local exec = import "compiler_tests.execution.native_exec_support"
 
 local function titanc_bin(): string
   const explicit? = os.getenv("TITAN_EXEC_TITANC")
@@ -173,7 +174,7 @@ end
   const c0, log0 = run_cmd_status(titanc_bin(), {"-q", "-c", "-t", src, "-o", out, "prologue"})
   test.assert(c0 == 0, log0)
   const obj = path.join(out, "prologue/prologue.o")
-  const c1, dwarf = run_cmd_status("llvm-dwarfdump", {"--debug-info", obj})
+  const c1, dwarf = run_cmd_status(exec.llvm_dwarfdump_bin(), {"--debug-info", obj})
   test.assert(c1 == 0, dwarf)
   const idx? = strings.find(dwarf, "secondary_owner_titan", 1, true)
   test.assert(idx ~= nil, "missing secondary_owner_titan subprogram in DWARF:\n" .. dwarf)

@@ -417,11 +417,13 @@ compiler-test-run: ## Run the cross-OS portable compiler test executable and ver
 	}; \
 	log=$(call make_shell_quote,$(abspath $(TITAN_COMPILER_TEST_BUILD_DIR)/native.log)); \
 	ids=$(call make_shell_quote,$(abspath $(TITAN_COMPILER_TEST_BUILD_DIR)/native.ids)); \
+	LUA_PATH_5_5="$$( $(call make_shell_quote,$(TEST_LUA)) -E -e 'io.write(package.path)' )" \
+	LUA_CPATH_5_5="$$( $(call make_shell_quote,$(TEST_LUA)) -E -e 'io.write(package.cpath)' )" \
 	TITAN_ROOT=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)) \
 	TITAN_PATH_0_7=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)/lib/titan/$(TITAN_LIBRARY_VERSION)) \
 	TITAN_ABI3_PREFIX=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)) \
 	TITAN_LUA_PREFIX=$(call make_shell_quote,$(PREFIX)) \
-	TITAN_NODE=$(call make_shell_quote,$(TITAN_NODE)) \
+	TITAN_NODE="$$(command -v $(call make_shell_quote,$(TITAN_NODE)) || printf '%s' $(call make_shell_quote,$(TITAN_NODE)))" \
 	TITAN_FILTER=$(call make_shell_quote_value,TITAN_FILTER) \
 	bash -o pipefail -c ' \
 	  if [[ -n $${TITAN_FILTER:-} ]]; then \
@@ -433,6 +435,16 @@ compiler-test-run: ## Run the cross-OS portable compiler test executable and ver
 
 compiler-test: compiler-test-build ## Build and run cross-OS portable ABI 3 compiler tests
 	+$(MAKE) --no-print-directory compiler-test-run
+
+TITAN_HOST_TOOL_ENV = \
+	LUA_PATH_5_5="$$( $(call make_shell_quote,$(TEST_LUA)) -E -e 'io.write(package.path)' )" \
+	LUA_CPATH_5_5="$$( $(call make_shell_quote,$(TEST_LUA)) -E -e 'io.write(package.cpath)' )" \
+	TITAN_CLANG="$$(command -v $(call make_shell_quote,$(CC)) || printf '%s' $(call make_shell_quote,$(CC)))" \
+	TITAN_AR="$$(command -v $(call make_shell_quote,$(AR)) || printf '%s' $(call make_shell_quote,$(AR)))" \
+	TITAN_LLVM_AR="$$(command -v $(call make_shell_quote,$(AR)) || printf '%s' $(call make_shell_quote,$(AR)))" \
+	TITAN_LLD="$$(command -v ld.lld 2>/dev/null || true)" \
+	TITAN_LD_LLD="$$(command -v ld.lld 2>/dev/null || true)" \
+	TITAN_NODE="$$(command -v $(call make_shell_quote,$(TITAN_NODE)) || printf '%s' $(call make_shell_quote,$(TITAN_NODE)))"
 
 compiler-posix-test: compiler-test-inventory | check-titan-test-sdk ## Build and run POSIX-host compiler tests (Linux & macOS)
 	+@$(RECURSIVE_WRAPPER_GUARD) $(TITAN_JOBS_CHECK) set -e; \
@@ -450,7 +462,7 @@ compiler-posix-test: compiler-test-inventory | check-titan-test-sdk ## Build and
 	TITAN_EXEC_TITANC=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)/bin/titanc) \
 	TITAN_ABI3_PREFIX=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)) \
 	TITAN_LUA_PREFIX=$(call make_shell_quote,$(PREFIX)) \
-	TITAN_CLANG="$$(command -v $(call make_shell_quote,$(CC)) || printf '%s' $(call make_shell_quote,$(CC)))" \
+	$(TITAN_HOST_TOOL_ENV) \
 	bash -o pipefail -c '"$$1" -v | tee "$$2"' -- "$$out/compiler_posix_tests" "$$out/posix.log"; \
 	$(call make_shell_quote,$(TEST_LUA)) -E scripts/check_compiler_tests.lua output "$$out/posix.log"
 
@@ -470,9 +482,7 @@ compiler-host-test: compiler-test-inventory | check-titan-test-sdk ## Build and 
 	TITAN_ABI3_PREFIX=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)) \
 	TITAN_LUA_PREFIX=$(call make_shell_quote,$(PREFIX)) \
 	TITAN_DISTFILES=$(call make_shell_quote,$(abspath $(DISTFILES))) \
-	TITAN_CLANG=$(call make_shell_quote,$(CC)) \
-	TITAN_AR=$(call make_shell_quote,$(AR)) \
-	TITAN_NODE=$(call make_shell_quote,$(TITAN_NODE)) \
+	$(TITAN_HOST_TOOL_ENV) \
 	bash -o pipefail -c '"$$1" -v | tee "$$2"' -- "$$out/compiler_host_tests" "$$out/host.log"; \
 	$(call make_shell_quote,$(TEST_LUA)) -E scripts/check_compiler_tests.lua output "$$out/host.log"
 
@@ -491,9 +501,8 @@ compiler-browser-gates-test: compiler-test-inventory | check-titan-test-sdk ## B
 	TITAN_PATH_0_7=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)/lib/titan/$(TITAN_LIBRARY_VERSION)) \
 	TITAN_ABI3_PREFIX=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)) \
 	TITAN_LUA_PREFIX=$(call make_shell_quote,$(PREFIX)) \
-	TITAN_CLANG=$(call make_shell_quote,$(CC)) \
-	TITAN_AR=$(call make_shell_quote,$(AR)) \
-	TITAN_NODE=$(call make_shell_quote,$(TITAN_NODE)) \
+	TITAN_QUERY_WORKER=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)/libexec/titan/$(TITAN_LIBRARY_VERSION)/query) \
+	$(TITAN_HOST_TOOL_ENV) \
 	bash -o pipefail -c '"$$1" -v | tee "$$2"' -- "$$out/compiler_browser_gates" "$$out/browser-gates.log"; \
 	$(call make_shell_quote,$(TEST_LUA)) -E scripts/check_compiler_tests.lua output "$$out/browser-gates.log"
 
@@ -821,6 +830,7 @@ TITAN_COVERAGE_BUILD_DIR ?= $(TITAN_OUTPUT_DIR)/coverage
 TITAN_COVERAGE_REPORT_DIR ?= $(TITAN_COVERAGE_BUILD_DIR)/report
 TITAN_COVERAGE_FORMATS ?= lcov
 TITAN_COVERAGE_EXTRA_OBJECTS ?=
+TITAN_COVERAGE_TIMEOUT ?= 1800
 TITAN_COVERAGE_EXECUTABLE = $(abspath $(TITAN_COVERAGE_BUILD_DIR))/$(TITAN_STDLIB_TEST_PROGRAM_OUTPUT)
 
 titan-native-coverage-build: $(TITAN_TEST_FIXTURE_OUTPUTS) | check-titan-test-sdk ## Compile source-linked native tests with ABI 3 built-in line coverage
@@ -854,7 +864,9 @@ titan-native-coverage-build: $(TITAN_TEST_FIXTURE_OUTPUTS) | check-titan-test-sd
 	  $(if $(strip $(TITAN_COVERAGE_EXTRA_OBJECTS)),-X $(TITAN_COVERAGE_EXTRA_OBJECTS))
 
 titan-native-coverage-run: ## Run native coverage tests and emit built-in ABI 3 reports
-	+$(MAKE) --no-print-directory titan-stdlib-test-run TITAN_TEST_EXECUTABLE=$(call make_shell_quote,$(TITAN_COVERAGE_EXECUTABLE))
+	+$(MAKE) --no-print-directory titan-stdlib-test-run \
+	  TITAN_TEST_EXECUTABLE=$(call make_shell_quote,$(TITAN_COVERAGE_EXECUTABLE)) \
+	  TITAN_TEST_TIMEOUT=$(call make_shell_quote,$(TITAN_COVERAGE_TIMEOUT))
 
 titan-native-coverage: titan-native-coverage-build ## Compile and run ABI 3 native coverage tests
 	+$(MAKE) --no-print-directory titan-native-coverage-run

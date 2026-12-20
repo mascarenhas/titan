@@ -54,11 +54,31 @@ function lua_bin(): string
   return is_windows() and "lua.exe" or "lua"
 end
 
-function llvm_nm_bin(): string
+local function real_dir(p: string): string
+  return path.dirname(fs.realpath(p))
+catch
+  return ""
+end
+
+local function llvm_tool_bin(name: string): string
+  const exe_name = is_windows() and (name .. ".exe") or name
   const cc = proc.clang_bin()
-  const candidate = path.join(path.dirname(cc), is_windows() and "llvm-nm.exe" or "llvm-nm")
+  const candidate = path.join(path.dirname(cc), exe_name)
   if file_exists(candidate) then return candidate end
-  return is_windows() and "llvm-nm.exe" or "llvm-nm"
+  const resolved_dir = real_dir(cc)
+  if #resolved_dir > 0 and resolved_dir ~= path.dirname(cc) then
+    const resolved = path.join(resolved_dir, exe_name)
+    if file_exists(resolved) then return resolved end
+  end
+  return exe_name
+end
+
+function llvm_nm_bin(): string
+  return llvm_tool_bin("llvm-nm")
+end
+
+function llvm_dwarfdump_bin(): string
+  return llvm_tool_bin("llvm-dwarfdump")
 end
 
 function run_lua_with_dir(mod_dir: string, script: string): proc.RunResult

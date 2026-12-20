@@ -403,6 +403,8 @@ compiler-test-run:
 	log=$(call quote,$(TITAN_COMPILER_TEST_BUILD_DIR)/windows.log); \
 	ids=$(call quote,$(TITAN_COMPILER_TEST_BUILD_DIR)/windows.ids); \
 	PATH="$$(cygpath -u $(call quote,$(PREFIX)/bin)):$$PATH" \
+	LUA_PATH_5_5="$$( $(call quote,$(ROCK_LUA)) -E -e 'io.write(package.path)' )" \
+	LUA_CPATH_5_5="$$( $(call quote,$(ROCK_LUA)) -E -e 'io.write(package.cpath)' )" \
 	TITAN_ROOT=$(call quote,$(call BROWSER_NATIVE_PATH,$(PREFIX))) \
 	TITAN_PATH_0_7=$(call quote,$(call BROWSER_NATIVE_PATH,$(PREFIX)/lib/titan/0.7)) \
 	TITAN_ABI3_PREFIX=$(call quote,$(call BROWSER_NATIVE_PATH,$(PREFIX))) \

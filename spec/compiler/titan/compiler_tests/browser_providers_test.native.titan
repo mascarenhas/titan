@@ -93,7 +93,7 @@ local function browser_env(extra: {string: string}?): {string: string}
     ["TITAN_LIBEXEC"] = path.join(ap, "libexec", "titan", "0.7"),
     ["TITAN_LLVM_WORKER"] = path.join(ap, "libexec", "titan", "0.7", "llvm-worker"),
     ["TITAN_CLANG_WORKER"] = path.join(ap, "libexec", "titan", "0.7", "query"),
-    ["TITAN_SYSTEM_INCLUDES"] = "/usr/local/include;/usr/include",
+    ["TITAN_SYSTEM_INCLUDES"] = "/usr/local/include;/usr/include/x86_64-linux-gnu;/usr/include",
   })
   const chrome? = os.getenv("TITAN_CHROME")
   if chrome and #chrome > 0 then env["TITAN_CHROME"] = chrome end

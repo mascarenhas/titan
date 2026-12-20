@@ -56,7 +56,11 @@ end
 
 local function client(): c.Queries
   const system: {string} = {}
-  if setting("DESTINATION") == "linux" then system[1] = "/usr/include" end
+  if setting("DESTINATION") == "linux" then
+    for item in strings.split(setting("SYSTEM"), ";") do
+      if #item > 0 then system[#system + 1] = item end
+    end
+  end
   const tools = target.Toolchain(setting("DRIVER"), setting("WORKER"), "", "", "", setting("RESOURCES"),
                                  setting("VERSION"), system as const {string})
   return clang.open(destination(), tools)

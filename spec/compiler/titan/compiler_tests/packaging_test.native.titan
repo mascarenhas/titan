@@ -17,7 +17,7 @@ local function abi3_compile_env(prefix: string): {string: string}
     ["PATH"] = search_path,
     ["TITAN_ROOT"] = prefix,
     ["TITAN_CLANG"] = cc,
-    ["TITAN_SYSTEM_INCLUDES"] = "/usr/local/include;/usr/include",
+    ["TITAN_SYSTEM_INCLUDES"] = "/usr/local/include;/usr/include/x86_64-linux-gnu;/usr/include",
   })
   if lld_env and #lld_env > 0 then env["TITAN_LLD"] = lld_env end
   const ar_env? = os.getenv("TITAN_LLVM_AR")

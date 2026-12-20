@@ -2,7 +2,7 @@
 // Each compiler host checks both destinations against the same target packs.
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { buildQuery } from './llvm_worker.mjs';
@@ -65,7 +65,8 @@ for (const host of ['native', 'browser']) {
   const bundle = factory && await factory.compile();
   for (const [destination, pack] of [['linux', linux], ['browser', wasm]]) {
     const env = { ...settings, TITAN_FFI_PACK: realpathSync(pack), TITAN_FFI_DESTINATION: destination };
-    if (destination === 'linux') env.TITAN_FFI_SYSTEM = process.env.TITAN_SYSTEM_INCLUDES || '/usr/include';
+    if (destination === 'linux') env.TITAN_FFI_SYSTEM = process.env.TITAN_SYSTEM_INCLUDES ||
+      ['/usr/local/include', '/usr/include/x86_64-linux-gnu', '/usr/include'].filter(existsSync).join(';');
     const input = readFileSync(join(pack, 'target.tpk'));
     if (!factory) {
       const run = spawnSync(image, ['-v'], { env: { ...process.env, ...env }, input, encoding: 'utf8' });
