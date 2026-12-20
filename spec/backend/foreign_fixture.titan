@@ -699,6 +699,8 @@ function u128_ops_ok(): boolean
   const zero = ffi.u128_make(0, 0)
   const sum = a + b
   const shifted = (hi_only >> (64 as foreign int)) as integer
+  const rev_shl = ((2 as foreign int) << ffi.u128_make(0, 3)) as integer
+  const rev_shr = ((96 as foreign unsigned long long) >> ffi.i128_make(0, 3)) as integer
   const neg_one = ffi.i128_make(-1, -1)
   const pos_one = ffi.i128_make(0, 1)
   const neg_dbl = (-pos_one) as foreign double
@@ -707,7 +709,8 @@ function u128_ops_ok(): boolean
   local hi_titan_truth, zero_titan_truth = false, false
   if hi_only then hi_titan_truth = true end
   if zero then zero_titan_truth = true end
-  return shifted == 1 and sum > a and not (b > a) and (neg_one < pos_one)
+  return shifted == 1 and rev_shl == 16 and rev_shr == 12
+         and sum > a and not (b > a) and (neg_one < pos_one)
          and (hi_only as foreign bool) and not (zero as foreign bool)
          and raw_u128_truth(hi_only) == 1 and raw_u128_truth(zero) == 0
          and hi_titan_truth and zero_titan_truth

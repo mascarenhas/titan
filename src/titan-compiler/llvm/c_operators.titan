@@ -91,10 +91,13 @@ local function Flow:c_binary(op: tir.Arithmetic, a: tir.Def, b: tir.Def): intege
   when shl() then
   when shr() then
   else raise located(a.span, "invalid C integer operator") end
-  const left, right = image:carrier(a.rep), image:carrier(b.rep)
-  if left ~= right then y = image:cast(left == i64 and zext or trunc,y,left) end
-  case op when shl() then return image:binary(67,x,y) end
-  return image:binary(object.signed and 68 or 69,x,y)
+  const left = image:carrier(a.rep)
+  const b_object = image:c_object(c_type_of(b.ty))
+  local right = image:carrier(b.rep)
+  if b_object.size == 16 then y, right = image:external("titan_c_i128_low", i64, {ptr}, {y}), i64 end
+  if left ~= right then y = image:cast(left == i64 and zext or trunc, y, left) end
+  case op when shl() then return image:binary(67, x, y) end
+  return image:binary(object.signed and 68 or 69, x, y)
 end
 
 local function Image:c_int(ty: integer, n: integer): integer
