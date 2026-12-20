@@ -29,7 +29,8 @@ const bindir = execFileSync('llvm-config', ['--bindir'], { encoding: 'utf8' }).t
 const clang = join(bindir, 'clang');
 const ar = join(bindir, 'llvm-ar');
 const resources = execFileSync(clang, ['-print-resource-dir'], { encoding: 'utf8' }).trim();
-const wasiSdk = process.env.WASI_SDK_PATH || '/var/home/mascarenhas/.local/wasi-sdk-34.0';
+const wasiSdk = process.env.WASI_SDK_PATH;
+assert(wasiSdk, 'WASI_SDK_PATH must be set');
 const wasiClang = join(wasiSdk, 'bin/clang');
 const wasiLd = join(wasiSdk, 'bin/wasm-ld');
 const wasiAr = join(wasiSdk, 'bin/llvm-ar');
@@ -221,14 +222,18 @@ await runCases(logFile, [
     // L1544: tampering with lib/liblua.a or lib/titan-runtime.a inside a pack is rejected (PackChanged)!
     write('pk-src/prog.titan', 'function main(_: {string}): integer return 11 end\n');
     const tamperedPack = join(root, 'tampered-pack');
-    cpSync(resolve(browserValPack), tamperedPack, { recursive: true });
+    cpSync(resolve(browserValPack), tamperedPack, { recursive: true, dereference: true });
+    chmodSync(join(tamperedPack, 'lib'), 0o755);
+    chmodSync(join(tamperedPack, 'lib/liblua.a'), 0o644);
     writeFileSync(join(tamperedPack, 'lib/liblua.a'), 'tampered archive bytes');
     const rTamperLua = runRaw(['--target-pack', tamperedPack, '-T', 'browser', '-t', 'pk-src',
       '-o', join(root, 'out-tamper-lua'), 'prog'], 1, webEnv());
     assert.match(rTamperLua.stderr, /modified|digest|target pack|PackChanged/i);
 
     const tamperedRt = join(root, 'tampered-rt-pack');
-    cpSync(resolve(browserValPack), tamperedRt, { recursive: true });
+    cpSync(resolve(browserValPack), tamperedRt, { recursive: true, dereference: true });
+    chmodSync(join(tamperedRt, 'lib'), 0o755);
+    chmodSync(join(tamperedRt, 'lib/titan-runtime.a'), 0o644);
     writeFileSync(join(tamperedRt, 'lib/titan-runtime.a'), 'tampered runtime bytes');
     const rTamperRt = runRaw(['--target-pack', tamperedRt, '-T', 'browser', '-t', 'pk-src',
       '-o', join(root, 'out-tamper-rt'), 'prog'], 1, webEnv());

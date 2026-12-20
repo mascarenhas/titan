@@ -27,7 +27,8 @@ const bindir = execFileSync('llvm-config', ['--bindir'], { encoding: 'utf8' }).t
 const clang = join(bindir, 'clang');
 const ar = join(bindir, 'llvm-ar');
 const resources = execFileSync(clang, ['-print-resource-dir'], { encoding: 'utf8' }).trim();
-const wasiSdk = process.env.WASI_SDK_PATH || '/var/home/mascarenhas/.local/wasi-sdk-34.0';
+const wasiSdk = process.env.WASI_SDK_PATH;
+assert(wasiSdk, 'WASI_SDK_PATH must be set');
 const wasiClang = join(wasiSdk, 'bin/clang');
 const wasiResources = execFileSync(wasiClang, ['-print-resource-dir'], { encoding: 'utf8' }).trim();
 const realWasmOpt = execFileSync('which', [process.env.WASM_OPT || 'wasm-opt'], { encoding: 'utf8' }).trim();

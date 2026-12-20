@@ -12,7 +12,8 @@ const cli = resolve(executable);
 mkdirSync(out, { recursive: true });
 const root = mkdtempSync(join(resolve(out), 'lint smoke '));
 const empty = join(root, 'no tool can run');
-const env = { PATH: empty, TITAN_ROOT: root, TITAN_PATH_0_6: join(process.env.TITAN_ROOT, 'lib/titan/0.6'),
+const host06 = process.env.TITAN_ROOT ? join(process.env.TITAN_ROOT, 'lib/titan/0.6') : '';
+const env = { PATH: empty, TITAN_ROOT: root, ...(host06 && existsSync(host06) ? { TITAN_PATH_0_6: host06 } : {}),
   TITAN_LLVM_WORKER: empty, TITAN_CLANG_WORKER: empty, TITAN_CLANG: empty };
 const text = (file, source) => writeFileSync(join(root, file), source);
 const clang = join(execFileSync('llvm-config', ['--bindir'], { encoding: 'utf8' }).trim(), 'clang');

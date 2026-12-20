@@ -138,7 +138,6 @@ jobs:
             PREFIX="$PREFIX" WINDOWS_BUILD_ROOT="$WINDOWS_BUILD_ROOT" DISTFILES="$DISTFILES" SEED_SHA256="$SEED_SHA256"
           mingw32-make -f Makefile.win install-browser-sdk \
             PREFIX="$PREFIX" WINDOWS_BUILD_ROOT="$WINDOWS_BUILD_ROOT"
-          "$PREFIX/bin/titanc.exe" --version
           "$PREFIX/bin/titanc.exe" --print-root
 
       - name: Run Windows compiler, native stdlib, browser stdlib, runner, and VFS suites

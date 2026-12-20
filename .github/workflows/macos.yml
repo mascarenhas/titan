@@ -118,7 +118,6 @@ jobs:
           make install PREFIX="$PREFIX"
           make browser-sdk PREFIX="$PREFIX" SEED_SHA256="$SEED_SHA256"
           make install-browser-sdk PREFIX="$PREFIX"
-          "$PREFIX/bin/titanc" --version
           "$PREFIX/bin/titanc" --print-root
 
       - name: Run native and browser compiler & stdlib suites (macOS arm64)

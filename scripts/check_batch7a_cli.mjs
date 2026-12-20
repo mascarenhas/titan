@@ -217,12 +217,14 @@ await runCases(logFile, [
   ['cli.batch7a.test_incremental_decisions_headers_contextual_and_target_variants', () => {
     // L1680 x3: copy, hardlink, and symlink identical pack publication reuses objects!
     const packCopy = join(root, 'pack-repub');
-    cpSync(valPack, packCopy, { recursive: true });
+    cpSync(valPack, packCopy, { recursive: true, dereference: true });
     write('repub/app.titan', 'foreign import "titan/ffi.h"\nlocal m = import "math"\nfunction main(_: {string}): integer return m.abs(-11) end\n');
     const repOut = join(root, 'out-repub');
     runRaw(['--target-pack', packCopy, '--binary-root', packCopy, '--incremental', '-t', 'repub', '-o', repOut, 'app'], 0);
     runExe(join(repOut, 'app'), [], 11, cleanEnv({ TITAN_PATH_0_7: packCopy }));
     const appRepM = backdate(join(repOut, 'app.o'));
+    chmodSync(packCopy, 0o755);
+    chmodSync(join(packCopy, 'include/runtime/titan'), 0o755);
     for (const mode of ['copy', 'hardlink']) {
       for (const rel of ['include/runtime/titan/ffi.h', 'titan.so', 'titan.a']) {
         const target = join(packCopy, rel);

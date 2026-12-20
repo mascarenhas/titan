@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   chmodSync, copyFileSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync,
-  readFileSync, rmSync, symlinkSync, writeFileSync,
+  readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { runCases } from './compiler_cases.mjs';
@@ -70,7 +70,9 @@ function cliEnv(extra = {}) {
     'LD_RUN_PATH', 'GCC_EXEC_PREFIX', 'DYLD_LIBRARY_PATH',
   ]) delete env[k];
   env.TITAN_ROOT = hostRoot;
-  env.TITAN_PATH_0_6 = join(hostRoot, 'lib/titan/0.6');
+  const host06 = join(hostRoot, 'lib/titan/0.6');
+  if (existsSync(host06)) env.TITAN_PATH_0_6 = host06;
+  else delete env.TITAN_PATH_0_6;
   env.TITAN_LLVM_WORKER = worker;
   env.TITAN_CLANG_WORKER = query;
   env.TITAN_PATH_0_7 = sdkPack;
@@ -408,7 +410,7 @@ end
       const fakeSdk = join(iws, 'sdk');
       const fakeLib = join(fakeSdk, 'lib/titan/0.7');
       mkdirSync(fakeLib, { recursive: true });
-      cpSync(sdkPack, fakeLib, { recursive: true });
+      cpSync(sdkPack, fakeLib, { recursive: true, dereference: true });
       const installedSrc = join(fakeLib, 'sdk_cov.titan');
       write(installedSrc, 'function double(n: integer): integer\n  return n * 2\nend\n');
       write(join(iws, 'calc.titan'), 'local sdk = import "sdk_cov"\nfunction answer(): integer\n  return sdk.double(21)\nend\n');
@@ -416,10 +418,12 @@ end
       const ibuild = join(iws, 'build');
       const irep = join(iws, 'rep');
 
-      // Stage an isolated SDK root copying host lib/titan/0.6 and the 0.7 validation pack for installed source lookup.
+      // Stage an isolated SDK root copying host lib/titan/0.6 (when present) and the 0.7 validation pack for installed source lookup.
       const instRoot = join(iws, 'host-sdk');
       mkdirSync(join(instRoot, 'lib/titan'), { recursive: true });
-      cpSync(join(hostRoot, 'lib/titan/0.6'), join(instRoot, 'lib/titan/0.6'), { recursive: true });
+      const host06 = join(hostRoot, 'lib/titan/0.6');
+      const hasHost06 = existsSync(host06);
+      if (hasHost06) cpSync(host06, join(instRoot, 'lib/titan/0.6'), { recursive: true });
       cpSync(fakeLib, join(instRoot, 'lib/titan/0.7'), { recursive: true });
       const instSrcInRoot = join(instRoot, 'lib/titan/0.7/sdk_cov.titan');
       const runWithInst = (extra) => spawnSync(driver, [
@@ -427,7 +431,7 @@ end
         '--coverage-output', irep, '-t', iws, ...extra, 'checks',
       ], {
         cwd: iws,
-        env: cliEnv({ TITAN_ROOT: instRoot, TITAN_PATH_0_6: join(hostRoot, 'lib/titan/0.6'), TITAN_PATH_0_7: join(instRoot, 'lib/titan/0.7') }),
+        env: cliEnv({ TITAN_ROOT: instRoot, ...(hasHost06 ? { TITAN_PATH_0_6: host06 } : {}), TITAN_PATH_0_7: join(instRoot, 'lib/titan/0.7') }),
         encoding: 'utf8',
         maxBuffer: 32 << 20,
       });
@@ -755,9 +759,21 @@ end
   ],
 ];
 
+function makeWritable(dir) {
+  if (!existsSync(dir)) return;
+  chmodSync(dir, 0o700);
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isSymbolicLink()) continue;
+    const p = join(dir, entry.name);
+    if (entry.isDirectory()) makeWritable(p);
+    else chmodSync(p, 0o600);
+  }
+}
+
 try {
   await runCases(join(outDir, 'coverage-cli.log'), cases);
   console.log('PASS: M6 Native Source Coverage CLI & atomic runtime regressions');
 } finally {
+  makeWritable(workRoot);
   rmSync(workRoot, { recursive: true, force: true });
 }

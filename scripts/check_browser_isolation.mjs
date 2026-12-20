@@ -25,7 +25,8 @@ const bindir = execFileSync('llvm-config', ['--bindir'], { encoding: 'utf8' }).t
 const clang = join(bindir, 'clang');
 const ar = join(bindir, 'llvm-ar');
 const resources = execFileSync(clang, ['-print-resource-dir'], { encoding: 'utf8' }).trim();
-const wasiSdk = process.env.WASI_SDK_PATH || '/var/home/mascarenhas/.local/wasi-sdk-34.0';
+const wasiSdk = process.env.WASI_SDK_PATH;
+assert(wasiSdk, 'WASI_SDK_PATH must be set');
 const wasiClang = join(wasiSdk, 'bin/clang');
 const wasiLd = join(wasiSdk, 'bin/wasm-ld');
 const wasiResources = execFileSync(wasiClang, ['-print-resource-dir'], { encoding: 'utf8' }).trim();
@@ -182,8 +183,8 @@ await runCases(logFile, [
     const hdrPack = join(root, 'header-only-pack');
     mkdirSync(hdrPack, { recursive: true });
     copyFileSync(join(resolve(browserValPack), 'target.tpk'), join(hdrPack, 'target.tpk'));
-    cpSync(join(resolve(browserValPack), 'include'), join(hdrPack, 'include'), { recursive: true });
-    cpSync(join(resolve(browserValPack), 'sysroot/include'), join(hdrPack, 'sysroot/include'), { recursive: true });
+    cpSync(join(resolve(browserValPack), 'include'), join(hdrPack, 'include'), { recursive: true, dereference: true });
+    cpSync(join(resolve(browserValPack), 'sysroot/include'), join(hdrPack, 'sysroot/include'), { recursive: true, dereference: true });
     assert(!existsSync(join(hdrPack, 'lib')) && !existsSync(join(hdrPack, 'sysroot/lib')),
       'header-only pack must have no browser Lua or runtime archives');
 
@@ -229,6 +230,7 @@ await runCases(logFile, [
     // L422 + L355: removing a required SDK header from the pack fails with exact header diagnostic!
     const ffiH = join(hdrPack, 'include/runtime/titan/ffi.h');
     assert(existsSync(ffiH), `expected ${ffiH}`);
+    chmodSync(dirname(ffiH), 0o755);
     rmSync(ffiH);
     const missingHdr = runRaw(['--target-pack', hdrPack, '-T', 'browser', '-DUSER_DEF=7', '-t', 'hdr-src', '--lint',
       'uses_header'], 1, qEnv);

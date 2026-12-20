@@ -240,7 +240,6 @@ jobs:
           make install PREFIX="$PREFIX"
           make browser-sdk PREFIX="$PREFIX" SEED_SHA256="$SEED_SHA256"
           make install-browser-sdk PREFIX="$PREFIX"
-          "$PREFIX/bin/titanc" --version
           "$PREFIX/bin/titanc" --print-root
           tar -C "$PREFIX" -czf "$RUNNER_TEMP/linux-abi3-sdk.tar.gz" .
 
@@ -352,6 +351,87 @@ jobs:
         run: |
           set -euo pipefail
           make runtime-check PREFIX="$PREFIX"
+
+  test-linux-compiler-cli:
+    name: Migrated M4 ABI 3 CLI harnesses (Linux x64)
+    needs: [bootstrap-seed, build-sdk]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Download built Linux ABI 3 SDK archive
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-abi3-sdk
+          path: ${{ runner.temp }}
+
+      - name: Extract Linux ABI 3 SDK with executable modes preserved
+        run: |
+          set -euo pipefail
+          rm -rf "$PREFIX" && mkdir -p "$PREFIX"
+          tar -xzf "$RUNNER_TEMP/linux-abi3-sdk.tar.gz" -C "$PREFIX"
+          test -x "$PREFIX/bin/titanc" && test -x "$PREFIX/bin/lua" && test -x "$PREFIX/lib/titan-browser/0.7/titan-browser-run"
+          echo "$PREFIX/bin" >> "$GITHUB_PATH"
+
+      - name: Install LLVM/Clang 23, libclang-cpp, compiler-rt, and OpenSSL
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bsdutils ca-certificates curl gnupg lsb-release libssl-dev make git unzip zip
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-23.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-23 lld-23 llvm-23 llvm-23-dev libclang-23-dev libclang-cpp23-dev libclang-rt-23-dev
+          for tool in clang clang++ ld.lld llvm-ar llvm-ranlib llvm-nm llvm-objcopy llvm-objdump llvm-readelf llvm-config; do
+            sudo ln -sf "/usr/bin/${tool}-23" "/usr/local/bin/${tool}"
+          done
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.TITAN_NODE_VERSION }}
+
+      - name: Restore wasi-sdk 34 and Binaryen 133
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.WASI_SDK_PATH }}
+            ${{ env.BINARYEN_ROOT }}
+          key: ubuntu-24.04-${{ runner.arch }}-wasi-${{ env.TITAN_WASI_SDK_SHA256 }}-bin-${{ env.TITAN_BINARYEN_SHA256 }}
+
+      - name: Install verified wasi-sdk 34 and Binaryen 133 on cache miss (keep host clang first on PATH)
+        run: |
+          set -euo pipefail
+          if [ ! -x "$WASI_SDK_PATH/bin/clang" ]; then
+            archive="$RUNNER_TEMP/wasi-sdk.tar.gz"
+            curl -fsSL -o "$archive" \
+              "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${TITAN_WASI_SDK_VERSION%%.*}/wasi-sdk-${TITAN_WASI_SDK_VERSION}-x86_64-linux.tar.gz"
+            echo "$TITAN_WASI_SDK_SHA256  $archive" | sha256sum -c --strict -
+            rm -rf "$WASI_SDK_PATH" && mkdir -p "$WASI_SDK_PATH"
+            tar -xzf "$archive" -C "$WASI_SDK_PATH" --strip-components=1
+          fi
+          if [ ! -x "$BINARYEN_ROOT/bin/wasm-opt" ]; then
+            archive="$RUNNER_TEMP/binaryen.tar.gz"
+            curl -fsSL -o "$archive" \
+              "https://github.com/WebAssembly/binaryen/releases/download/version_${TITAN_BINARYEN_VERSION}/binaryen-version_${TITAN_BINARYEN_VERSION}-x86_64-linux.tar.gz"
+            echo "$TITAN_BINARYEN_SHA256  $archive" | sha256sum -c --strict -
+            rm -rf "$BINARYEN_ROOT" && mkdir -p "$BINARYEN_ROOT"
+            tar -xzf "$archive" -C "$BINARYEN_ROOT" --strip-components=1 \
+              "binaryen-version_${TITAN_BINARYEN_VERSION}/bin/wasm-opt"
+          fi
+          echo "WASM_OPT=$BINARYEN_ROOT/bin/wasm-opt" >> "$GITHUB_ENV"
+          echo "$BINARYEN_ROOT/bin" >> "$GITHUB_PATH"
+
+      - name: Run migrated M4 CLI verification harnesses
+        run: |
+          set -euo pipefail
+          make compiler-cli-test PREFIX="$PREFIX"
 
   test-linux-stdlib:
     name: Native stdlib lint, tests, and ABI 3 coverage (Linux x64)

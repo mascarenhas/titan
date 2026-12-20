@@ -753,12 +753,14 @@ exec "${realClang}" "$@"
 
     // B1b: Mutated pack/lib/titan-runtime.a fails PackChanged on warm hit too (not just clean build).
     const packCopy = join(root, 'r2-pack-copy');
-    cpSync(linuxPack, packCopy, { recursive: true });
+    cpSync(linuxPack, packCopy, { recursive: true, dereference: true });
     write('r2-pack-src/app.titan', 'function main(_: {string}): integer return 37 end\n');
     const packOut = join(root, 'r2-pack-out');
     runCli(['-t', 'r2-pack-src', '--incremental', '-o', packOut, '--exe', join(packOut, 'app'), 'app'], 0, packCopy);
     runExe(join(packOut, 'app'), 37);
     const rtArchive = join(packCopy, 'lib/titan-runtime.a');
+    chmodSync(join(packCopy, 'lib'), 0o755);
+    chmodSync(rtArchive, 0o644);
     writeFileSync(rtArchive, Buffer.concat([readFileSync(rtArchive), Buffer.from('mutated')]));
     const packWarmBad = runCli(['-t', 'r2-pack-src', '--incremental', '-o', packOut, '--exe', join(packOut, 'app'), 'app'],
       1, packCopy);
@@ -818,8 +820,10 @@ exec "${realClang}" "$@"
 
     // B3b (#1956 aliased.sh): --exe pointing at pack/lib/titan-runtime.a must fail OutputCollision without clobbering it.
     const packCopy2 = join(root, 'r2-pack-alias');
-    cpSync(linuxPack, packCopy2, { recursive: true });
+    cpSync(linuxPack, packCopy2, { recursive: true, dereference: true });
     const rtTarget = join(packCopy2, 'lib/titan-runtime.a');
+    chmodSync(join(packCopy2, 'lib'), 0o755);
+    chmodSync(rtTarget, 0o644);
     const rtBefore = readFileSync(rtTarget);
     const aliasBad = runCli(['-t', 'r2-pack-src', '--incremental', '-o', join(root, 'r2-alias-out'),
       '--exe', rtTarget, 'app'], 1, packCopy2);

@@ -271,8 +271,18 @@ export function createTargetPack(root, label, profile, probe, runtimeDir = resol
   let luaConfig = 'lua-5.5.1;bf74ad6ef643eba5b7c9724ffc5378d295a5edef;integer=long long;number=double';
   if (wasm) {
     if (sealedBrowser) {
-      features = ['+bulk-memory', '+call-indirect-overlong', '+exception-handling', '+multivalue',
-        '+mutable-globals', '+nontrapping-fptoint', '+reference-types', '+sign-ext'];
+      const packBuf = readFileSync(join(sdk, 'lib/titan-browser/0.7/target.tpk'));
+      assert(packBuf.length >= 72 && packBuf.toString('latin1', 0, 4) === 'TPK\x01', 'invalid sealed browser target.tpk');
+      let at = 72 + 4; // skip ABI version word(3)
+      const skip = () => { at += 4 + packBuf.readUInt32LE(at); };
+      skip(); skip(); // label, cpu
+      const count = packBuf.readUInt32LE(at); at += 4;
+      features = [];
+      for (let i = 0; i < count; i++) {
+        const len = packBuf.readUInt32LE(at); at += 4;
+        features.push(packBuf.subarray(at, at + len).toString('utf8'));
+        at += len;
+      }
       defines.push('LUA_USE_BROWSER', 'LUAI_MAXCCALLS=100', 'LUA_USE_OFF_T', 'l_signalT=int',
         'TITAN_TARGET_BROWSER=1', 'TITAN_COROUTINE_STACK_SIZE=262144');
     } else {
