@@ -47,7 +47,7 @@ function readVerifiedPack(root) {
   const settings = pack.subarray(at + 4);
   assert(digest(abi).equals(abiKey) && buildDigest(abiKey, settings).equals(pack.subarray(36, 68)),
     'damaged base pack');
-  return { base, pack, abiKey, settings };
+  return { base, pack, abi, abiKey, settings };
 }
 
 // Seal an already validated base pack only after all of its providers have
@@ -55,7 +55,7 @@ function readVerifiedPack(root) {
 // not build inputs. Copy the opaque recipe around its empty providers list.
 export function sealProviders(root, names) {
   assert(Array.isArray(names) && names.length && names.length <= 65535, 'invalid provider count');
-  const { base, abiKey, settings } = readVerifiedPack(root);
+  const { base, abi, settings } = readVerifiedPack(root);
   let cursor = 0;
   const next = () => {
     const n = settings.readUInt32LE(cursor);
