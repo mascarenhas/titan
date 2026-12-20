@@ -492,6 +492,18 @@ Before libuv opens a non-file parent descriptor on POSIX,
 registers a single `async.add_close_listener` for the loop so Runtime close
 restores blocking mode after `uv.loop_close` (and a failed open restores it
 immediately via `defer`), without ever clearing caller-requested `O_NONBLOCK`.
+`try_register_parent_close_listener` registers that listener before opening
+an uncached parent stream and catches only
+`"cannot register a close listener while async Runtime is shutting down"`.
+During shutdown, `kind()` and `is_tty()` on an unopened parent stream inspect
+`parent_stdio_kind` directly without opening a handle or changing `O_NONBLOCK`
+(normal non-shutdown calls still go through `initialize_parent_stdio`), and
+uncached `input_handle` / `output_handle` calls invoke `async.checkpoint()`
+before opening a handle (so both `meta` and `write` preserve `O_NONBLOCK`
+deterministically before `async.loop()` returns even in embedded hosts). If
+`initialize_parent_stdio` is still reached after shutdown has begun, a
+zero-allocation `gc.finalizable` guard restores blocking mode on Lua-state
+close (or when a subsequent Runtime calls `initialize_parent_stdio`).
 
 On Windows, `GetFileType` reports sockets as `FILE_TYPE_PIPE`. libuv maps
 that to `uv.NAMED_PIPE` and never guesses `uv.TCP`. For both `uv.NAMED_PIPE`

@@ -1,0 +1,68 @@
+local async = import "async"
+local system = import "os"
+foreign import "stdio.h"
+foreign import "os_stdio_nonblock_probe.h"
+
+local function report_exit_meta()
+  local message = "exit-meta-ok"
+  do
+    const out_kind = system.stdout:kind()
+    const out_tty = system.stdout:is_tty()
+    const in_kind = system.stdin:kind()
+    const in_tty = system.stdin:is_tty()
+    if out_kind ~= "pipe" or out_tty or in_kind ~= "pipe" or in_tty then
+      message = "unexpected:" .. out_kind .. ":" .. in_kind
+    end
+  catch
+    if error is string then
+      message = error as string
+    else
+      message = "non-string error"
+    end
+  end
+  ffi.puts(message)
+end
+
+local function report_exit_write()
+  local message = "wrote"
+  do
+    system.stdout:write("async data\n")
+  catch
+    if error is string then
+      message = error as string
+    else
+      message = "exit-write-cancelled"
+    end
+  end
+  ffi.puts(message)
+end
+
+function main(args: {string}): integer
+  const mode: string = args[1]
+  const before = ffi.fd_is_nonblock(1 as foreign int) as integer
+  const in_before = ffi.fd_is_nonblock(0 as foreign int) as integer
+  if mode == "exit-meta" or mode == "exit-write" then
+    const task = async.run<|nil, nil|>(function (): nil
+      defer if mode == "exit-meta" then report_exit_meta() else report_exit_write() end
+      system.exit(0)
+      return nil
+    end)
+    async.loop()
+    if not task:status():has_cancelled() then return 3 end
+    const after = ffi.fd_is_nonblock(1 as foreign int) as integer
+    if before ~= after then return 2 end
+    if mode == "exit-meta" and in_before ~= (ffi.fd_is_nonblock(0 as foreign int) as integer) then
+      return 4
+    end
+    return 0
+  end
+  const task = async.run<|nil, nil|>(function (): nil
+    system.stdout:write("ok\n")
+    return nil
+  end)
+  async.loop()
+  if not task:status():has_succeeded() then return 5 end
+  const after = ffi.fd_is_nonblock(1 as foreign int) as integer
+  if before ~= after then return 2 end
+  return 0
+end

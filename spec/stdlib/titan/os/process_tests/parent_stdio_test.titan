@@ -392,105 +392,34 @@ function test_parent_stdout_restores_blocking_mode_and_preserves_nonblocking(
     fs.mkdir(workspace)
     runtime_test.cleanup(function () command.remove_tree(workspace) end)
 
-    fs.write_file(workspace .. "/blocking_child.titan", [[
-local system = import "os"
-function main(_: {string}): integer
-  system.stdout:write("ok\n")
-  return 0
-end
-]])
-    fs.write_file(workspace .. "/pipe_probe.h", [[
-int run_pipe_probe(const char *child_path, int start_nonblock);
-]])
-    fs.write_file(workspace .. "/pipe_probe.c", [[
-#include "pipe_probe.h"
-#include <errno.h>
-#include <fcntl.h>
-#include <spawn.h>
-#include <string.h>
-#include <sys/wait.h>
-#include <unistd.h>
-extern char **environ;
+    fs.write_file(workspace .. "/os_stdio_nonblock_child.titan",
+      fs.read_file("spec/fixtures/stdlib/titan/os_stdio_nonblock_child.titan"))
+    fs.write_file(workspace .. "/os_stdio_nonblock_probe.h",
+      fs.read_file("spec/fixtures/stdlib/native/os_stdio_nonblock_probe.h"))
+    fs.write_file(workspace .. "/os_stdio_nonblock_probe.c",
+      fs.read_file("spec/fixtures/stdlib/native/os_stdio_nonblock_probe.c"))
+    fs.write_file(workspace .. "/os_stdio_nonblock_probe_app.titan",
+      fs.read_file("spec/fixtures/stdlib/titan/os_stdio_nonblock_probe_app.titan"))
+    local out_c, why_c, rc_c = command.compile(workspace, "os_stdio_nonblock_child",
+      {"--no-uv-bootstrap", "--c-source", workspace .. "/os_stdio_nonblock_probe.c"})
+    test.assert(why_c == "exit" and rc_c == 0, "could not compile os_stdio_nonblock_child: " .. out_c)
+    local out_p, why_p, rc_p = command.compile(workspace, "os_stdio_nonblock_probe_app",
+      {"--c-source", workspace .. "/os_stdio_nonblock_probe.c"})
+    test.assert(why_p == "exit" and rc_p == 0, "could not compile os_stdio_nonblock_probe_app: " .. out_p)
 
-static int is_nonblock(int fd) {
-  int flags;
-  do { flags = fcntl(fd, F_GETFL); } while (flags < 0 && errno == EINTR);
-  return flags < 0 ? -1 : ((flags & O_NONBLOCK) != 0 ? 1 : 0);
-}
-
-int run_pipe_probe(const char *child_path, int start_nonblock) {
-  int fds[2];
-  if (pipe(fds) != 0) return 10;
-  if (start_nonblock) {
-    int flags = fcntl(fds[1], F_GETFL);
-    if (flags < 0 || fcntl(fds[1], F_SETFL, flags | O_NONBLOCK) != 0) {
-      close(fds[0]); close(fds[1]); return 11;
-    }
-  }
-  int before = is_nonblock(fds[1]);
-  if (before != (start_nonblock ? 1 : 0)) {
-    close(fds[0]); close(fds[1]); return 12;
-  }
-  posix_spawn_file_actions_t actions;
-  if (posix_spawn_file_actions_init(&actions) != 0) {
-    close(fds[0]); close(fds[1]); return 13;
-  }
-  if (posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO) != 0 ||
-      posix_spawn_file_actions_addclose(&actions, fds[0]) != 0 ||
-      posix_spawn_file_actions_addclose(&actions, fds[1]) != 0) {
-    posix_spawn_file_actions_destroy(&actions);
-    close(fds[0]); close(fds[1]); return 14;
-  }
-  char *argv[2] = { (char *)child_path, NULL };
-  pid_t pid = 0;
-  int rc = posix_spawn(&pid, child_path, &actions, NULL, argv, environ);
-  posix_spawn_file_actions_destroy(&actions);
-  if (rc != 0) { close(fds[0]); close(fds[1]); return 15; }
-  char buf[16];
-  size_t total = 0;
-  int status = 0;
-  pid_t waited;
-  do { waited = waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);
-  int after = is_nonblock(fds[1]);
-  close(fds[1]);
-  for (;;) {
-    ssize_t n = read(fds[0], buf + total, sizeof(buf) - 1 - total);
-    if (n > 0) { total += (size_t)n; if (total == sizeof(buf) - 1) break; }
-    else if (n < 0 && errno == EINTR) continue;
-    else break;
-  }
-  close(fds[0]);
-  buf[total] = '\0';
-  if (waited != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) return 16;
-  if (strcmp(buf, "ok\n") != 0) return 17;
-  if (after != before) return 20 + (after < 0 ? 9 : after);
-  return 0;
-}
-]])
-    fs.write_file(workspace .. "/pipe_probe.titan", [[
-foreign import "pipe_probe.h"
-function main(args: {string}): integer
-  const child: string = args[1]
-  const mode: string = args[2]
-  if mode == "nonblocking" then
-    return ffi.run_pipe_probe(child, 1) as integer
-  end
-  return ffi.run_pipe_probe(child, 0) as integer
-end
-]])
-    local out_c, why_c, rc_c = command.compile(workspace, "blocking_child")
-    test.assert(why_c == "exit" and rc_c == 0, "could not compile blocking_child: " .. out_c)
-    local out_p, why_p, rc_p = command.compile(workspace, "pipe_probe",
-      {"--c-source", workspace .. "/pipe_probe.c"})
-    test.assert(why_p == "exit" and rc_p == 0, "could not compile pipe_probe: " .. out_p)
-
-    const child = command.program(workspace, "blocking_child")
-    const probe = command.program(workspace, "pipe_probe")
+    const child = command.program(workspace, "os_stdio_nonblock_child")
+    const probe = command.program(workspace, "os_stdio_nonblock_probe_app")
     local b_out, b_why, b_rc = command.capture({probe, child, "blocking"}, workspace)
     test.assert(b_why == "exit" and b_rc == 0,
       "blocking parent pipe lost blocking mode (rc=" .. b_rc .. "): " .. b_out)
     local n_out, n_why, n_rc = command.capture({probe, child, "nonblocking"}, workspace)
     test.assert(n_why == "exit" and n_rc == 0,
       "nonblocking parent pipe lost O_NONBLOCK (rc=" .. n_rc .. "): " .. n_out)
+    local m_out, m_why, m_rc = command.capture({probe, child, "exit-meta"}, workspace)
+    test.assert(m_why == "exit" and m_rc == 0,
+      "exit-time parent stdio kind/is_tty failed or altered O_NONBLOCK (rc=" .. m_rc .. "): " .. m_out)
+    local w_out, w_why, w_rc = command.capture({probe, child, "exit-write"}, workspace)
+    test.assert(w_why == "exit" and w_rc == 0,
+      "exit-time uncached parent stdout write failed or altered O_NONBLOCK (rc=" .. w_rc .. "): " .. w_out)
   end)
 end
