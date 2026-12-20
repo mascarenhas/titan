@@ -1,9 +1,10 @@
 # Installing and using Titan on Windows
 
-The native x64 Windows port is experimental. Build from an MSYS2 **CLANG64**
-shell with UCRT Clang, native GNU Make 4.3+ (`mingw32-make`), CMake, Ninja,
-Perl, Git, Bash, `tar`, `curl`, and `unzip`. Keep Windows outputs separate
-from Unix outputs. For build-system internals and validation gates, see
+Build on native x64 Windows from an MSYS2 **CLANG64** shell with LLVM/Clang
+23.1, LLD (`ld.lld`), `llvm-ar`, UCRT toolchain, Node 26+ (with JSPI), native
+GNU Make 4.3+ (`mingw32-make`), CMake, Ninja, Git, Bash, `tar`, `curl`, and
+`unzip`. Keep Windows outputs separate from Unix outputs. For build-system
+internals and validation gates, see
 [Windows build](../implementation/windows-build.md).
 
 ## Install from source
@@ -42,7 +43,7 @@ Make targets pass the SDK's LuaRocks configuration automatically. For direct
 ```sh
 # MSYS2 Bash
 export LUAROCKS_CONFIG="$(cygpath -m /c/Titan/sdk/etc/luarocks/config-5.5.lua)"
-/c/Titan/sdk/bin/luarocks.exe make titan-0.6.7-1.rockspec
+/c/Titan/sdk/bin/luarocks.exe install titan-0.7.0-1.src.rock
 ```
 
 ```powershell
@@ -69,9 +70,10 @@ stock Lua conventions:
 
 ## Compile and distribute programs
 
-The installed compiler is `bin/titanc.exe`. It always runs the compiler inside
-its own SDK, ignoring `LUA_INIT`, `LUA_PATH`, and `LUA_CPATH`, so a moved SDK
-reports its new root from `titanc --print-root` when `TITAN_ROOT` is unset.
+The installed compiler launcher is `bin/titanc.exe`, which resolves its sibling
+`bin/titanc-driver.exe` and SDK root relative to its own executable path
+(ignoring `LUA_INIT`, `LUA_PATH`, and `LUA_CPATH`), so a moved SDK reports its
+new root from `titanc --print-root` when `TITAN_ROOT` is unset.
 
 ```sh
 titanc --incremental -o out/app --exe out/app/bin/app.exe app.main
@@ -82,19 +84,17 @@ Windows output layout and limits:
 | Build kind | Outputs under `-o out` |
 | --- | --- |
 | Library (`titanc -o out a.b`) | Single DLL provider `out/a/b.dll` (no `.a` provider; `--static` is unsupported; external installed-source dependencies are checked without being embedded). |
-| Standalone or `--test` program | Launcher `out/bin/<logical-module>.exe` + application DLL `out/lib/titan/0.6/<module>.dll` (which carries app-owned modules, including any dependencies compiled from source for prebuilt library DLLs, while external compiled DLLs selected for those obligations load lazily through the application so every loaded DLL shares one initialized instance without changing process-wide DLL search order). |
-| Program with `--exe PATH` | Launcher at `PATH` (`.exe` appended if missing); provider stays at `out/lib/titan/0.6/<module>.dll` on the same volume (named after the logical root module, not the `--exe` basename). |
+| Standalone or `--test` program | Launcher `out/bin/<logical-module>.exe` + application DLL `out/lib/titan/0.7/<module>.dll` (which carries app-owned modules, including any dependencies compiled from source for prebuilt library DLLs, while external compiled DLLs selected for those obligations load lazily through the application so every loaded DLL shares one initialized instance without changing process-wide DLL search order). |
+| Program with `--exe PATH` | Launcher at `PATH` (`.exe` appended if missing); provider stays at `out/lib/titan/0.7/<module>.dll` on the same volume (named after the logical root module, not the `--exe` basename). |
 
-- **Split modules:** `--c-parts` defaults to `1` on Windows; pass `--c-parts N`
-  or `TITAN_C_PARTS=N` to opt in.
 - **Deployment:** Ship `lua55.dll` and native dependency DLLs—including the
   two OpenSSL runtime DLLs installed in your SDK's `bin/` directory (for
   example `libcrypto-4-x64.dll`/`libssl-4-x64.dll` for MSYS2 OpenSSL 4 and
   `OPENSSL_MODE=bundled`, or `libcrypto-3-x64.dll`/`libssl-3-x64.dll` for
   OpenSSL 3)—in `bin/` beside executables, and Titan provider
-  DLLs (including `titan.dll`) in `lib/titan/0.6/` next to `bin/` (matched by
+  DLLs (including `titan.dll`) in `lib/titan/0.7/` next to `bin/` (matched by
   the default runtime [Titan path](toolchain.md#the-titan-path),
-  `!;!/../lib/titan/0.6`). During development, the SDK fallback runs
+  `!;!/../lib/titan/0.7`). During development, the SDK fallback runs
   `titanc.exe` (or `TITANC`) resolved from `PATH` only, never the current
   directory.
 - **Two test binaries in one `-o`:** A test executable's provider DLL is named
@@ -119,13 +119,13 @@ Run browser builds from the MSYS2 CLANG64 shell (not `cmd` or PowerShell).
 Install `wasi-sdk` 34 and Binaryen `version_133` (set `WASI_SDK_PATH` and
 `BINARYEN_ROOT` or `WASM_OPT`), install Node 26+, and set `TITAN_NODE` (or put
 Node 26+ first on `PATH`). With `LUAROCKS_CONFIG` pointing at your SDK's
-`config-5.5.lua`, install the browser Lua and SDK with LuaRocks:
+`config-5.5.lua`, install `titan-browser-0.7.0-1.src.rock` with LuaRocks:
 
 ```sh
 export LUAROCKS_CONFIG="$(cygpath -m "$PREFIX/etc/luarocks/config-5.5.lua")"
-"$PREFIX/bin/luarocks.exe" --lua-version=5.5 --tree="$PREFIX" install titan-browser
+"$PREFIX/bin/luarocks.exe" --lua-version=5.5 --tree="$PREFIX" install titan-browser-0.7.0-1.src.rock
 titanc --target browser -o out-browser --exe out-browser/app.mjs app
-sh "$PREFIX/lib/titan-browser/0.6/titan-browser-run" out-browser/app.mjs
+sh "$PREFIX/lib/titan-browser/0.7/titan-browser-run" out-browser/app.mjs
 ```
 
 From a Titan source checkout, you can run the underlying Make targets directly:

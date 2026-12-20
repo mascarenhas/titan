@@ -222,7 +222,8 @@ private header, declaration-only `titan/fs.browser.h`, declares:
   descriptor retirement during Lua-state close (calling it also anchors the
   browser storage runtime in every image that links `titan.fs`);
 * `realpath` and `getentropy`, which `wasi-libc` hides without X/Open or BSD
-  feature macros (which would arrive too late in generated C); and
+  feature macros (which would arrive too late in user C adapters); and
+
 * a 4-line inline `titan_fs_browser_vfs_nonce_slot(void)` returning the
   address of a per-Wasm-instance `static int64_t slot = 0` shared across
   independent Lua states of one browser instance.

@@ -328,12 +328,28 @@ Lua object.
 
 ### ABI 3 closure authority
 
-The LLVM runtime keeps the projection and restoration callback signatures
-above. Its `TitanTransferEntry` also records the coercive Lua entry and the
-address of the immutable, counted callable key. Each native definition owns
-one row. Sharing a body address between entries with different signatures
-or captures is invalid. A provider with no such entries still exposes the
-same `TitanTransferModule` through its runtime view and its symbol resolver.
+Under `TITAN_BUILD_ABI3`, `TitanTransferEntry` (`titan-runtime/transfer.h`)
+carries **seven fields**: the five original fields (`native`, `strict`,
+`capture_count`, `project`, `restore`) plus `coercive` (`lua_CFunction`) and
+`callable_key` (`const TitanStringConst *`, pointing to the immutable counted
+`TAK\1` structural callable key). Each native definition owns one row; sharing
+a body address between entries with different signatures or captures is
+invalid. A provider with no transferable closures still exposes its
+`TitanTransferModule` through `TitanRuntimeModule` and the symbol resolver
+(`__titan_transfer_manifest`).
+
+Generated nominal codecs in ABI 3 likewise bypass metatable function/pointer
+entries: while `TITAN_MT_CODEC` remains defined in `titan/ffi.h`, its
+metatable lookup in `titan_codec_for_metatable` (`titan-runtime/transfer.h`)
+sits in the non-ABI 3 `#else` branch and is bypassed under `TITAN_BUILD_ABI3`,
+where `titan_codec_for_metatable` calls `titan_generated_codec` to resolve the
+provider's `__titan_codecs` (`TitanCodecModule`) table paired with its
+authenticated `TitanReflectionModule` arena. LLVM-emitted codec callbacks call
+the nine wire primitives in `titan-runtime/abi3_codecs.c` (`titan_wire_enter`,
+`titan_wire_leave`, `titan_wire_begin`, `titan_wire_end`, `titan_wire_depth`,
+`titan_wire_put`, `titan_wire_select`, `titan_wire_parse`, and
+`titan_wire_get`).
+
 
 The runtime indexes the entries once, when initializing the module:
 

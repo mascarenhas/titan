@@ -256,7 +256,7 @@ in its own short-lived frame. Conditional trace updates use small helpers
 rather than adding temporary root slots to every retained traversal frame.
 
 The native x86-64 validation (`-O0`) budget is a sum of at most 6 KiB of
-generated C frame reservations per nesting level for each recursive shape.
+compiled stack frame reservations per nesting level for each recursive shape.
 At 128 levels this reserves at most 768 KiB of a 2 MiB coroutine stack,
 leaving more than 1 MiB for the caller, raising, and failure-only replay.
 The measured dispatcher reservations, in bytes, are:
@@ -310,21 +310,30 @@ parts directory serves the selected variant, so variant count does not grow
 that directory. Wider records or payloads stay reflective, whose per-level C
 stack does not grow with field count.
 
-The declaring module emits one `TitanTransferCodec` entry per codec. In
-ABI 3, the owner's optional `__titan_codecs` resolver branch returns a
-`TitanCodecModule` with the exact reflection arena, its nominal count and
-one entry pointer per nominal in that arena's order. A missing table or a
-null pointer in the vector selects reflection. A different arena, mismatched
-count, wrong kind or name, missing callback, or a codec for a nonpublic or
-partially visible declaration is an error. The initializer needs no separate
-registration call. Publication indexes each canonical metatable in the
-private activation so later lookups take constant time. During initialization
-the owner can already use its metatables through the checked arena; a failed
-or displaced initializer cannot keep that authority. No metatable-supplied
-code address is followed.
+The declaring module emits one `TitanTransferCodec` entry per codec
+(`src/titan-compiler/llvm/codecs.titan`, `llvm/reflection_rows.titan`). In
+ABI 3 (`TITAN_BUILD_ABI3`), the owner's optional `__titan_codecs`
+(`TITAN_CODECS_SYMBOL`) resolver branch returns a `TitanCodecModule` pairing
+the exact `TitanReflectionModule *arena`, its nominal count, and one entry
+pointer per nominal in that arena's order. LLVM-emitted nominal callbacks
+drive the nine C wire primitives in `titan-runtime/abi3_codecs.c`
+(`titan_wire_enter`, `titan_wire_leave`, `titan_wire_begin`, `titan_wire_end`,
+`titan_wire_depth`, `titan_wire_put`, `titan_wire_select`, `titan_wire_parse`,
+and `titan_wire_get`), which bridge into
+the shared buffer and reflective handoff runtime in `titan-runtime/transfer.h`.
+A missing table or a null pointer in the vector selects reflection. A different
+arena, mismatched count, wrong kind or name, missing callback, or a codec for a
+nonpublic or partially visible declaration is an error. The initializer needs
+no separate registration call: publication indexes each canonical metatable in
+the private activation so `titan_generated_codec` runs in constant time;
+`TITAN_MT_CODEC` remains defined in `titan/ffi.h`, but its lookup in
+`titan-runtime/transfer.h` sits in the non-ABI 3 `#else` branch so no
+metatable-supplied code address is ever followed under `TITAN_BUILD_ABI3`. During initialization the
+owner can already use its metatables through the checked arena; a failed or
+displaced initializer cannot keep that authority.
 
-The older generated-C provider binds the canonical metatable under
-`TITAN_MT_CODEC` ([closure transfer metadata](codegen-overview.md#cross-state-closure-transfer-metadata)).
+*(Historical ABI 2 note: the legacy generated-C provider bound the canonical
+metatable under `TITAN_MT_CODEC`; in ABI 3 that `#else` branch is disabled.)*
 These layouts and the inline codec runtime in `transfer.h` are
 [generated-code ABI](codegen-overview.md#compiled-module-abi).
 `find_generated_codec` reads the binding with raw table reads and returns nil
@@ -338,7 +347,8 @@ generated-C backend the entry is an element of the declaring module's
 `TITAN_MODULE_PRIVATE const` `<prefix>\u2119_transfer_codecs` array, defined
 once in the module's part 0 (internal linkage when the module is unsplit; an
 unexported symbol shared by its parts when it is
-[split](codegen-overview.md#translation-unit-parts)), not a
+emitted under [the object anatomy](codegen-overview.md#anatomy-of-a-generated-object)), not a
+
 string literal, so the linker cannot merge it with another nominal's entry,
 and each entry also points at its own distinct name. The address is defined
 exactly once in each image that contains the declaring module, and no other
@@ -489,7 +499,7 @@ steps (`luaS_newudata`, module metatable, zeroed payload), roots it before any
 other allocation, stores traced fields with `luaC_barrierback`, and never calls
 `new`. Reflectively decoded fields stay on the Lua stack until the frame has
 decoded every field and are then stored in field order (`if (!_fast_done_k)`
-for fields with a fast path) through `coder._reflection_store`, because
+for fields with a fast path) through `abi3_codecs.c` wire helpers, because
 `decode_record` decodes every field before `construct` converts any: a later
 malformed field therefore raises before an earlier field's conversion error,
 and every field's hooks and resource claims run first, as on the reflective path.
@@ -756,10 +766,10 @@ Destination metatable identity and element byte size never come from wire bytes:
   a pointer into a particular image. Counted storage has exactly one
   integer UV. Check its count against the payload byte length *before*
   conversion to `size_t`; even on wasm32 the count is a Lua integer.
-- **Typedefs & compiler `_init` verification:** `titan-compiler/types.lua`
-  records module declaration scope via `types.c_declaration_origin` (exposed on
-  `reflect.Type.is_foreign_typedef.origin`). `titan-compiler/coder/generate.lua`
-  (`register_reachable_owned_c_arrays`, `owned_primitive_sizeof_ctype`) emits
+- **Typedefs & compiler `_init` verification:** `src/titan-compiler/cmodel.titan`
+  records `cmodel.Origin` declaration scope (exposed on
+  `reflect.Type.is_foreign_typedef.origin`), and `src/titan-compiler/llvm/reflection_c.titan` emits
+
   `[TITAN_MT_MOD]` on owned metatables and `[TITAN_MT_PAYLOAD] = (lua_Integer)sizeof(ctype)`
   **only** for counted owned arrays over supported complete primitive pointees
   (never `sizeof` on `owned *void`, incomplete aggregates, or function pointees).

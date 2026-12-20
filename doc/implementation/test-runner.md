@@ -5,17 +5,25 @@ build/run split, and executable. Production object instrumentation, source
 attribution, counters, and reporting belong to the compiler and host tool;
 the generated runner does not depend on gcovr or perform collection itself.
 
-Titan's test infrastructure has four ordinary pieces:
+Titan 0.7.0's self-hosted test infrastructure has four ordinary pieces:
 
 1. `titan/test.titan`, the ordinary standard module containing the public
    test API and its execution, filtering, and reporting implementation;
-2. `titan-compiler/testroots.lua`, which enumerates `--test-dir` search
-   directories and resolves conventional test-module names through the ordinary
-   tagged source resolver;
-3. `titan-compiler/test_runner.lua`, which discovers checked test functions and
-   renders a synthetic Titan module; and
-4. the `titanc --test` orchestration in `titanc`, `driver.lua`, `build.lua`,
-   and `linkcertificate.lua`.
+2. `src/titan-compiler/resolver/discovery.titan`, which enumerates `--test-dir`
+   directories, applies `--test-exclude`, and resolves conventional test-module
+   names (`test`, `tests`, `spec`, `specs`, `*_test`, `*_tests`, `*_spec`,
+   `*_specs`) through the ordinary target-aware source resolver;
+3. `src/titan-compiler/build/test.titan`, which discovers public `test_`
+   functions (`metadata.test_functions`) across authored source-backed modules
+   in the closure and renders the synthetic `titan.test.runner` Titan module; and
+4. `titanc --test` orchestration in `tools/titanc.titan`,
+   `src/titan-compiler/build/{build,plan,link_cert.native}.titan`.
+
+Self-hosted ABI 3 compiler unit suites live under
+`spec/compiler/titan/compiler_tests/` and run identically on native and
+`--target browser` via `titanc --test`, alongside the native/browser standard-
+library suites under `spec/stdlib/titan/`. Note that native `--coverage` is
+not yet enabled in the 0.7.0 LLVM driver.
 
 There is no test AST node, special code-generator lowering, runner C runtime,
 registry identity trick, or second compiler pipeline. The synthetic runner is
@@ -67,8 +75,8 @@ already carries its source collaboration surface.
 
 ## Automatic test-root discovery
 
-Repeatable `--test-dir DIR` and `--test-exclude MODULE` (`titan-compiler/testroots.lua`
-`testroots.discover`) are valid only with `--test`, and `--test-exclude`
+Repeatable `--test-dir DIR` and `--test-exclude MODULE` (`src/titan-compiler/resolver/discovery.titan`)
+are valid only with `--test`, and `--test-exclude`
 requires at least one `--test-dir`. Each `DIR` is resolved relative to the
 invocation working directory via `context.io:stat` and `context.io:realpath`.
 A missing, unreadable, or non-directory `DIR` fails immediately. Every `DIR`
@@ -158,7 +166,7 @@ logical keys.
 
 ## Synthetic source and native outputs
 
-`titan-compiler/test_runner.lua` renders a thin module with:
+`src/titan-compiler/build/test.titan` renders a synthetic `titan.test.runner` module with:
 
 * an ordinary public import of `titan.test`;
 * one explicit `.titan` import alias per distinct source-backed test owner;
@@ -181,9 +189,9 @@ because generated source has no exact import spelling for it; a bare name such
 as `math` would instead collide with Lua's `luaopen_math`. The documented
 `*_test`/`*_spec` convention avoids those existing module constraints.
 
-For non-`-c`, non-`--print-ast` builds, `titanc` prepares and checks the
-final-link certificate (`linkcertificate.prepare` and `linkcertificate.check`)
-under `<output>/.titan-links/<key>/record` before rendering the synthetic
+For non-`-c` builds, `titanc` checks the final-link certificate
+(`build/link_cert.native.titan`, `TLC\1`) under `<output>/.titan-links/` before
+compiling the synthetic
 runner or entrypoint, where `<key>` is the SHA-256 digest of the canonical
 sorted final output paths. The link recipe includes the ordered `roots`,
 `test_cases`, compiled module object parts, `--c-source` objects, `-X`
@@ -205,7 +213,7 @@ or entrypoint. Unless `--exe PATH` overrides the destination, the first root
 (`requested_modules[1]` — the first explicit root, or the bytewise-first
 discovered root when no explicit root is given) owns the default executable
 path (`program_output`, including the folder `__main` convention, or
-`<output>/bin/<logical>.exe` and `<output>/lib/titan/0.6/<logical/module>.dll`
+`<output>/bin/<logical>.exe` and `<output>/lib/titan/0.7/<logical/module>.dll`
 on Windows). Input application mains do not participate in main selection under
 `--test`. See [output-directory routing](output-directory.md).
 
@@ -424,9 +432,10 @@ per-component optimization policy is in [build
 profiles](../language/toolchain.md#build-profiles). The test harness adds these flag
 rules:
 
-- The native aggregate and its fresh child compilers receive the profile's
-  native flags followed by `TITAN_EXTRA_*FLAGS` when set, otherwise
-  `TITAN_TEST_EXTRA_*FLAGS` (`Makefile` `TITAN_TEST_CFLAGS` and
+- The native aggregate and its fresh child compilers follow the active
+  `target.tpk` pack profile (`production` or `validation`) without ambient
+  flag overrides (legacy Make targets still pass `TITAN_TEST_CFLAGS` until
+  final M6 cutover, and
   `TITAN_TEST_COMPILER_ENV`). The same environment reaches Busted workers.
 - When no `TITAN_BUILD_PROFILE` is set, `spec/support/helpers.lua` prepends
   `-O0 -fno-lto` to the driver's extra compile and link flags for direct coder
@@ -483,9 +492,9 @@ The following existing splits avoid duplicated provider/build scaffolding:
 | Prefix-container compilation, promotion, paired publication, rollback, real macOS universal archives | `spec/coder/multi_module_libraries_spec.lua`, with packaging in `rockspec_spec.lua`. |
 | Bounded archive/ELF/Mach-O/COFF and synthetic universal parsing | `spec/staticmetadata_spec.lua`. |
 | Static format preference, occupied paths, claims, cache, source fallback | `spec/driver_spec.lua`. |
-| Direct/dynamic nominal-owner constraints | `spec/checker/static_compiled_modules_spec.lua`. |
-| Target derivation, `-X` classification, archive tools/construction, native archive validation | `spec/coder/static_compiled_modules_spec.lua`. |
-| DSO-selected imports and serialized rehydration | `spec/coder/so_import_spec.lua` and `spec/checker/so_rehydration_spec.lua`; omit dependency source and paired archives and assert dynamic selection. |
+| Direct/dynamic nominal-owner constraints | `spec/compiler/titan/compiler_tests/` and `scripts/check_objects.mjs`. |
+| Target derivation, `-X` classification, archive tools/construction, native archive validation | `scripts/check_objects.mjs`, `scripts/check_provider_support.mjs`, and `scripts/check_native_inputs.mjs`. |
+| DSO-selected imports and serialized rehydration | `scripts/check_runtime_views.mjs` and ABI 3 `titan-test` runtime suites; omit dependency source and paired archives and assert dynamic selection. |
 | Dense Array capacity/hash/GC representation | `spec/dense_array_runtime_spec.lua`; language and checker behavior stays in topical compiler specs. |
 | Source-object certification, depfile parsing, scheduler workers, native inputs, link certification, output locking, and automatic test-root discovery | `spec/incremental_spec.lua`, `spec/depfile_spec.lua`, and `spec/coder/{incremental_compilation,build_scheduler,link_certification,native_inputs,build_coordination,test_root_discovery,compiler_build_scenarios}_spec.lua`. |
 
@@ -558,10 +567,9 @@ because several fixtures use repository-relative paths. `TITAN_FILTER` supplies
 one Lua pattern to this already built executable; it never changes the
 compiled root set. `make titan-stdlib-test` composes build and run, while the
 split leaf targets let sanitizer and focused development runs reuse one build
-in multiple fresh processes. `BUSTED_FILTER` is independent and belongs to
-`busted-test`; `rock-test` enters both domains without inventing native group
-names. Running edited compiler Lua through Busted without reinstalling uses the
-explicit [checkout profile](repository-workflow.md#run-checkout-compiler-lua-with-busted).
+in multiple fresh processes. Focused compiler suites use the same `TITAN_FILTER` mechanism via
+`make compiler-test` and `make compiler-browser-test` (see
+[focused ABI 3 compiler tests](repository-workflow.md#run-focused-abi-3-compiler-tests-from-checkout-sources)).
 
 `run_with_timeout.sh` uses Bash monitor mode to give the executable its own
 process group and checks completion every 100 milliseconds. Make's default
@@ -583,7 +591,7 @@ produces it.
 
 The aggregate (`out/tests/test/tests`) and the fixture programs its tests compile
 in fresh child processes do not live in an SDK's `bin` directory. Their
-executable-relative entries `!` and `!/../lib/titan/0.6` therefore miss, and the
+executable-relative entries `!` and `!/../lib/titan/0.7` therefore miss, and the
 runtime's SDK fallback decides which installed `titan` provider they load. That
 fallback uses `TITAN_ROOT` and otherwise spawns `$TITANC` or `titanc
 --print-root` from `PATH`
@@ -604,7 +612,7 @@ test-helper metadata: it locates SDK tools for fixtures and selects nothing at
 run time. `TITAN_TEST_COMPILER_ENV` carries no root because Busted workers also
 receive it, and their specs choose their own provider paths.
 
-The pin replaces only the PATH-derived fallback. Explicit `TITAN_PATH_0_6` or
+The pin replaces only the PATH-derived fallback. Explicit `TITAN_PATH_0_7` or
 `TITAN_PATH` entries and executable-relative providers still come first, and
 helpers that select exact provider paths for their children
 (`spec/support/async_stdlib.lua`) still remove `TITAN_ROOT` deliberately. A
@@ -738,7 +746,7 @@ A private `TMPDIR` does not make every temporary name private. On POSIX,
 Lua's `os.tmpname()` ignores `TMPDIR`: it creates a file from the fixed
 template `/tmp/lua_XXXXXX` with `mkstemp`. Both the spec helper
 `spec/support/temporary.lua` and the compiler's synchronous filesystem
-strategy (`Sync:tmpname` in `titan-compiler/io.lua`) take their names from it,
+staging helpers (`fs.tmpname` in `build/stage.titan` and `build/link_cert.native.titan`) take their names from it,
 so concurrent Unix workers, local or in CI, also share the host's `/tmp`
 temporary-file namespace. `mkstemp` reserves each base name it returns, but a
 name that `temporary.name(suffix)` derives after removing that reservation is
@@ -942,7 +950,8 @@ inspecting synthetic fixtures and, unless `--keep-output` is selected, removes
 the owned `out/tests` and legacy `.titan-tests` directories recursively. First,
 `clean_generated_test_artifacts.lua` inspects every regular, non-symlink `.o`
 file under `spec/`, `titan/`, and the repository root with
-`objectmetadata.read` and `objectmetadata.validate_parts`. When the object
+`objects.restore` / `objects.lookup` (`src/titan-compiler/objects/`). When the object
+
 carries a valid primary `.titan.source` record, the helper removes the exact
 recorded `<stem><part.c_suffix>`, `<stem><part.object_suffix>`, and optional
 `<stem><native.private_header>` files; a missing or malformed record deletes

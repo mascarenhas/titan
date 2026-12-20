@@ -1,9 +1,13 @@
 # Titan agent guide
 
-Titan is a statically typed sister language to Lua. The Lua-written compiler
-translates each logical `.titan` module to C against the pinned Lua internals.
-Start with the relevant documentation below before changing its contract;
-read the matching chapters rather than loading the whole manual into context.
+Titan is a statically typed sister language to Lua. In Titan **0.7.0 (ABI 3)**,
+the self-hosted Titan-in-Titan compiler (`src/titan-compiler/`) compiles each
+logical `.titan` module directly through typed IR (`tir` → `physical`) and
+LLVM 23.1 (`TLB\1` over `TLE\2` via `libexec/titan/0.7/llvm-worker`, with
+Clang 23.1 `TCQ\6` via `libexec/titan/0.7/query` for `foreign import`) against
+the pinned Lua 5.5.1 internals. Start with the relevant documentation below
+before changing its contract; read the matching chapters rather than loading
+the whole manual into context.
 
 ## Startup and working rules
 
@@ -28,7 +32,7 @@ TypeScript, Go, or C. Load every applicable peer cartridge as well:
 | JSON, null policy, typed mappings, diagnostics | [titan-json](.agents/skills/titan-json/SKILL.md) |
 | Proto3 wire serialization, record/union codecs, portable browser codec (`titan-protobuf.mjs`) | [titan-protobuf](.agents/skills/titan-protobuf/SKILL.md) |
 | Async SQLite connections, prepared statements, Blob binding, cursors, transactions, handoff | [titan-sqlite3](.agents/skills/titan-sqlite3/SKILL.md) |
-| Editing compiler Lua completion internals (`completion.lua`, `checker/completion.lua`, detached descriptors) | [titan-completion](.agents/skills/titan-completion/SKILL.md) |
+| Editing compiler completion internals (`analysis/completion.titan`, `checker/observations.titan`, detached descriptors) | [titan-completion](.agents/skills/titan-completion/SKILL.md) |
 | Configuring, running, or querying `titan-language-server` via omp `lsp`/stdio (diagnostics, completion, hover, definition, refs, rename) | [titan-language-server](.agents/skills/titan-language-server/SKILL.md) |
 
 For example, async networking behavior tests require programmer, tester, async,
@@ -90,33 +94,36 @@ Read the [style guide](doc/style-guide.md) before application or stdlib work.
 | Array/integer-Map/vararg spread ranges, tail expansion, open-sink lowering | [Spread expressions](doc/implementation/spread-expressions.md) |
 | `raise`/`catch`, traceback attribution, longjmp, cleanup | [Error handling](doc/implementation/error-handling.md), [defer](doc/implementation/defer.md) |
 | Stackful coroutine transfer, minicoro, suspended roots | [Coroutines](doc/implementation/coroutines.md) |
-| C-header preprocessing/type extraction, `foreign import`, `.ffi.h` pipeline | [FFI internals](doc/implementation/ffi-internals.md) |
-| C casts/operators/macros/enums, `__typeof__`-shielded declarators, `foreign bool`, value-checked C constants, `const`-only string pointers, temporary `owned` decay, C struct literals (`foreign T { ... }`), target arithmetic, compile-probe result caching | [C FFI declarations and expressions](doc/implementation/c-ffi-expressions.md) |
-| Public/local C-ABI functions, runtime-resolved raw imports, restricted foreign bodies, `.titan.h`, sequencing, state scopes (`titan_scope`, `titan/scope.h`, `in <token> do ... catch ... [else ...] end`), unassignable `const`-field C aggregate returns | [Foreign functions](doc/implementation/foreign-functions.md) |
+| Clang 23.1 `TCQ\6` C-header queries, `foreign import`, detached `cmodel` descriptors, `TLE\2` C-ABI adapters | [FFI internals](doc/implementation/ffi-internals.md) |
+| C casts/operators/macros/enums, `foreign bool`, value-checked C constants, `const`-only string pointers, temporary `owned` decay, FAM provenance, C struct literals (`foreign T { ... }`), target arithmetic, batched Clang answers | [C FFI declarations and expressions](doc/implementation/c-ffi-expressions.md) |
+| Public/local C-ABI functions, runtime-resolved raw imports, restricted foreign bodies, C-ABI reverse adapters, sequencing, state scopes (`titan_scope`, `titan/scope.h`, `in <token> do ... catch ... [else ...] end`), unassignable `const`-field C aggregate returns | [Foreign functions](doc/implementation/foreign-functions.md) |
 | Trusted raw Lua C API: stack/root ledger, protected independent-state calls, native preload helpers, longjmp, audited allowlist | [Trusted Lua C API boundary](doc/implementation/ffi-lua-api-followup.md) |
-| Module lookup, C compilation/linking, native CLI switches, SDK/tool paths, language-server API, static linting (`titanc --lint`) | [Driver and toolchain](doc/implementation/driver.md), [linting guide](doc/language/toolchain.md#linting-with---lint) |
+| Module lookup, LLVM/LLD compilation and linking, native CLI switches, `target.tpk` packs, SDK/tool paths, language-server `driver.Session` API, static linting (`titanc --lint`) | [Driver and toolchain](doc/implementation/driver.md), [linting guide](doc/language/toolchain.md#linting-with---lint) |
 | Native loader/provider snapshots, canonical module selection, per-state Titan bindings, stable raw-function image bindings, ABI checks before initialization | [Module protocol](doc/implementation/codegen-overview.md#the-module-protocol), [dependency wiring](doc/implementation/codegen-overview.md#static-vs-dynamic-dependency-wiring), [runtime verification](doc/implementation/binary-compatibility.md#generated-exports-and-runtime-verification) |
 | Generated files under `-o`/`--output`, `--exe` destinations, `.titan`/`.native`/`.titan-links` state, incremental/coverage paths | [Output-directory routing](doc/implementation/output-directory.md), [output user guide](doc/language/toolchain.md#output-directories) |
 | Folder mains/contributors, declaration order, canonical module/output identity | [Folder modules](doc/implementation/folder-modules.md) |
 | Target source selection: variant filenames, reserved labels, `-T`/`--target`/`TITAN_TARGET`, per-target selection rows, folder composition, canonical logical output, test-root discovery, Make inventories | [Target source selection](doc/implementation/target-source-selection.md), [language guide](doc/language/modules.md#target-specific-source-files) |
-| Browser target: `--target browser`, `wasi-sdk` 34 and Binaryen 133 pins, fork browser Lua and its record (`LUAI_MAXCCALLS=100`, `wasm-exnref`), frozen descriptor/identity and target defines, `production`/`validation` build profiles (per-profile object and link flags, profile-owned options, frame-preserving `--test` images and their Binaryen `--skip-pass` entries, measurements), semantic-cache generations, `.titan-target` marker, probe/certificate isolation, archive-only providers, twenty-four-module standard provider including `os`/`io`, `fs`, `sqlite3`, `thread`, and the `http`/`websocket` clients, link-gated storage, virtual-process, and thread runtimes (`env.titan_browser_vfs_linked`, `env.titan_browser_process_linked`, `env.titan_browser_thread_*`), conditional `titan_browser_initialize_thread` / `titan_browser_thread_entry`, the subset parity gate and its status inventory (`scripts/browser_stdlib_inventory.lua`), the absent-module diagnostic, synchronous `lua` states and embedding parent streams, `.mjs`/`.wasm`/`.wasm.trace`/`.wasm.map` images, link and trace profile, pure-Lua DWARF `.debug_line` trace table and source map, eager trace-table loader, protected entrypoint, runtime guards, budgets, the browser C-call limit, loader channels and reentry guard, `titan-browser-run` (`--imports`, `--processes`, `--bindings`, `--import-map`, `--cross-origin-isolated`), offline `.d.ts` bindgen (`titan-compiler/dts/`, `scripts/titan-dts-gen`), executing protocol check, live browser network harness, `os-process` and `thread` Playwright/CSP gates | [Browser target](doc/implementation/browser-target.md), [language guide](doc/language/browser-target.md) |
-| Browser JavaScript bridge: browser-only `titan/browser/` folder module, installed `titan/browser.h`, what each shipped JavaScript file owns and the host capability that justifies it (including link-gated `titan-browser-process.mjs` and `titan-browser-thread.mjs`), persistent initialize/run/call/drain/dispose lifecycle (`initialize_thread`, `thread_entry`, `runThread`), embedded `create(options)` image (`processes`, `importsModule`, `reflection`, `directBlobBorrow`), capability-attenuated reflection manifests, `BrowserOptions`, bulk `TypedArray`/zero-copy leaf sinks, `Promise` async wrappers, `BrowserSyncCallback`, `HandleScope`, state-token list and Titan callable pin table, wrapper and request hold lifetimes, synchronous wrapper release and its collector stop, `BrowserValue` runtime-type marshalling, requests and the notification queue, the `titan:fetch`, `titan:websocket`, `titan:dom_events`, `titan:raf`, `titan:resize`, `titan:vfs`, `titan:sqlite3`, `titan:process`, and `titan:thread` SDK sources | [Browser bridge runtime](doc/implementation/browser-bridge.md), [JavaScript bindings](doc/language/standard-library-browser.md), [loader API](doc/language/browser-target.md#the-loader-api) |
-| Browser playground bundle: `make playground-sdk`, `make playground-provider` (format-2 lock-authenticated extra provider packages), the compiler Wasm and its `titanc.mjs` adapter, `titan-compiler/playground.lua` (including in-memory `.d.ts` expansion via `expand_dts_files` and `generate_dts`), the semantic catalog, emit-only contexts and `driver.emit_module_c`, `compiler_io.new_memory`, the link-only provider and `titanc --no-source-records`, canonical `titan.a.gz` (`< 25 MiB` cap, atomic `.titan.a.gz.stage` publication, `link-plan.json` `provider_archive`), `prepare_trace` + pre-mapped `build_trace` (`"storage"`, `"process"`, `"threads"`, `"map"` tags, structured `capabilities`), bounded `browsertrace.lua` fast paths, reproducible bundle bytes | [Browser playground bundle](doc/implementation/playground-bundle.md) |
-| Trace backends: libbacktrace, `TITAN_NO_LIBBACKTRACE` fallback, browser trace backend | [Trace backends](doc/implementation/error-handling.md#trace-backends) |
+| Browser target: `--target browser`, `wasi-sdk` 34 and Binaryen 133 pins, fork browser Lua and its record (`LUAI_MAXCCALLS=100`, `wasm-exnref`), `target.tpk` (`TPK\1`), `production`/`validation` build profiles (per-profile LLVM/Binaryen flags, frame-preserving `--test` images and their Binaryen `--skip-pass` entries, measurements), `.titan-target` marker, archive-only providers, twenty-four-module standard provider (`os`/`io`, `fs`, `sqlite3`, `thread`, `http`/`websocket`), link-gated storage, virtual-process, and thread runtimes (`env.titan_browser_vfs_linked`, `env.titan_browser_process_linked`, `env.titan_browser_thread_*`), conditional `titan_browser_initialize_thread` / `titan_browser_thread_entry`, inventory audit (`compiler_tests.browser_stdlib_audit_test`, `scripts/browser_stdlib_inventory.lua`, `scripts/check_browser_gate.lua`), synchronous `lua` states and embedding parent streams, `.mjs`/`.wasm`/`.wasm.trace.gz`/`.wasm.map` images, pure-Titan `src/titan-compiler/browsertrace/` DWARF `.debug_line` trace table and deterministic gzip, background trace loading (`requireTrace`, `instance.trace`), protected entrypoint, runtime guards, budgets, `titan-browser-run`, offline `.d.ts` bindgen (`titan-compiler/dts/`, `scripts/titan-dts-gen`), live browser network and Playwright/CSP gates | [Browser target](doc/implementation/browser-target.md), [language guide](doc/language/browser-target.md) |
+| Browser JavaScript bridge: browser-only `titan/browser/` folder module, installed `titan/browser.h`, shipped JS companions (`titan-browser-process.mjs`, `titan-browser-thread.mjs`, etc.), persistent initialize/run/call/drain/dispose lifecycle (`initialize_thread`, `thread_entry`, `runThread`), embedded `create(options)` image (`processes`, `importsModule`, `reflection`, `directBlobBorrow`), capability-attenuated reflection manifests, `BrowserOptions`, bulk `TypedArray`/zero-copy leaf sinks, `Promise` async wrappers, `BrowserSyncCallback`, `HandleScope`, state-token list and Titan callable pin table, wrapper and request hold lifetimes, `BrowserValue` runtime-type marshalling, requests and the notification queue, the `titan:fetch`, `titan:websocket`, `titan:dom_events`, `titan:raf`, `titan:resize`, `titan:vfs`, `titan:sqlite3`, `titan:process`, and `titan:thread` SDK sources | [Browser bridge runtime](doc/implementation/browser-bridge.md), [JavaScript bindings](doc/language/standard-library-browser.md), [loader API](doc/language/browser-target.md#the-loader-api) |
+| Browser playground bundle: `make playground-sdk`, `make playground-provider` (`scripts/playground_sdk.mjs`, `scripts/playground_llvm_worker.mjs`), `titanc.wasm.gz` + `titan-runtime/playground/titanc.mjs`, offline `llvm-worker.wasm.gz` (~9.48 MiB) + `titan-runtime/playground/llvm_worker.mjs`, `stdlib_catalog.bin` (`TPG\1`), `dts-bundle.lua`, link-only `titan.a.gz` (`titanc --no-source-records`, `< 25 MiB` cap, atomic `.titan.a.gz.stage`, `link-plan.json`), and the portable Wasm bootstrap seed (`bootstrap/verified/bundle/`) | [Browser playground bundle](doc/implementation/playground-bundle.md) |
+| Trace backends: libbacktrace, `TITAN_NO_LIBBACKTRACE` fallback, browser trace backend (`.wasm.trace.gz`) | [Trace backends](doc/implementation/error-handling.md#trace-backends) |
 | Explicit `.titan` imports: local visibility, trusted source provenance, inherited C headers | [Source-import visibility](doc/implementation/source-import-visibility.md) |
-| Certified `--incremental` `.o` reuse, `.titan.source` certificates, persistent digest cache, semantic C-header/interface digests, compile-only `-c` | [Incremental compilation](doc/implementation/incremental-compilation.md), [language guide](doc/language/toolchain.md#incremental-and-separate-compilation) |
-| Whole-graph build coordinator, pre-dispatch output preflight, worker RPC, `.titan-build.lock`, job-slot ledger, `--c-source`/`--print-c-objects`, final-link certificates, `--test-dir` discovery | [Build coordinator](doc/implementation/build-coordinator.md) |
+| Certified `--incremental` `.o` reuse, `.titan.source` (`TTMD` kind 2 format 4) certificates, `titan.object.3.4`/`titan.interface.3.1`/`titan.requirements.3.1`/`titan.link.3.2` digests, compile-only `-c` | [Incremental compilation](doc/implementation/incremental-compilation.md), [language guide](doc/language/toolchain.md#incremental-and-separate-compilation) |
+| Whole-graph build coordinator (`src/titan-compiler/build/`), preflight, cooperative `-j` workers (`TLE\2`/`TCQ\6`/`TLK\2`), `.titan-build.lock`, `--c-source` (`TNC\1`), `--provider-support` (`TPS\1`), final-link certificates (`TLC\1`), `--test-dir` discovery | [Build coordinator](doc/implementation/build-coordinator.md) |
 | Prefix providers, multi-root `.so`/`.a` bundles, Lua `require` through the Titan package searcher, staged pair publication | [Multi-module libraries](doc/implementation/multi-module-libraries.md) |
-| Archive/object metadata (`OBJECT_RECORD_SCHEMA = "3"`, `--export-lib`/`--export-framework`, `link_inputs`/`link_provider`), `archive_member_kinds`, ELF/Mach-O/COFF/relocatable-Wasm readers, target fingerprints, static composition, browser structural validation | [Static compiled modules](doc/implementation/static-compiled-modules.md) |
-| Replacing a DSO: consumer-used signatures/public shapes and runtime verification | [Binary compatibility](doc/implementation/binary-compatibility.md) |
-| Hover/doc comments, completion, long-lived semantic clients | [Documentation comments](doc/implementation/documentation-comments.md), [completion](doc/implementation/completion.md), [language-server API](doc/implementation/driver.md#language-server-compiler-api) |
+| Archive/object metadata (`TTMD` ABI 3, `.titan.meta`/`.titan.source`, `__TEXT,__titanmeta`/`__TITAN,__src`, `.ttmeta`/`.ttsrc`, `--export-lib`/`--export-framework`, `--check-provider`), ELF/Mach-O/COFF/relocatable-Wasm readers, `target.tpk`, static composition | [Static compiled modules](doc/implementation/static-compiled-modules.md) |
+| Replacing a DSO: `TAK\1` erased export/callable keys, `TitanRuntimeModule`/`TitanRuntimeImport` runtime verification | [Binary compatibility](doc/implementation/binary-compatibility.md) |
+| Hover/doc comments, completion (`analysis/completion.titan`), long-lived `driver.Session` clients | [Documentation comments](doc/implementation/documentation-comments.md), [completion](doc/implementation/completion.md), [language-server API](doc/implementation/driver.md#language-server-compiler-api) |
 
-Keep `driver.LANGUAGE_SERVER_API_VERSION` at **1 until the first public
-release**. Generated-code ABI and persisted cache schemas are separate
-contracts. Current version identities live in
-[`titan-compiler/version.lua`](titan-compiler/version.lua); ABI changes require
-a clean compiler/runtime/provider rebuild, without historical migration or
-compatibility machinery unless explicitly requested.
+ABI 3 (`TITAN_ABI_VERSION "3"`, `TITAN_VERSION "0.7.0"`,
+`TITAN_LIBRARY_VERSION "0.7"`) version identities live in
+[`titan-runtime/titan.h`](titan-runtime/titan.h) and
+[`src/titan-compiler/metadata/framing.titan`](src/titan-compiler/metadata/framing.titan);
+wire protocol magic strings are pinned across `src/bridge/` and
+`src/titan-compiler/` (`TPK\1`, `TCQ\6`, `TLE\2`, `TLB\1`, `TLK\2`, `TTMD`,
+`TAK\1`, `TPS\1`, `TNC\1`, `TLC\1`, `TTRC\1`). ABI changes require a clean
+compiler/runtime/provider rebuild without historical compatibility machinery
+unless explicitly requested.
 
 ## Standard-library work
 
@@ -162,38 +169,44 @@ Read the matching workflow before executing commands or changing build policy:
 | Production vs validation inputs, prefix isolation, effective flags | [Build profiles](doc/language/toolchain.md#build-profiles) |
 | Test placement, shared helpers, fixture ownership, native aggregate | [Regression placement](doc/implementation/test-runner.md#regression-placement), [test-runner implementation](doc/implementation/test-runner.md), [repository workflow](doc/implementation/repository-workflow.md) |
 | Linux/macOS lanes, sharding, caches, sanitizer diagnostics | [Continuous integration](doc/implementation/continuous-integration.md) |
-| Real-toolchain browser gate (`wasi-sdk` 34 + Binaryen 133), `TITAN_REQUIRE_BROWSER_TOOLCHAIN`, `make lua-browser`, `make browser-sdk`, `make titan-stdlib-browser-test` (browser core stdlib suite), Node 26+/JSPI-capable browser prerequisites, loader, runner, and trace suites, the live browser network harness (`spec/coder/browser_net_spec.lua`), the reviewed Wasm import allowlist (`scripts/browser_imports.lua`), the executable browser chapter (`scripts/doc_check.lua`, its clean checkout, the complete application's hosted deployment test), and the release records | [Browser target validation](doc/implementation/browser-target.md#validation), [browser SDK](doc/implementation/browser-target.md#the-browser-sdk), [browser standard library](doc/implementation/browser-target.md#the-browser-standard-library), [live network harness](doc/implementation/browser-target.md#the-live-browser-network-harness), [import manifest](doc/implementation/browser-target.md#import-manifest), [documentation checks](doc/implementation/browser-target.md#documentation-checks), [records](doc/implementation/browser-target.md#records), [`browser-toolchain`](doc/implementation/continuous-integration.md#browser-toolchain-job) job, [`browser-stdlib`](doc/implementation/continuous-integration.md#browser-stdlib-job) matrix shards, [`browser-playwright`](doc/implementation/continuous-integration.md#browser-playwright-job) cells and [`browser-packaging`](doc/implementation/continuous-integration.md#browser-packaging-job) job, [installation](doc/language/installation.md#the-browser-lua-and-sdk) |
-| Native coverage, source attribution, separate coverage objects | [Native coverage implementation](doc/implementation/native-coverage.md), [coverage commands](doc/language/toolchain.md#native-source-coverage) |
-| Windows prerequisites, SDK, DLL providers/launchers, native tests | [Windows build](doc/implementation/windows-build.md), [Windows user guide](doc/language/windows-build.md) |
+| Real-toolchain browser gate (`wasi-sdk` 34 + Binaryen 133), `TITAN_REQUIRE_BROWSER_TOOLCHAIN`, `make lua-browser`, `make browser-sdk`, `make install-browser-sdk`, `make titan-stdlib-browser-test` (browser core stdlib suite), `make browser-stdlib-audit`, `make compiler-browser-gates-test`, Node 26+/JSPI-capable browser prerequisites, loader, runner, and trace suites, `scripts/check_browser_gate.lua`, the reviewed Wasm import allowlist (`scripts/browser_imports.lua`), the executable browser chapter (`scripts/doc_check.lua`, its clean checkout, the complete application's hosted deployment test), and the release records | [Browser target validation](doc/implementation/browser-target.md#validation), [browser SDK](doc/implementation/browser-target.md#the-browser-sdk), [browser standard library](doc/implementation/browser-target.md#the-browser-standard-library), [live network harness](doc/implementation/browser-target.md#the-live-browser-network-harness), [import manifest](doc/implementation/browser-target.md#import-manifest), [documentation checks](doc/implementation/browser-target.md#documentation-checks), [records](doc/implementation/browser-target.md#records), [`browser-toolchain`](doc/implementation/continuous-integration.md#browser-toolchain-job) job, [`browser-stdlib`](doc/implementation/continuous-integration.md#browser-stdlib-job) job, [`browser-playwright`](doc/implementation/continuous-integration.md#browser-playwright-job) matrix, [`browser-packaging`](doc/implementation/continuous-integration.md#browser-packaging-job) job, [installation](doc/language/installation.md#the-browser-lua-and-sdk) |
+| Native ABI 3 built-in coverage (`--coverage`, relaxed-atomic LLVM counters, `.coverage/` objects, gcov/LCOV/Cobertura/HTML, zero gcovr/Python) | [Native coverage implementation](doc/implementation/native-coverage.md), [coverage commands](doc/language/toolchain.md#native-source-coverage) |
+| Windows prerequisites, MSYS2 CLANG64 5-DLL SDK, DLL providers/launchers, native and browser tests | [Windows build](doc/implementation/windows-build.md), [Windows user guide](doc/language/windows-build.md) |
 
-Use a prepared Lua **5.5.1** SDK and matching internal headers/archive. Ordinary
-builds default to `production`; repository tests select `validation`.
-`PREFIX` owns Lua/LuaRocks and `ROCKS_TREE` owns Titan's rock, SDK, and stdlib;
-the supported layout currently sets them equal. Warm Lua/LuaRocks preparation
-does not rebuild installed programs after native input changes.
+Use a prepared Lua **5.5.1** SDK and matching internal headers/archive, with
+**LLVM/Clang 23.1**, **LLD**, **CMake**, **Node 26 (JSPI)**, and **OpenSSL 3+**
+(plus `wasi-sdk` 34 and Binaryen 133 for browser targets; **zero Python**, **zero
+Busted**, **zero LuaCov**). Ordinary builds default to `production`; repository
+tests select `validation`. `PREFIX` owns Lua/LuaRocks and `ROCKS_TREE` owns
+Titan's rock, SDK, and stdlib; the supported layout currently sets them equal.
+Warm Lua/LuaRocks preparation does not rebuild installed programs after native
+input changes.
 
 For Unix verification, choose an absolute isolated prefix and put its `bin` on
 `PATH`. Run from the repository root. The common entry points are:
 
 ```sh
-make test                                           # prepare/reinstall and run the full mixed suite
-make busted-test BUSTED_FILTER='parser'              # installed compiler snapshot, Busted only
-TITAN_ROOT="$PREFIX" TITAN_PROBE_CACHE_DISABLE=1 busted --run=checkout spec/parser_spec.lua
-make titan-stdlib-test                              # build and run the native aggregate
+make test                                              # run the full ABI 3 lint, compiler, stdlib, and (when installed) browser suites
+make compiler-lint compiler-browser-lint               # strict all-rules lint for compiler, tools, and spec/compiler/titan/
+make compiler-test TITAN_FILTER='^compiler_tests[.]'   # build and run portable ABI 3 compiler tests
+make compiler-ffi-test                                 # run checker/TIR FFI (4 host×target cells) and Clang bridge harnesses
+make compiler-cli-test TITAN_CLI_SHARD=all             # run all 19 migrated M4 ABI 3 CLI harnesses (or batches|toolchain|browser)
+make titan-stdlib-test                                 # build and run the native stdlib aggregate
 make titan-stdlib-test-run TITAN_FILTER='^ssl[.]tests[.]' # reuse its built executable
-make titan-stdlib-browser-test                      # browser subset under Node and Chromium (wasi-sdk, Binaryen, browser SDK)
+make titan-stdlib-browser-test                         # browser stdlib image under Node and Chromium (wasi-sdk, Binaryen, browser SDK)
+make titan-native-coverage                             # native stdlib suite with built-in ABI 3 LLVM line coverage
 ```
 
-Default Busted and `luarocks test` use the installed compiler; the checkout
-profile loads edited compiler Lua with the selected installed SDK. It does not
-refresh runtime/providers. `luarocks test` does not build the rock; `make test`
-reinstalls it. Filters for Busted and native Titan tests are independent.
+All compiler and standard-library tests compile and execute directly through
+the installed ABI 3 `titanc` binary (with `make compiler-test-inventory`
+enforcing zero dropped modules across `spec/support/compiler_test_modules.mk`).
 Canonical full runs must start without ambient `ROCKS_TREE`, `TITAN_ROOT`,
-`TITANC`, `TITAN_PATH_0_6`, `TITAN_PATH`, `TITAN_EXTRA_CPPFLAGS`,
-`TITAN_TARGET`, or `TITAN_NO_LINE_DIRECTIVES`; clear Lua path overrides for
-manual prefix-tool invocations too. Make sets its own `TITAN_ROOT` for the
-native suite (the SDK that `TEST_LUA` selects); that is not a reason to inherit
-one. See the workflow for focused overrides.
+`TITANC`, `TITAN_PATH_0_7`, `TITAN_PATH`, `TITAN_TARGET`, `TITAN_TARGET_PACK`,
+or `TITAN_BROWSER_SDK`; clear Lua path overrides (`LUA_PATH`, `LUA_CPATH`,
+`LUA_PATH_5_5`, `LUA_CPATH_5_5`) for manual prefix-tool invocations too. Make
+sets its own `TITAN_ROOT` for the test suites (the SDK that `TEST_LUA`
+selects); that is not a reason to inherit one. See the workflow for focused
+overrides.
 
 Treat shared runtime archives, providers, the support module, and native
 dependencies as Make-owned read-only inputs during compiler fixtures. Never

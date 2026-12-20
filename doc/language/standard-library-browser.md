@@ -206,7 +206,7 @@ Build and copy the peer from `$PREFIX`:
 
 ```sh
 titanc --target browser --tree . -o out --exe out/app.mjs app
-cp "$PREFIX/lib/titan-browser/0.6/titan-protobuf.mjs" .
+cp "$PREFIX/lib/titan-browser/0.7/titan-protobuf.mjs" .
 ```
 
 Host page (`index.html`, served over HTTP to a JSPI-capable browser):

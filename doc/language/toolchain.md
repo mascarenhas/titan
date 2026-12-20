@@ -1,15 +1,17 @@
 # The `titanc` toolchain, linking, and coverage
 
-`titanc` compiles dotted Titan module names to C, invokes the native C
-toolchain, and links standalone executables, test runners, or library
-providers.
+`titanc` is Titan 0.7.0's self-hosted compiler (ABI 3). It compiles dotted
+Titan module names directly to LLVM IR and object files through LLVM 23.1,
+queries C headers and compiles `--c-source` helpers through Clang 23.1, and
+links standalone executables, test runners, or library providers with LLD
+(and Binaryen `wasm-opt` on `--target browser`).
 
 ## Command-line options
 
 `titanc` takes zero or more dotted logical module names (for example
 `app.main`, never file paths) and compiles them from the source tree. At
 least one module name is required unless you pass `--print-root`,
-`--test-dir`, or `-c --c-source`.
+`--check-provider`, `--test-dir`, or `-c --c-source`.
 
 ### Core build and target options
 
@@ -18,60 +20,69 @@ least one module name is required unless you pass `--print-root`,
 | `<module>...` | Dotted logical module names to compile as build roots (resolved only from authored `--tree` roots, never the implicit SDK source fallback). |
 | `-o`, `--output DIR` | Root directory for all generated files, created if missing. Required for `--target browser` and whenever a build selects an installed `.titan` source through the SDK fallback. |
 | `--exe PATH` | Exact destination for a standalone or `--test` executable, relative to the current directory. |
-| `-t`, `--tree PATH` | Authored source root directory or semicolon-separated list of roots (default: `.`). Repeatable; multiple occurrences concatenate in command-line order (preserving `;`-splitting inside each occurrence) for both builds and `--lint`. Positional roots and `--test-dir` use only these authored roots; ordinary imports search authored roots before the read-only implicit SDK root `<root>/lib/titan/0.6`. |
+| `-t`, `--tree PATH` | Authored source root directory or semicolon-separated list of roots (default: `.`). Repeatable; multiple occurrences concatenate in command-line order (preserving `;`-splitting inside each occurrence) for both builds and `--lint`. Positional roots and `--test-dir` use only these authored roots; ordinary imports search authored roots before the read-only implicit SDK root `<root>/lib/titan/0.7`. |
 | `-T`, `--target TGT` | Compilation target: host OS (`linux`, `darwin`, `windows`) or `browser` (default: `TITAN_TARGET` or host OS). |
+| `--target-pack DIR`, `--pack FILE` | Select a target-pack directory (`DIR/target.tpk`) or explicit `target.tpk` manifest file (overrides `TITAN_TARGET_PACK` and the installed pack under `<root>/lib/titan{,-browser}/0.7/target.tpk`). |
+| `--binary-root PATH` | Prepend a semicolon-separated list of compiled-provider directories ahead of `TITAN_PATH_0_7` / `TITAN_PATH` and the SDK pack. Repeatable. |
 | `--static` | Require archives for compiled dependencies of a Linux/macOS executable or test. Also valid with `-c`, even for roots without `main`. |
 | `--source-first` | Prefer available `.titan` source dependencies over compiled providers, with compiled fallback on miss. |
-| `--incremental` | Certify and reuse unchanged module objects, `--c-source` objects, and final links. |
-| `-c`, `--compile-only` | Generate owned objects and headers only without linking. Plain non-`main`, non-`--test`, non-`--static` `-c` compiles as a prospective library (leaving installed fallback sources external). Rebuilds owned sources unless combined with `--incremental`. |
-| `--no-source-records` | Omit the trusted source record each module object normally carries. The build links and archives as usual, but its objects can never be reused or restored by a later build, so the option cannot be combined with `--incremental`, `-c`, or `--print-ast`. Use it for a link-only library whose size matters, such as the [playground's browser provider](../implementation/playground-bundle.md#the-link-only-provider). |
+| `--incremental` | Certify and reuse unchanged module objects, `--c-source` objects, and final links under `<output>/.titan-links/`. |
+| `-c`, `--compile-only` | Emit owned objects only without linking. Plain non-`main`, non-`--test`, non-`--static` `-c` compiles as a prospective library (leaving installed fallback sources external). Rebuilds owned sources unless combined with `--incremental`. |
+| `--no-source-records` | Omit the `.titan.source` private source record each module object normally carries. The build links and archives as usual, but its objects can never be reused or restored by a later build, so the option cannot be combined with `--incremental` or `-c`. Use it for a link-only library whose size matters, such as the [playground's browser provider](../implementation/playground-bundle.md#the-link-only-provider). |
 | `--no-uv-bootstrap` | Call `main(args)` directly in standalone or `--test` executables even if `titan.uv` installs its bootstrap hook. |
+| `--emit-llvm` | Write textual LLVM IR (`.ll`) alongside compiled module objects (disables `--incremental` reuse for that invocation). |
 | `--print-root` | Print the active Titan installation root to stdout and exit. Ignores `--target` and `TITAN_TARGET`. |
-| `-u`, `--lua PATH` | Path to a Lua source and build tree (source checkouts only; rejected by an installed compiler). |
+
+### Provider support and inspection options
+
+| Option | Meaning |
+| --- | --- |
+| `--provider-support FILE` | Attach a sealed provider-support manifest (`.tps`) to a library provider build (used by SDK/provider builds; rejected outside library mode). |
+| `--check-provider FILE...` | Validate compiled provider `.so`/`.a`/`.dll` files against the active `target.tpk` without building or executing target code. |
+| `--provider-root DIR` | With `--check-provider`, validate provider files relative to `DIR`. |
+| `--support-only` | With `--check-provider`, validate a Lua support module instead of a Titan provider. |
+| `--planned-member FILE` | With `--check-provider`, verify archive member parity against a planned `.o` file. Repeatable. |
 
 ### Native compiler, linker, and C-source options
 
 | Option | Meaning |
 | --- | --- |
-| `-I`, `--include-dir DIR` | Add an include directory for C-FFI parsing, probes, generated C, and `--c-source` files, searched before SDK headers. Repeatable, order preserved. |
-| `-D`, `--define DEF` | Define a preprocessor macro `NAME[=VALUE]` for C-FFI parsing, probes, generated C, and `--c-source` files. Repeatable, order preserved. |
-| `--cflag ARG` | Pass one native compile argument (for example `--cflag=-pthread`). Repeatable, order preserved. |
+| `-I`, `--include-dir DIR` | Add an include directory for Clang C-FFI queries and `--c-source` files, searched before SDK headers. Repeatable, order preserved. |
+| `-D`, `--define DEF` | Define a preprocessor macro `NAME[=VALUE]` for Clang C-FFI queries and `--c-source` files. Repeatable, order preserved. |
 | `-L`, `--library-dir DIR` | Add a native library search directory for final links. Repeatable, order preserved. |
 | `-l`, `--link LIB` | Link a native library (comma-separated lists allowed). Repeatable, order preserved without deduplication. |
-| `--ldflag ARG` | Pass one native link argument (for example `--ldflag=-Wl,--as-needed`). Repeatable, order preserved. |
-| `--export-lib NAME` | Link system library `-lNAME` into a Linux/macOS provider and record it in provider metadata so static consumers link it automatically. Repeatable; order and repetition preserved. |
+| `--ldflag ARG` | Pass one linker argument (for example `--ldflag=-Wl,--as-needed`). Repeatable, order preserved. On `--target browser`, target-owned, LTO, debug, and optimization switches are rejected, and the browser-hosted compiler rejects all `--ldflag` arguments ([Browser link flags](browser-target.md#building-programs-tests-libraries-and-c-helpers)). |
+| `--export-lib NAME` | Link system library `-lNAME` into a Linux/macOS provider and record it in provider `TTMD` metadata so static consumers link it automatically. Repeatable; order and repetition preserved. |
 | `--export-framework NAME` | Link macOS framework `-framework NAME` into a macOS provider and record it for static consumers. Repeatable; order preserved. |
 | `--c-source FILE` | Compile and certify an authored or generated C file under `<output>/.native/`, linked before `-X` payloads. Repeatable, order preserved. |
 | `--print-c-objects` | With `-c` and at least one `--c-source`, print each certified object's absolute path on stdout in argument order. |
 | `-X`, `--extra-object FILE...` | Carry native `.o` or `.a` payloads into linked library providers or final executables. |
 
-### Testing and coverage options
+### Testing options
 
 | Option | Meaning |
 | --- | --- |
 | `--test` | Source-prefer the dependency graph, discover public `test_*` functions, and link a test executable. |
 | `--test-dir DIR` | With `--test`, discover test roots (`test`, `tests`, `spec`, `specs`, `*_test(s)`, `*_spec(s)`) below `DIR`. Repeatable. |
 | `--test-exclude MOD` | With `--test` and `--test-dir`, exclude a discovered logical module. Repeatable. |
-| `--coverage` | Instrument non-test source modules for executable-line coverage. Requires a standalone or `--test` executable (or `-c`). Unsupported on `--target browser`. |
-| `--coverage-backend NAME` | Coverage backend: `gcc-gcov` (Unix default) or `llvm-gcov` (Windows default). Requires `--coverage`. |
-| `--coverage-module GLOB` | Override automatic coverage selection with a logical-module glob (`*` and `?`). Repeatable. Requires `--coverage`. |
-| `--coverage-root DIR` | Source root used for coverage report paths (default: `.`). Requires `--coverage`. |
-| `--coverage-gcov CMD` | Override the `gcov` command (default: `GCOV`, `gcov`, or `llvm-cov gcov`). Requires `--coverage`. |
-| `--coverage-format FMT` | Request an additional report format: `html`, `lcov`, or `cobertura` (requires `gcovr`). Repeatable. Requires `--coverage`. |
-| `--coverage-output DIR` | Coverage report directory (default: `<output>/.coverage/report`, or `.coverage/report` without `-o`). Requires `--coverage`. |
-| `--coverage-gcovr CMD` | Override the `gcovr` command (default: `GCOVR` or `gcovr`). Requires `--coverage`. |
 
-### Parallelism, output, and diagnostics
+### Coverage options
 
 | Option | Meaning |
 | --- | --- |
-| `-j`, `--jobs N` | Cap concurrent module workers and native compiler jobs (default: `TITAN_JOBS` or `4`). Must be a positive integer. |
-| `--c-parts N` | Cap generated C translation units per module above 2 MiB (default: `TITAN_C_PARTS`, or `4` on Linux and `1` elsewhere). `1` disables splitting. |
-| `-q`, `--quiet` | Suppress progress output; stderr keeps only diagnostics and native tool output. |
-| `-v`, `--verbose` | Print native tool commands and `--incremental` hit/miss decisions to stderr alongside plain progress lines. |
-| `--pretty-print` | Format generated C and `.titan.h` headers in place with `clang-format` (`CLANG_FORMAT`). |
-| `--print-ast` | Parse, typecheck, and print the checked AST to stdout. |
-| `--no-line-directives` | Omit `#line` directives from generated C so native tools report generated C lines. Disallowed on `--target browser`. |
+| `--coverage` | Instrument selected native Titan modules with built-in relaxed-atomic LLVM line counters and emit reports on normal exit (rejected on `--target browser`). |
+| `--coverage-module GLOB` | Select logical modules matching `GLOB` (`*`, `?`, repeatable); defaults to all non-installed source modules without `test_*` functions. Requires `--coverage`. |
+| `--coverage-format FMT` | Emit an additional report format alongside `coverage.gcov`: `html` (`coverage.html`), `lcov` (`coverage.info`), or `cobertura` (`coverage.xml`). Repeatable; requires `--coverage`. |
+| `--coverage-root DIR` | Strip `DIR` when formatting relative source paths in LCOV, Cobertura, and HTML reports. Requires `--coverage`. |
+| `--coverage-output DIR` | Directory where coverage reports are written. Requires `--coverage`. |
+
+### Parallelism and output options
+
+| Option | Meaning |
+| --- | --- |
+| `-j`, `--jobs N` | Cap concurrent module compilations within one `titanc` invocation (default: `TITAN_JOBS` or `4`). Must be a positive integer. |
+| `-q`, `--quiet` | Suppress verbose build event lines; stderr keeps diagnostics and native tool output. |
+| `-v`, `--verbose` | Print `compiled`, `reused`, `checked`, and `published` module/output lines (and `checked <module>` under `--check-provider`) to stderr. |
 
 ### Lint options
 
@@ -83,18 +94,37 @@ least one module name is required unless you pass `--print-root`,
 | `--lint-deny RULE` | Turn a rule on and make its diagnostics fail the run; `--lint-deny=warnings` or `--lint-deny=hints` fails every enabled rule of that severity. Repeatable. |
 | `--lint-format FMT` | Diagnostic output: `human` (default) or `json`. |
 
+### Options removed from Titan 0.6
+
+Because Titan 0.7.0 compiles directly to LLVM IR instead of emitting C source
+files, the following 0.6 C-emitter CLI switches and environment variables are
+removed and rejected as unknown options if passed:
+
+- **Removed CLI flags:** `--c-parts`, `--no-line-directives`, `--pretty-print`,
+  `--print-ast`, `--cflag`, `-u` / `--lua`, `--coverage-backend`,
+  `--coverage-gcov`, and `--coverage-gcovr`.
+- **Removed environment variables:** `TITAN_EXTRA_CPPFLAGS`,
+  `TITAN_EXTRA_CFLAGS`, `TITAN_EXTRA_LDFLAGS`, `TITAN_C_PARTS`,
+  `TITAN_NO_LINE_DIRECTIVES`, `TITAN_PROBE_CACHE_DISABLE`, `TITAN_PREFIX`,
+  `CLANG_FORMAT`, and `TITAN_RUNTIME_PREBUILT`.
+
+Pass explicit `-I` / `-D` for C-FFI headers and `--c-source` files, and
+`-L` / `-l` / `--ldflag` for final links instead.
+
 ### Incompatible option combinations
 
 - `-q` and `-v` cannot be combined.
-- `-c` rejects link-only options: `--exe`, `-l`, `-L`, `--ldflag`, `--export-lib`, `--export-framework`, `-X`, and `--no-uv-bootstrap`.
+- `-c` rejects link-only options: `--exe`, `-l`, `-L`, `--ldflag`, `--export-lib`, `--export-framework`, `-X`, `--provider-support`, and `--no-uv-bootstrap`.
 - `--exe` and `--no-uv-bootstrap` are valid only for standalone or `--test` executables.
-- `--print-root` cannot be combined with module names or `--print-c-objects`.
-- `--print-ast` cannot be combined with `--incremental` or `--print-c-objects`.
+- `--no-source-records` cannot be combined with `--incremental` or `-c`.
+- `--print-root` cannot be combined with module names, `--lint`, `--check-provider`, or `--print-c-objects`.
 - `--print-c-objects` requires `-c` and at least one `--c-source`.
 - `--test-dir` requires `--test`; `--test-exclude` requires both `--test` and `--test-dir`.
 - `--test` reserves `titan.test` and rejects it as an explicit root.
-- `--export-lib` and `--export-framework` describe native Unix providers only: they are rejected on Windows, on `--target browser`, and with `--exe`, `--test`, `-c`, or `--lint`. `--export-framework` is supported only on macOS.
-- `--lint` accepts only `-t`, `-T`, `-I`, `-D`, `-u`, `-q`, `-v`, `--test`, `--test-dir`, `--test-exclude`, and the `--lint-*` options; every other build, link, output, or `--print-*` option is rejected. The `--lint-*` options require `--lint`.
+- `--export-lib`, `--export-framework`, and `--provider-support` require a library build and are rejected with `--exe`, `--test`, `-c`, `--no-uv-bootstrap`, or `--lint`. `--export-lib` and `--export-framework` are rejected on Windows and `--target browser`; `--export-framework` is supported only on macOS.
+- `--provider-root`, `--support-only`, and `--planned-member` require `--check-provider`.
+- `--coverage-module`, `--coverage-format`, `--coverage-root`, and `--coverage-output` require `--coverage`. `--coverage` requires a native target (rejected with `--target browser`) and links a test or standalone executable unless `-c` is given.
+- `--lint` accepts only `-t`, `-T`, `--target-pack`, `--pack`, `--binary-root`, `-I`, `-D`, `-q`, `-v`, `--test`, `--test-dir`, `--test-exclude`, and the `--lint-*` options; every other build, link, output, or `--print-*` option is rejected. The `--lint-*` options require `--lint`.
 
 ### Selecting the target (`-T` / `--target` and `TITAN_TARGET`)
 
@@ -132,7 +162,7 @@ titanc --lint --lint-deny=warnings --lint-format=json -t src app.main
 
 Positional modules are dotted logical names resolved only from the `-t`
 roots, never from the SDK source fallback, and `--test --test-dir` (with
-`--test-exclude`) adds the [discovered test roots](#testing-and-coverage-options)
+`--test-exclude`) adds the [discovered test roots](#testing-options)
 without building a runner. Imports resolve as usual, but only the requested
 roots are linted; each diagnostic names the file (including a folder-module
 contributor) that contains the construct. `-T`/`--target` selects the target's
@@ -254,49 +284,38 @@ Both targets default `TITAN_LINT_FLAGS` to
 | Variable | Effect |
 | --- | --- |
 | `TITAN_ROOT` | Override the Titan SDK installation root for `titanc`, compiled programs, and Lua hosts. |
-| `TITAN_PATH_0_6` | Semicolon-separated directories searched for compiled Titan providers (checked before `TITAN_PATH`). |
-| `TITAN_PATH` | Fallback compiled-provider search path when `TITAN_PATH_0_6` is unset. |
+| `TITAN_PATH_0_7` | Semicolon-separated directories searched for compiled Titan providers (checked before `TITAN_PATH`). |
+| `TITAN_PATH` | Fallback compiled-provider search path when `TITAN_PATH_0_7` is unset. |
 | `TITANC` | Single program name or path executed with `--print-root` for the runtime SDK fallback when `TITAN_ROOT` is unset. |
 | `TITAN_TARGET` | Default compilation target when `-T` / `--target` is omitted. |
-| `TITAN_BUILD_PROFILE` | Native and browser build profile: `production` (default) or `validation`. |
+| `TITAN_TARGET_PACK` | Path to a `target.tpk` manifest file (overridden by `--target-pack` or `--pack`). |
+| `TITAN_BROWSER_SDK` | Override the browser SDK asset directory (default `<root>/lib/titan-browser/0.7`). |
+| `TITAN_BUILD_PROFILE` | Build profile used when building an SDK (`production` default, or `validation`); consumer builds follow the active `target.tpk` pack's profile. |
 | `TITAN_JOBS` | Default `--jobs` cap (fallback: `4`). |
-| `TITAN_C_PARTS` | Default `--c-parts` cap (fallback: `4` on Linux, `1` on macOS/Windows). |
-| `TITAN_EXTRA_CPPFLAGS` | Extra `-I`/`-D` flags shared by C-FFI parsing, probes, generated C, and `--c-source`. |
-| `TITAN_EXTRA_CFLAGS` | Extra native compile flags for generated C and `--c-source`. |
-| `TITAN_EXTRA_LDFLAGS` | Extra final-link flags (unused under `-c`). |
-| `TITAN_NO_LINE_DIRECTIVES` | Set to `1` to omit `#line` directives (rejected on `--target browser`). |
-| `TITAN_PROBE_CACHE_DISABLE` | Set to `1` to bypass the persistent C-FFI probe cache. |
-| `TITAN_PREFIX` | Alternate prefix for the persistent C-FFI probe cache. |
-| `TITAN_NODE` | Node 26+ executable used for browser trace compression during image links, browser library validation, and `titan-browser-run`. |
-| `TITAN_RUNTIME_PREBUILT` | In a Titan source checkout, set to `1` to skip rebuilding the checkout runtime archive. |
+| `TITAN_SYSTEM_INCLUDES` | Semicolon-separated absolute host system include directories for native packs without a sysroot (Linux native discovers default Clang system include directories automatically when unset). |
+| `TITAN_NODE` | Node 26+ executable used for source-rock bootstrapping and `titan-browser-run`. |
 
-### Toolchain and terminal variables
+### Toolchain variables
 
 | Variable | Effect |
 | --- | --- |
-| `CC`, `AR`, `RANLIB` | Override the C compiler (`cc` on Unix, `clang.exe` on Windows), archiver, and `ranlib`. |
-| `CLANG_FORMAT` | Override the formatter run by `--pretty-print` (default: `clang-format`). |
-| `GCOV`, `GCOVR` | Default `gcov` and `gcovr` commands for `--coverage`. |
-| `WASI_SDK_PATH` | Active `wasi-sdk` 34 root (`$WASI_SDK_PATH/bin/clang`, `llvm-ar`, `llvm-ranlib`, `wasm-ld`) for `--target browser`. |
+| `TITAN_CLANG`, `TITAN_LLD`, `TITAN_AR` | Override the Clang driver (`clang`), LLD linker (`ld.lld`), and archiver (`llvm-ar`) used for `--c-source`, linking, and archiving. On `--target browser` with `WASI_SDK_PATH` set, `$WASI_SDK_PATH/bin/{clang,wasm-ld}` take precedence over `TITAN_CLANG` and `TITAN_LLD` (`TITAN_AR` still overrides `llvm-ar`). |
+| `TITAN_CLANG_RESOURCES` | Override the Clang resource directory (`clang -print-resource-dir`) passed to C-FFI queries and `--c-source` compiles. |
+| `TITAN_LLVM_WORKER`, `TITAN_CLANG_WORKER` | Override the LLVM replay worker (`libexec/titan/0.7/llvm-worker`) and Clang FFI query worker (`libexec/titan/0.7/query`). |
+| `WASI_SDK_PATH` | Active `wasi-sdk` 34 root (`$WASI_SDK_PATH/bin/clang`, `wasm-ld`, `llvm-ar`) for `--target browser`; when set, its `clang` and `wasm-ld` take precedence over `TITAN_CLANG` and `TITAN_LLD`. |
 | `BINARYEN_ROOT`, `WASM_OPT` | Active Binaryen `version_133` root (`$BINARYEN_ROOT/bin/wasm-opt`) or explicit `wasm-opt` executable for `--target browser`. |
-| `MAKEFLAGS` | Inspected on Linux/macOS to share a GNU Make jobserver and switch terminal progress to plain lines. |
-| `TERM`, `NO_COLOR`, `COLUMNS` | Control terminal progress layout and ANSI color (`NO_COLOR` disables color without disabling live progress). |
-| `LC_ALL`, `LC_CTYPE`, `LANG` | First non-empty UTF-8 locale enables Unicode progress symbols on Linux and macOS. |
 
-### Flag ordering and quoting
 
-For every native phase, `titanc` assembles flags in a fixed order:
+### Flag ordering
 
-1. Build-profile defaults.
-2. Shell-tokenized `TITAN_EXTRA_CPPFLAGS`, `TITAN_EXTRA_CFLAGS`, and `TITAN_EXTRA_LDFLAGS`.
-3. Command-line `-I`, `-D`, `--cflag`, `-L`, `-l`, and `--ldflag` switches in written order.
-4. Titan and Lua SDK `-I` directories last.
+For C-FFI queries, `--c-source` compilation, and final links, `titanc`
+assembles flags directly from the active `target.tpk` pack and explicit CLI
+switches (never shell-tokenized `TITAN_EXTRA_*` strings):
 
-`TITAN_EXTRA_*` and tool commands (`CC`, `AR`, `RANLIB`) use a small
-shell-word grammar: whitespace, single or double quotes, and backslash
-escapes, with no variable expansion or shell operators. Malformed quoting is
-an error. On Windows, quote paths containing spaces with forward slashes, such
-as `CC='"C:/native tools/clang.exe"'`.
+1. Target-pack target triple, CPU/feature flags, sysroot, profile flags, and pack defines.
+2. Command-line `-D` and `-I` switches in written order.
+3. Target-pack and Clang resource `-isystem` directories, followed by host system includes (on native packs without a sysroot).
+4. For final links: pack startup/runtime archives, invocation inputs (Titan objects, `--c-source` objects, `-X` payloads), external provider archives, exported provider link inputs (`--export-lib` / `--export-framework`), command-line `-L`, `-l`, and `--ldflag` switches in written order, and pack link inputs last.
 
 ## Output directories
 
@@ -310,51 +329,50 @@ titanc -o out/tests --test app.tests
 ```
 
 `DIR` is always a directory; `titanc` creates missing parent directories as
-needed. Generated C, objects, and headers mirror the source hierarchy relative
-to the selected `--tree` root without writing into the source tree. Target
-variants (`app/main.linux.titan`) always produce logically named outputs
-(`out/app/main.c`, `out/app/main.o`, `out/app/main`), while diagnostics and
-tracebacks report the actual source file.
+needed. Compiled object files mirror the source hierarchy relative to the
+selected `--tree` root without writing into the source tree. Target variants
+(`app/main.linux.titan`) always produce logically named outputs
+(`out/app/main.o`, `out/app/main`), while diagnostics and tracebacks report
+the actual source file.
 
 Paths relative to `out/` on Linux and macOS:
 
-| Source for `app.main` | Generated C and object | Library provider pair | Standalone program |
+| Source for `app.main` | Compiled object (plus `.ll` with `--emit-llvm`) | Library provider pair | Standalone program |
 | --- | --- | --- | --- |
-| Flat `app/main.titan` | `app/main.c`, `app/main.o` | `app/main.so`, `app/main.a` | `app/main` |
-| Folder `app/main/main.titan` | `app/main/main.c`, `app/main/main.o` | `app/main.so`, `app/main.a` | `app/main__main` |
+| Flat `app/main.titan` | `app/main.o` | `app/main.so`, `app/main.a` | `app/main` |
+| Folder `app/main/main.titan` | `app/main/main.o` | `app/main.so`, `app/main.a` | `app/main__main` |
 
 - The folder program's `__main` suffix avoids colliding with the `app/main/`
   source directory.
 - On **Windows**, library builds emit one DLL (`app/main.dll`), and standalone
   or `--test` builds emit a launcher at `out/bin/<logical-module>.exe` plus an
-  application DLL at `out/lib/titan/0.6/<module>.dll` (see
+  application DLL at `out/lib/titan/0.7/<module>.dll` (see
   [Windows](windows-build.md)).
 - On **browser**, library builds emit only `out/app/main.a`, and programs emit
   `out/app/main.mjs`, `out/app/main.wasm`, `out/app/main.wasm.trace.gz`, and
   `out/app/main.wasm.map` (see [Browser target](browser-target.md)).
-- Omitting `-o` writes generated C, objects, and headers beside each source
-  file and places final outputs relative to the working directory. However,
-  when a build actually selects an installed `.titan` source through the
-  implicit SDK source fallback (`<root>/lib/titan/0.6`), `-o`/`--output` is
-  required: `titanc` refuses (naming the logical module) rather than writing
-  or locking in that implicit fallback root. Builds that do not select an
-  installed source keep their existing behavior.
+- Omitting `-o` writes compiled objects beside each source file and places
+  final outputs relative to the working directory. However, when a build
+  actually selects an installed `.titan` source through the implicit SDK
+  source fallback (`<root>/lib/titan/0.7`), `-o`/`--output` is required:
+  `titanc` refuses (naming the logical module) rather than writing or locking
+  in that implicit fallback root. Builds that do not select an installed
+  source keep their existing behavior.
 
 `--output` selects write locations only; it does not add `out` to provider
-search paths. To consume a library built under `out`, add `out` to
-`TITAN_PATH_0_6` (or install it into the SDK with `titan-install`; see
+search paths. To consume a library built under `out`, pass `--binary-root out`
+or add `out` to `TITAN_PATH_0_7` (or install it into the SDK with
+`titan-install`; see
 [Packaging and distributing modules with LuaRocks](modules.md#packaging-and-distributing-modules-with-luarocks)).
 
 On POSIX hosts (Linux and macOS), `\` is an ordinary filename character rather
 than a directory separator, and Titan's path handling never reinterprets it as
 `/`. Output directories (`-o`/`--output`) and `--c-source` paths containing
-literal backslashes work with GCC and Clang, including under `--incremental`.
-However, Clang's POSIX Make dependency writer rewrites `\` to `/` in C
-dependency reports, so external C headers whose paths contain literal
-backslashes on POSIX are unsupported with Clang (GCC does not fold them during
-preprocessing). Separately, ELF LLD's `--dependency-file` rewrites `\` to `/`
-in linker dependency reports, so ELF LLD final links involving
-backslash-containing link paths run uncertified (without link-cache reuse).
+literal backslashes work with Clang, including under `--incremental`.
+Because Clang's POSIX Make dependency writer rewrites `\` to `/` in C
+dependency reports, `--c-source` files whose transitive C headers contain
+literal backslashes on POSIX run uncertified when dependency resolution is
+ambiguous.
 
 ### Choosing the executable path (`--exe`)
 
@@ -372,7 +390,7 @@ titanc --incremental -o out --test --exe out/my-tests --test-dir tests
 ```
 
 On Windows, `.exe` is appended if absent, the launcher is written to `PATH`,
-and the application provider DLL stays at `<output>/lib/titan/0.6/<module>.dll`
+and the application provider DLL stays at `<output>/lib/titan/0.7/<module>.dll`
 (named after the logical root module—for example `main.dll` for root `main`—not
 the `--exe` basename; it must be on the same volume as `PATH`).
 
@@ -381,16 +399,13 @@ the `--exe` basename; it must be on the same volume as `PATH`).
 | Path | Role |
 | --- | --- |
 | `out/.titan-build.lock` | Exclusive OS lock (`flock` / `LockFileEx`) serializing concurrent `titanc` runs on local filesystems. If `--exe` points outside `out`, that directory is locked too. |
-| `out/.titan/` | Compiler caches (file-digest cache and preamble/linker probes). Safe to delete; rebuilt automatically. |
-| `out/.native/` | Compiled objects and metadata for `--c-source` files. Use `--print-c-objects` to obtain their paths. |
-| `out/.titan-links/<key>/` | Per-target final-link records and synthetic test runners/entrypoints, allowing app and test binaries to share `out/`. |
-| `out/.coverage/` | Coverage-instrumented C, objects, `.gcno`/`.gcda` files, and the default `out/.coverage/report/` directory. |
+| `out/.native/` | Compiled objects (`.o`), incremental certificates (`.cert`), and dependency files (`.d`) for `--c-source` files. Use `--print-c-objects` to obtain their paths. |
+| `out/.titan-links/` | Per-target final-link certification records (`TLC\1`), binding canonical output inventories, exact SHA-256 output digests, target-pack/SDK assets, and local tool identities so app and test binaries share `out/`. |
 | `out/.titan-target` | Target isolation marker written by `--target browser` (`browser`). Prevents mixing native and browser artifacts in one output root. |
 
-For every module `<stem>`, `titanc` reserves `<stem>.c`, `<stem>.o`,
-`<stem>.part1.c`/`.o` through `--c-parts`, `<stem>.priv.h`, `<stem>.ffi.h`,
-and `<stem>.titan.h`. Do not place hand-written files at those names; `titanc`
-refuses to overwrite authored files occupying reserved paths.
+For every module `<stem>`, `titanc` owns `<stem>.o` (plus any companion C-FFI
+adapter object and optional `<stem>.ll` under `--emit-llvm`). Do not place
+hand-written files at those names.
 
 ## Module lookup and the Titan path
 
@@ -399,7 +414,7 @@ refuses to overwrite authored files occupying reserved paths.
 Explicit positional command-line roots—for a library, program, `-c`, explicit
 `--test`, or `--exe` build—always resolve to source **only** under the authored
 `--tree` roots (default `.`), never through the implicit installed source
-fallback `<root>/lib/titan/0.6`. If a requested root exists only as installed
+fallback `<root>/lib/titan/0.7`. If a requested root exists only as installed
 source, `titanc` rejects it and directs you to compile from a source checkout
 with `--tree`. Explicit source imports (`import "pkg.mod.titan"`) also require
 source. Ordinary `import` statements inside a valid authored root resolve in
@@ -407,14 +422,14 @@ this order:
 
 | Mode | Search order |
 | --- | --- |
-| Default | 1. Shared providers (`.so`/`.dll`) on the Titan path -> 2. Static providers (`.a`, Unix executable builds only) on the Titan path -> 3. Source (folder then flat) on authored `--tree` roots, then read-only `<root>/lib/titan/0.6` |
-| `--static` *(executables/`-c`, Unix only)* | 1. Static providers (`.a`) -> 2. Source on authored `--tree` roots, then read-only `<root>/lib/titan/0.6`; no shared-provider fallback (rejected on final no-main library outputs) |
-| `--source-first` or `--test` | 1. Source on authored `--tree` roots, then read-only `<root>/lib/titan/0.6` -> 2. Compiled providers according to the selected mode |
+| Default | 1. Shared providers (`.so`/`.dll`) on `--binary-root` / the Titan path -> 2. Static providers (`.a`, Unix executable builds only) on `--binary-root` / the Titan path -> 3. Source (folder then flat) on authored `--tree` roots, then read-only `<root>/lib/titan/0.7` |
+| `--static` *(executables/`-c`, Unix only)* | 1. Static providers (`.a`) -> 2. Source on authored `--tree` roots, then read-only `<root>/lib/titan/0.7`; no shared-provider fallback (rejected on final no-main library outputs) |
+| `--source-first` or `--test` | 1. Source on authored `--tree` roots, then read-only `<root>/lib/titan/0.7` -> 2. Compiled providers according to the selected mode |
 
 Authored source roots come from `--tree` (default `.`). Passing `--tree`
 replaces the default `.` without disabling the read-only implicit SDK fallback
-`<root>/lib/titan/0.6` for ordinary imports. That fallback applies on both
-native targets and `--target browser` (where `<root>/lib/titan/0.6` is searched
+`<root>/lib/titan/0.7` for ordinary imports. That fallback applies on both
+native targets and `--target browser` (where `<root>/lib/titan/0.7` is searched
 for `.titan` source only, selecting `.browser.titan` and shared `.titan`
 variants normally; native compiled providers there are never eligible for
 browser builds). `--test-dir` scans only the specified directory inside an
@@ -464,18 +479,20 @@ corrupt, incomplete, or incompatible metadata is an error rather than a miss.
 ### The Titan path
 
 A Titan path is a semicolon-separated list of directories (not `?` templates).
-Titan checks `TITAN_PATH_0_6`, then `TITAN_PATH`, then the built-in default.
-An explicitly empty variable searches nothing. Two tokens have special meaning:
+Titan checks `TITAN_PATH_0_7`, then `TITAN_PATH`, then the built-in default
+(at compile time, `--binary-root` directories are prepended ahead of that
+list). An explicitly empty variable searches nothing. Two tokens have special
+meaning:
 
-- `;;` inserts the default path at that position (`TITAN_PATH_0_6='out;;'`
+- `;;` inserts the default path at that position (`TITAN_PATH_0_7='out;;'`
   searches `out` first, then the defaults).
 - `!` expands once to the directory of the running executable (following
   symlinks).
 
 | Searcher | `!` resolves to | Default path |
 | --- | --- | --- |
-| `titanc` (compile time) | Directory of the Lua interpreter running `titanc` (or `titanc.exe` on Windows) | `.;<root>/lib/titan/0.6` |
-| Standalone programs, Lua hosts, independent `lua.Lua` states (run time) | Directory of the running executable | `!;!/../lib/titan/0.6`, then SDK fallback |
+| `titanc` (compile time) | Directory of the `titanc-driver` executable | `.;<root>/lib/titan/0.7` |
+| Standalone programs, Lua hosts, independent `lua.Lua` states (run time) | Directory of the running executable | `!;!/../lib/titan/0.7`, then SDK fallback |
 
 The runtime default deliberately omits `.`: a program's working directory does
 not supply compiled providers.
@@ -483,15 +500,15 @@ not supply compiled providers.
 When a runtime search using the default path (or `;;`) misses every directory,
 Titan attempts one **SDK fallback** per Lua state:
 
-1. If `TITAN_ROOT` is set and non-empty, search `<TITAN_ROOT>/lib/titan/0.6`.
+1. If `TITAN_ROOT` is set and non-empty, search `<TITAN_ROOT>/lib/titan/0.7`.
 2. Otherwise run `<TITANC> --print-root` (default `titanc`, invoked directly
    without a shell and without `LUA_INIT`/`LUA_INIT_5_5`) and search
-   `<printed root>/lib/titan/0.6`. On Windows, a bare `TITANC` name searches
+   `<printed root>/lib/titan/0.7`. On Windows, a bare `TITANC` name searches
    `PATH` only, never the current directory.
 
 The fallback lets development executables built into `out/` find the installed
 standard library when `titanc` is on `PATH`. Deployed applications should
-place providers beside the executable or in `../lib/titan/0.6` (or build with
+place providers beside the executable or in `../lib/titan/0.7` (or build with
 `--static`) rather than relying on the fallback.
 
 ## Shared, static, and multi-module providers
@@ -531,8 +548,11 @@ module.
 
 On Linux and macOS, library mode validates and publishes matching `.so` and
 `.a` providers atomically—if linking or validation fails, previously published
-files stay untouched. Static `.a` providers are self-describing: each module's
-primary object embeds its public type interface, so no sidecar file is needed.
+files stay untouched. Static `.a` and shared `.so`/`.dll` providers are
+self-describing: each module's object embeds a `TTMD` protobuf metadata
+envelope (`.titan.meta` for its public interface, nominal layouts, and link
+metadata; and `.titan.source` for incremental certification unless
+`--no-source-records` is passed), so no sidecar file is needed.
 On macOS, `titanc` can consume universal `x86_64`/`arm64` `.a` providers and
 selects the active compiler's slice.
 
@@ -576,9 +596,9 @@ executable.
 Native payloads passed with `-X` are carried into both `.so` and `.a`
 providers in command-line order (child archives are flattened into the
 generated `.a`, and metadata-bearing Titan objects are rejected on `-X`).
-Common final-link inputs—Titan's runtime and backtrace archives, `liblua.a`,
-plain `-l` libraries, and `TITAN_EXTRA_LDFLAGS`—are not copied into package
-archives and are supplied once at final link. When a Linux or macOS provider
+Common final-link inputs—Titan's target-pack runtime and backtrace archives,
+`liblua.a`, and plain `-L`/`-l`/`--ldflag` switches—are not copied into
+package archives and are supplied once at final link. When a Linux or macOS provider
 depends on system libraries or macOS frameworks that static consumers must also
 link, pass `--export-lib NAME` (or `--export-framework NAME` on macOS) when
 building the provider: `titanc` links them into the provider and records them
@@ -615,11 +635,11 @@ Lua host installs it once with `require "titan"`; standalone Titan programs
 and `lua.Lua` states already have it installed:
 
 ```sh
-TITAN_PATH_0_6='out;;' \
+TITAN_PATH_0_7='out;;' \
   lua -e 'require "titan"; local left = require("a.b.left"); print(left.version())'
 ```
 
-Never add Titan provider directories (`lib/titan/0.6` or `out`) to
+Never add Titan provider directories (`lib/titan/0.7` or `out`) to
 `package.cpath`: Lua's built-in C searchers run before Titan's searcher and
 would open provider files without Titan's compatibility checks.
 
@@ -627,12 +647,12 @@ would open provider files without Titan's compatibility checks.
 
 On Linux and macOS, compiled Titan modules load in an unmodified stock Lua
 5.5.1 interpreter (built with the default numeric configuration). Point
-`LUA_CPATH_5_5` at Titan's support module and point `TITAN_PATH_0_6` (or
+`LUA_CPATH_5_5` at Titan's support module and point `TITAN_PATH_0_7` (or
 `TITAN_ROOT`) at the providers:
 
 ```sh
 export LUA_CPATH_5_5="$ROCKS_TREE/lib/lua/5.5/?.so;;"
-export TITAN_PATH_0_6="$ROCKS_TREE/lib/titan/0.6;;"
+export TITAN_PATH_0_7="$ROCKS_TREE/lib/titan/0.7;;"
 lua -e 'require "titan"; assert(require("titan.string"))'
 ```
 
@@ -686,9 +706,15 @@ Key rules for safe replacements:
 
 - **Unused exports and declaration order:** Adding or removing unused exports
   or reordering functions and variables does not break consumers.
-- **Generic parameter names:** Type-parameter names (`T` vs `U`) may change
-  because checks compare erased runtime signatures; value parameter names
-  remain part of the contract for named calls.
+- **Erased runtime compatibility keys:** ABI 3 checks compare counted binary
+  runtime keys (`TAK\1`) computed over erased parameter/result types and formal
+  value parameter names. Type-parameter names (`T` vs `U`) may change—and an
+  unconstrained generic such as `function identity<|T|>(item: T): T` can even
+  be replaced by `function identity(item: value): value`—without breaking an
+  unchanged dynamic consumer, while constraint changes (`<|T: View|>`) or
+  value parameter renames fail load-time checks. (Compiler `TTMD` public
+  interfaces retain all declared generic schemes and constraints for
+  typechecking and `--incremental` certification.)
 - **Private record fields and constructors:** Adding, removing, or changing
   `local` record fields is safe for consumers that only read/write public
   fields or call `Record(...)` / `Record.new(...)`. However, consumers that
@@ -711,21 +737,21 @@ Key rules for safe replacements:
 
 ## Incremental and separate compilation
 
-Passing `--incremental` reuses certified module objects, `--c-source` objects,
-and final links whenever every observable input still matches. Unchanged
-owned modules are restored without re-parsing, typechecking, or re-running the
-C compiler; only modules whose inputs changed compile in parallel worker
-processes. In a library build with external installed source-only
-dependencies, `titanc` may still re-parse and re-check those external sources
-in memory on each invocation while owned library objects and the final
-provider hit their certificates—no separate persisted source-interface cache
-or orphan `.o` file is written for them.
+Passing `--incremental` reuses certified module objects (`.titan.source`
+records inside `.o`), `--c-source` objects (`.cert` + `.d` under
+`<output>/.native/`), and final links (`.titan-links/`) whenever every
+observable input still matches. Unchanged owned modules are restored without
+re-running LLVM codegen; only modules whose inputs changed compile across up
+to `--jobs` concurrent tasks. In a library build with external installed
+source-only dependencies, `titanc` checks those external sources in memory
+while owned library objects and the final provider hit their certificates—no
+orphan `.o` file is written for external installed sources.
 
 | Invocation | Behavior |
 | --- | --- |
 | `titanc -o out app.base app.feature` | Compile all owned source modules afresh and link. |
 | `titanc -o out --incremental app.base app.feature` | Reuse unchanged source objects (including roots), compile only misses, and reuse or relink the target. |
-| `titanc -o out -c app.feature` | Rebuild every owned module in the closure to objects and headers (leaving external installed sources unemitted for non-`main` library roots); skip linking. |
+| `titanc -o out -c app.feature` | Rebuild every owned module in the closure to objects (leaving external installed sources unemitted for non-`main` library roots); skip linking. |
 | `titanc -o out -c --incremental app.feature` | Certify and reuse unchanged owned objects (including roots); compile only misses. |
 | `titanc -o out -c --incremental --c-source helper.c` | Certify or compile standalone C helper objects without Titan roots. |
 | `titanc -o out -c --incremental --print-c-objects --c-source helper.c` | Same as above and print each certified object's absolute path on stdout. |
@@ -738,13 +764,13 @@ A cached module object is reused only when all of the following match:
   contributor membership, and file contents (touching timestamps without
   changing bytes stays a hit; switching to a byte-identical target variant
   rebuilds because the reported filename changes).
-- **Compiler, SDK, and C toolchain:** installed compiler and SDK files,
-  generated-C preamble headers, native compiler identity (`CC`), build profile,
-  `-I`/`-D`/`--cflag`, `TITAN_EXTRA_CPPFLAGS`/`TITAN_EXTRA_CFLAGS`, `#line`
-  policy, `--pretty-print`, `--c-parts`, `--test` mode, and `--coverage`.
-- **Transitive C headers:** content and resolved paths of every header reached
-  by `foreign import`, plus search-path shadowing candidates.
-- **Dependencies:** semantic public interface (and private interface for
+- **Target pack and build options:** active `target.tpk` build key (covering
+  target ABI, profile, runtime archives, and compiler/LLVM worker settings),
+  `-I`/`-D` foreign configuration, and `--test` mode.
+- **Transitive C headers:** exact Clang query observations (resolved paths,
+  content SHA-256 digests, and search-path shadowing misses) for every header
+  reached by `foreign import`.
+- **Dependencies:** public `TTMD` interface (and private interface for
   explicit `.titan` source imports), nominal layouts, resolved provider
   bindings of direct imports and contextually reached nominal owners, and
   external source-only obligations folded into a compiled module.
@@ -752,56 +778,36 @@ A cached module object is reused only when all of the following match:
   implementation edits inside an external installed source-only dependency—do
   not recompile its importers, whereas a change in a dependency's external
   source-only obligations invalidates compiled intermediates that forward them.
-- **Final links (`out/.titan-links/`):** linked objects, `--c-source` objects,
-  `-X` payloads, resolved native libraries (`-L`/`-l`/`--ldflag`/
-  `TITAN_EXTRA_LDFLAGS`), discovered test cases, and final outputs on disk.
-  Pure link-flag changes relink existing module objects without recompiling
-  Titan sources.
+- **Final links (`out/.titan-links/`):** linked module objects, `--c-source`
+  objects and their exact Clang tool identity, `-X` payloads, target-pack and
+  browser SDK assets, local linker/archiver/optimizer tool identities,
+  discovered test cases, and final output files and digests on disk. Pure
+  relink changes reuse existing module objects without recompiling Titan
+  sources. Links with opaque native flags (`-L`, `-l`, `--ldflag`),
+  `--export-lib`/`--export-framework`, or opaque linker environment variables
+  (`LIBRARY_PATH`, `COMPILER_PATH`, `LD_RUN_PATH`, `GCC_EXEC_PREFIX`,
+  `DYLD_*`) bypass link-cache reuse conservatively.
 
-With `-o`, moving a checkout whose source paths remain relative (together with
-its output tree and an identical SDK) preserves reuse when the compiler can
-rebind owned preprocessor directives and verify that the preprocessed C is
-unchanged on first use after the move. Generated line-control operands (`#line`
-and `TITAN_GENERATED_C_FILE`) are decoded and rebound accurately for
-representable owned paths containing characters that require C escapes (such as
-quotes, backslashes, `?`, or `$`), while unowned paths and ordinary C strings
-stay untouched; builds whose generated code observes concrete source locations
-or whose required `#include` header names cannot represent a directory
-character (such as a quote in a header name) still miss or fail as usual.
-Source-adjacent builds without `-o` miss conservatively when moved.
-
-Pass `-v` to inspect why a module or link rebuilt:
+Pass `-v` to inspect compiled, reused, checked, and published results on
+stderr:
 
 ```text
-Titan object hit app.model: out/app/model.o
-Titan object miss app.view: import-interface app.model (public)
-Titan native hit src/helper.c
-Titan link miss out/app: link inputs changed
+reused app.model
+compiled app.view
+published out/app
 ```
-
-Common miss reasons are `source-set` / `source-content` (edited or added
-sources), `configuration` (`compiler`, `preamble`, `toolchain`, or `options`),
-`c-input` (changed or newly shadowed C header), `import-interface` /
-`owner-interface` (dependency interface changed), `import-binding` (provider
-changed), `codegen-options` (`--c-parts`, `--test`, or `--coverage`), and
-link misses (`link inputs changed`, `native libraries changed`, or an opaque
-linker flag such as `@file` or `-Xlinker` that prevents caching).
 
 On POSIX hosts, `--incremental` preserves exact certification for
 `-o`/`--output` directories and `--c-source` inputs whose paths contain literal
-backslashes with GCC and Clang. With Clang, external C headers whose paths
-contain literal backslashes are unsupported; if preamble dependency reporting
-becomes uncertain, Titan compilation still succeeds uncertified (rebuilding
-Titan source objects and final links without reuse). With ELF LLD, final links
-whose known link paths contain literal backslashes—or whose linker dependency
-report cannot be trusted—succeed without caching a link record.
+backslashes. `titanc` also revalidates the resolved `--c-source` Clang tool
+identity across preprocessing, compilation, and publication, aborting on
+mid-build tool replacement instead of certifying mismatched objects.
 
 ### Single-invocation Make integration
 
 Because `titanc --incremental` tracks the full import graph, C headers, flags,
 and `--c-source` files itself, a `Makefile` does not need per-module `.o`
-rules or header lists. Mark `titanc` recipes `.PHONY` and prefix them with `+`
-so GNU Make shares its jobserver:
+rules or header lists. Mark `titanc` recipes `.PHONY`:
 
 ```make
 TITANC ?= titanc
@@ -813,10 +819,10 @@ TITAN_FLAGS = --static --incremental --output build -j $(TITAN_JOBS) \
 all: app
 
 app:
-	+$(TITANC) $(TITAN_FLAGS) --exe build/app app.main
+	$(TITANC) $(TITAN_FLAGS) --exe build/app app.main
 
 tests:
-	+$(TITANC) $(TITAN_FLAGS) --test --exe build/app-tests --test-dir tests
+	$(TITANC) $(TITAN_FLAGS) --test --exe build/app-tests --test-dir tests
 
 test: app tests
 	./build/app-tests
@@ -827,7 +833,7 @@ clean:
 
 Application and `--test` builds can share `build/`: unchanged production
 modules without `test_` functions compile once, while each binary keeps its
-own link record under `build/.titan-links/`. Under `make -j2 test`,
+own link certificate under `build/.titan-links/`. Under `make -j2 test`,
 `build/.titan-build.lock` serializes the two `titanc` invocations cleanly. Keep
 `TITANC` a single executable name or path (never a command with arguments)
 because GNU Make exports it to recipes and Titan's runtime SDK fallback may
@@ -854,121 +860,79 @@ objects, leaves external installed fallback sources unemitted, and enforces the
 library explicit-`.titan` boundary, so a subsequent `--incremental` library
 link reuses those objects directly. None of these `-c` modes publishes a final
 provider or executable; pass the same provider-selection and compile options in
-both steps, including `--static`, `--test`, and `--coverage` when applicable.
+both steps, including `--static` and `--test` when applicable.
 
 ## Build profiles, parallelism, and build output
 
 ### Build profiles
 
-`TITAN_BUILD_PROFILE` selects one of two build profiles:
+`TITAN_BUILD_PROFILE` selects the build profile sealed into a `target.tpk`
+installation (`production` by default, or `validation`):
 
-| Profile | Optimization & LTO | Debug info | Typical use |
+| Profile | LLVM & C compilation | Debug info | Typical use |
 | --- | --- | --- | --- |
-| `production` (default) | `-O3` (plus `-flto=auto -ffat-lto-objects` on Linux) | GCC: `-g1`; Clang: `-gline-tables-only -fdebug-info-for-profiling`; others: `-g` | Everyday builds and releases (keeps full Titan backtraces with small binaries) |
-| `validation` | `-O0 -fno-lto` | Full `-g` with variable tracking | Debugging, sanitizers, and compiler/stdlib test runs |
+| `production` (default) | LLVM `default<O2>` (and `-O2` for `--c-source`) | DWARF 4 line info | Everyday builds and releases (keeps full Titan backtraces with compact binaries) |
+| `validation` | LLVM `default<O0>` (and `-O0 -g` for `--c-source`) | Full DWARF 4 line info without inlining | Debugging, sanitizers, and compiler/stdlib test runs |
 
-Use separate SDK prefixes when maintaining both profiles side by side. For an
-interactive debugger build against a `production` installation without
-reinstalling Titan, override both compile and link flags:
-
-```sh
-TITAN_EXTRA_CFLAGS='-Og -g -fno-lto' \
-TITAN_EXTRA_LDFLAGS='-Og -g -fno-lto' \
-  titanc --incremental -o out app.main
-```
-
-On `--target browser`, `TITAN_BUILD_PROFILE` selects optimized `-O3` browser
-images (`production`) versus frame-preserving trace images (`validation`); see
+Use separate SDK prefixes when maintaining both profiles side by side, or
+select an alternate pack explicitly with `--target-pack DIR`. On
+`--target browser`, `production` also runs Binaryen `wasm-opt -O2 --stack-check`
+(skipping inlining/duplicate-function passes on `--test` images), whereas
+`validation` runs `wasm-opt --stack-check` without `-O2`; see
 [Browser build profiles](browser-target.md#build-profiles).
 
-### Parallelism and split modules
+### Parallelism
 
-- **`-j N` / `--jobs N` / `TITAN_JOBS`** (default `4`) caps concurrent
-  module-frontend workers and native compiler jobs within one `titanc`
-  invocation. Generated code and diagnostic order never depend on `N`. On
-  Linux and macOS, values above `1` require `mkfifo`.
-- **GNU Make jobserver:** In a `+` recipe under GNU Make 4.4+ (FIFO jobserver)
-  or Linux (pipe jobserver), `titanc` borrows slots from Make's `-j` pool
-  while respecting its own `--jobs` cap. Under `make -j1`, `titanc` runs
-  serially. On macOS, older GNU Make (including stock 3.81) cannot share pipe
-  jobservers; `titanc` warns once and applies its local `--jobs` cap.
-- **`--c-parts N` / `TITAN_C_PARTS`** (default `4` on Linux, `1` elsewhere)
-  splits modules whose generated C exceeds 2 MiB into up to `N` parallel C
-  translation units (`<stem>.c`, `<stem>.part1.c`, ..., plus `<stem>.priv.h`).
-  Only the primary `<stem>.o` carries Titan metadata, and providers/programs
-  link all parts automatically. Pass `--c-parts 1` to disable splitting.
+`-j N` / `--jobs N` / `TITAN_JOBS` (default `4`) caps concurrent module
+compilations within one `titanc` invocation. Generated code, object bytes,
+and diagnostic order never depend on `N`.
 
 ### Build output
 
-`titanc` writes progress and diagnostics to stderr, keeping stdout clean for
-`--print-root`, `--print-ast`, and `--print-c-objects`.
+`titanc` writes progress, diagnostics, and verbose events to stderr, keeping
+stdout clean for `--print-root`, `--print-c-objects`, and
+`--lint --lint-format=json`.
 
-| Mode | Flag | Stderr output |
+| Mode | Selection | Stderr output |
 | --- | --- | --- |
-| Quiet | `-q` / `--quiet` | Diagnostics and native tool output only (recommended when scripts parse stderr). |
-| Progress | *(default)* | Quiet output plus module phases (`parsing`, `checking`, `generating C`, `compiling C`, `linking`) and final summary. |
-| Verbose | `-v` / `--verbose` | Native tool commands, `--incremental` hit/miss decisions, and plain progress lines. |
-
-When stderr is an interactive terminal (`TERM` is not `dumb`, `-v` is absent,
-and `MAKEFLAGS` advertises no jobserver), `titanc` draws a live updating
-status region and erases it on completion; otherwise it prints one plain line
-per event. Set `NO_COLOR=1` to disable ANSI colors while keeping live updates.
+| Live | Default when stderr is a TTY, `TERM` is not `dumb`, and `MAKEFLAGS` does not advertise a GNU Make jobserver | Interactive spinner and status rows showing per-module phases (`checking`, `lowering`, `compiling`) and link phases (`linking`, `optimizing`), using UTF-8 glyphs on UTF-8 Unix locales (ASCII on Windows or non-UTF-8 locales) and ANSI color unless `NO_COLOR` is set. |
+| Plain | Default when stderr is not a TTY, `TERM=dumb`, under a GNU Make jobserver, or with `-v` / `--verbose` | Line-oriented progress (`-v` adds `compiled`, `reused`, `checked`, and `published` lines). |
+| Quiet | `-q` / `--quiet` | Diagnostics and native tool output only. |
 
 ## Native source coverage
 
-Pass `--coverage` with `--test` (or a standalone executable) to measure
-executable-line coverage of original `.titan` sources, then run the binary:
+Titan 0.7.0 includes built-in native source-line coverage directly in the LLVM
+compiler and runtime—requiring **no `gcov`, no `gcovr`, and no Python**.
+
+Pass `--coverage` on a native `--test` or `--exe` build (or `-c` for separate
+`.coverage/` object files):
 
 ```sh
-export CC=gcc-14 GCOV=gcov-14
-titanc -o out --test --coverage calc_tests
-./out/calc_tests
+titanc --test --incremental --coverage \
+  --coverage-module 'app.*' \
+  --coverage-root "$PWD" \
+  --coverage-output out/coverage/report \
+  --coverage-format lcov --coverage-format html \
+  -o out/coverage --exe out/coverage/app_tests app.tests
+./out/coverage/app_tests
 ```
 
-A passing run prints an executable-line summary and writes annotated output to
-`out/.coverage/report/coverage.gcov` without needing Python or `gcovr`.
-
-### Source selection and artifacts
-
-- By default, `--coverage` instruments every authored source-imported module in
-  the build graph that defines no top-level `test_*` function. Modules resolved
-  from source through the implicit SDK fallback (`<root>/lib/titan/0.6`),
-  prebuilt providers, and modules containing any `test_` function are excluded.
-  To include an untested authored module in the denominator, import it from a
-  test root.
-- Repeatable `--coverage-module GLOB` replaces automatic selection with a
-  union of logical-module globs (`*` matches zero or more characters, `?`
-  matches one, including dots; quote globs from the shell). A matching glob
-  opts an installed fallback source into instrumentation, while selected
-  compiled providers and `test_`-bearing modules remain excluded, and an empty
-  match is an error.
-- Coverage C, objects, and `.gcno`/`.gcda` files live in `.coverage/`
-  subdirectories (`out/app/.coverage/calc.o`), completely separate from normal
-  objects so normal and coverage builds never contaminate each other.
-- `--incremental` certifies coverage objects and final links. Each execution
-  of the coverage binary clears old `.gcda` counters on startup, runs tests,
-  and dumps fresh counters after a passing run. Because runs share counter
-  files, do not run two coverage sessions against the same `-o` directory at
-  once, and keep the build artifacts in place while running tests.
-
-### Backends and richer reports
-
-- **`gcc-gcov` (Unix default):** requires GCC 14+ and the matching `gcov`
-  (`CC=gcc-14 GCOV=gcov-14` or `--coverage-gcov`).
-- **`llvm-gcov` (Windows default):** uses Clang's gcov-compatible format with
-  `llvm-cov gcov`:
-
-```sh
-CC=clang titanc -o out --test --coverage --coverage-backend llvm-gcov \
-  --coverage-gcov 'llvm-cov gcov' calc_tests
-./out/calc_tests
-```
-
-- **HTML, LCOV, and Cobertura:** install `gcovr` 8.4 and pass repeatable
-  `--coverage-format` (`html`, `lcov`, `cobertura`), optionally with
-  `--coverage-output DIR`, `--coverage-root DIR`, and `--coverage-gcovr CMD`.
-  Reports write `coverage.html`, `coverage.info`, and `coverage.xml` filtered
-  to selected `.titan` lines.
+- **Instrumented modules:** `--coverage-module GLOB` selects logical module
+  names with `*` and `?` (repeatable). When omitted, Titan instruments every
+  non-installed source module in the build graph that defines no `test_*`
+  functions. Synthetic runner modules (`titan.test.runner`,
+  `titan.coverage.runner`) are never instrumented.
+- **Separate objects:** coverage-instrumented objects are written under a
+  `.coverage/` sibling directory so plain and instrumented builds never collide
+  in the same `--output` tree.
+- **Reports:** every normal run writes `coverage.gcov` to `--coverage-output`
+  (printing the covered/executable line summary to stdout) and emits any
+  requested `--coverage-format` companions: `coverage.info` (`lcov`),
+  `coverage.xml` (`cobertura`), and `coverage.html` (`html`). Legacy
+  `--coverage-backend`, `--coverage-gcov`, and `--coverage-gcovr` flags are
+  removed.
+- **Browser target:** `--coverage` is native-only and rejected with
+  `--target browser`.
 
 For compiler internals, record formats, and build-coordinator architecture,
 see [Driver and toolchain](../implementation/driver.md),

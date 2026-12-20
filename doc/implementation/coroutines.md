@@ -633,7 +633,10 @@ all three floors, skip the interrupted close and run the remaining closer
 exactly once.
 
 The callback also exercises [scope adoption](foreign-functions.md#abi-3-scope-adoption)
-and pinning through the matching tag. An independently linked provider
+(`titan_scope_publish`, `titan_scope_unpublish`, `titan_adopt_invoke`, and
+`titan_scope_reserve` emitted by `src/titan-compiler/llvm/scopes.titan` over
+`titan-runtime/titan.c` and `titan-runtime/abi3_values.c`) and pinning through
+the matching tag. An independently linked provider
 raises after the normal callback returns. The trace must interleave the
 provider, interpreted Lua, executable and outer Lua activations in that
 order. Emit source locations for the `titanentry` wrappers as well as the

@@ -1,5 +1,63 @@
 # Build and installation responsibilities
 
+In Titan 0.7.0 (ABI 3), release source-rock builds and offline self-hosting
+bootstrap are owned by `scripts/abi3.mk`, `scripts/bootstrap_sdk.mjs`,
+`scripts/bootstrap_stage.mjs`, `scripts/pack_source_rocks.mjs`, and
+`scripts/titan_install.lua`:
+
+* **Two-rock offline staging (`titan-0.7.0-1.src.rock` and
+  `titan-browser-0.7.0-1.src.rock`):** `scripts/pack_source_rocks.mjs` packs
+  the release sources, pinned native C distfiles (`libbacktrace`, `libuv`,
+  `llhttp`, `sqlite3`), the digest-locked verified portable WebAssembly
+  compiler (`bootstrap/verified/{bundle,manifest.json,proof.json}`), and a
+  generated `Makefile` that includes `scripts/abi3.mk`. The rockspec passes
+  `SEED_SHA256`, which `scripts/seed_integrity.mjs` checks before importing
+  the portable compiler loader.
+* **`scripts/abi3.mk`:**
+  - `all` / `browser-sdk` invoke `scripts/bootstrap_sdk.mjs build linux|browser`
+    using the locked portable compiler to produce `lib/titan/0.7/target.tpk`
+    (`TPK\1`), `provider.tps` (`TPS\x01`), native `bin/titanc`,
+    `bin/titanc-driver`, `libexec/titan/0.7/{llvm-worker,query}`,
+    `titan.{so,a}`, and `titan-compiler.{so,a}` (or the browser SDK + `titan.a`
+    + `titan-compiler.a`).
+  - `install` stages `scripts/titan_install.lua`, `titan-sdk/`,
+    `bin/titan-install`, `bin/titan-uninstall`, and `lib/lua/5.5/titan.so`
+    (linked with `scripts/titan_support_exports.map` exporting only
+    `luaopen_titan`).
+  - `install-browser-sdk` stages the browser `titan-sdk/` plus the decoupled
+    offline `.d.ts` generator (`bin/titan-dts-gen` and
+    `titan-compiler/{dts.lua,path.lua,dts/*.lua}`).
+  - `bootstrap-full`, `bootstrap-check`, and `bootstrap-update` delegate to
+    `scripts/bootstrap_stage.mjs` (never invoked by release installation).
+* **`UV_EXTERN` exports (`scripts/abi3_base.mjs`):** `libuv` is built with
+  `-fvisibility=hidden` so internal `uv__*` symbols stay private while
+  preserving `uv.h`'s `UV_EXTERN` default visibility, so `titan.so` exports
+  public `uv_*` APIs for native consumers (`scripts/check_runtime_base.mjs`
+  verifies `uv_random`/`uv_version` exports).
+* **7-stage offline self-hosting bootstrap (`scripts/bootstrap_stage.mjs`):**
+  1. `S0`: installs pinned `titan-0.6.7-1.src.rock` + `luafilesystem` +
+     `luarocks` in a clean external workspace.
+  2. `S1`: compiles the isolated bootstrap portable compiler using
+     `bootstrap/s1/titan-compiler/metaread.titan` ahead of `src/`.
+  3. `W2`: compiles the 0.7.0 browser compiler & SDK using `S1`.
+  4. `W3`: recompiles the 0.7.0 browser compiler & SDK using `W2` and asserts
+     byte-for-byte fixed-point equality `W2 == W3` (bundle, providers, SDK,
+     manifests, and target keys).
+  5. `S2`: compiles the native Linux 0.7.0 compiler & SDK using `W3`.
+  6. `S3`: recompiles the native Linux 0.7.0 compiler & SDK using `S2` and
+     asserts byte-for-byte equality `S2 == S3` (including emitted IR and
+     diagnostics).
+  7. `regen W`: regenerates the browser compiler & SDK using native `S3` and
+     asserts byte-for-byte equality `regen W == W3`, writing `proof.json`.
+
+See [ABI 3 SDK ownership](#abi-3-sdk-ownership), [Verifying the portable
+compiler seed](#verifying-the-portable-compiler-seed), and [ABI 3 publication
+qualification](#abi-3-publication-qualification) below for full receipt,
+security, and qualification rules.
+
+*(Checkout-level `Makefile` / `Makefile.win` and legacy 0.6 LuaRocks rules are
+preserved below for repository development workflows:)*
+
 `Makefile` is the Linux/macOS entry point. `Makefile.win` is the Windows entry
 point for direct builds and for LuaRocks' make backend, which the rockspec
 selects on Windows. LuaRocks owns the compiler's Lua dependencies and
@@ -211,10 +269,9 @@ Each `$(TITAN_TEST_BUILD_DIR)/<stem>.o` target (`titan_test_native_rule`)
 depends on `spec/fixtures/stdlib/native/<stem>.c` and `FORCE`, invokes
 `$(TEST_TITANC) -c --incremental --output
 $(TITAN_TEST_BUILD_DIR)/native/<stem>.o -j$(TITAN_JOBS) $(TITAN_VERBOSE_FLAG)
---print-c-objects --cflag=-std=c99 --cflag=-Wall --cflag=-Wextra
---cflag=-Werror --cflag=-fPIC -I spec/fixtures/stdlib/native <per-helper
-flags> --c-source <stem>.c` with `TITAN_ROOT=$(TITAN_TEST_INSTALL_ROOT)` and the
-helper's `TITAN_EXTRA_CPPFLAGS`/`CFLAGS`/`LDFLAGS`, requires the single reported path to
+--print-c-objects -I spec/fixtures/stdlib/native <per-helper flags>
+--c-source <stem>.c` with `TITAN_ROOT=$(TITAN_TEST_INSTALL_ROOT)`, requires the
+single reported path to
 be absolute and to name a file, and copies it to
 `$(TITAN_TEST_BUILD_DIR)/<stem>.o` with `cp -p` only when `cmp -s` reports a
 content difference. Native nodes are keyed by canonical source path, so a
@@ -249,7 +306,7 @@ the three aggregate `--c-source` helpers, and `-X $(STDLIB_EXTRA_OBJECTS)`
 browser SDK, `wasi-sdk` 34, Binaryen `version_133`, Node 26+ with JSPI, and
 a JSPI-capable headless Chromium. Its root check rejects an empty or duplicate
 `TITAN_STDLIB_BROWSER_TEST_ROOTS` inventory before build setup. Under
-`BROWSER_SDK_ENV`, with `TITAN_PATH_0_6` pointing at the installed browser SDK,
+`BROWSER_SDK_ENV`, with `TITAN_PATH_0_7` pointing at the installed browser SDK,
 one installed `titanc -q --target browser --test --incremental --no-uv-bootstrap`
 invocation compiles every root with
 `--c-source spec/fixtures/browser_runtime/close.c`; like the native
@@ -285,7 +342,7 @@ see below) is the local job cap that every recipe launching `titanc` passes as
 `titan_test_native_rule`. `TITAN_JOBS_CHECK` rejects a value that is not a
 positive integer before any work starts, and each compiler recipe unsets
 `LUA_PATH`, `LUA_CPATH`, `LUA_PATH_5_5`, and `LUA_CPATH_5_5`. Each of these
-recipes (along with `busted-test`, `rock-test`, and `test`) is marked `+`, so
+recipes (along with `compiler-test`, `rock-test`, and `test`) is marked `+`, so
 `titanc` receives Make's jobserver and can borrow job slots for concurrent
 module-frontend workers and native compiler processes beyond its recipe's own
 slot; the protocol is owned by the [driver](driver.md). The `+` marker also
@@ -360,17 +417,11 @@ macOS users get the four-job default either with GNU Make 4.2 or later first on
 `make` in the formula's `libexec/gnubin` directory, which also supplies the
 shareable FIFO jobserver) or by setting `TITAN_JOBS`.
 
-The Busted launcher (`spec/support/run_parallel_compiler_tests.sh`) applies the
-same rule to its workers and the native build it overlaps. On GNU Make before
-4.2 with the serial default, `rock-test` and `busted-test` pass the launcher no
-`TITAN_JOBS`; it then seeds a private pool with one slot per Busted worker plus
-one for the native build (four at the defaults), so the workers never wait for
-each other, while the native build's `titanc` invocation stays at one job. The
-parallel native run that follows uses its own `TITAN_TEST_JOBS` processes; see
-[Busted partitions](test-runner.md#busted-partitions). CI keeps explicit caps
-(`MAKEFLAGS=-j2` and `TITAN_JOBS=2` on two-vCPU Linux runners, four on the
-four-vCPU lanes, three on hosted macOS); see [continuous
-integration](continuous-integration.md#linux-job-graph-and-concurrency).
+The parallel native stdlib runner (`spec/support/run_parallel_stdlib_tests.sh`)
+uses its own `TITAN_TEST_JOBS` processes after the build completes; see
+[parallel native aggregate runs](test-runner.md#parallel-native-aggregate-runs).
+CI keeps `TITAN_JOBS=4` across the Linux, macOS, and Windows ABI 3 lanes; see
+[continuous integration](continuous-integration.md#linux-job-graph-and-concurrency).
 `Makefile.win` stays `.NOTPARALLEL`, guards its compiler/test wrapper recipes
 with `+` and `RECURSIVE_WRAPPER_GUARD`, and delegates native parallelism to
 `titanc` and its build scripts, whose `TITAN_JOBS` default is also four; see
@@ -380,7 +431,7 @@ with `+` and `RECURSIVE_WRAPPER_GUARD`, and delegates native parallelism to
 
 | Target | Effect |
 | --- | --- |
-| `install-compiler` | Compiler Lua modules (`INST_LUADIR`), `titanc` (`INST_BINDIR`), third-party notices (`INST_CONFDIR`), and the support module `titan.so` (`INST_LIBDIR`, default `<root>/lib/lua/5.5`). When the including Makefile sets `TITANC_NATIVE` (`Makefile.win`), it installs that native frontend as `bin/titanc.exe` and the `titanc` script as `INST_LUADIR/titan-compiler/titanc.lua` instead. A direct install builds the support module first; the LuaRocks install pass only copies it. |
+| `install-compiler` | Native `bin/titanc` + `bin/titanc-driver`, host bridges (`libexec/titan/0.7/{llvm-worker,query}`), `lib/titan/0.7/{target.tpk,titan.{so,a},titan-compiler.{so,a}}`, third-party notices (`INST_CONFDIR`), and `lib/lua/5.5/titan.so`. |
 | `install-compiler-sdk` | `install-compiler` plus the runtime archive, Lua SDK and Titan headers, with no standard library; records the profile in `etc/titan/build-profile`. |
 | `install-titan-sdk` / `publish-titan-sdk` | Build then copy / copy only the native SDK: runtime, libuv, llhttp and SQLite headers, and OpenSSL headers in bundled mode. |
 | `stdlib` / `stdlib-objects` | Build the provider pair / compile objects only. |
@@ -398,7 +449,7 @@ libuv archive is private payload of the standard provider. Installation keeps
 no receipt and does no predecessor classification, metadata scan, or rollback.
 When `TITAN_STDLIB_DIAGNOSTIC_SNAPSHOT` is set, the shared
 `install-stdlib`/`publish-stdlib` recipe first snapshots the staged provider and
-its generated C/object pairs for sanitizer failure mapping; see [continuous
+its compiled object artifacts for sanitizer failure mapping; see [continuous
 integration](continuous-integration.md#sanitizer-ownership-and-failure-diagnostics).
 Compiler provider publication is a separate compiler contract with its own
 regression tests; see [static compiled
@@ -416,7 +467,7 @@ the DLL with `-Wl,--exclude-all-symbols` and an explicitly `dllexport` opener.
 a process that also links `libtitan.a`, such as the language server, cannot
 interpose them; `libtitan.a` itself keeps default visibility. The support
 module is built before the compiler or standard library needs it;
-no SDK target seeds it, or any provider, into `lib/titan/0.6`. Both objects are
+no SDK target seeds it, or any provider, into `lib/titan/0.7`. Both objects are
 also members of `libtitan.a` (`TITAN_RUNTIME_OBJECTS`, in the order `titan.o
 minicoro.o titan_path.o ltitanlib.o`); the standard provider does not carry
 `ltitanlib.o`.
@@ -426,8 +477,7 @@ matching `Makefile.win` target) in the same source directory as the build
 pass; it copies without compiling. Compiler Lua modules go to `INST_LUADIR`,
 the support module to `INST_LIBDIR`, and `titanc`, `titan-install`, and
 `titan-uninstall` to `INST_BINDIR` (`install-rock-tools`); on Windows the
-compiler entry there is `titanc.exe` (with the script at
-`INST_LUADIR/titan-compiler/titanc.lua`), and LuaRocks generates `.bat`
+compiler entry there is `bin/titanc.exe` → `bin/titanc-driver.exe`, and LuaRocks generates `.bat`
 wrappers for `titan-install` and `titan-uninstall`. The rockspec passes
 `INST_LIBDIR = "$(LIBDIR)"`, so LuaRocks stages the support module in the rock's
 `lib` directory, deploys it to `<tree>/lib/lua/5.5/titan.so`, records it in
@@ -534,9 +584,7 @@ The author-facing packaging guide and complete rockspec example live in
   An asset-only browser package checks the installed browser `titan.a`
   instead. Native `dist/lib` archives go through a separate `--support-only`
   invocation; non-Titan Windows `.lib` import libraries stay opaque.
-  The retained 0.6 installer instead looks for `analysis-target` and uses
-  `staticmetadata.archive_member_kinds` to check native versus Wasm archive
-  structure. Neither path rechecks carrier content at uninstall.
+  Neither path rechecks carrier content at uninstall.
   Normal native module packages and canonical multi-root bundles build their own
   provider pair in ordinary library mode with explicit logical roots (`.so`/`.a`
   on Unix, `.dll` only on Windows) and declare package dependencies rather than
@@ -702,7 +750,8 @@ selection.
   every checkout header that a runtime source includes or a standard-library
   source foreign-imports, followed through quoted `#include`s (such as
   `titan-runtime/titan_winloader.h` and `titan/transfer_native.h`); and the
-  browser SDK assets that `browserlink.sdk_assets` names. A short hand list
+  browser SDK assets that `scripts/bootstrap_sdk.mjs` (`browserAssets`) names. A short hand list
+
   holds only what none of these name, such as a Windows Perl module, vendor
   patches, licenses, `scripts/browser_stdlib_inventory.lua`, and
   `titan-protobuf.mjs`. There is one standard-library tree: outside `titan/`,

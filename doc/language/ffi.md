@@ -28,7 +28,7 @@ function abs_diff(a: integer, b: integer): integer
 end
 ```
 
-All `foreign import` directives in a module are preprocessed and parsed together in one ordered C environment (in folder modules: the selected main file first, then selected contributors in logical filename order; explicit `.titan` source imports prepend their `.ffi.h` C environment first). `#pragma once`, `#ifndef` include guards, macro definitions, and `#undef` operate across the full chain, and the resulting `ffi` namespace is visible throughout the module—including in module-variable initializers written above a directive.
+All `foreign import` directives in a module are preprocessed and parsed together in one ordered C environment (in folder modules: the selected main file first, then selected contributors in logical filename order; explicit `.titan` source imports prepend their imported C header environment first). `#pragma once`, `#ifndef` include guards, macro definitions, and `#undef` operate across the full chain, and the resulting `ffi` namespace is visible throughout the module—including in module-variable initializers written above a directive.
 
 `ffi` is a compile-time namespace, not a runtime value: it cannot be stored, passed, returned, or assigned. An ordinary local or declaration may shadow the `ffi` term binding without affecting foreign type resolution.
 
@@ -41,7 +41,7 @@ Header lookup follows standard C include intent:
 - **`"titan/ffi.h"`** resolves from the active Titan SDK's `include` directory and exposes the opaque `lua_State`, `TValue`, and `Udata` declarations.
 - **Other relative names** (`"stdio.h"`, `"sys/stat.h"`) resolve as system angle headers (`#include <...>`).
 
-Pass additional include directories and preprocessor defines with `titanc -I <dir> -D <name[=val]>` (or `TITAN_EXTRA_CPPFLAGS`).
+Pass additional include directories and preprocessor defines with `titanc -I <dir> -D <name[=val]>`.
 
 ### Imported members
 
@@ -129,7 +129,7 @@ function make_int(n: integer): OwnedInt
 end
 ```
 
-Forward references between `foreign type` declarations are resolved in dependency order; cycles and C name collisions are rejected. `foreign type` definitions are emitted in the module's `.ffi.h` and inherited by explicit `.titan` source imports (not ordinary or binary imports). Ownership (`owned`) is a Titan type constructor and cannot appear on the right-hand side of a `foreign type`.
+Forward references between `foreign type` declarations are resolved in dependency order; cycles and C name collisions are rejected. `foreign type` definitions belong to the module's C environment and are inherited by explicit `.titan` source imports (not ordinary or binary imports). Ownership (`owned`) is a Titan type constructor and cannot appear on the right-hand side of a `foreign type`.
 
 ### Public C types across modules
 
@@ -192,7 +192,7 @@ At typed sinks (annotated locals, assignments, arguments, returns), Titan insert
 
 C scalars stay in their exact C types until a typed boundary converts them. Every partial written cast has an `is` predicate twin (`e is T`) that evaluates `e` once and tests whether `e as T` would succeed without raising or narrowing the static type.
 
-**`foreign bool` truthiness and Lua boundaries:** `foreign bool` (C99 `_Bool`) converts implicitly in both directions with Titan `boolean` and tests truthy on nonzero / falsy on `0` in `if`, `while`, `repeat ... until`, `not`, `and`, and `or`. In `and`/`or`, a bare `foreign bool` normalizes to Titan `boolean` except when it is the matching right-hand operand of an `(foreign bool)?` left operand (`opt or raw` infers `foreign bool`, `opt and raw` infers `(foreign bool)?`), and any boolean context forces `boolean`. Every other C numeric type remains a number (always truthy in conditions; `titanc --lint` flags testing one with `c-number-condition`). At erased Lua boundaries (`value`, Lua call results, callable adapters), `foreign bool` boxes to a Lua `boolean` (`true`/`false`), while typed containers (`{foreign bool}` Arrays and `{K: foreign bool}` Maps) retain integer `0`/`1` slots in Lua (the `0.6.5` Array writer normalizes Lua `boolean` writes into `0`/`1`, which Lua reads back as integers; a `{K: foreign bool}` Map aliases an ordinary Lua table so Lua writes of `true`/`false` are validated on typed Titan read rather than rewritten in place). `0.6.5` unboxers accept both Lua `boolean` and legacy integer `0`/`1` (plus exact integral floats under ordinary non-strict rules) regardless of provenance. Although `TITAN_ABI_VERSION` remains `"2"`, crossing an erased boundary into an older `0.6.4` provider is observably incompatible: a `0.6.4` consumer raises when unboxing a `0.6.5` erased scalar `boolean` or reading a Lua-written `boolean` from a `{K: foreign bool}` Map, and a `0.6.4` Array writer rejects Lua `boolean` writes into `{foreign bool}`.
+**`foreign bool` truthiness and Lua boundaries:** `foreign bool` (C99 `_Bool`) converts implicitly in both directions with Titan `boolean` and tests truthy on nonzero / falsy on `0` in `if`, `while`, `repeat ... until`, `not`, `and`, and `or`. In `and`/`or`, a bare `foreign bool` normalizes to Titan `boolean` except when it is the matching right-hand operand of an `(foreign bool)?` left operand (`opt or raw` infers `foreign bool`, `opt and raw` infers `(foreign bool)?`), and any boolean context forces `boolean`. Every other C numeric type remains a number (always truthy in conditions; `titanc --lint` flags testing one with `c-number-condition`). At erased Lua boundaries (`value`, Lua call results, callable adapters), `foreign bool` boxes to a Lua `boolean` (`true`/`false`), while typed containers (`{foreign bool}` Arrays and `{K: foreign bool}` Maps) retain integer `0`/`1` slots in Lua (the Array writer normalizes Lua `boolean` writes into `0`/`1`, which Lua reads back as integers; a `{K: foreign bool}` Map aliases an ordinary Lua table so Lua writes of `true`/`false` are validated on typed Titan read rather than rewritten in place). Unboxers accept both Lua `boolean` and integer `0`/`1` (plus exact integral floats under ordinary non-strict rules) regardless of provenance.
 
 **Value-checked C integer constants:** A proven C integer constant—an imported `ffi.<NAME>` integer macro or enumerator whose exact target value the header pipeline proved (enumerators are marked only when their exact value fits both target C `int` and `lua_Integer`), or a `|`, `&`, or `~` bitwise combination of non-negative proven constants—serves as a fallback conversion when ordinary rules do not already accept a C integer sink: it converts implicitly when its value fits the target's exact range (or matches an enum's own enumerator or probed carrier type) and errors on misfit. For C bit-field stores in ordinary Titan code, this width check runs *before* ordinary identity matching whenever the source is a proven constant, rejecting out-of-range constants even when the base type matches; plain `int` bit-fields use the conservative signed/unsigned intersection (rejecting ambiguous sign-bit values unless cast), and storing a proven C constant into a bit-field of symbolic or unproved width requires an explicit `as` (ordinary non-constant typed stores keep their existing rules).
 
@@ -492,7 +492,7 @@ titanc -o out -I /opt/widget/include -L /opt/widget/lib -l widget app.main
 titanc -o out --c-source shim.c app.main
 ```
 
-See [Appendix B](toolchain.md) for all native compiler/linker flags (`-I`, `-D`, `-L`, `-l`, `--cflag`, `--ldflag`, `--c-source`, `-X`). When building against Titan's standard library, use the public [`import "uv"`](standard-library-uv.md) module rather than embedding a second copy of `libuv` or `lpeglabel`.
+See [Appendix B](toolchain.md) for all native compiler/linker flags (`-I`, `-D`, `-L`, `-l`, `--ldflag`, `--c-source`, `-X`). When building against Titan's standard library, use the public [`import "uv"`](standard-library-uv.md) module rather than embedding a second copy of `libuv` or `lpeglabel`.
 
 FFI limitations:
 

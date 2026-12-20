@@ -20,7 +20,7 @@ runner, deployment, and fatal engine classifications.
 | --- | --- |
 | Installed C layout and JS import contract | `titan-runtime/titan/browser.h` |
 | Browser-only Titan API, pin table, reflection/options/buffers/events/HandleScope contributors, foreign trampolines, and protected entries | `titan/browser/` folder module (`browser.browser.titan` main + `reflection`, `options`, `buffers`, `events`, `handle_scope`) |
-| Generated image launcher and weak C export forwards | `titan-compiler/browserentry.lua` and `driver.browser_entrypoint_contents` |
+| Generated image launcher and browser export forwards | `src/titan-compiler/llvm/launcher.titan` and `titan-runtime/abi3_entry.c` |
 | Wasm factory (JSPI owner, WASI imports, bridge imports, trace adapter), loader, storage runtime and worker, and standalone portable peer | the [JavaScript files](#javascript-files) under `titan-runtime/browser/` |
 | Browser runtime/provider staging | `Makefile` and `scripts/browser_sdk.lua` |
 
@@ -81,11 +81,11 @@ runner runs keep `false`), and `titan-browser-node-worker.mjs` are
 
 ## Generated launcher and foreign-function trampolines
 
-`browserentry.lua` and `driver.browser_entrypoint_contents` generate the image
-launcher next to native `main`, following the [Titan-first native-binding
+`src/titan-compiler/llvm/launcher.titan` and `titan-runtime/abi3_entry.c` emit
+the image launcher next to native `main`, following the [Titan-first native-binding
 rules](standard-library-maintenance.md#keep-c-and-the-lua-c-api-to-what-titan-cannot-do):
 
-1. **Shared launcher and error conversion (`browserentry.lua`):** Initialization
+1. **Shared launcher and error conversion (`llvm/launcher.titan` + `abi3_entry.c`):** Initialization
    creates the owner `lua_State *`, opens the Lua libraries, installs the Titan
    searcher and preloads, and requires the root module without calling `main`.
    `titan.browser` initializes in ordinary dependency order; images without it
@@ -107,8 +107,8 @@ rules](standard-library-maintenance.md#keep-c-and-the-lua-c-api-to-what-titan-ca
    `luaL_newstate`'s warning handler, including its prefix, warning controls,
    and multipart messages; its stderr output enters the byte queue. Loading
    `titan.browser` in an independent state preserves its creator's warning handler.
-2. **One-line weak forwards (`titan_browser_invoke`,
-   `titan_browser_release_callable`):** `browserentry.lua` declares
+2. **Browser export forwards (`titan_browser_invoke`,
+   `titan_browser_release_callable`):** `llvm/launcher.titan` (`Image:browser_forward`) emits
    `titan_browser_\u2133_invoke_titan` and
    `titan_browser_\u2133_release_callable_titan` as `__attribute__((weak))`. When
    `titan.browser` is linked into the image, `titan_browser_invoke` and
@@ -375,7 +375,7 @@ learn about the callback only through `titan_no_switch`.
   knows no wake source. Closing the last pin calls `wake`: the parked gate
   resumes with `RESUMED`, and the drive's next wait finds out whether a wake
   source remains.
-- **C entries.** `browserentry.lua` declares `call_sync`, `callback_enter`
+- **C entries.** `llvm/launcher.titan` forwards `titan_browser_call_sync`, `callback_enter`
   and `callback_leave` as weak, like the invoke and release forwards, and
   defines the C functions `titan_browser_call_sync`,
   `titan_browser_callback_enter` and `titan_browser_callback_leave` that
@@ -1126,7 +1126,8 @@ arms and closed nominal sets, repeated and recursive graphs, public record
 construction, encode-only views, private variants, and refusal without
 running transfer hooks. It checks shared class tables and recovery after
 both peer and Titan errors. A 33,554,433-byte payload, more than twice
-`browserlink.lua`'s default `initial_heap`, crosses in each direction, the
+`build/link.titan`'s default `initial_heap`, crosses in each direction, the
+
 inbound one in a fresh instance. A fixture callable reports the current
 linear-memory byte size (`__builtin_wasm_memory_size(0) * 65536`) before and
 after, so the driver asserts that memory grew from below the payload length to

@@ -16,12 +16,17 @@ object or callable is named `value`; a corresponding descriptor is `type`.
 
 ## ABI 3 reflection arenas
 
-The ABI 3 target runtime reads immutable `TitanReflectionModule` records from
-the active provider. The declarations are in the installed `titan/ffi.h`;
-`titan.c` owns the checked accessors. This is a native image interface, **not**
-a compiler file format. None of the records refer to `.titan.meta`,
-`.titan.source`, a Lua expression, an AST, or the protobuf decoder. The
-older ABI 2 string protocol is not a fallback reader for ABI 3.
+In Titan 0.7.0, the ABI 3 target runtime reads immutable
+`TitanReflectionModule` arenas emitted by `src/titan-compiler/llvm/reflection.titan`
+and exposed via `__titan_reflection` (`TITAN_REFLECTION_SYMBOL`) on the
+provider's runtime resolver. The struct declarations live in the installed
+`titan/ffi.h` (including `TITAN_TYPE_C_ENUM = 25u`), and `titan-runtime/titan.c`
+owns the checked accessors. This is a target-native binary image interface —
+**not** a compiler file format: it never reads `.titan.meta`/`.titan.source`,
+never runs the protobuf decoder, and never evaluates Lua chunks via
+`luaL_loadbufferx` (verified by wrapping `luaL_loadbufferx` with a failing
+sentinel in `scripts/check_runtime_reflect.mjs`). The legacy ABI 2 string
+protocol is not a fallback reader in ABI 3.
 
 ### Ownership and lookup
 

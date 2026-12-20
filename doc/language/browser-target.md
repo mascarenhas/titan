@@ -1,6 +1,6 @@
 # WebAssembly and the Browser Target
 
-`titanc --target browser` compiles Titan programs, tests, and libraries to WebAssembly with `wasi-sdk` and Binaryen so they run in web pages, bundled web apps, and Node 26+. A compiled program consists of an ES module (`.mjs`), its WebAssembly binary (`.wasm`), and its gzip-compressed trace table (`.wasm.trace.gz`), plus a source map (`.wasm.map`) for browser developer tools; programs that use the browser filesystem or SQLite also emit companion runtime files (`.worker.mjs` and, for SQLite, `.sqlite3.wasm`). Pages run the program through Titan's embedded JavaScript [loader](#the-loader-api); command-line tests run the same files through [`titan-browser-run`](#testing-from-the-command-line) under Node or headless Chrome.
+`titanc --target browser` compiles Titan programs, tests, and libraries directly to WebAssembly object files through LLVM 23.1, links them with `wasi-sdk` 34 (`wasm-ld`), and optimizes them with Binaryen `version_133` so they run in web pages, bundled web apps, and Node 26+. The compiler itself also compiles to a portable WebAssembly image (`compiler.mjs` / `compiler.wasm`), used to bootstrap both `titan-0.7.0-1.src.rock` and `titan-browser-0.7.0-1.src.rock`. A compiled program consists of an ES module (`.mjs`), its WebAssembly binary (`.wasm`), and its gzip-compressed trace table (`.wasm.trace.gz`), plus a source map (`.wasm.map`) for browser developer tools; programs that use the browser filesystem or SQLite also emit companion runtime files (`.worker.mjs` and, for SQLite, `.sqlite3.wasm`). Pages run the program through Titan's embedded JavaScript [loader](#the-loader-api); command-line tests run the same files through [`titan-browser-run`](#testing-from-the-command-line) under Node or headless Chrome.
 
 ## A first web page
 
@@ -207,7 +207,7 @@ cd browser-app
 titanc --target browser -o out app
 mkdir -p site
 cp index.html greeting.txt out/app.mjs out/app.wasm out/app.wasm.trace.gz out/app.worker.mjs site/
-cp "$PREFIX/lib/titan-browser/0.6/titan-protobuf.mjs" site/
+cp "$PREFIX/lib/titan-browser/0.7/titan-protobuf.mjs" site/
 ```
 
 Because `app.titan` imports `lua`, `titanc` links the browser filesystem runtime and emits `out/app.worker.mjs` beside `out/app.mjs`. The page fetches `app.worker.mjs` lazily only when durable mounts or SQLite are used, but staging it with the other outputs keeps the deployment complete.
@@ -252,7 +252,8 @@ app.titan:156: in app.main
 export WASI_SDK_PATH=/path/to/wasi-sdk-34.0
 ```
 
-  Titan locates `clang`, `llvm-ar`, `llvm-ranlib`, and `wasm-ld` via `$WASI_SDK_PATH/bin/` when `WASI_SDK_PATH` is set, or via `clang` on `PATH` (resolving its sibling `llvm-ar`, `llvm-ranlib`, and `wasm-ld`, and `<root>/VERSION`). `CC`, `AR`, and `RANLIB` are ignored for browser builds.
+  The browser target-pack build verifies `wasi-sdk` 34 (`<root>/VERSION`). When `WASI_SDK_PATH` is set, `titanc` resolves browser `clang`, `wasm-ld`, and `llvm-ar` under `$WASI_SDK_PATH/bin/` (`TITAN_AR` still overrides `llvm-ar`, archive indexing uses `llvm-ar rcsD`, and `$WASI_SDK_PATH/bin/{clang,wasm-ld}` take precedence over `TITAN_CLANG` and `TITAN_LLD` on `--target browser`). `CC`, `AR`, and `RANLIB` are ignored for browser builds.
+
 - **Binaryen `version_133` (exact):** Download and unpack Binaryen `version_133`, then set `BINARYEN_ROOT` (or `WASM_OPT`, or put `wasm-opt` on `PATH`):
 
 ```sh
@@ -260,7 +261,7 @@ export BINARYEN_ROOT=/path/to/binaryen-version_133
 ```
 
   Titan checks `WASM_OPT`, then `$BINARYEN_ROOT/bin/wasm-opt`, then `PATH`, and verifies `wasm-opt --version` reports `133`.
-- **Node 26+ with WebAssembly JSPI:** Used by `titanc` for deterministic gzip compression of `.wasm.trace.gz` during browser image links and to validate browser archives, and by `titan-browser-run`. Hosted browser applications do not need Node at runtime. Set `TITAN_NODE` or put Node 26+ on `PATH`.
+- **Node 26+ with WebAssembly JSPI:** Used for bootstrapping `titan-browser-0.7.0-1.src.rock` and by `titan-browser-run`. `titanc` itself does not invoke Node, and hosted browser applications do not need Node at runtime. Set `TITAN_NODE` or put Node 26+ on `PATH`.
 - **JSPI-capable browser:** Chrome/Chromium 137+, Firefox 153+, or Safari 27+ (the loader checks `WebAssembly.promising` and `WebAssembly.Suspending`). For `titan-browser-run --engine chromium`, set `TITAN_CHROME` or put Chrome/Chromium on `PATH`.
 - **Browser Lua and Browser SDK:** Installed into your Titan `PREFIX` via LuaRocks:
 
@@ -270,31 +271,32 @@ export BINARYEN_ROOT=/path/to/binaryen-version_133
 luarocks install titan-browser
 ```
 
-  `titan-browser` depends on the matching `titan` release (`titan == 0.6.7`) and inherits `TITAN_BUILD_PROFILE` (`production` by default; pass `TITAN_BUILD_PROFILE=validation` for a validation prefix). From a Titan source checkout, you can run `make lua-browser PREFIX="$PREFIX"` and `make browser-sdk PREFIX="$PREFIX"` directly (or `make -f Makefile.win lua-browser` and `make -f Makefile.win browser-sdk` on MSYS2 CLANG64). See [Appendix A.1](installation.md#the-browser-lua-and-sdk) for separate `ROCKS_TREE` and uninstall commands.
+  `titan-browser` (`titan-browser-0.7.0-1.src.rock`) depends on the matching `titan` release (`titan == 0.7.0-1`) plus `lpeglabel >= 1.6.2` and `argparse >= 0.7.0` (for `titan-dts-gen`), and inherits `TITAN_BUILD_PROFILE` (`production` by default; pass `TITAN_BUILD_PROFILE=validation` for a validation prefix). See [Appendix A.1](installation.md#the-browser-lua-and-sdk) for separate `ROCKS_TREE` and uninstall commands.
 
 ### Wasm-EH longjmp contract
 
-Browser Lua, Titan's runtime, generated C, and authored C helpers all compile and link with standard WebAssembly `exnref` exceptions (`-mexception-handling -mllvm -wasm-enable-sjlj -mllvm -wasm-use-legacy-eh=false`) and `-lsetjmp`, and final images run Binaryen `wasm-opt --stack-check`. Protected calls preserve `catch`, `defer`, and coroutine cleanup across JSPI suspensions. Lua's C-call limit is 100; WebAssembly engine traps and engine stack overflow remain fatal rather than catchable Titan errors.
+Browser Lua, Titan's runtime, LLVM-compiled Titan modules, and authored C helpers all compile and link with standard WebAssembly `exnref` exceptions (`-mexception-handling`) and `-lsetjmp`, and final images run Binaryen `wasm-opt --stack-check`. Protected calls preserve `catch`, `defer`, and coroutine cleanup across JSPI suspensions. Lua's C-call limit is 100; WebAssembly engine traps and engine stack overflow remain fatal rather than catchable Titan errors.
 
 ### Installing the browser SDK
 
-`luarocks install titan-browser` runs the `lua-browser` and `browser-sdk` targets in sequence. `lua-browser` installs `liblua.a`, Lua headers, and the build record `liblua-config.txt` under `<PREFIX>/lib/browser/`. `browser-sdk` installs the browser runtime, loader, runner, and standard library under `<PREFIX>/lib/titan-browser/0.6/`:
+`luarocks install titan-browser` installs `bin/titan-dts-gen` (and its Lua modules) and publishes the browser SDK pack under `<PREFIX>/lib/titan-browser/0.7/`:
+
 | File | Purpose |
 | --- | --- |
-| `libtitan.a`, `libtitan-lpeglabel.a` | Browser runtime and LPegLabel archives |
+| `target.tpk`, `sdk-files`, `build-profile` | Sealed browser target-pack manifest (`TPK\1`) with embedded ABI facts, runtime archives, headers, and SHA-256 digests; installed-file receipt; and profile (`production`/`validation`) |
 | `titan.a` | The 24-module [browser standard library](#the-browser-standard-library) archive |
+| `titan-compiler.a` | The 27-module self-hosted Titan compiler library archive for WebAssembly |
 | `titan-browser.mjs`, `titan-wasm-factory.mjs` | Embedded loader and zero-dependency WebAssembly factory (inlined into each `<stem>.mjs`, not copied separately to pages) |
 | `titan-browser-vfs.mjs`, `titan-browser-sql.mjs`, `titan-browser-process.mjs`, `titan-browser-thread.mjs` | Embedded browser filesystem, SQLite transport, virtual-process, and thread runtime modules (inlined into `<stem>.mjs` only when linked) |
 | `titan-storage-worker.mjs`, `titan-sqlite3-service.wasm` | Storage worker and standalone SQLite service Wasm reactor (copied beside `<stem>.mjs` as `<stem>.worker.mjs` and `<stem>.sqlite3.wasm` only when linked) |
 | `titan-protobuf.mjs` | Standalone JavaScript peer for typed `protobuf` record exchange |
 | `titan-browser-run`, `titan-browser-run.mjs`, `titan-browser-page.mjs`, `titan-browser-node-worker.mjs` | Command-line runner for Node and Chromium |
-| `build-profile`, `absent-modules`, `analysis-target`, `sdk-digests` | SDK profile (`production`/`validation`), absent-module diagnostics, editor target profile, and digests |
 
-Every browser link verifies that the active `TITAN_BUILD_PROFILE` matches the SDK's `build-profile` and that `liblua-config.txt` matches `wasi-sdk` 34 and the installed headers/archive.
+Every browser link verifies the sealed SHA-256 asset digests in `<PREFIX>/lib/titan-browser/0.7/target.tpk` and verifies that `wasm-opt --version` reports Binaryen `133`.
 
 ### Editor type checking
 
-Editors such as `vscode-titan` type-check browser projects (`target = "browser"` in `titan-config.lua`) using `titan.a`, `analysis-target`, and `absent-modules` from `<PREFIX>/lib/titan-browser/0.6/`—no `wasi-sdk` or Binaryen installation is needed unless a source module requires real C header probes (`foreign import`).
+Editors such as `vscode-titan` type-check browser projects (`target = "browser"` in `titan-config.lua`) using `target.tpk` and `titan.a` from `<PREFIX>/lib/titan-browser/0.7/`—no `wasi-sdk` or Binaryen installation is needed unless a source module requires real C header probes (`foreign import`).
 
 ## One target per output directory
 
@@ -311,10 +313,10 @@ Browser builds follow `TITAN_BUILD_PROFILE` (`production` by default, or `valida
 
 | Profile | Compile & Link | Stack traces |
 | --- | --- | --- |
-| `production` | `-O3` plus Binaryen `wasm-opt -O3 --stack-check` | Exact `.titan` files/lines for surviving frames; inlined functions merge into their caller |
-| `validation` | `-O1 -fno-inline -fno-optimize-sibling-calls` plus `wasm-opt -O1 --stack-check` | Every frame preserved |
+| `production` | LLVM `default<O2>` (and `-O2` for `--c-source`) plus Binaryen `wasm-opt -O2 --stack-check` | Exact `.titan` files/lines for surviving frames; inlined functions merge into their caller |
+| `validation` | LLVM `default<O0>` (and `-O0 -g` for `--c-source`) plus Binaryen `wasm-opt --stack-check` | Every frame preserved |
 
-Both profiles emit DWARF line tables (`-gdwarf-4 -gline-tables-only`). After `wasm-opt`, `titanc` derives `<stem>.wasm.map` and the gzip-compressed binary TTRC table `<stem>.wasm.trace.gz` from the DWARF line data; the published `.wasm` omits `.debug_*` sections. Under `production`, `titanc --target browser --test` disables inlining and function merging on discovered test modules (and skips Binaryen's `inlining-optimizing` and `duplicate-function-elimination` passes) so test failure locations remain exact.
+Both profiles emit DWARF 4 line tables. After `wasm-opt`, `titanc` derives `<stem>.wasm.map` and the gzip-compressed binary TTRC table `<stem>.wasm.trace.gz` from the DWARF line data; the published `.wasm` omits `.debug_*` sections. Under `production`, `titanc --target browser --test` skips Binaryen's `inlining-optimizing` and `duplicate-function-elimination` passes so test failure locations remain exact.
 
 ## Building programs, tests, libraries, and C helpers
 
@@ -326,8 +328,9 @@ titanc --target browser -o out-obj -c app.widgets                # object-only c
 ```
 
 - **Programs:** Explicit `--exe` paths must end in `.mjs`. `main` uses the standard signature `function main(args: {string}): integer`, with `args[1]` as the first user argument. `titanc` automatically links the browser storage runtime whenever a program statically imports `titan.fs`, `titan.sqlite3`, or `titan.lua`, or references `os.cwd` or `os.chdir`, publishing `<stem>.worker.mjs` (and `<stem>.sqlite3.wasm` when `titan.sqlite3` is linked) alongside the four base outputs. Programs that do not use those modules carry zero VFS overhead and emit no companion files. All published outputs are written atomically.
-- **Library archives:** Non-`main` builds emit only a static archive `<prefix>.a` (no `.so` or Lua loaders). A browser library archive contains only its own authored modules and explicit `-X` / `--c-source` payloads: both installed source-only modules and compiled browser archive dependencies (including the SDK's `titan.a` and other installed browser providers) stay external rather than being copied into the archive. Before publishing, `titanc` validates the archive structurally and runs a quick export and startup check under Node 26+ (linking any external compiled archive dependencies for the probe). When a browser program or `--test` image imports prebuilt browser libraries, `titanc` resolves both their transitive compiled browser archive dependencies and any recorded installed-source dependencies once through ordinary browser lookup—selecting an eligible WebAssembly `.a` archive (standalone or canonical prefix bundle) or compiling `.browser.titan`/shared `.titan` source once into the image (never native host binaries or dynamic loading)—and binds those libraries without rebuilding them; see [Source-only modules](modules.md#source-only-modules).
-- **Browser dependency path:** Imports resolve in order from (1) `<PREFIX>/lib/titan-browser/0.6/`, (2) `TITAN_PATH_0_6` / `TITAN_PATH` (browser archives only; native ELF/Mach-O/COFF archives are rejected), and (3) source from authored `--tree` roots followed by the read-only installed source fallback `<PREFIX>/lib/titan/0.6/` (searched for `.titan` source only, selecting `.browser.titan` and shared `.titan` variants; native compiled providers there are never eligible). Clear native `TITAN_PATH_0_6` and native `TITAN_EXTRA_*` flags (`-fPIC`, `-flto`, `-march=...`, `-O*`, `-g*`, `--no-line-directives`) when compiling for the browser; browser builds define `TITAN_TARGET_BROWSER=1` and `TITAN_COROUTINE_STACK_SIZE=262144`.
+- **Library archives:** Non-`main` builds emit only a static archive `<prefix>.a` (no `.so` or Lua loaders). A browser library archive contains only its own authored modules and explicit `-X` / `--c-source` payloads: both installed source-only modules and compiled browser archive dependencies (including the SDK's `titan.a` and other installed browser providers) stay external rather than being copied into the archive. Before publishing, `titanc` validates the archive structurally against the target pack and ABI 3 provider metadata. When a browser program or `--test` image imports prebuilt browser libraries, `titanc` resolves both their transitive compiled browser archive dependencies and any recorded installed-source dependencies once through ordinary browser lookup—selecting an eligible WebAssembly `.a` archive (standalone or canonical prefix bundle) or compiling `.browser.titan`/shared `.titan` source once into the image (never native host binaries or dynamic loading)—and binds those libraries without rebuilding them; see [Source-only modules](modules.md#source-only-modules).
+- **Browser dependency path:** Imports resolve in order from (1) `--binary-root` directories and `TITAN_PATH_0_7` / `TITAN_PATH` (browser archives only; native ELF/Mach-O/COFF archives are rejected), (2) `<PREFIX>/lib/titan-browser/0.7/` (`TITAN_BROWSER_SDK` overrides), and (3) source from authored `--tree` roots followed by the read-only installed source fallback `<PREFIX>/lib/titan/0.7/` (searched for `.titan` source only, selecting `.browser.titan` and shared `.titan` variants; native compiled providers there are never eligible). Browser builds define `TITAN_TARGET_BROWSER=1` and `TITAN_COROUTINE_STACK_SIZE=262144`.
+- **Browser link flags:** `-L`, `-l`, `--export-lib`, and `--export-framework` are rejected on `--target browser`. Target-owned, code-generation, debug, and optimization `--ldflag` switches are also rejected on browser links: `-fPIC`/`-fpic`/`-fPIE`/`-fpie`/`-pie`, `-shared`/`-dynamiclib`/`-rdynamic`, `-pthread`, `-m32`/`-m64`, `-flto`/`-flto=*`/`-ffat-lto-objects`, `-march=*`/`-mcpu=*`/`-mtune=*`, `-mllvm`/`-mllvm=*`, `-Xclang*`, `-target`/`--target`/`--target=*`, `--sysroot*`, `-mexec-model*`, `--config*`, `@*`, `-fwasm-exceptions`/`-fno-wasm-exceptions`, `-mexception-handling`/`-mno-exception-handling`, `-mlegacy-exception-handling`/`-mno-legacy-exception-handling`, `-O*`, `-g*`, `-finline*`/`-fno-inline*`, `-foptimize-sibling-calls*`/`-fno-optimize-sibling-calls*`, and `-fomit-frame-pointer*`/`-fno-omit-frame-pointer*`. Safe target-compatible linker flags (such as `--ldflag=-Wl,--wrap=...`) are permitted on the native compiler host; the browser-hosted compiler rejects all `--ldflag` arguments.
 
 ### C helpers and host WebAssembly imports
 
@@ -702,7 +705,7 @@ const instance = create({ ...composed, directBlobBorrow: true });
 
 ## Testing from the command line
 
-`titan-browser-run` (installed at `<PREFIX>/lib/titan-browser/0.6/titan-browser-run`) runs any browser `.mjs` program or `--test` image under Node 26+ or headless Chrome/Chromium through the same loader used by web pages:
+`titan-browser-run` (installed at `<PREFIX>/lib/titan-browser/0.7/titan-browser-run`) runs any browser `.mjs` program or `--test` image under Node 26+ or headless Chrome/Chromium through the same loader used by web pages:
 
 ```sh
 titanc --target browser --test -o out --exe out/app_tests.mjs app.calc_test
@@ -730,7 +733,8 @@ Exit statuses: `status & 255` for normal completion (0/1/2 for test suites), `2`
 
 ### Traces
 
-At link time, `titanc` derives a binary TTRC trace table from the DWARF line table and writes it deterministically gzip-compressed as `<stem>.wasm.trace.gz` using Node (`TITAN_NODE` or `node` on `PATH`); hosted browser applications do not need Node at runtime. Serve `<stem>.wasm.trace.gz` alongside `<stem>.mjs` and `<stem>.wasm` from the same link as `application/octet-stream` (no `Content-Encoding` header needed; `Content-Encoding: gzip` also works with a matching gzip stream). The loader detects the gzip magic bytes (`1f 8b`) before inflating via `DecompressionStream("gzip")` in browsers or `node:zlib` in Node, so it never double-inflates a body the browser already decoded.
+At link time, `titanc` derives a binary TTRC trace table from the DWARF line table and writes it deterministically gzip-compressed as `<stem>.wasm.trace.gz` (no external gzip tool or Node is needed at link time or runtime). Serve `<stem>.wasm.trace.gz`
+ alongside `<stem>.mjs` and `<stem>.wasm` from the same link as `application/octet-stream` (no `Content-Encoding` header needed; `Content-Encoding: gzip` also works with a matching gzip stream). The loader detects the gzip magic bytes (`1f 8b`) before inflating via `DecompressionStream("gzip")` in browsers or `node:zlib` in Node, so it never double-inflates a body the browser already decoded.
 
 `create()` is lazy; `initialize()` or the first `run()` starts the `<stem>.wasm.trace.gz` request alongside `<stem>.wasm`, and nothing is ever fetched on an error path.
 

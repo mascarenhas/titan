@@ -15,13 +15,15 @@ variant, interface field, runtime lookup, ABI marker, cache or record schema, or
 worker protocol change. `TITAN_ABI_VERSION`, `LANGUAGE_SERVER_API_VERSION`,
 `BUILD_WORKER_PROTOCOL`, and every persisted schema version are unchanged.
 
+In Titan 0.7.0, target source selection is owned directly by the self-hosted
+compiler:
+
 | Owner | Responsibility |
 | --- | --- |
-| `titan-compiler/source_selection.lua` | The label list, filename classification, per-target selection rows, label applicability, and the canonical output-stem policy. |
-| `titan-compiler/driver.lua` | The driver API, the context target, CLI vocabulary validation, the family probes and folder sweep, every resolver caller, and output-stem consumers. |
-| `titanc` | `-T`/`--target` and `TITAN_TARGET`, validated before any lookup. |
-| `titan-compiler/testroots.lua` | Variant-aware `--test-dir` candidate naming. |
-| `titan-compiler/ffiheaders.lua`, `titan-compiler/coverage.lua` | Logical FFI header origins, coverage output paths, and the GCC dumpbase. |
+| `src/titan-compiler/target.titan` | `SourceLabel` (`linux`, `darwin`, `windows`, `browser`), `Selection` (`ignored`, `inactive`, `candidate`), `SourceLabel:suffixes(all)`, and `SourceLabel:select(basename)` enforcing lowercase non-stacked labels and priority ordering (destination `3`, `.native` `2`, default `1`). |
+| `src/titan-compiler/resolver/sources.titan` | Family probes, folder sweeps, constituent privacy (`all = true` parent checks), and canonical logical `output_stem` derivation. |
+| `tools/titanc.titan` | `-T`/`--target` and `TITAN_TARGET` validation against `target.tpk` (`TPK\1`). |
+| `src/titan-compiler/resolver/discovery.titan` | Variant-aware `--test-dir` candidate naming. |
 
 ## The policy module
 
@@ -50,7 +52,7 @@ second copy.
 
 ## Driver API
 
-The additions are additive exports on `driver.lua`:
+In Titan 0.7.0, target source selection lives in `src/titan-compiler/target.titan` and `src/titan-compiler/resolver/sources.titan`:
 
 | Export | Result |
 | --- | --- |
@@ -191,7 +193,7 @@ scanning, parsing, or FFI collection:
 * `cached_interface_source_descriptor`, for source-required loads that would
   otherwise reparse from a caller's cached interface (see
   [cache admission](#cache-admission-scope));
-* `driver.resolve_source`, used by `testroots.lua` and other library callers;
+* `resolver.sources`, used by `resolver/discovery.titan` (`--test-dir`) and `resolver/graph.titan`;
 * `current_source_descriptor`, which publication uses to re-resolve a module
   before installing a staged object;
 * `driver.resolve_external_modules`, the language server's metadata-only
@@ -207,7 +209,7 @@ coordinator's frozen file list.
 `driver.imported[M].filename` is the selected main. It remains the checker's
 source directory for quoted `foreign import`s; variants are siblings of their
 default, so header resolution does not change. The selected files form one
-dense AST, and `check_foreign_environment` and `ffiheaders.prepare` build the
+`syntax.ModuleSyntax`, and `checker/foreign.titan` builds the
 one ordered C environment from it, so a `foreign import` in an unselected file
 never reaches the environment or the generated `.ffi.h`.
 
@@ -275,9 +277,9 @@ therefore reads the canonical logical path:
   and restored-part names, object invalidation, compile-request object names,
   provider-output preflight, and graph-output reservations consume the same
   helpers;
-* `driver.prepare_source_ffi_header` passes the logical path to
-  `ffiheaders.prepare`, and `ffiheaders.lua` derives the FFI origin identity
-  from `output_stem`;
+* `cmodel.Environment` derives its logical root-map identity from logical
+  include-root roles rather than physical paths (no `.ffi.h` file is written to disk);
+
 * `coverage.source` derives the coverage output from the logical path before
   inserting `.coverage`, and the GCC backend's `-dumpbase` is the logical
   basename with `.c`, so `.gcno` and `.gcda` files follow the logical stem.
@@ -300,8 +302,8 @@ variant does. None of these needed a new mechanism.
 `incremental.source_certificate` already records `layout` and the ordered
 `{ path, sha256 }` list of `source.files`, and `source_verdict` misses with
 `source-set` on any added, removed, or reordered path
-([Own-source content and folder
-membership](incremental-compilation.md#own-source-content-and-folder-membership)).
+([Trusted source record](incremental-compilation.md#trusted-source-record)).
+
 Because selection happens in the resolver, which runs on every invocation, the
 required behavior follows without a format change:
 

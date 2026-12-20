@@ -237,7 +237,7 @@ host boundary.
 
    ```text
    -- In titan/browser.browser.titan: public foreign function called by the
-   -- compiler-generated `titan_browser_invoke` weak forward in browserentry.lua.
+   -- compiler-emitted `titan_browser_invoke` forward in llvm/launcher.titan.
    foreign function invoke(
        raw_id: unsigned long long, raw_token: unsigned int,
        raw_slot: unsigned int, raw_generation: unsigned int,
@@ -255,7 +255,8 @@ host boundary.
    hand-writing the Emscripten exports, the image launcher `protected_entry`, a
    C `states` linked list, and `titan_browser_root_callable` (validating the
    closure, copying its signature into a new userdata, and rooting it in C).
-   *Right*: `browserentry.lua` generates the launcher (sharing
+   *Right*: `llvm/launcher.titan` emits the launcher (sharing
+
    `titan_entry_error_message` with native `main`) and one-line weak forwards
    (`titan_browser_invoke`, `titan_browser_release_callable`) to public
    `foreign function`s in `titan/browser.browser.titan`. Its state record is
@@ -264,8 +265,8 @@ host boundary.
    functions, and the cross-state token map lives in the JavaScript registry.
    The libuv callbacks are local `foreign function`s whose one C helper,
    `titan_uv_push_owner` in `titan/uv/callback.h`, wraps the `setuvalue` macro
-   that the FFI cannot spell ([standard-library foreign
-   callbacks](foreign-functions.md#standard-library-foreign-callbacks)).
+   that the FFI cannot spell ([foreign functions and state
+   scopes](foreign-functions.md#state-scopes)).
    `channel_try_enqueue_native` in `titan/thread/channel.titan` is a `local
    foreign function` holding the channel mutex around enqueue; `reserve_resource`
    in `titan/transfer.titan` is an ordinary function; `titan_probe_parent_stdio`
@@ -322,8 +323,8 @@ host boundary.
 5. **Rooting.** A Titan parameter is rooted by its caller until the call
    returns, wherever the caller read the argument from, and a local by its
    frame slot, which is refreshed at its declaration and at every assignment
-   and is reused by sibling scopes once its block ends ([the function
-   frame](values-and-gc.md#1-the-function-frame-reserved-nil-initialized-stack-slots),
+   and is reused by sibling scopes once its block ends ([stack-slot
+   anchoring](values-and-gc.md#1-stack-slot-anchoring-for-freshly-allocated-objects),
    [home roots](values-and-gc.md#2-home-roots-shadow-slots-and-borrowed-c-copies),
    and [calls](values-and-gc.md#calls-c-only-inputs-immediate-result-roots-and-vm-transport)).
    Declare a value that must outlive an inner block in the outer block. A Titan

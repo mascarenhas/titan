@@ -30,7 +30,7 @@ module:
 
 ## Why the raw API is not a public FFI feature
 
-Generated C already manipulates `TValue`, `Udata`, stack slots, barriers, and
+LLVM-emitted Titan code already manipulates `TValue`, `Udata`, stack slots, barriers, and
 `lua_State` internals directly. The public Lua C API is stack-oriented and
 `longjmp`-based. Exposing it through ordinary foreign calls would require the
 compiler to know which calls move `L->top.p`, allocate, raise, relocate the
@@ -56,8 +56,10 @@ anchoring metadata enforced by code generation.
 Calling an operation that is already a Lua callable needs none of this. A
 `value` given a Titan function type is invoked through the generic Lua-stack
 call path, which uses `luaD_callnoyield` and accepts Lua closures, C functions,
-and `__call` objects (`titan-compiler/coder/calls.lua` `codevaluecall`; see
-[calling function values](codegen-overview.md#calling-function-values-codevaluecall)).
+and `__call` objects (`src/titan-compiler/llvm/relays.titan`; see
+
+[calling function values](codegen-overview.md#calling-function-values)).
+
 
 ## Trusted standard-library discipline
 

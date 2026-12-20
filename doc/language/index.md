@@ -10,9 +10,10 @@ expression has a static type, and compiled modules run inside the Lua runtime:
 Lua programs `require` Titan modules like any other module, call their
 functions, and share values and the garbage collector directly.
 
-Titan compiles to native executables, shared `.so`/`.dll` providers, and static
-`.a` archives on Linux, macOS, and Windows, as well as WebAssembly modules for
-the browser through `wasi-sdk` and Binaryen.
+Titan compiles ahead of time through LLVM directly to native executables,
+shared `.so`/`.dll` providers, and static `.a` archives on Linux, macOS, and
+Windows, as well as WebAssembly modules for the browser through LLVM,
+`wasi-sdk`, and Binaryen.
 
 ```titan
 -- sum.titan
@@ -76,8 +77,8 @@ print(m.sum_list(m.sample())) --> 10
 | 14 | [Concurrency: Tasks, Channels, and Threads](concurrency.md) | Cooperative `async` Tasks, combinators, cancellation, same-state channels, multi-core OS threads, bounded MPMC channels, and stackful coroutines. |
 | 15 | [Interoperating with Lua](lua-interop.md) | Requiring Titan modules from Lua, cross-boundary representations, dynamic conversions versus strict guards, calling Lua via `lua`, and multiple states. |
 | 16 | [Calling C: The Foreign Function Interface](ffi.md) | Unsafe boundary rules, `foreign import`, C types (`foreign bool` ↔ `boolean`), struct/union literals (`foreign T { ... }`), compound-literal macros, value-checked C integer constants, `const`-only string pointers, automatic and `owned` storage (no escaping temporary owners), embedded C fields, and linking. |
-| 17 | [Foreign Functions and C Callbacks](foreign-functions.md) | Exporting C-ABI functions (`foreign function`, `.titan.h`), writing `local foreign function` callbacks, the GC-free raw-C subset, [state scopes and synchronous callbacks](foreign-functions.md#state-scopes-and-synchronous-callbacks) (`titan_scope`, `in <token> do ... catch ... [else ...] end`), and safe wrappers. |
-| 18 | [WebAssembly and the Browser Target](browser-target.md) | First web page and Vite deployment, complete browser application, Browser SDK setup, `--target browser` outputs (`.wasm.trace.gz` compressed trace tables), `.d.ts` binding generation (`titan-dts-gen`), loader API (`create`, `compile`, background trace loading, [page unload](browser-target.md#page-unload)), `titan-browser-run`, and browser limits. |
+| 17 | [Foreign Functions and C Callbacks](foreign-functions.md) | Exporting C-ABI functions (`foreign function`), writing `local foreign function` callbacks, the GC-free raw-C subset, [state scopes and synchronous callbacks](foreign-functions.md#state-scopes-and-synchronous-callbacks) (`titan_scope`, `in <token> do ... catch ... [else ...] end`), and safe wrappers. |
+| 18 | [WebAssembly and the Browser Target](browser-target.md) | First web page and Vite deployment, complete browser application, Browser SDK setup (`titan-browser`), `--target browser` outputs (`.wasm.trace.gz` compressed trace tables), `.d.ts` binding generation (`titan-dts-gen`), loader API (`create`, `compile`, background trace loading, [page unload](browser-target.md#page-unload)), `titan-browser-run`, and browser limits. |
 
 ### Part III — Standard Library Reference
 
@@ -147,8 +148,8 @@ imports each module by its short name; Lua loads the same module via `titan.<nam
 
 | App. | Appendix | Summary |
 | --- | --- | --- |
-| A.1 | [Installing Titan on Linux and macOS](installation.md) | Default prefix setup, patch-release compatibility, checkout and browser SDK builds, OpenSSL/Readline options, installed layout, and uninstalling. |
-| A.2 | [Installing and Using Titan on Windows](windows-build.md) | Experimental MSYS2 CLANG64 build, system/bundled OpenSSL DLL discovery and distribution, Lua DLL and C helpers, browser builds, and Windows notes. |
-| B | [The `titanc` Toolchain, Linking, and Coverage](toolchain.md) | CLI flags (`--export-lib`, `--export-framework`), [`--lint` style diagnostics and in-source exceptions](toolchain.md#linting-with---lint), environment variables, `-o` layout and POSIX backslash limits, `TITAN_PATH_0_6`, [shared and static provider composition](toolchain.md#paired-so--a-outputs-and---static), DSO replacement, `--incremental`, build profiles, and `--coverage`. |
+| A.1 | [Installing Titan on Linux and macOS](installation.md) | Default prefix setup (`titan-0.7.0-1` and `titan-browser-0.7.0-1`), LLVM/Clang 23.1 and Node 26 prerequisites, checkout and browser SDK builds, OpenSSL/Readline options, installed layout (`target.tpk` and `sdk-files`), and uninstalling. |
+| A.2 | [Installing and Using Titan on Windows](windows-build.md) | MSYS2 CLANG64 LLVM/Clang + LLD build, `0.7` layout, system/bundled OpenSSL DLL discovery and distribution, Lua DLL and C helpers, browser builds, and Windows notes. |
+| B | [The `titanc` Toolchain, Linking, and Coverage](toolchain.md) | LLVM/Clang + LLD CLI flags (`--export-lib`, `--export-framework`, `--target-pack`, `--binary-root`, `--no-uv-bootstrap`), [`--lint` style diagnostics and in-source exceptions](toolchain.md#linting-with---lint), environment variables, `-o` layout and POSIX backslash limits, `TITAN_PATH_0_7`, [shared and static provider composition](toolchain.md#paired-so--a-outputs-and---static), `TTMD` metadata, DSO replacement, `--incremental` and `.titan-links/`, build profiles, and coverage status. |
 | C | [Lexical, Conversion, and Grammar Reference](grammar.md) | Reserved and contextual words, member-name rules, operator precedence, conversion boundary matrix, and complete EBNF grammar. |
 | D | [Design Principles and Lineage](philosophy.md) | The Lua performance bargain, Titan's five core design commitments, and the LabLua/Typed Lua/Pallene lineage. |
