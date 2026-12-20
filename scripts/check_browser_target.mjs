@@ -9,12 +9,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
-  chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync,
+  chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync,
   readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { runCases } from './compiler_cases.mjs';
+import { copyPackDir, runCases } from './compiler_cases.mjs';
 
 const [
   outRoot, cli, linuxPack, browserValPack, browserProdPack, llvmWorker, queryWorker, browserSdk, repoRoot,
@@ -222,8 +222,7 @@ await runCases(logFile, [
     // L1544: tampering with lib/liblua.a or lib/titan-runtime.a inside a pack is rejected (PackChanged)!
     write('pk-src/prog.titan', 'function main(_: {string}): integer return 11 end\n');
     const tamperedPack = join(root, 'tampered-pack');
-    cpSync(resolve(browserValPack), tamperedPack, { recursive: true, dereference: true });
-    chmodSync(join(tamperedPack, 'lib'), 0o755);
+    copyPackDir(resolve(browserValPack), tamperedPack);
     chmodSync(join(tamperedPack, 'lib/liblua.a'), 0o644);
     writeFileSync(join(tamperedPack, 'lib/liblua.a'), 'tampered archive bytes');
     const rTamperLua = runRaw(['--target-pack', tamperedPack, '-T', 'browser', '-t', 'pk-src',
@@ -231,8 +230,7 @@ await runCases(logFile, [
     assert.match(rTamperLua.stderr, /modified|digest|target pack|PackChanged/i);
 
     const tamperedRt = join(root, 'tampered-rt-pack');
-    cpSync(resolve(browserValPack), tamperedRt, { recursive: true, dereference: true });
-    chmodSync(join(tamperedRt, 'lib'), 0o755);
+    copyPackDir(resolve(browserValPack), tamperedRt);
     chmodSync(join(tamperedRt, 'lib/titan-runtime.a'), 0o644);
     writeFileSync(join(tamperedRt, 'lib/titan-runtime.a'), 'tampered runtime bytes');
     const rTamperRt = runRaw(['--target-pack', tamperedRt, '-T', 'browser', '-t', 'pk-src',

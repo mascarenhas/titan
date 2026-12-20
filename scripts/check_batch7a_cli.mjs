@@ -5,9 +5,9 @@
 //   - spec/coder/driver_flags_spec.lua (17 rows)
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, copyFileSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { runCases } from './compiler_cases.mjs';
+import { copyPackDir, runCases } from './compiler_cases.mjs';
 
 const [outRoot, cli, valSdk, prodSdk, llvmWorker, queryWorker] = process.argv.slice(2);
 assert(queryWorker, 'usage: check_batch7a_cli.mjs OUT DRIVER VAL_SDK PROD_SDK LLVM_WORKER QUERY_WORKER');
@@ -217,14 +217,12 @@ await runCases(logFile, [
   ['cli.batch7a.test_incremental_decisions_headers_contextual_and_target_variants', () => {
     // L1680 x3: copy, hardlink, and symlink identical pack publication reuses objects!
     const packCopy = join(root, 'pack-repub');
-    cpSync(valPack, packCopy, { recursive: true, dereference: true });
+    copyPackDir(valPack, packCopy);
     write('repub/app.titan', 'foreign import "titan/ffi.h"\nlocal m = import "math"\nfunction main(_: {string}): integer return m.abs(-11) end\n');
     const repOut = join(root, 'out-repub');
     runRaw(['--target-pack', packCopy, '--binary-root', packCopy, '--incremental', '-t', 'repub', '-o', repOut, 'app'], 0);
     runExe(join(repOut, 'app'), [], 11, cleanEnv({ TITAN_PATH_0_7: packCopy }));
     const appRepM = backdate(join(repOut, 'app.o'));
-    chmodSync(packCopy, 0o755);
-    chmodSync(join(packCopy, 'include/runtime/titan'), 0o755);
     for (const mode of ['copy', 'hardlink']) {
       for (const rel of ['include/runtime/titan/ffi.h', 'titan.so', 'titan.a']) {
         const target = join(packCopy, rel);

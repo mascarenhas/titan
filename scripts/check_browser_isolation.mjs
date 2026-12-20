@@ -6,11 +6,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
-  chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync,
+  chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync,
   readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync,
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { runCases } from './compiler_cases.mjs';
+import { copyPackDir, runCases } from './compiler_cases.mjs';
 
 const [
   outRoot, cli, linuxPack, browserValPack, browserProdPack, llvmWorker, queryWorker, browserSdk,
@@ -183,8 +183,8 @@ await runCases(logFile, [
     const hdrPack = join(root, 'header-only-pack');
     mkdirSync(hdrPack, { recursive: true });
     copyFileSync(join(resolve(browserValPack), 'target.tpk'), join(hdrPack, 'target.tpk'));
-    cpSync(join(resolve(browserValPack), 'include'), join(hdrPack, 'include'), { recursive: true, dereference: true });
-    cpSync(join(resolve(browserValPack), 'sysroot/include'), join(hdrPack, 'sysroot/include'), { recursive: true, dereference: true });
+    copyPackDir(join(resolve(browserValPack), 'include'), join(hdrPack, 'include'));
+    copyPackDir(join(resolve(browserValPack), 'sysroot/include'), join(hdrPack, 'sysroot/include'));
     assert(!existsSync(join(hdrPack, 'lib')) && !existsSync(join(hdrPack, 'sysroot/lib')),
       'header-only pack must have no browser Lua or runtime archives');
 
@@ -230,7 +230,6 @@ await runCases(logFile, [
     // L422 + L355: removing a required SDK header from the pack fails with exact header diagnostic!
     const ffiH = join(hdrPack, 'include/runtime/titan/ffi.h');
     assert(existsSync(ffiH), `expected ${ffiH}`);
-    chmodSync(dirname(ffiH), 0o755);
     rmSync(ffiH);
     const missingHdr = runRaw(['--target-pack', hdrPack, '-T', 'browser', '-DUSER_DEF=7', '-t', 'hdr-src', '--lint',
       'uses_header'], 1, qEnv);

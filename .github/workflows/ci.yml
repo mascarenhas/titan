@@ -352,11 +352,134 @@ jobs:
           set -euo pipefail
           make runtime-check PREFIX="$PREFIX"
 
-  test-linux-compiler-cli:
-    name: Migrated M4 ABI 3 CLI harnesses (Linux x64)
-    needs: [bootstrap-seed, build-sdk]
+  build-wasm-llvm:
+    name: Build cached WASI LLVM 23.1.7 reactor worker (Linux x64)
+    needs: []
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    env:
+      TITAN_LLVM_SRC_VERSION: "23.1.7"
+      TITAN_LLVM_SRC_SHA256: "dad1251bcc0b96000c6dc68097b571b7de9794cb77c30c0adbd35d297de6923c"
+      WASM_LLVM_DIR: ${{ github.workspace }}/.wasm-llvm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install host LLVM 23 tablegen, CMake, Ninja, and archive tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates curl gnupg lsb-release cmake ninja-build xz-utils git
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-23.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends llvm-23 llvm-23-dev llvm-23-tools
+          test -x /usr/lib/llvm-23/bin/llvm-tblgen
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.TITAN_NODE_VERSION }}
+
+      - name: Restore wasi-sdk 34
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.WASI_SDK_PATH }}
+          key: ubuntu-24.04-${{ runner.arch }}-wasi-${{ env.TITAN_WASI_SDK_SHA256 }}
+
+      - name: Install verified wasi-sdk 34 on cache miss
+        run: |
+          set -euo pipefail
+          if [ ! -x "$WASI_SDK_PATH/bin/clang" ]; then
+            archive="$RUNNER_TEMP/wasi-sdk.tar.gz"
+            curl -fsSL -o "$archive" \
+              "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${TITAN_WASI_SDK_VERSION%%.*}/wasi-sdk-${TITAN_WASI_SDK_VERSION}-x86_64-linux.tar.gz"
+            echo "$TITAN_WASI_SDK_SHA256  $archive" | sha256sum -c --strict -
+            rm -rf "$WASI_SDK_PATH" && mkdir -p "$WASI_SDK_PATH"
+            tar -xzf "$archive" -C "$WASI_SDK_PATH" --strip-components=1
+          fi
+
+      - name: Restore staged WASI LLVM 23.1.7 archives and headers
+        id: llvm-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.WASM_LLVM_DIR }}
+          key: ubuntu-24.04-x64-wasm-llvm-${{ env.TITAN_LLVM_SRC_VERSION }}-wasi-${{ env.TITAN_WASI_SDK_SHA256 }}-${{ hashFiles('scripts/wasi-llvm-23.1.7.patch') }}
+
+      - name: Build and stage minimal WASI LLVM 23.1.7 tree on cache miss
+        if: steps.llvm-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/wasm-llvm-work"
+          project="llvm-project-${TITAN_LLVM_SRC_VERSION}.src"
+          rm -rf "$work" "$WASM_LLVM_DIR"
+          mkdir -p "$work/src" "$WASM_LLVM_DIR/build" "$WASM_LLVM_DIR/src/$project/llvm" "$WASM_LLVM_DIR/src/$project/lld"
+          archive="$work/$project.tar.xz"
+          curl -fsSL -o "$archive" \
+            "https://github.com/llvm/llvm-project/releases/download/llvmorg-${TITAN_LLVM_SRC_VERSION}/$project.tar.xz"
+          echo "$TITAN_LLVM_SRC_SHA256  $archive" | sha256sum -c --strict -
+          tar -C "$work/src" -xf "$archive" --wildcards \
+            "$project/llvm/*" "$project/lld/*" "$project/cmake/*" "$project/third-party/*" "$project/libc/*" \
+            --exclude='*/test/*' --exclude='*/unittests/*'
+          (cd "$work/src/$project" && git apply "$GITHUB_WORKSPACE/scripts/wasi-llvm-23.1.7.patch")
+          flags='-D_WASI_EMULATED_MMAN -D_WASI_EMULATED_GETPID -D_WASI_EMULATED_SIGNAL -D_WASI_EMULATED_PROCESS_CLOCKS -ffunction-sections -fdata-sections'
+          libs='-lwasi-emulated-mman -lwasi-emulated-getpid -lwasi-emulated-signal -lwasi-emulated-process-clocks'
+          cmake -G Ninja -B "$work/build" -S "$work/src/$project/llvm" \
+            -DCMAKE_TOOLCHAIN_FILE="$WASI_SDK_PATH/share/cmake/wasi-sdk-p1.cmake" \
+            -DCMAKE_C_FLAGS="$flags" -DCMAKE_CXX_FLAGS="$flags -fno-exceptions" \
+            -DCMAKE_EXE_LINKER_FLAGS="$libs -Wl,--max-memory=4294967296,-z,stack-size=8388608,--stack-first" \
+            -DCMAKE_BUILD_TYPE=MinSizeRel \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_SHARED_LIBS=OFF \
+            -DLLVM_ENABLE_PROJECTS=lld -DLLVM_TARGETS_TO_BUILD=WebAssembly \
+            -DLLVM_DEFAULT_TARGET_TRIPLE=wasm32-unknown-wasip1 -DLLVM_HOST_TRIPLE=wasm32-unknown-wasip1 \
+            -DLLVM_NATIVE_TOOL_DIR=/usr/lib/llvm-23/bin \
+            -DLLVM_HEADERS_TABLEGEN=/usr/lib/llvm-23/bin/llvm-tblgen \
+            -DLLVM_TABLEGEN=/usr/lib/llvm-23/bin/llvm-tblgen \
+            -DLLVM_ENABLE_ASSERTIONS=OFF -DLLVM_ENABLE_THREADS=OFF -DLLVM_ENABLE_PIC=OFF \
+            -DLLVM_ENABLE_EH=OFF -DLLVM_ENABLE_RTTI=OFF \
+            -DLLVM_BUILD_TOOLS=OFF -DLLD_BUILD_TOOLS=OFF -DLLVM_BUILD_UTILS=OFF \
+            -DLLVM_INCLUDE_RUNTIMES=OFF -DLLVM_INCLUDE_UTILS=OFF -DLLVM_INCLUDE_TESTS=OFF \
+            -DLLVM_INCLUDE_BENCHMARKS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF -DLLVM_INCLUDE_DOCS=OFF \
+            -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_LIBXML2=OFF \
+            -DLLVM_ENABLE_LIBEDIT=OFF -DLLVM_ENABLE_LIBPFM=OFF -DLLVM_ENABLE_LIBCXX=OFF \
+            -DLLVM_ENABLE_BINDINGS=OFF -DLLVM_ENABLE_BACKTRACES=OFF \
+            -DHAVE_DLOPEN=OFF -DHAVE_GETRUSAGE=OFF \
+            -DLLVM_ENABLE_DIA_SDK=OFF -DLLVM_BUILD_LLVM_DYLIB=OFF -DLLVM_LINK_LLVM_DYLIB=OFF \
+            -DLLVM_APPEND_VC_REV=OFF -DLLVM_ENABLE_WARNINGS=OFF -DLLVM_ENABLE_PLUGINS=OFF
+          ninja -C "$work/build" lldWasm LLVMWebAssemblyCodeGen LLVMPasses
+          cp -a "$work/build/lib" "$WASM_LLVM_DIR/build/lib"
+          cp -a "$work/build/include" "$WASM_LLVM_DIR/build/include"
+          cp -a "$work/src/$project/llvm/include" "$WASM_LLVM_DIR/src/$project/llvm/include"
+          cp -a "$work/src/$project/lld/include" "$WASM_LLVM_DIR/src/$project/lld/include"
+          (cd "$WASM_LLVM_DIR" && ls build/lib/libLLVM*.a | sort > build/archives.rsp)
+          test -s "$WASM_LLVM_DIR/build/archives.rsp"
+          rm -rf "$work"
+
+      - name: Link and audit llvm-worker.wasm from staged WASI LLVM tree
+        run: |
+          set -euo pipefail
+          node scripts/playground_llvm_worker.mjs \
+            --out "$RUNNER_TEMP/llvm-worker.wasm" \
+            --llvm-build "$WASM_LLVM_DIR/build" \
+            --llvm-src "$WASM_LLVM_DIR/src/llvm-project-${TITAN_LLVM_SRC_VERSION}.src" \
+            --wasi-sdk "$WASI_SDK_PATH"
+
+      - name: Upload playground-llvm-worker artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: playground-llvm-worker
+          path: ${{ runner.temp }}/llvm-worker.wasm
+
+  test-linux-compiler-cli:
+    name: Migrated M4 ABI 3 CLI harnesses — ${{ matrix.shard }} (Linux x64)
+    needs: [bootstrap-seed, build-sdk, build-wasm-llvm]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [batches, toolchain, browser]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -428,10 +551,24 @@ jobs:
           echo "WASM_OPT=$BINARYEN_ROOT/bin/wasm-opt" >> "$GITHUB_ENV"
           echo "$BINARYEN_ROOT/bin" >> "$GITHUB_PATH"
 
-      - name: Run migrated M4 CLI verification harnesses
+      - name: Download playground-llvm-worker artifact
+        if: matrix.shard == 'browser'
+        uses: actions/download-artifact@v4
+        with:
+          name: playground-llvm-worker
+          path: ${{ runner.temp }}
+
+      - name: Run migrated M4 CLI verification harnesses (${{ matrix.shard }})
         run: |
           set -euo pipefail
-          make compiler-cli-test PREFIX="$PREFIX"
+          if [ "${{ matrix.shard }}" = "browser" ]; then
+            test -f "$RUNNER_TEMP/llvm-worker.wasm"
+            TITAN_WASM_LLVM_WORKER="$RUNNER_TEMP/llvm-worker.wasm" \
+            TITAN_REQUIRE_PLAYGROUND_SDK=1 \
+              make compiler-cli-test PREFIX="$PREFIX" TITAN_CLI_SHARD=browser
+          else
+            make compiler-cli-test PREFIX="$PREFIX" TITAN_CLI_SHARD="${{ matrix.shard }}"
+          fi
 
   test-linux-stdlib:
     name: Native stdlib lint, tests, and ABI 3 coverage (Linux x64)

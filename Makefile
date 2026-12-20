@@ -517,9 +517,13 @@ compiler-ffi-test: compiler-test-inventory | check-titan-test-sdk ## Run dedicat
 	TITAN_NODE=$(call make_shell_quote,$(TITAN_NODE)) \
 	$(call make_shell_quote,$(TITAN_NODE)) scripts/check_clang_bridge.mjs "$$work/clang"
 
-compiler-cli-test: | check-titan-test-sdk ## Run all 19 migrated M4 ABI 3 CLI verification harnesses against the installed SDK
+TITAN_CLI_SHARD ?= all
+
+compiler-cli-test: | check-titan-test-sdk ## Run migrated M4 ABI 3 CLI harnesses (TITAN_CLI_SHARD=all|batches|toolchain|browser)
 	@set -e; \
 	unset LUA_PATH LUA_CPATH LUA_PATH_5_5 LUA_CPATH_5_5 TITAN_TARGET TITAN_PATH TITAN_PATH_0_6 TITAN_PATH_0_7; \
+	shard=$(call make_shell_quote,$(TITAN_CLI_SHARD)); \
+	case "$$shard" in all|batches|toolchain|browser) ;; *) echo "ERROR: unknown TITAN_CLI_SHARD '$$shard' (expected all|batches|toolchain|browser)" >&2; exit 1 ;; esac; \
 	sdk=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)); \
 	work=$(call make_shell_quote,$(abspath $(TITAN_OUTPUT_DIR)/compiler-cli-tests)); \
 	mkdir -p "$$work"; \
@@ -539,33 +543,21 @@ compiler-cli-test: | check-titan-test-sdk ## Run all 19 migrated M4 ABI 3 CLI ve
 	test -n "$${WASI_SDK_PATH:-}" || { echo "ERROR: WASI_SDK_PATH must be set for compiler-cli-test" >&2; exit 1; }; \
 	linux_profile="$$(tr -d '[:space:]' < "$$linux_pack/build-profile")"; \
 	browser_profile="$$(tr -d '[:space:]' < "$$browser_sdk/build-profile")"; \
-	case "$$linux_profile" in validation|production) ;; *) echo "ERROR: unknown linux build-profile '$$linux_profile'" >&2; exit 1 ;; esac; \
-	case "$$browser_profile" in validation|production) ;; *) echo "ERROR: unknown browser build-profile '$$browser_profile'" >&2; exit 1 ;; esac; \
-	if test "$$linux_profile" = validation; then \
-	  val_sdk="$$sdk"; \
-	  prod_sdk="$$work/companion-linux-prod"; \
+	test "$$linux_profile" = validation || { echo "ERROR: compiler-cli-test requires a validation Linux SDK (got '$$linux_profile')" >&2; exit 1; }; \
+	test "$$browser_profile" = validation || { echo "ERROR: compiler-cli-test requires a validation Browser SDK (got '$$browser_profile')" >&2; exit 1; }; \
+	val_sdk="$$sdk"; \
+	prod_sdk="$$work/companion-linux-prod"; \
+	browser_val_pack="$$browser_sdk"; \
+	browser_prod_pack="$$work/companion-browser-prod"; \
+	if test "$$shard" = all || test "$$shard" = batches; then \
 	  rm -rf "$$prod_sdk"; \
 	  TITAN_S0_PREFIX="$$sdk" LLVM_CONFIG="$(or $(LLVM_CONFIG),llvm-config)" \
 	    "$$node_bin" scripts/target_pack.mjs "$$prod_sdk/lib/titan/$(TITAN_LIBRARY_VERSION)" linux production; \
-	else \
-	  prod_sdk="$$sdk"; \
-	  val_sdk="$$work/companion-linux-val"; \
-	  rm -rf "$$val_sdk"; \
-	  TITAN_S0_PREFIX="$$sdk" LLVM_CONFIG="$(or $(LLVM_CONFIG),llvm-config)" \
-	    "$$node_bin" scripts/target_pack.mjs "$$val_sdk/lib/titan/$(TITAN_LIBRARY_VERSION)" linux validation; \
 	fi; \
-	if test "$$browser_profile" = validation; then \
-	  browser_val_pack="$$browser_sdk"; \
-	  browser_prod_pack="$$work/companion-browser-prod"; \
+	if test "$$shard" = all || test "$$shard" = browser; then \
 	  rm -rf "$$browser_prod_pack"; \
 	  TITAN_S0_PREFIX="$$sdk" WASI_SDK_PATH="$$WASI_SDK_PATH" LLVM_CONFIG="$(or $(LLVM_CONFIG),llvm-config)" \
 	    "$$node_bin" scripts/target_pack.mjs "$$browser_prod_pack" browser production; \
-	else \
-	  browser_prod_pack="$$browser_sdk"; \
-	  browser_val_pack="$$work/companion-browser-val"; \
-	  rm -rf "$$browser_val_pack"; \
-	  TITAN_S0_PREFIX="$$sdk" WASI_SDK_PATH="$$WASI_SDK_PATH" LLVM_CONFIG="$(or $(LLVM_CONFIG),llvm-config)" \
-	    "$$node_bin" scripts/target_pack.mjs "$$browser_val_pack" browser validation; \
 	fi; \
 	run_cli() { \
 	  PATH="$$sdk/bin:$$PATH" \
@@ -575,31 +567,37 @@ compiler-cli-test: | check-titan-test-sdk ## Run all 19 migrated M4 ABI 3 CLI ve
 	  WASI_SDK_PATH="$$WASI_SDK_PATH" \
 	  "$$node_bin" "$$@"; \
 	}; \
-	run_cli scripts/check_batch6a_cli.mjs "$$work/batch6a" "$$driver" "$$val_sdk" "$$llvm_worker" "$$query_worker"; \
-	run_cli scripts/check_batch6b_cli.mjs "$$work/batch6b" "$$driver" "$$val_sdk" "$$llvm_worker" "$$query_worker"; \
-	run_cli scripts/check_batch7a_cli.mjs "$$work/batch7a" "$$driver" "$$val_sdk" "$$prod_sdk" "$$llvm_worker" "$$query_worker"; \
-	run_cli scripts/check_batch7b_cli.mjs "$$work/batch7b" "$$driver" "$$val_sdk" "$$llvm_worker" "$$query_worker"; \
-	run_cli scripts/check_batch8a_cli.mjs "$$work/batch8a" "$$driver" "$$val_sdk" "$$browser_val_pack" "$$llvm_worker" "$$query_worker" "$$fixtures_json"; \
-	run_cli scripts/check_batch8b_cli.mjs "$$work/batch8b" "$$driver" "$$val_sdk" "$$llvm_worker" "$$query_worker"; \
-	run_cli scripts/check_batch9a_cli.mjs "$$work/batch9a" "$$driver" "$$val_sdk" "$$llvm_worker" "$$query_worker" "$$repo_root"; \
-	run_cli scripts/check_coverage_cli.mjs "$$work/coverage" "$$driver" "$$llvm_worker" "$$query_worker" "$$val_sdk"; \
-	run_cli scripts/check_driver_cli.mjs "$$work/driver" "$$driver" "$$linux_pack" "$$browser_sdk" "$$llvm_worker" "$$query_worker" "$$repo_root" "$$browser_sdk"; \
-	run_cli scripts/check_incremental_cli.mjs "$$work/incremental" "$$driver" "$$linux_pack" "$$llvm_worker" "$$query_worker"; \
-	run_cli scripts/check_lint_cli.mjs "$$work/lint" "$$driver" "$$linux_pack" "$$browser_sdk" "$$query_worker" "$$llvm_worker"; \
-	run_cli scripts/check_progress_cli.mjs "$$work/progress" "$$driver" "$$val_sdk" "$$llvm_worker" "$$query_worker"; \
-	run_cli scripts/check_final_link_cert.mjs "$$work/final-link-cert" "$$driver" "$$linux_pack" "$$browser_sdk" "$$llvm_worker" "$$query_worker" "$$browser_sdk"; \
-	run_cli scripts/check_link_cert.mjs "$$work/link-cert" "$$driver" "$$linux_pack" "$$llvm_worker" "$$query_worker"; \
-	run_cli scripts/check_browser_target.mjs "$$work/browser-target" "$$driver" "$$linux_pack" "$$browser_val_pack" "$$browser_prod_pack" "$$llvm_worker" "$$query_worker" "$$browser_sdk" "$$repo_root"; \
-	run_cli scripts/check_browser_isolation.mjs "$$work/browser-isolation" "$$driver" "$$linux_pack" "$$browser_val_pack" "$$browser_prod_pack" "$$llvm_worker" "$$query_worker" "$$browser_sdk"; \
-	run_cli scripts/check_titanc_orchestration.mjs "$$work/titanc-orchestration" "$$driver" "$$linux_pack" "$$llvm_worker" "$$query_worker"; \
-	run_cli scripts/check_path_grammar.mjs "$$work/path-grammar" "$$driver" "$$linux_pack" "$$browser_sdk" "$$llvm_worker" "$$query_worker" "$$repo_root"; \
-	if test -n "$${TITAN_WASM_LLVM_WORKER:-}"; then \
-	  test -f "$$TITAN_WASM_LLVM_WORKER" || { echo "ERROR: TITAN_WASM_LLVM_WORKER not found: $$TITAN_WASM_LLVM_WORKER" >&2; exit 1; }; \
-	  run_cli scripts/check_playground_sdk.mjs "$$work/playground-sdk" "$$browser_sdk" "$$sdk/bin/titanc" "$$TITAN_WASM_LLVM_WORKER" "$$WASI_SDK_PATH"; \
-	elif test "$${TITAN_REQUIRE_PLAYGROUND_SDK:-0}" = 1; then \
-	  echo "ERROR: TITAN_WASM_LLVM_WORKER must be set when TITAN_REQUIRE_PLAYGROUND_SDK=1" >&2; exit 1; \
-	else \
-	  echo "SKIP: scripts/check_playground_sdk.mjs (TITAN_WASM_LLVM_WORKER unset)"; \
+	if test "$$shard" = all || test "$$shard" = batches; then \
+	  run_cli scripts/check_batch6a_cli.mjs "$$work/batch6a" "$$driver" "$$val_sdk" "$$llvm_worker" "$$query_worker"; \
+	  run_cli scripts/check_batch6b_cli.mjs "$$work/batch6b" "$$driver" "$$val_sdk" "$$llvm_worker" "$$query_worker"; \
+	  run_cli scripts/check_batch7a_cli.mjs "$$work/batch7a" "$$driver" "$$val_sdk" "$$prod_sdk" "$$llvm_worker" "$$query_worker"; \
+	  run_cli scripts/check_batch7b_cli.mjs "$$work/batch7b" "$$driver" "$$val_sdk" "$$llvm_worker" "$$query_worker"; \
+	  run_cli scripts/check_batch8a_cli.mjs "$$work/batch8a" "$$driver" "$$val_sdk" "$$browser_val_pack" "$$llvm_worker" "$$query_worker" "$$fixtures_json"; \
+	  run_cli scripts/check_batch8b_cli.mjs "$$work/batch8b" "$$driver" "$$val_sdk" "$$llvm_worker" "$$query_worker"; \
+	  run_cli scripts/check_batch9a_cli.mjs "$$work/batch9a" "$$driver" "$$val_sdk" "$$llvm_worker" "$$query_worker" "$$repo_root"; \
+	fi; \
+	if test "$$shard" = all || test "$$shard" = toolchain; then \
+	  run_cli scripts/check_coverage_cli.mjs "$$work/coverage" "$$driver" "$$llvm_worker" "$$query_worker" "$$val_sdk"; \
+	  run_cli scripts/check_driver_cli.mjs "$$work/driver" "$$driver" "$$linux_pack" "$$browser_sdk" "$$llvm_worker" "$$query_worker" "$$repo_root" "$$browser_sdk"; \
+	  run_cli scripts/check_incremental_cli.mjs "$$work/incremental" "$$driver" "$$linux_pack" "$$llvm_worker" "$$query_worker"; \
+	  run_cli scripts/check_lint_cli.mjs "$$work/lint" "$$driver" "$$linux_pack" "$$browser_sdk" "$$query_worker" "$$llvm_worker"; \
+	  run_cli scripts/check_progress_cli.mjs "$$work/progress" "$$driver" "$$val_sdk" "$$llvm_worker" "$$query_worker"; \
+	  run_cli scripts/check_final_link_cert.mjs "$$work/final-link-cert" "$$driver" "$$linux_pack" "$$browser_sdk" "$$llvm_worker" "$$query_worker" "$$browser_sdk"; \
+	  run_cli scripts/check_link_cert.mjs "$$work/link-cert" "$$driver" "$$linux_pack" "$$llvm_worker" "$$query_worker"; \
+	  run_cli scripts/check_titanc_orchestration.mjs "$$work/titanc-orchestration" "$$driver" "$$linux_pack" "$$llvm_worker" "$$query_worker"; \
+	fi; \
+	if test "$$shard" = all || test "$$shard" = browser; then \
+	  run_cli scripts/check_browser_target.mjs "$$work/browser-target" "$$driver" "$$linux_pack" "$$browser_val_pack" "$$browser_prod_pack" "$$llvm_worker" "$$query_worker" "$$browser_sdk" "$$repo_root"; \
+	  run_cli scripts/check_browser_isolation.mjs "$$work/browser-isolation" "$$driver" "$$linux_pack" "$$browser_val_pack" "$$browser_prod_pack" "$$llvm_worker" "$$query_worker" "$$browser_sdk"; \
+	  run_cli scripts/check_path_grammar.mjs "$$work/path-grammar" "$$driver" "$$linux_pack" "$$browser_sdk" "$$llvm_worker" "$$query_worker" "$$repo_root"; \
+	  if test -n "$${TITAN_WASM_LLVM_WORKER:-}"; then \
+	    test -f "$$TITAN_WASM_LLVM_WORKER" || { echo "ERROR: TITAN_WASM_LLVM_WORKER not found: $$TITAN_WASM_LLVM_WORKER" >&2; exit 1; }; \
+	    run_cli scripts/check_playground_sdk.mjs "$$work/playground-sdk" "$$browser_sdk" "$$sdk/bin/titanc" "$$TITAN_WASM_LLVM_WORKER" "$$WASI_SDK_PATH"; \
+	  elif test "$${TITAN_REQUIRE_PLAYGROUND_SDK:-0}" = 1; then \
+	    echo "ERROR: TITAN_WASM_LLVM_WORKER must be set when TITAN_REQUIRE_PLAYGROUND_SDK=1" >&2; exit 1; \
+	  else \
+	    echo "SKIP: scripts/check_playground_sdk.mjs (TITAN_WASM_LLVM_WORKER unset)"; \
+	  fi; \
 	fi
 
 compiler-browser-test: compiler-test-inventory | check-titan-test-sdk ## Build and run portable ABI 3 compiler tests on Browser Node 26 JSPI with exact-ID parity

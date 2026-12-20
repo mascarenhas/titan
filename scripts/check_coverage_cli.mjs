@@ -6,11 +6,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
-  chmodSync, copyFileSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync,
-  readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync,
+  chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync,
+  readFileSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { runCases } from './compiler_cases.mjs';
+import { copyPackDir, runCases } from './compiler_cases.mjs';
 
 const [, , outRoot, driverBin, llvmWorker, queryWorker, valSdk] = process.argv;
 assert(outRoot && driverBin && llvmWorker && queryWorker && valSdk,
@@ -410,7 +410,7 @@ end
       const fakeSdk = join(iws, 'sdk');
       const fakeLib = join(fakeSdk, 'lib/titan/0.7');
       mkdirSync(fakeLib, { recursive: true });
-      cpSync(sdkPack, fakeLib, { recursive: true, dereference: true });
+      copyPackDir(sdkPack, fakeLib);
       const installedSrc = join(fakeLib, 'sdk_cov.titan');
       write(installedSrc, 'function double(n: integer): integer\n  return n * 2\nend\n');
       write(join(iws, 'calc.titan'), 'local sdk = import "sdk_cov"\nfunction answer(): integer\n  return sdk.double(21)\nend\n');
@@ -423,8 +423,8 @@ end
       mkdirSync(join(instRoot, 'lib/titan'), { recursive: true });
       const host06 = join(hostRoot, 'lib/titan/0.6');
       const hasHost06 = existsSync(host06);
-      if (hasHost06) cpSync(host06, join(instRoot, 'lib/titan/0.6'), { recursive: true });
-      cpSync(fakeLib, join(instRoot, 'lib/titan/0.7'), { recursive: true });
+      if (hasHost06) copyPackDir(host06, join(instRoot, 'lib/titan/0.6'));
+      copyPackDir(fakeLib, join(instRoot, 'lib/titan/0.7'));
       const instSrcInRoot = join(instRoot, 'lib/titan/0.7/sdk_cov.titan');
       const runWithInst = (extra) => spawnSync(driver, [
         '--target-pack', join(instRoot, 'lib/titan/0.7'), '--test', '--coverage', '-v', '-o', ibuild, '--incremental',
@@ -759,21 +759,9 @@ end
   ],
 ];
 
-function makeWritable(dir) {
-  if (!existsSync(dir)) return;
-  chmodSync(dir, 0o700);
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    if (entry.isSymbolicLink()) continue;
-    const p = join(dir, entry.name);
-    if (entry.isDirectory()) makeWritable(p);
-    else chmodSync(p, 0o600);
-  }
-}
-
 try {
   await runCases(join(outDir, 'coverage-cli.log'), cases);
   console.log('PASS: M6 Native Source Coverage CLI & atomic runtime regressions');
 } finally {
-  makeWritable(workRoot);
   rmSync(workRoot, { recursive: true, force: true });
 }

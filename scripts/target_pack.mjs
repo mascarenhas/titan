@@ -8,6 +8,7 @@ import { accessSync, closeSync, constants, copyFileSync, cpSync, existsSync, fst
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { parseBrowserTargetPack } from '../titan-runtime/playground/llvm_worker.mjs';
 import { buildLayoutProbe } from './llvm_worker.mjs';
 
 const word = n => { const b = Buffer.alloc(4); b.writeUInt32LE(n); return b; };
@@ -31,20 +32,30 @@ function publish(root, abi, settings) {
   return { path, abiKey, buildKey };
 }
 
+function readVerifiedPack(root) {
+  const base = realpathSync(root);
+  const pack = readFileSync(join(base, 'target.tpk'));
+  assert(pack.length >= 72 && pack.length <= 16 << 20 && pack.toString('latin1', 0, 4) === 'TPK\x01',
+    'invalid target pack');
+  const abiKey = pack.subarray(4, 36);
+  const abiLen = pack.readUInt32LE(68);
+  const at = 72 + abiLen;
+  assert(abiLen > 0 && at + 4 <= pack.length, 'damaged base pack');
+  const abi = pack.subarray(72, at);
+  const settingsLen = pack.readUInt32LE(at);
+  assert(at + 4 + settingsLen === pack.length, 'damaged base pack');
+  const settings = pack.subarray(at + 4);
+  assert(digest(abi).equals(abiKey) && buildDigest(abiKey, settings).equals(pack.subarray(36, 68)),
+    'damaged base pack');
+  return { base, pack, abiKey, settings };
+}
+
 // Seal an already validated base pack only after all of its providers have
 // been built and inspected. The producer and installed SDK share ABI facts,
 // not build inputs. Copy the opaque recipe around its empty providers list.
 export function sealProviders(root, names) {
   assert(Array.isArray(names) && names.length && names.length <= 65535, 'invalid provider count');
-  const base = realpathSync(root);
-  const pack = readFileSync(join(base, 'target.tpk'));
-  assert(pack.length <= 16 << 20 && pack.toString('latin1', 0, 4) === 'TPK\x01', 'invalid target pack');
-  const abiKey = pack.subarray(4, 36);
-  const at = 72 + pack.readUInt32LE(68);
-  const abi = pack.subarray(72, at);
-  const settings = pack.subarray(at + 4);
-  assert(pack.readUInt32LE(at) === settings.length && digest(abi).equals(abiKey) &&
-    buildDigest(abiKey, settings).equals(pack.subarray(36, 68)), 'damaged base pack');
+  const { base, abiKey, settings } = readVerifiedPack(root);
   let cursor = 0;
   const next = () => {
     const n = settings.readUInt32LE(cursor);
@@ -271,18 +282,8 @@ export function createTargetPack(root, label, profile, probe, runtimeDir = resol
   let luaConfig = 'lua-5.5.1;bf74ad6ef643eba5b7c9724ffc5378d295a5edef;integer=long long;number=double';
   if (wasm) {
     if (sealedBrowser) {
-      const packBuf = readFileSync(join(sdk, 'lib/titan-browser/0.7/target.tpk'));
-      assert(packBuf.length >= 72 && packBuf.toString('latin1', 0, 4) === 'TPK\x01', 'invalid sealed browser target.tpk');
-      let at = 72 + 4; // skip ABI version word(3)
-      const skip = () => { at += 4 + packBuf.readUInt32LE(at); };
-      skip(); skip(); // label, cpu
-      const count = packBuf.readUInt32LE(at); at += 4;
-      features = [];
-      for (let i = 0; i < count; i++) {
-        const len = packBuf.readUInt32LE(at); at += 4;
-        features.push(packBuf.subarray(at, at + len).toString('utf8'));
-        at += len;
-      }
+      features = parseBrowserTargetPack(readVerifiedPack(join(sdk, 'lib/titan-browser/0.7')).pack)
+        .features.split(',').filter(Boolean);
       defines.push('LUA_USE_BROWSER', 'LUAI_MAXCCALLS=100', 'LUA_USE_OFF_T', 'l_signalT=int',
         'TITAN_TARGET_BROWSER=1', 'TITAN_COROUTINE_STACK_SIZE=262144');
     } else {
