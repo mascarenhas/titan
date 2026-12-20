@@ -36,18 +36,23 @@ local function mutable_scope(ty: cmodel.CType): boolean
 end
 
 local function published_storage(place: PlacePlan, ty: types.Type): boolean
-  case place
-  when binding(binding) then if binding.is_const then return false end
-  when field(_, field) then if field.is_const then return false end
-  else return false
-  end
   case ty
   when foreign(raw) then
-    if mutable_scope(raw) then return true end
-    case place when field(_, field) then
+    case place
+    when binding(binding) then return not binding.is_const and mutable_scope(raw)
+    when field(_, field) then
+      if field.is_const then return false end
+      if mutable_scope(raw) then return true end
       case field.ty when foreign(embedded) then return mutable_scope(embedded) end
     end
   when owned(storage) then
+    -- A const owner is never rebound, but the storage it owns stays mutable.
+    case place
+    when binding() then
+    when field() then
+    when global() then
+    else return false
+    end
     case cmodel.normalized(storage) when pointer(raw) then return mutable_scope(raw) end
   end
   return false
@@ -72,7 +77,7 @@ local function Frame:publish(span: source.Span, written: syntax.Expr, body: synt
   const inner = self:fork()
   const checked = inner:block(body)
   self:follow(inner)
-  if place then return StatementKind.publish(place, checked) end
+  if place and storage then return StatementKind.publish(place, storage.ty:required(), checked) end
   return nil
 end
 

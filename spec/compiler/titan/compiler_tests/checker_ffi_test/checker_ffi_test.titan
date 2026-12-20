@@ -291,6 +291,30 @@ function value_of(): integer return lib.value_of() as integer end]])
   const denied = parse("outside", [[local r = import "relay.titan"
 function f(): integer return r.increment() as integer end]])
   rejection(inspect(denied, {relay:source_view()}), "MissingMember")
+  -- S0 foreign_functions_spec.lua@259: a copied body that names a compiled
+  -- provider's public C entry requires that entry in its consumer too.
+  const provider = checked(inspect(parse("provider", [[foreign function add(left: int, right: int): int
+  return left + right
+end
+foreign function address(): function(int, int): int return add end]]), {}))
+  const public_provider = checker.Imported.public(provider:declared_interface())
+  const owner = checked(inspect(parse("owner", [[local provider = import "provider"
+local foreign function copied(value: int): int return provider.add(value, 2) end
+local foreign function imported_address(): function(int, int): int return provider.add end]]), {public_provider}))
+  const user = checked(inspect(parse("user", [[local owner = import "owner.titan"
+local provider = import "provider"
+function exercise(): integer
+  if owner.imported_address() ~= provider.address() then return -1 end
+  return owner.copied(40) as integer
+end]]), {owner:source_view(), public_provider}))
+  test.assert(#user.raw_functions == 2)
+  local required = false
+  for i = 1, #user.requirements do
+    case user.requirements[i] when raw(symbol) then
+      if symbol.module == "provider" and symbol.name == "add" then required = true end
+    end
+  end
+  test.assert(required, "a copied body lost its provider's public C entry")
 end
 
 local function check_promoted_fields()
@@ -883,10 +907,21 @@ end]]), {}))
     test.assert(#captures == 2 and captures[1].name == "result" and captures[2] == raw.parameters[2])
     test.assert(returned(refused).span:text() == "-1")
   else raise "raw callback was checked without an adoption boundary" end
-  case lib.functions[1].body.statements[2].kind when publish(place, body) then
+  case lib.functions[1].body.statements[2].kind when publish(place, _, body) then
     case place when binding(storage) then test.assert(storage.name == "s") else raise "missing original storage" end
     test.assert(returned(body).span:text() == "relay(s.token) as integer")
   else raise "publication lifetime was dropped" end
+  -- S0 foreign_scope_callback_spec.lua@224: a module variable owns its scope,
+  -- and a const owner is never rebound while its storage stays mutable.
+  const owners = {"local s = foreign titan_scope.new()", "local const s = foreign titan_scope.new()"}
+  for i = 1, #owners do
+    const module = checked(inspect(parse("owner", owners[i] .. "\nfunction f(): integer\n  in s do return 1 end\n" ..
+                                         "  return 0\nend"), {}))
+    case module.functions[1].body.statements[1].kind when publish(place, storage) then
+      case place when global(_, name) then test.assert(name == "s") else raise "lost module scope storage" end
+      test.assert(storage:display() == "owned *titan_scope")
+    else raise "module scope was not published" end
+  end
   const importer = checked(inspect(parse("app", [[local f=import "lib.titan"
 function call(t:foreign titan_scope_token):integer return f.relay(t) as integer end]]), {lib:source_view()}))
   test.assert(#importer.raw_functions == 0)

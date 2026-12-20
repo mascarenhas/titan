@@ -64,7 +64,7 @@ local function Builder:read(plan: checker.PlacePlan, ty: types.Type, span: sourc
     end
     if storage_item(receiver.ty) then
       case receiver.kind
-      when read(place) then return self:define(tir.Op.scope_token(self:scope_place(place, span)), ty, span)
+      when read(place) then return self:define(tir.Op.scope_token(self:scope_place(place, receiver.ty, span)), ty, span)
       end
     end
     return self:define(tir.Op.c_read(self:expression(receiver), field), ty, span)
@@ -180,7 +180,7 @@ local function Builder:statement(stmt: checker.Statement)
   when iterate(plan, body) then self:mark_line(span); self:iterate(plan, body, span)
   when break_loop() then self:mark_line(span); self:break_loop(span)
   when scope(body) then self:statements(body)
-  when publish(place, body) then self:mark_line(span); self:publish(place, body, span)
+  when publish(place, storage, body) then self:mark_line(span); self:publish(place, storage, body, span)
   when adopt(token, body, handler, otherwise, captures) then self:mark_line(token.span); self:adopt(token, body, handler, otherwise, captures, span)
   when evaluate(expr) then self:mark_line(span); self:expression(expr)
   when return_values(expressions) then self:mark_line(span); self:return_list(expressions, span)

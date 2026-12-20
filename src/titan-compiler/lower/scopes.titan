@@ -29,7 +29,8 @@ local function Unit:token_type(): types.Type
   raise "checked publication lacks its destination token descriptor"
 end
 
-local function Builder:scope_place(place: checker.PlacePlan, span: source.Span): tir.ScopePlace
+-- Inline storage stays in its home or field; an owner is read from its place.
+local function Builder:scope_place(place: checker.PlacePlan, ty: types.Type, span: source.Span): tir.ScopePlace
   case place
   when binding(binding) then
     if storage_item(binding.ty) then
@@ -37,16 +38,14 @@ local function Builder:scope_place(place: checker.PlacePlan, span: source.Span):
       self:use_home(home)
       return tir.ScopePlace.local_storage(home)
     end
-    return tir.ScopePlace.owned_storage(self:read(place, binding.ty, span))
   when field(receiver, field) then
-    const owner = self:expression(receiver)
-    if storage_item(field.ty) then return tir.ScopePlace.field(owner, field) end
-    return tir.ScopePlace.owned_storage(self:define(tir.Op.field_read(owner, field), field.ty, span))
-  else raise "scope publication requires stable storage" end
+    if storage_item(field.ty) then return tir.ScopePlace.field(self:expression(receiver), field) end
+  end
+  return tir.ScopePlace.owned_storage(self:read(place, ty, span))
 end
 
-local function Builder:publish(place: checker.PlacePlan, body: checker.Block, span: source.Span)
-  const storage = self:scope_place(place, span)
+local function Builder:publish(place: checker.PlacePlan, ty: types.Type, body: checker.Block, span: source.Span)
+  const storage = self:scope_place(place, ty, span)
   const token = self:define(tir.Op.scope_publish(storage), self.unit:token_type(), span)
   const boundary = self:enter(body, nil, span, span)
   self:statements(body)

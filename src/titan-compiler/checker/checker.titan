@@ -61,6 +61,8 @@ record RawFunction
   const body: Block
   const span: source.Span
   local const calls: const {RawSymbol}
+  --- Other modules' public raw entries the body names; a copy requires them too.
+  local const entries: const {types.RawEntry}
   local const questions: const {cmodel.Query}
   local const needs_owner: boolean
 end
@@ -133,7 +135,7 @@ union StatementKind
   return_values(values: const {Expression})
   raise_error(payload: Expression?, trace: Expression?)
   protected(body: Block, handler: Handler?, cleanup: Block?)
-  publish(place: PlacePlan, body: Block)
+  publish(place: PlacePlan, storage: types.Type, body: Block)
   adopt(token: Expression, body: Block, handler: Handler, otherwise: Block?, captures: const {Binding})
 end
 

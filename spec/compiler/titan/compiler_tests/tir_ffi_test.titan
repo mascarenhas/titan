@@ -517,6 +517,28 @@ end]]).ordered[1])
     case helper.blocks[i]:body().terminator when adopt_done() then completion = true end
   end
   test.assert(paired and entered and declined and externals == 2 and completion)
+  -- A module variable owns its scope: publication reads the owner from it.
+  const owner = verified(graph([[local s = foreign titan_scope.new()
+function publish(): integer
+  in s do return 1 end
+  return 0
+end]]).ordered[1]).functions[1]
+  local published = false
+  for i = 1, #owner.blocks do
+    const block = owner.blocks[i]:body()
+    case block.terminator when invoke(op) then
+      case op when scope_publish(place) then
+        case place when owned_storage(read) then
+          for j = 1, #block.instructions do
+            if block.instructions[j].outputs[1] == read then
+              case block.instructions[j].op when global_read(_, name) then published = name == "s" end
+            end
+          end
+        end
+      end
+    end
+  end
+  test.assert(published, "module scope publication lost its owner read")
 end
 
 function test_headerless_entry(_: test.Context)

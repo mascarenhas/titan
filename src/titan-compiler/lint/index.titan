@@ -147,7 +147,7 @@ local function Index:block(block: checker.Block?)
       self:block(body)
       if handler then self:block(handler.body) end
       self:block(cleanup)
-    when publish(storage, body) then self:place(storage, false, statement.span); self:block(body)
+    when publish(place, _, body) then self:place(place, false, statement.span); self:block(body)
     when adopt(token, body, handler, refused) then
       self:expression(token); self:block(body); self:block(handler.body); self:block(refused)
     end

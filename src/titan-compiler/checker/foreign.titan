@@ -279,6 +279,7 @@ local function ForeignUnit:finish(state: State)
     const fn = self.copies[i]
     self.raw[#self.raw + 1] = fn
     for j = 1, #fn.calls do self:select(fn.calls[j], state.module.name) end
+    for j = 1, #fn.entries do state:require_entry(fn.entries[j].module, types.Export.raw(fn.entries[j])) end
     for j = 1, #fn.questions do state:question(fn.questions[j]) end
     state:prototype_layouts(fn.symbol:prototype(), fn.span)
     i = i + 1

@@ -688,8 +688,8 @@ invoker below is the ABI 2 implementation of the same rules.
 
 * **Publication (`StatPublish`):** `checker/statements.lua` restricts
   `in <scope>` to a live, mutable `Ast.ExpVar` naming either a mutable
-  `titan_scope` local (`Type.CStruct`), an `owned *titan_scope` local/field
-  (`Type.COwned`), or an embedded record field (`_nominal_storage.kind == "fixed_aggregate"`),
+  `titan_scope` local (`Type.CStruct`), an `owned *titan_scope` local, module
+  variable or field (`Type.COwned`, `const` or not), or an embedded record field (`_nominal_storage.kind == "fixed_aggregate"`),
   rejecting raw `foreign *titan_scope` pointers, `const` storage, and
   temporaries. It wraps the published block in a synthesized `StatTry` whose
   `finallyblock` holds `Ast.StatScopeOp("retract", publish)`.

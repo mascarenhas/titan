@@ -160,7 +160,7 @@ Two built-in opaque C types (requiring no `foreign import` in Titan, and also de
 
 ### Publishing a state scope (`in <scope> do ... end`)
 
-In ordinary Titan code, `in <scope> do ... end` publishes the current Lua state through `scope`—which must name a mutable `titan_scope` local, an `owned *titan_scope` variable/field, or an embedded record field (raw `foreign *titan_scope` pointers, `const` storage, and temporaries are rejected)—for the dynamic extent of the block, and retracts it (clearing `scope.token` if it still holds that publication) on every exit, including `return`, `break`, and `raise`:
+In ordinary Titan code, `in <scope> do ... end` publishes the current Lua state through `scope`—which must name a mutable `titan_scope` local, an `owned *titan_scope` local, module variable, or field (a `const` owner too: it is never rebound, and the storage it owns stays mutable), or an embedded record field (raw `foreign *titan_scope` pointers, `const` scope storage, and temporaries are rejected)—for the dynamic extent of the block, and retracts it (clearing `scope.token` if it still holds that publication) on every exit, including `return`, `break`, and `raise`:
 
 ```text
 local scope = foreign titan_scope.new()
