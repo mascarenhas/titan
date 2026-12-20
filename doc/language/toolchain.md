@@ -71,7 +71,7 @@ least one module name is required unless you pass `--print-root`,
 | Option | Meaning |
 | --- | --- |
 | `--coverage` | Instrument selected native Titan modules with built-in relaxed-atomic LLVM line counters and emit reports on normal exit (rejected on `--target browser`). |
-| `--coverage-module GLOB` | Select logical modules matching `GLOB` (`*`, `?`, repeatable); defaults to all non-installed source modules without `test_*` functions. Requires `--coverage`. |
+| `--coverage-module GLOB` | Select logical modules matching `GLOB` (`*`, `?`, repeatable); modules defining top-level `test_*` functions are always excluded even if matched. Defaults to all non-installed source modules without `test_*` functions. Requires `--coverage`. |
 | `--coverage-format FMT` | Emit an additional report format alongside `coverage.gcov`: `html` (`coverage.html`), `lcov` (`coverage.info`), or `cobertura` (`coverage.xml`). Repeatable; requires `--coverage`. |
 | `--coverage-root DIR` | Strip `DIR` when formatting relative source paths in LCOV, Cobertura, and HTML reports. Requires `--coverage`. |
 | `--coverage-output DIR` | Directory where coverage reports are written. Requires `--coverage`. |
@@ -895,7 +895,7 @@ stdout clean for `--print-root`, `--print-c-objects`, and
 
 | Mode | Selection | Stderr output |
 | --- | --- | --- |
-| Live | Default when stderr is a TTY, `TERM` is not `dumb`, and `MAKEFLAGS` does not advertise a GNU Make jobserver | Interactive spinner and status rows showing per-module phases (`checking`, `lowering`, `compiling`) and link phases (`linking`, `optimizing`), using UTF-8 glyphs on UTF-8 Unix locales (ASCII on Windows or non-UTF-8 locales) and ANSI color unless `NO_COLOR` is set. |
+| Live | Default when stderr is a TTY, `TERM` is not `dumb`, and `MAKEFLAGS` does not advertise a GNU Make jobserver | Interactive spinner and status rows showing per-module phases (`checking`, `lowering`, `compiling`) and link phases (`linking`, `optimizing`), using UTF-8 glyphs on UTF-8 Unix locales (ASCII on Windows or non-UTF-8 locales) and ANSI color unless `NO_COLOR` is nonempty. |
 | Plain | Default when stderr is not a TTY, `TERM=dumb`, under a GNU Make jobserver, or with `-v` / `--verbose` | Line-oriented progress (`-v` adds `compiled`, `reused`, `checked`, and `published` lines). |
 | Quiet | `-q` / `--quiet` | Diagnostics and native tool output only. |
 
@@ -908,6 +908,7 @@ Pass `--coverage` on a native `--test` or `--exe` build (or `-c` for separate
 `.coverage/` object files):
 
 ```sh
+# Assumes app.tests imports at least one non-test app.* module (for example app.core)
 titanc --test --incremental --coverage \
   --coverage-module 'app.*' \
   --coverage-root "$PWD" \
@@ -918,17 +919,22 @@ titanc --test --incremental --coverage \
 ```
 
 - **Instrumented modules:** `--coverage-module GLOB` selects logical module
-  names with `*` and `?` (repeatable). When omitted, Titan instruments every
-  non-installed source module in the build graph that defines no `test_*`
-  functions. Synthetic runner modules (`titan.test.runner`,
-  `titan.coverage.runner`) are never instrumented.
+  names with `*` and `?` (repeatable). Modules defining top-level `test_*`
+  functions and synthetic runner modules (`titan.test.runner`,
+  `titan.coverage.runner`) are **always excluded**, even when matched by an
+  explicit `--coverage-module` glob (so `app.tests` in the example above must
+  import at least one matching non-test `app.*` module, or selection fails as
+  empty). When `--coverage-module` is omitted, Titan instruments every
+  non-installed source module in the build graph without `test_*` functions.
 - **Separate objects:** coverage-instrumented objects are written under a
   `.coverage/` sibling directory so plain and instrumented builds never collide
   in the same `--output` tree.
-- **Reports:** every normal run writes `coverage.gcov` to `--coverage-output`
-  (printing the covered/executable line summary to stdout) and emits any
-  requested `--coverage-format` companions: `coverage.info` (`lcov`),
-  `coverage.xml` (`cobertura`), and `coverage.html` (`html`). Legacy
+- **Reports:** coverage reports are emitted **only when the test or program
+  exits with status `0`** (nonzero exits return immediately without writing
+  reports). On exit status `0`, Titan writes `coverage.gcov` to
+  `--coverage-output` (printing the covered/executable line summary to stdout)
+  and emits any requested `--coverage-format` companions: `coverage.info`
+  (`lcov`), `coverage.xml` (`cobertura`), and `coverage.html` (`html`). Legacy
   `--coverage-backend`, `--coverage-gcov`, and `--coverage-gcovr` flags are
   removed.
 - **Browser target:** `--coverage` is native-only and rejected with

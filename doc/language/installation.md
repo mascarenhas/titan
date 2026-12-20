@@ -131,10 +131,23 @@ layout.
 
 ### From a Git checkout
 
-From a Git checkout (after `git submodule update --init --recursive`), build
-Lua 5.5.1 and LuaRocks into your prefix, then build and install Titan with
-`luarocks make titan-0.7.0-1.rockspec` (or install from a packed release
-`titan-0.7.0-1.src.rock`):
+There are two ways to build Titan 0.7.0 from source:
+
+1. **Packed release source rocks (recommended on Linux, macOS, and Windows):**
+   `titan-0.7.0-1.src.rock` and `titan-browser-0.7.0-1.src.rock` (installed via
+   `luarocks install titan` / `luarocks install titan-browser` or from local
+   `.src.rock` archives) embed the verified `bootstrap/verified/` portable seed,
+   pinned `SEED_SHA256` lock, and C dependency tarballs, so they build offline
+   with no separate bootstrap step.
+2. **A bare Git checkout:** Git tracks only the minimal S1 bootstrap sources
+   (`bootstrap/s1/`), never the compiled `bootstrap/verified/` bundle or
+   downloaded `distfiles/`. On Linux x64 (with LLVM/Clang 23.1, LLD, `wasi-sdk`
+   34, Binaryen 133, and Node 26+ configured), run the out-of-tree 7-stage
+   bootstrap (`make bootstrap-full`) into an external temporary workspace, copy
+   and verify `bootstrap/verified/`, and pass its `SEED_SHA256` lock to
+   `make all` / `make install` (on macOS or Windows, supply a verified
+   `bootstrap/verified/` bundle + `SEED_SHA256` + `make distfiles` instead, as
+   in `.github/workflows/ci.yml`):
 
 <!-- doc-check: setup=checkout -->
 ```sh
@@ -143,8 +156,16 @@ cd titan
 export PREFIX="$HOME/.local/titan/my-project"
 make lua PREFIX="$PREFIX"
 export PATH="$PREFIX/bin:$PATH"
-make luarocks
-luarocks make titan-0.7.0-1.rockspec
+make luarocks luarocks-deps luarocks-browser-deps PREFIX="$PREFIX"
+make bootstrap-distfiles PREFIX="$PREFIX"
+work="$(mktemp -d)"
+make bootstrap-full BOOTSTRAP_PATH="$PATH" BOOTSTRAP_WORK="$work/proof" BOOTSTRAP_DISTFILES="$PWD/distfiles"
+rm -rf bootstrap/verified && mkdir -p bootstrap/verified
+cp -a "$work/proof/verified/." bootstrap/verified/
+export SEED_SHA256="$(node -p 'JSON.parse(require("fs").readFileSync("bootstrap/verified/proof.json","utf8")).manifest')"
+node scripts/seed_integrity.mjs verify bootstrap/verified/bundle bootstrap/verified/manifest.json "$SEED_SHA256"
+make all PREFIX="$PREFIX" SEED_SHA256="$SEED_SHA256"
+make install PREFIX="$PREFIX"
 ```
 
 - `make lua` selects `linux-readline` on Linux, `macosx` on macOS, and `linux`
@@ -154,11 +175,10 @@ luarocks make titan-0.7.0-1.rockspec
 - `make lua` and `make luarocks` skip rebuilding if `$PREFIX/bin/lua` or
   `$PREFIX/bin/luarocks` already exists. Clean Lua's objects and remove the
   installed binary before rebuilding Lua with different flags or tools.
-- A release source rock carries a pinned `SEED_SHA256` lock authenticating its
-  embedded portable bootstrap compiler (`bootstrap/verified/bundle/`). To
-  reproduce the full 7-stage offline bootstrap and pack fresh source rocks
-  from a checkout, see `scripts/abi3.mk` (`bootstrap-full` / `bootstrap-check`)
-  and `scripts/pack_source_rocks.mjs`.
+- `BOOTSTRAP_WORK` must be a nonexistent path outside the Git checkout;
+  `make bootstrap-update` is an optional separate target for exporting the
+  verified bundle to another external directory. To pack release `.src.rock`
+  archives from the verified bundle, see `scripts/pack_source_rocks.mjs`.
 
 ### OpenSSL
 
@@ -258,14 +278,16 @@ export BINARYEN_ROOT=/path/to/binaryen-version_133
 luarocks install titan-browser
 ```
 
-From a Git checkout (with `WASI_SDK_PATH`, `BINARYEN_ROOT`, and Node 26+ on
-`PATH`), build and publish the browser Lua library and ABI 3 browser SDK into
-`$PREFIX`:
+From a seeded Git checkout (with `bootstrap/verified/`, `SEED_SHA256`,
+`luarocks-browser-deps`, `WASI_SDK_PATH`, `BINARYEN_ROOT`, and Node 26+
+configured), build and publish the ABI 3 browser SDK into `$PREFIX`
+(`bootstrap_sdk.mjs` builds the browser Lua archive via `scripts/lua_browser.sh`
+inside its own isolated base; `make lua-browser` is also available as an
+optional standalone target):
 
 <!-- doc-check: run -->
 ```sh
-make lua-browser PREFIX="$PREFIX"
-make browser-sdk PREFIX="$PREFIX"
+make browser-sdk PREFIX="$PREFIX" SEED_SHA256="$SEED_SHA256"
 make install-browser-sdk PREFIX="$PREFIX"
 ```
 

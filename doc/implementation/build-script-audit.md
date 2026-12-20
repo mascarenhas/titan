@@ -243,9 +243,8 @@ entrypoint.
 
 Both recipes, the fixed-fixture rule below, and the `titan-stdlib-test-run` and
 `titan-stdlib-test-run-parallel` environments set `TITAN_ROOT` to
-`TITAN_TEST_INSTALL_ROOT`, the installation that `TEST_LUA` resolves (shell
-quoting omitted above). `TITAN_TEST_COMPILER_ENV` itself carries no root,
-because it also reaches Busted. See [native SDK
+`TITAN_TEST_INSTALL_ROOT`, the installation that `TEST_TITANC --print-root`
+resolves (shell quoting omitted above). See [native SDK
 selection](test-runner.md#native-sdk-selection).
 
 `test.tests` is passed explicitly first so it remains the default executable
@@ -363,9 +362,7 @@ contain `n`, `q`, or `t`; neither is mistaken for a mode.
 
 Because each Titan build target invokes a single `titanc` coordinator that owns
 its module graph and `-j$(TITAN_JOBS)` slot ledger, `Makefile` does not recurse
-into Make sub-graphs to seed a jobserver pool for standalone `stdlib` or
-`titan-stdlib-test-build` invocations. Pool seeding in Make is used only by the
-mixed Busted/native test launcher (`spec/support/run_parallel_compiler_tests.sh`).
+into Make sub-graphs to seed a jobserver pool for standalone SDK or test builds.
 
 GNU Make before 4.2, including macOS's stock 3.81, never shows a job count in
 `MAKEFLAGS`, so a recipe cannot tell `make -j1` from plain `make`. The Makefile

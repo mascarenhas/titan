@@ -190,7 +190,7 @@ make test                                              # run the full ABI 3 lint
 make compiler-lint compiler-browser-lint               # strict all-rules lint for compiler, tools, and spec/compiler/titan/
 make compiler-test TITAN_FILTER='^compiler_tests[.]'   # build and run portable ABI 3 compiler tests
 make compiler-ffi-test                                 # run checker/TIR FFI (4 host×target cells) and Clang bridge harnesses
-make compiler-cli-test TITAN_CLI_SHARD=all             # run all 19 migrated M4 ABI 3 CLI harnesses (or batches|toolchain|browser)
+make compiler-cli-test TITAN_CLI_SHARD=all             # run migrated M4 ABI 3 CLI harnesses (batches|toolchain|browser; set TITAN_WASM_LLVM_WORKER to run #19 check_playground_sdk.mjs)
 make titan-stdlib-test                                 # build and run the native stdlib aggregate
 make titan-stdlib-test-run TITAN_FILTER='^ssl[.]tests[.]' # reuse its built executable
 make titan-stdlib-browser-test                         # browser stdlib image under Node and Chromium (wasi-sdk, Binaryen, browser SDK)
@@ -203,10 +203,9 @@ enforcing zero dropped modules across `spec/support/compiler_test_modules.mk`).
 Canonical full runs must start without ambient `ROCKS_TREE`, `TITAN_ROOT`,
 `TITANC`, `TITAN_PATH_0_7`, `TITAN_PATH`, `TITAN_TARGET`, `TITAN_TARGET_PACK`,
 or `TITAN_BROWSER_SDK`; clear Lua path overrides (`LUA_PATH`, `LUA_CPATH`,
-`LUA_PATH_5_5`, `LUA_CPATH_5_5`) for manual prefix-tool invocations too. Make
-sets its own `TITAN_ROOT` for the test suites (the SDK that `TEST_LUA`
-selects); that is not a reason to inherit one. See the workflow for focused
-overrides.
+`LUA_PATH_5_5`, `LUA_CPATH_5_5`) for manual prefix-tool invocations too. Make sets its own `TITAN_ROOT` for the test suites (the SDK that
+`TEST_TITANC --print-root` selects); that is not a reason to inherit one. See
+the workflow for focused overrides.
 
 Treat shared runtime archives, providers, the support module, and native
 dependencies as Make-owned read-only inputs during compiler fixtures. Never

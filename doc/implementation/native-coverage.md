@@ -11,11 +11,12 @@ Python** at compile time or run time.
 ## Direct execution and reports
 
 1. **Module selection (`build/coverage.titan:select_coverage`):**
-   - `--coverage` instruments every non-installed source module in the build
-     graph that defines no `test_*` functions, or every source module matching
-     one or more `--coverage-module GLOB` patterns (`*` and `?` whole-name
-     matching, excluding synthetic runners `titan.test.runner` and
-     `titan.coverage.runner`). An empty selection fails with
+   - `coverage_selected` (`build/coverage.titan:96–100`) **always excludes**
+     modules defining top-level `test_*` functions and synthetic runners
+     (`titan.test.runner`, `titan.coverage.runner`), even when matched by an
+     explicit `--coverage-module GLOB` pattern. Among remaining modules,
+     `--coverage-module` selects by `*`/`?` whole-name glob; when omitted, all
+     non-installed source modules are selected. An empty selection fails with
      `CoverageSelection`.
    - `--coverage` is rejected on `--target browser` (`CoverageTarget`) and
      requires a test executable, standalone executable, or `-c` compile-only
@@ -45,13 +46,15 @@ Python** at compile time or run time.
      `titan.test.runner` (for `--test`) or a synthetic `titan.coverage.runner`
      wrapper (for standalone `--exe`) using ordinary `titan.fs`, `titan.os`,
      `titan.async`, `titan.path`, and `titan.string`.
-   - On clean exit (`status == 0`), the reporter snapshots every registered
-     reader, aggregates counts per canonical source file and line in bytewise
-     sorted order, always writes `coverage.gcov` to `--coverage-output`, prints
-     the executable-line summary to stdout, and writes any requested
-     `--coverage-format` companions: `coverage.info` (`lcov`), `coverage.xml`
-     (`cobertura`), and `coverage.html` (`html`), relativizing paths against
-     `--coverage-root`.
+   - Coverage reports are written **only when the test runner or standalone
+     `main` exits with status `0`** (`build/coverage.titan:395`,
+     `build/test.titan:123`; nonzero exits skip report emission). On exit
+     status `0`, the reporter snapshots every registered reader, aggregates
+     counts per canonical source file and line in bytewise sorted order, always
+     writes `coverage.gcov` to `--coverage-output`, prints the executable-line
+     summary to stdout, and writes any requested `--coverage-format`
+     companions: `coverage.info` (`lcov`), `coverage.xml` (`cobertura`), and
+     `coverage.html` (`html`), relativizing paths against `--coverage-root`.
 
 ---
 

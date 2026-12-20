@@ -38,12 +38,17 @@ and run via `titanc --test` on both native and `--target browser`
 (`titan-browser-run`), alongside the live end-to-end verification harnesses
 (`scripts/check_*.mjs`).
 
-*(Historical 0.6 checkout-Makefile and Busted workflow commands below remain
-for transitional legacy lanes during migration:)*
-
-```sh
-luarocks make titan-0.7.0-1.rockspec
-```
+A bare Git checkout contains only `bootstrap/s1/` (not `bootstrap/verified/` or
+`distfiles/`), so running `make all` or `luarocks make titan-0.7.0-1.rockspec`
+without a verified seed and `SEED_SHA256` fails with `Missing seed lock`. To
+build from a bare checkout on Linux x64, run `make bootstrap-distfiles`, run
+`make bootstrap-full` into an external workspace outside the checkout, copy and
+verify `bootstrap/verified/`, export `SEED_SHA256`, and run `make all install`
+(and `make browser-sdk install-browser-sdk` for the browser SDK), as shown in
+[From a Git checkout](../language/installation.md#from-a-git-checkout).
+For release installs on Linux, macOS, or Windows, install the packed
+`titan-0.7.0-1.src.rock` and `titan-browser-0.7.0-1.src.rock` archives, which
+embed the verified bundle and pinned `SEED_SHA256` lock.
 
 Use a distinct prefix and source copy for each concurrent repository build. A
 worktree isolates checkout artifacts, including authored runtime/native
@@ -63,7 +68,7 @@ responsibilities](build-script-audit.md#lua-and-native-dependencies). Native
 dependency preparation and the `luv` compiler rock dependency need CMake, Perl,
 tar, curl or wget, and sha256sum or shasum. `CC`, `AR`, and `RANLIB` may be
 command strings; pass the same selected tools through Make, LuaRocks,
-installation checks, and consumer builds. `clang-format` is needed only for `titanc --pretty-print`.
+installation checks, and consumer builds.
 
 `PREFIX` owns Lua and LuaRocks; `ROCKS_TREE` owns the Titan rock, SDK, and
 standard provider and defaults to `PREFIX`. The supported developer layout sets
@@ -81,13 +86,13 @@ project-tree installation rather than trying to migrate it. See
 ## Choose the matching profile and command
 
 Unset ordinary build/install invocations select `production`. The repository
-test goals (`Makefile` `TITAN_TEST_GOALS`, the shared test scripts, and the
-Busted/CI wrappers) select `validation`, and without an explicit `PREFIX` a
-validation invocation uses the checkout's `.lua-validation` prefix instead of
-the prefix discovered on `PATH`. Keep production and validation prefixes
-separate rather than republishing another profile into an active SDK. The
-SDK records its profile in `etc/titan/build-profile`; inspect it and the
-effective compiler argv when recording evidence. Per-component optimization
+test goals (`Makefile` `TITAN_TEST_GOALS`) select `validation`, and without an
+explicit `PREFIX` a validation invocation uses the checkout's `.lua-validation`
+prefix instead of the prefix discovered on `PATH`. Keep production and
+validation prefixes separate rather than republishing another profile into an
+active SDK. Each installed pack records its profile in
+`lib/titan/0.7/build-profile` (and `lib/titan-browser/0.7/build-profile` for
+browser SDKs); inspect it when recording evidence. Per-component optimization
 levels, including the sanitizer domains, are specified in [build
 profiles](../language/toolchain.md#build-profiles); test-harness flag overrides are in the
 [test-runner profile contract](test-runner.md#validation-profile-and-isolated-sdks).
@@ -118,8 +123,8 @@ removed 0.6 `TITAN_EXTRA_*` overrides; other explicit build-policy inputs are
 caller-owned.
 
 That rule is about inherited user settings. Make deliberately sets
-`TITAN_ROOT` itself for the native suite's compiler and run commands, to the
-installation that `TEST_LUA` selects
+`TITAN_ROOT` itself for the test suites' compiler and run commands, to the
+installation that `TEST_TITANC --print-root` selects
 ([native SDK selection](test-runner.md#native-sdk-selection)). That pin keeps
 the suite on its own SDK; it does not make an ambient `TITAN_ROOT` safe to carry
 into a canonical run.
@@ -142,7 +147,7 @@ runtime code that writes the stack through Lua internals is not checked.
 | `make compiler-test` / `make compiler-posix-test` / `make compiler-host-test` | Build and run the portable, POSIX, and Linux-host native ABI 3 compiler test executables (`TITAN_FILTER` filters cases). |
 | `make compiler-browser-test` / `make compiler-browser-gates-test` | Build and run the portable compiler tests under Node 26 JSPI (`titan-browser-run`) and the browser-SDK/WASI/DTS/Chrome compiler gates. |
 | `make compiler-ffi-test` | Run `scripts/check_frontend_ffi.mjs` (checker + `--tir`, all 4 host × target cells) and `scripts/check_clang_bridge.mjs`. |
-| `make compiler-cli-test [TITAN_CLI_SHARD=all\|batches\|toolchain\|browser]` | Run the 19 migrated M4 ABI 3 CLI harnesses (`all` or one CI shard). |
+| `make compiler-cli-test [TITAN_CLI_SHARD=all\|batches\|toolchain\|browser]` | Run the migrated M4 ABI 3 CLI harnesses (`all` or one CI shard; skips #19 `check_playground_sdk.mjs` unless `TITAN_WASM_LLVM_WORKER` is set, or fails under `TITAN_REQUIRE_PLAYGROUND_SDK=1`). |
 | `make runtime-check` / `make sanitizer-test` | Run ABI 3 C runtime, reflection, target-pack, and Clang bridge verifiers, or the ASan+UBSan-instrumented runtime suites. |
 | `make titan-stdlib-test` | Build the aggregate native stdlib suite, then run it with `titan-stdlib-test-run-parallel`, or with `titan-stdlib-test-run` when `TITAN_FILTER` is set. |
 | `make titan-stdlib-test-build` | Build the native test aggregate and its fixtures in one `TITAN_JOBS` pool. |
@@ -154,7 +159,7 @@ runtime code that writes the stack through Lua internals is not checked.
 | `make titan-stdlib-browser-test` | Build all browser-portable stdlib owners into one `--target browser --test` image, check closure and import allowlist via `scripts/check_browser_gate.lua`, run `browser-stdlib-audit`, and run under `TITAN_BROWSER_TEST_ENGINES` (default `node chromium`). |
 | `make titan-stdlib-lint` / `make titan-stdlib-browser-lint` | Lint the native or browser standard library and `spec/stdlib/titan` roots with `TITAN_LINT_FLAGS` (`--lint-enable=all --lint-deny=warnings --lint-deny=hints`); browser lint verifies full coverage via `scripts/check_browser_gate.lua lint-roots`. |
 | `make bootstrap-full` / `make bootstrap-check` / `make pack-source-rocks` | Run or verify the offline 7-stage ABI 3 fixed-point bootstrap proof and pack/audit `titan-0.7.0-1.src.rock` and `titan-browser-0.7.0-1.src.rock`. |
-| `make playground-sdk` / `make playground-provider` | Build the offline ABI 3 browser playground bundle (`scripts/playground_sdk.mjs`: `titanc.wasm.gz`, `llvm-worker.wasm.gz`, `titan.a.gz`, `stdlib_catalog.bin`, `dts-bundle.lua`, `link-plan.json`) or an extra lock-authenticated provider package. |
+| `make playground-sdk` / `make playground-provider` | Build the offline ABI 3 browser playground bundle (requires a **validation** browser SDK, `WASI_SDK_PATH`, and `TITAN_WASM_LLVM_WORKER` or `TITAN_WASM_LLVM_BUILD` unless staged in the SDK) or an extra lock-authenticated provider package. |
 | `lua -E spec/browser/build-delivery.lua OUT`, then `"$TITAN_NODE" spec/fixtures/browser_delivery/hosted.mjs --engine chromium --root OUT` | Build the browser chapter's complete application by its documented commands, then load it with `http-dev-server` in Playwright or under Node (`titan-browser-run --engine node --root OUT --js-test OUT/dod.test.mjs`). |
 | `lua scripts/doc_check.lua --clean-checkout --workspace WS --checkout "$PWD" --vite-root DIR doc/language/installation.md doc/language/browser-target.md` | Clean-checkout documentation gate: clone committed `HEAD`, install into `WS/prefix`, then run both chapters' marked commands. Needs `wasi-sdk` 34, Binaryen `version_133`, Node 26, Lua 5.4+, and absolute paths (`WS` must not exist). |
 | `lua -E spec/browser/build-records.lua OUT`, then `"$TITAN_NODE" spec/fixtures/browser_records/collect.mjs --sdk "$PREFIX/lib/titan-browser/0.7" --images OUT --app APP --engines node,chromium --out FILE` | Collect the [records](browser-target.md#records) for an installation (`--measure` selects a subset of sizes, startup, memory, and recursion). |
@@ -178,25 +183,12 @@ across processes on macOS requires GNU Make 4.4 or later's FIFO jobserver.
 
 Because `titanc --incremental` certifies source objects, `--c-source` helpers,
 and final links by content and semantic interface digests rather than installed
-file timestamps or inodes, an identical `luarocks make --force` reinstall
-(which republishes the compiler, SDK headers, and standard provider with fresh
-mtimes and inodes) followed by `make titan-stdlib-test-build` or `make
-titan-native-coverage-build` performs zero module, helper, runner, or
-entrypoint compilations and zero links. With `TITAN_VERBOSE=1` (`-v`), `titanc`
-reports `Titan object hit <mod>: <object>`, `Titan native hit <source>`, and
-`Titan link hit <target>` on stderr (or `Titan (object|native|link) miss ...`
-with the miss reason; `-E` preprocessing probes for preamble and `--c-source`
-certification still run and are not object compilations):
-
-```sh
-make titan-stdlib-test-build
-luarocks make --force titan-0.7.0-1.rockspec
-make titan-stdlib-test-build TITAN_VERBOSE=1 2>&1 | tee /tmp/native-identical-reinstall.log
-grep -Eq '^Titan object hit ' /tmp/native-identical-reinstall.log
-grep -Eq '^Titan native hit ' /tmp/native-identical-reinstall.log
-grep -Eq '^Titan link hit ' /tmp/native-identical-reinstall.log
-! grep -Eq '^Titan (object|native|link) miss |os_process_host_child[.]c' /tmp/native-identical-reinstall.log
-```
+file timestamps or inodes, republishing an identical SDK (`make all install
+PREFIX="$PREFIX" SEED_SHA256="$SEED_SHA256"` or reinstalling an identical
+packed `titan-0.7.0-1.src.rock`, which refreshes mtimes and inodes) followed by
+`make titan-stdlib-test-build` or `make titan-native-coverage-build` reuses
+every certified module object, `--c-source` object, and final link without
+recompiling or relinking.
 
 `titanc` accepts dotted module names, not file paths. Use its
 [CLI reference](driver.md#the-titanc-command-line) for provider/standalone

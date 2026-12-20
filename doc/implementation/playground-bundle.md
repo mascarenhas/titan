@@ -13,8 +13,13 @@ dependencies.
 ## Building the bundle
 
 `make playground-sdk` (defined in `scripts/browser.mk`, delegating to
-`scripts/playground_sdk.mjs` and `scripts/playground_llvm_worker.mjs`) builds
-and verifies the bundle into `PLAYGROUND_OUT` (default `out/playground`):
+`scripts/playground_sdk.mjs` and `scripts/playground_llvm_worker.mjs`) requires
+a **`validation`-profile browser SDK**, `WASI_SDK_PATH`, and an explicit
+`TITAN_WASM_LLVM_WORKER` (prebuilt `llvm-worker.wasm`) or
+`TITAN_WASM_LLVM_BUILD` (staged WASI LLVM build tree) unless `llvm-worker.wasm`
+is already staged inside the browser SDK
+(`scripts/playground_sdk.mjs:1310–1318,1381–1385`), and builds and verifies the
+bundle into `PLAYGROUND_OUT` (default `out/playground`):
 
 1. **Compiler runner (`titanc.wasm.gz`, `titanc.runner.mjs`, `titanc.runner.worker.mjs`, `titanc.mjs`):**
    - Compiles the self-hosted playground runner against the 27-module browser
@@ -32,8 +37,9 @@ and verifies the bundle into `PLAYGROUND_OUT` (default `out/playground`):
      LLVM 23.1.7 + `lldWasm` archive closure (asserting zero `libclang`, zero
      x86/AArch64 backends, zero ELF/COFF/MachO linkers, and zero
      `LLVMParseIRInContext` text-IR parser).
-   - Compresses to `llvm-worker.wasm.gz` (`~9.48 MiB` gzipped, well under the
-     `25 MiB` static-host cap; built and cached in CI by `build-wasm-llvm`).
+   - Compresses to `llvm-worker.wasm.gz` (`~9.04 MiB` / `~9.48 MB` gzipped,
+     well under the `25 MiB` static-host cap; built and cached in CI by
+     `build-wasm-llvm`).
    - `titan-runtime/playground/llvm_worker.mjs` implements the minimal in-memory
      WASI preview1 filesystem (an immutable `mounted` SDK/provider layer plus a
      fresh per-`link()` ephemeral workspace layer that is discarded on every
@@ -79,7 +85,9 @@ compile modules with `titanc --no-source-records` so private `.titan.source`
 
 - Downstream browser images and link-only consumers resolve every exported type,
   signature, layout, and doc comment from `stdlib_catalog.bin` / provider
-  catalogs and link the `.a.gz` archive directly inside `llvm-worker.wasm`.
+  catalogs, decompress the `.a.gz` transport asset to raw `.a` bytes, and mount
+  and link the decompressed `.a` archive inside `llvm-worker.wasm`
+  (`scripts/playground_smoke.mjs:59,243`).
 - Omitting private incremental source records shrinks archive size and removes
   host-specific canonical source paths from redistributable bundles.
 - Extra playground provider packages carry a canonical lock object checked by

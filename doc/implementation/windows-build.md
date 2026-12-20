@@ -92,12 +92,11 @@ On all three platforms, LuaRocks installs `luv` for the compiler's worker and
 subprocess transport; its ordinary LuaRocks build uses CMake and a bundled
 libuv independently of Titan's stdlib libuv.
 
-Plain `luarocks test` builds and runs the complete native stdlib suite first,
-then every retained runtime/packaging, stdlib-dependent compiler, and
-compiler/language spec file once, per file, in private NTFS checkout copies.
-Windows defaults to four concurrent Busted workers under native Job Objects;
-see [test ownership and keep-going](#test-ownership-and-keep-going) and [Busted
-partitions](test-runner.md#busted-partitions).
+`mingw32-make -f Makefile.win test` / `rock-test` runs the ABI 3 compiler test
+suite (`compiler-test`) and native stdlib aggregate (`titan-stdlib-test`) on
+local NTFS with zero Busted dependencies; see
+[test ownership and keep-going](#test-ownership-and-keep-going) and
+[compiler and stdlib test partitions](test-runner.md#compiler-and-stdlib-test-partitions).
 
 ## Native build parallelism
 
@@ -136,8 +135,8 @@ and these scripts, while marking its compiler and test wrapper recipes
 `titan-native-coverage-build`, `rock-test`) with `+` and
 `RECURSIVE_WRAPPER_GUARD` so `make -n`, `-q`, and `-t` do not launch compilers
 or tests. The Lua, libbacktrace, and bundled OpenSSL builds stay at `-j1`.
-Busted compiler workers set their own bounds; see [Busted
-partitions](test-runner.md#busted-partitions).
+Compiler and stdlib test partitions are documented in
+[compiler and stdlib test partitions](test-runner.md#compiler-and-stdlib-test-partitions).
 
 Splitting a large generated module into several translation units is opt-in on
 Windows: `driver.default_c_parts` returns 1 there, so the standard provider
@@ -1110,20 +1109,13 @@ and the target fails when either phase failed.
 The native aggregate runs as one serial process here; the Unix parallel owner
 groups are not used, because this workspace owns one supervisor, log, SDK copy,
 and scratch tree. Its build still compiles up to `TITAN_JOBS` (default four)
-generated-C objects at once. The Busted phase plans every classified spec file
-per file with the shared timing dataset, like Unix: the exclusive files run
-first and alone, then `TITAN_ROCK_TEST_JOBS` ordinary workers (default four)
-share the FIFO scheduler, so the exclusive files' explicit native job bounds
-never multiply with another active worker. Each worker records one result per
-file and continues after a failed file, and the supervisor preserves the
-worker's complete native exit status; see [Busted
-partitions](test-runner.md#busted-partitions).
+objects at once; see
+[compiler and stdlib test partitions](test-runner.md#compiler-and-stdlib-test-partitions).
 
 The [hosted Windows workflow](continuous-integration.md#windows-native-lane)
-runs the retained Busted files and native aggregate in a native cell, with
-the compiler and installed-stdlib integration files in a separate compiler
-cell with four isolated ordinary workers.
-The runner still uses the same NTFS and Job Object boundaries.
+runs `compiler-lint`, `compiler-browser-lint`, `compiler-test`,
+`titan-stdlib-test`, `titan-stdlib-browser-lint`, `titan-stdlib-browser-test`,
+and the browser runner/loader/VFS suites inside MSYS2 CLANG64 on local NTFS.
 
 ### Portable compiler fixtures
 

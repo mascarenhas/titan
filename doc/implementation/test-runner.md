@@ -658,141 +658,27 @@ more contention. The CI sanitizer gates stay serial
 logs, root lists, and scratch paths inside the one workspace, so Windows runs
 of one workspace must stay sequential.
 
-### Busted partitions
+### Compiler and stdlib test partitions
 
-`make busted-test`, `luarocks test` (the rockspec `test` command) and Windows
-`rock-test` all enter `spec/support/run_rock_tests.sh`. An exact unfiltered
-run, with no `BUSTED_FILTER` and no appended Busted arguments, hands every
-classified spec file to `spec/support/run_parallel_compiler_tests.sh`. A Busted
-filter or appended Busted argument selects the ordinary single-process route; a
-Titan-only filter leaves the partitioned run enabled.
+Titan 0.7.0 runs **zero Busted** and **zero LuaCov** suites. Compiler tests
+under `spec/compiler/titan/compiler_tests/` are partitioned in
+`spec/support/compiler_test_modules.mk` (audited by
+`make compiler-test-inventory` so zero modules are dropped) into portable
+native/browser tests (`compiler-test`, `compiler-browser-test`), POSIX tests
+(`compiler-posix-test`), Linux host ELF/DSO/installer tests
+(`compiler-host-test`), browser-SDK/WASI/DTS/Chrome gates
+(`compiler-browser-gates-test`), dedicated FFI/Clang harnesses
+(`compiler-ffi-test`), and 3-shard ABI 3 CLI harnesses (`compiler-cli-test`,
+`TITAN_CLI_SHARD=batches|toolchain|browser`).
 
-`spec/support/ci_compiler_test_groups.txt` (schema `titan-busted-timings-v2`) is
-the timing dataset. Its header records host, profile, date, and compiler; each
-row names one discovered `spec/**/*_spec.lua` file, its domain, its measured
-local validation seconds, and an optional covered-seconds column
-(`ci_covered_seconds`; `-` falls back to the local value). Despite the column
-name, it holds Linux CI covered+stress durations only in `compiler` rows. In
-`stdlib` rows it holds same-host serial four-CPU LuaCov diagnostic seconds of
-the CI step's files, not a CI run, and `retained` rows leave it `-`. The
-optional `windows_uncovered_seconds` column records hosted CLANG64
-validation timings without coverage. The Windows compiler shards fall back
-to local validation seconds for files not yet measured on Windows. The
-`retained` domain is the runtime/packaging set
-(`Makefile` `STDLIB_BUSTED_TESTS`, `Makefile.win`
-`TITAN_ROCK_TEST_STDLIB_SPECS`), `stdlib` is
-`spec/support/ci_stdlib_compiler_test_files.txt`, and everything else is
-`compiler`. `spec/libuv_build_spec.lua` asserts that the two retained lists are
-equal and that the retained, stdlib, and stress domains each match their
-declaring list, so adding such a spec needs no re-pinned count.
-`spec/support/compiler_test_groups.lua` validates the complete
-classified union: a missing, stale, duplicate, or cross-domain row, or an
-unlisted `#stress` file, fails before any test starts. It plans any positive
-worker count with deterministic longest-processing-time assignment (heaviest
-file first, ties by path, to the least-loaded worker); each worker runs its
-files in path order. No shard identity is stored. Add a measured row with every
-new spec file and remeasure rows when costs change materially.
-
-Compiler integrations that import standard-library modules belong to the
-installed-stdlib domain and consume the installed provider. For example,
-`spec/coder/split_units_spec.lua` uses transfer, protobuf, and reflection, and
-`spec/coder/unions_stdlib_spec.lua` tests generated payload readers through
-reflection. Compiler-only union cases remain in `spec/coder/unions_spec.lua`.
-The shared-provider helpers `helpers.build_so_chain` and `check_against_so`
-link only the root module and reject dependencies resolved from source or
-static archives.
-CI runs the installed-stdlib files only after installing the standard provider;
-local Unix and Windows unfiltered runs still schedule each file exactly once
-through the same per-file inventory.
-
-`EXCLUSIVE_SPECS` (`spec/support/compiler_test_groups.lua`) names the
-genuinely exclusive files: `spec/coder/parallel_compilation_spec.lua`,
-`spec/coder/jobserver_spec.lua`, `spec/coder/build_scheduler_spec.lua`, and
-the stdlib-domain `spec/coder/build_coordination_spec.lua`. They count
-overlapping real compiler processes against their own caps, drive real
-parent Make jobservers, or install process-global signal guards. They run
-alone in their own checkout copy after every ordinary worker and any
-overlapped native build have finished, with `MAKEFLAGS`, `MFLAGS`,
-`MAKELEVEL`, and `TITAN_JOBS` unset so each test sets its own caps; `titanc`
-would read an inherited `-j1` as a serial Make job policy. Every other file,
-including the retained and stdlib-compiler specs, is scheduled per file; there
-is no serial prefix. Those files write only their own checkout (for example
-`libuv-build/` or checkout-root fixtures) or private temporary SDK and staging
-trees, so all workers share the installed SDK read-only.
-
-`TITAN_ROCK_TEST_JOBS` (any positive integer) sets the number of ordinary
-workers, capped at the number of ordinary files. It defaults to four, or to
-three when the native build shares the pool (Unix `rock-test`): a fourth
-worker would wait for a slot while the build holds one. In calibration runs on
-a 24-thread Linux host with a cold native build, taken while seven spec files
-still failed (so only the comparison is meaningful), three workers finished
-`rock-test` about 12% sooner than four, while `busted-test` alone was about 7%
-faster with four. Each worker owns a private copy of the prepared checkout,
-`TMPDIR`, ccache scratch, and tagged log. It runs one Busted process per file
-with `MAKEFLAGS=-j1` and
-`TITAN_JOBS=1`, removes checkout-root generated artifacts between files,
-records one PASS or FAIL row per file, and continues after a failed file.
-`TITAN_SOURCE_GIT_ROOT` lets `rockspec_spec.lua` read the real checkout's Git
-inventory from its `.git`-less copy. The copies come from one snapshot of the
-prepared checkout that omits `.git`, `libbacktrace/.git`, `.lua`, and the
-selected `PREFIX` when that directory resolves inside the checkout. Tar reads
-exclusions as patterns, so a prefix whose checkout-relative name contains `*`,
-`?`, `[`, or a backslash is copied instead. Unix workers base their scratch on
-the caller's `TMPDIR`; Windows workers also get private TEMP/TMP below MSYS2's
-short `/tmp`, so nested fixture paths fit ordinary Win32 filename limits, and
-run under the native Job Object supervisor.
-
-A private `TMPDIR` does not make every temporary name private. On POSIX,
-Lua's `os.tmpname()` ignores `TMPDIR`: it creates a file from the fixed
-template `/tmp/lua_XXXXXX` with `mkstemp`. Both the spec helper
-`spec/support/temporary.lua` and the compiler's synchronous filesystem
-staging helpers (`fs.tmpname` in `build/stage.titan` and `build/link_cert.native.titan`) take their names from it,
-so concurrent Unix workers, local or in CI, also share the host's `/tmp`
-temporary-file namespace. `mkstemp` reserves each base name it returns, but a
-name that `temporary.name(suffix)` derives after removing that reservation is
-not reserved, so these names are not guaranteed collision-free.
-
-On Unix the ordinary workers are the targets of an ephemeral GNU Make
-3.81-compatible work graph with ASCII phony names, run with `-k` so every
-worker drains after a failure. The workers share one job pool with the
-optional native-aggregate build target. The launcher joins an inherited usable
-jobserver; otherwise it keeps an explicit `-j` word from `MAKEFLAGS`, including
-`-j1`; otherwise it seeds a fresh pool of `TITAN_JOBS` slots. The Makefile
-passes its four-slot default, except on GNU Make before 4.2, which cannot show
-`make -j1` ([Make job pool](build-script-audit.md#make-job-pool-and-titanc-recipes)):
-there it passes no `TITAN_JOBS` unless the user set one, and the launcher
-sizes the pool with one slot per worker plus one for the native build.
-Each Busted worker holds one slot. The native build target is ordered first;
-its `titan-stdlib-test-build` sub-make and `titanc` processes borrow the
-remaining slots. A four-slot budget therefore runs four units in total, not
-four Busted workers plus four compilers, and `TITAN_JOBS=8` alone never widens
-an inherited four-slot pool. On Windows the launcher keeps its FIFO scheduler:
-the exclusive shard runs first and alone, then the ordinary shards share
-`TITAN_ROCK_TEST_JOBS` slots, so the exclusive files' explicit native job
-bounds never multiply with another active shard.
-
-At the end the launcher requires exactly one result row for every planned
-file, prints `Per-file Busted summary: passed=... failed=... total=...` and one
-`FAILED spec file:` line per failure, and exits nonzero if any file, worker, or
-required row failed. HUP, INT, and TERM terminate the work graph, the native
-build, and every worker's process group, killing TERM-ignoring descendants
-after a short grace period, then remove the scratch tree. Local workers collect
-no LuaCov and never upload coverage.
-
-On Unix `rock-test` runs that partitioned Busted phase with the native
-aggregate build overlapped inside its pool, then the native phase:
-`titan-stdlib-test-run-parallel`, or the focused `titan-stdlib-test-run` leaf
-when `TITAN_FILTER` is set. The native run starts only after every Busted
-worker and the build have finished. A Busted failure does not suppress the
-native phase, a failed native build skips only the native run, and the target
-fails when either phase failed. A focused Busted run builds the aggregate
-afterwards instead. On Windows `rock-test` builds and runs the native aggregate
-first, then the Busted phase, and likewise reports both statuses. Both Windows
-Busted launchers (`run_rock_tests.sh` and the worker launcher in
-`run_parallel_compiler_tests.sh`) preload `luv` before Busted's per-file
-isolation. The library owns its native loop through its first module table, so
-that table must stay loaded while Busted restores `package.loaded` between
-files.
+On POSIX, note that Lua's `os.tmpname()` (used by `fs.tmpname` in
+`build/stage.titan` and `build/link_cert.native.titan`) ignores `TMPDIR` and
+uses `/tmp/lua_XXXXXX` via `mkstemp`, so concurrent Unix test runs share the
+host `/tmp` namespace for unconfigured temp paths. `make rock-test` and
+`make test` run `compiler-lint`, `compiler-test`, `compiler-posix-test`,
+`compiler-host-test` (Linux), `titan-stdlib-lint`, `titan-stdlib-test`, and
+(when the browser SDK is installed) the browser lint, compiler, FFI, stdlib,
+and Chrome gate suites.
 
 ### Parallel native aggregate runs
 

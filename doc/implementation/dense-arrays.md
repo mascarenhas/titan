@@ -49,9 +49,10 @@ In Titan 0.7.0, dense Arrays are implemented across `titan-runtime/titan.c`,
   returning the backing pointer.
 - **Element reads and writes:** Titan code checks element types at use sites
   (so generic `{T}` views over erased arrays unbox safely on read), and routes
-  mutations through dense Array runtime helpers (`titan_vector_init` and
-  `titan_vector_write` → `titan_array_set_stack` in
-  `titan-runtime/abi3_values.c:687–708`, which handle Lua GC write barriers).
+  mutations through dense Array runtime helpers in `titan-runtime/abi3_values.c`:
+  `titan_vector_init` writes initialized slots directly with `luaC_barrierback`,
+  and `titan_vector_write` delegates element stores through
+  `titan_array_set_stack` (`abi3_values.c:829–850`).
 - **Length:** Array `#a` reads the dense Array length directly without
   invoking Map `__len` metamethods
   ([Code generator: constructs](codegen-constructs.md#length)).

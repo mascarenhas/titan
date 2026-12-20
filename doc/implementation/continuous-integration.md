@@ -29,11 +29,11 @@ GitHub-hosted `ubuntu-24.04` runners:
 | `build-wasm-llvm` | — | 90 min | Restores or cross-compiles the minimal `wasm32-wasip1` LLVM 23.1.7 + `lldWasm` archive tree, links and audits `llvm-worker.wasm` (`scripts/playground_llvm_worker.mjs`), and uploads `playground-llvm-worker`. |
 | `test-linux-compiler` | `bootstrap-seed`, `build-sdk` | 45 min | Dual-host strict compiler lint (`compiler-lint`, `compiler-browser-lint`), `compiler-test-inventory` (0 dropped), `compiler-test`, `compiler-posix-test`, `compiler-host-test`, `compiler-ffi-test` (`check_frontend_ffi.mjs` + `check_clang_bridge.mjs`), `compiler-browser-test` (Node 26 JSPI), and `runtime-check`. |
 | `test-linux-compiler-cli` (matrix: `batches`, `toolchain`, `browser`) | `bootstrap-seed`, `build-sdk`, `build-wasm-llvm` | 60 min | Runs the 19 migrated M4 ABI 3 CLI harnesses via `make compiler-cli-test TITAN_CLI_SHARD=<shard>` (using `playground-llvm-worker` on the `browser` shard for playground end-to-end checks). |
-| `test-linux-stdlib` | `bootstrap-seed`, `build-sdk` | 45 min | Runs `make titan-stdlib-lint`, `make titan-stdlib-test` (parallel native aggregate), and `make titan-native-coverage TITAN_COVERAGE_FORMATS=lcov` (built-in ABI 3 coverage, zero gcovr/Python). |
+| `test-linux-stdlib` | `build-sdk` | 45 min | Runs `make titan-stdlib-lint`, `make titan-stdlib-test` (parallel native aggregate), and `make titan-native-coverage TITAN_COVERAGE_FORMATS=lcov` (built-in ABI 3 coverage, zero gcovr/Python). |
 | `browser-gate` | `bootstrap-seed`, `build-sdk` | 60 min | Runs `titan-stdlib-browser-lint`, `titan-stdlib-browser-test` (Node 26 + Chrome for Testing headless shell `156.0.8078.80`, closure + `check_browser_gate.lua imports` + `browser-stdlib-audit`), runner/loader/VFS suites, `sqlite3-sources`, and `compiler-browser-gates-test`. |
-| `browser-playwright` (matrix: `chromium`, `firefox`, `webkit`) | `bootstrap-seed`, `build-sdk` | 60 min | Builds ABI 3 trace, bridge, net, and thread fixtures and executes live Playwright trace, degraded-mode, bridge, durable storage, net, and thread gates per engine. |
-| `sanitizer` | `bootstrap-seed`, `build-sdk` | 60 min | Runs `make sanitizer-test` (ASan + UBSan instrumented C runtime and memory sanitizer suites). |
-| `packaging-smoke` | `bootstrap-seed` | 60 min | Packs, audits, offline-installs, relocates, and uninstalls both `titan-0.7.0-1.src.rock` and `titan-browser-0.7.0-1.src.rock`. |
+| `browser-playwright` (matrix: `chromium`, `firefox`, `webkit`) | `build-sdk` | 60 min | Builds ABI 3 trace, bridge, net, and thread fixtures and executes live Playwright trace, degraded-mode, bridge, durable storage, net, and thread gates per engine. |
+| `sanitizer` | `build-sdk` | 30 min | Runs `make sanitizer-test` (ASan + UBSan instrumented C runtime views/reflection/closures/protection, dense Array, and minicoro suites). |
+| `packaging-smoke` | `bootstrap-seed` | 45 min | Packs (`node scripts/pack_source_rocks.mjs pack`), audits, offline-installs, relocates, and uninstalls both `titan-0.7.0-1.src.rock` and `titan-browser-0.7.0-1.src.rock`. |
 | `macos` | `bootstrap-seed` | 60 min | Reusable `.github/workflows/macos.yml` (`macos-15` arm64, native + browser). |
 | `windows` | `bootstrap-seed` | 75 min | Reusable `.github/workflows/windows.yml` (`windows-latest` MSYS2 CLANG64 x64, native 5-DLL + browser). |
 
@@ -99,20 +99,24 @@ engine.
 ### `browser-packaging` job
 
 `packaging-smoke` packs both `titan-0.7.0-1.src.rock` and
-`titan-browser-0.7.0-1.src.rock` (`make pack-source-rocks`), audits their
-archives, performs offline source-rock installation into a fresh prefix,
-verifies relocation and `titanc --print-root`, and verifies clean uninstallation
-via `sdk-files` receipts.
+`titan-browser-0.7.0-1.src.rock` via `node scripts/pack_source_rocks.mjs pack`
+(also wrapped by `make pack-source-rocks`), audits their archives, performs
+offline source-rock installation into a fresh prefix, verifies relocation and
+`titanc --print-root`, and verifies clean uninstallation via `sdk-files`
+receipts.
 
 ---
 
 ## Sanitizer ownership and failure diagnostics
 
-The `sanitizer` job runs `make sanitizer-test` against the unpacked Linux ABI 3
-SDK with Clang 23 + `compiler-rt`, compiling and running genuinely
-ASan+UBSan-instrumented C runtime, bridge, and memory-safety suites (detecting
-leaks, out-of-bounds accesses, use-after-free, and undefined behavior under
-`ASAN_OPTIONS` / `UBSAN_OPTIONS`).
+The `sanitizer` job (`timeout-minutes: 30`) runs `make sanitizer-test` against
+the unpacked Linux ABI 3 SDK with Clang 23 + `compiler-rt`, compiling and
+running genuinely ASan+UBSan-instrumented C runtime suites covering runtime
+views, reflection, closures, protection, dense Arrays, and minicoro
+(`Makefile:649–675`, detecting leaks, out-of-bounds accesses, use-after-free,
+and undefined behavior under `ASAN_OPTIONS` / `UBSAN_OPTIONS`; the C++ Clang
+query bridge is tested separately under `compiler-ffi-test`, not
+`sanitizer-test`).
 
 ---
 
