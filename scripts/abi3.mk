@@ -26,15 +26,15 @@ else
 endif
 
 .PHONY: all browser-sdk install install-browser-sdk bootstrap-full bootstrap-check bootstrap-update
-all: private label := $(ABI3_NATIVE_LABEL)
-browser-sdk: private label := browser
+all: label := $(ABI3_NATIVE_LABEL)
+browser-sdk: label := browser
 all browser-sdk:
 	@test -n "$(SEED_SHA256)" || { echo 'Missing seed lock: use a verified source rock or make bootstrap-full' >&2; exit 1; }
 	rm -rf "$(ABI3_OUTPUT)/$(label)"
 	PREFIX="$(PREFIX)" LUA="$(ROCK_LUA)" TITAN_DISTFILES="$(DISTFILES)" "$(TITAN_NODE)" "$(ABI3_BUILDER)" build "$(label)" "$(ABI3_OUTPUT)/$(label)" "$(SEED_SHA256)"
 
-install: private label := $(ABI3_NATIVE_LABEL)
-install-browser-sdk: private label := browser
+install: label := $(ABI3_NATIVE_LABEL)
+install-browser-sdk: label := browser
 install install-browser-sdk:
 	@test -n "$(INST_PREFIX)" && test -s "$(ABI3_OUTPUT)/$(label)/receipt.json"
 	mkdir -p "$(INST_PREFIX)/installer" "$(INST_PREFIX)/titan-sdk"

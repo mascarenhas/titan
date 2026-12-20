@@ -506,6 +506,25 @@ function installer.uninstall(package_dir, program)
         assert(mode == nil or mode == "file" or mode == "link",
             "cleanup destination is not a file: " .. destination .. "/" .. relative)
     end
+    local browser_rocks = destination .. "/lib/luarocks/rocks-5.5/titan-browser"
+    local has_browser = false
+    if lfs.symlinkattributes(browser_rocks, "mode") == "directory" then
+        for entry in lfs.dir(browser_rocks) do
+            if entry ~= "." and entry ~= ".." and
+               lfs.symlinkattributes(browser_rocks .. "/" .. entry, "mode") == "directory" then
+                has_browser = true
+                break
+            end
+        end
+    end
+    if has_browser then
+        local b_removed, b_why, b_status = execute(
+            luarocks_command(location, destination, program, "remove", "titan-browser"))
+        if b_removed ~= true and b_removed ~= 0 then
+            return nil, "LuaRocks removal failed (" .. tostring(b_why) .. " " ..
+                tostring(b_status) .. "); Titan SDK files were preserved"
+        end
+    end
     local removed, why, status = execute(luarocks_command(location, destination, program, "remove", "titan"))
     if removed ~= true and removed ~= 0 then
         return nil, "LuaRocks removal failed (" .. tostring(why) .. " " ..

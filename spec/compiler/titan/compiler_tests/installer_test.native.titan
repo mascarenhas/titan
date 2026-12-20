@@ -395,13 +395,40 @@ write(p5 .. "/lib/titan/0.7/application.a", "user 0.7 app")
 write(p5 .. "/lib/titan-browser/0.6/application.a", "user 0.6 browser app")
 write(p5 .. "/lib/titan-browser/0.7/application.a", "user 0.7 browser app")
 write(p5 .. "/include/openssl/ssl.h", "third-party SSL")
+-- 6a. Failure removing titan-browser preserves both native and browser SDK files and skips removing titan.
+local browser_dir = p5 .. "/lib/luarocks/rocks-5.5/titan-browser"
+local fail_cmds = {}
 os.execute = function(cmd)
-  assert(cmd:find("--tree", 1, true) and cmd:find("remove", 1, true) and not cmd:find("0.7.0-1", 1, true))
-  remove_tree(versions)
+  fail_cmds[#fail_cmds + 1] = cmd
+  return nil, "exit", 1
+end
+local bf_removed, bf_msg = installer.uninstall(curr)
+os.execute = orig_exec
+assert(bf_removed == nil and bf_msg:find("SDK files were preserved", 1, true), tostring(bf_msg))
+assert(#fail_cmds == 1 and fail_cmds[1]:find("remove", 1, true) and fail_cmds[1]:find("titan-browser", 1, true) and
+  not fail_cmds[1]:find("--force", 1, true) and not fail_cmds[1]:find("0.7.0-1", 1, true),
+  tostring(fail_cmds[1]))
+assert(read(p5 .. "/lib/titan/0.7/titan.so") == "native 0.7 so")
+assert(read(p5 .. "/lib/titan-browser/0.7/titan.a") == "browser 0.7 a")
+
+-- 6b. Successful uninstall removes titan-browser BEFORE titan, then cleans owned packs only.
+local cmds = {}
+os.execute = function(cmd)
+  cmds[#cmds + 1] = cmd
+  assert(cmd:find("--tree", 1, true) and cmd:find("remove", 1, true) and
+    not cmd:find("--force", 1, true) and not cmd:find("0.7.0-1", 1, true), tostring(cmd))
+  if #cmds == 1 then
+    assert(cmd:find("titan-browser", 1, true), tostring(cmd))
+    remove_tree(browser_dir)
+  else
+    assert(not cmd:find("titan-browser", 1, true) and cmd:find("remove", 1, true), tostring(cmd))
+    remove_tree(versions)
+  end
   return true, "exit", 0
 end
 assert(installer.uninstall(curr))
 os.execute = orig_exec
+assert(#cmds == 2, "expected titan-browser removal followed by titan removal, got " .. tostring(#cmds))
 assert(lfs.symlinkattributes(p5 .. "/lib/titan/0.7/titan.so") == nil)
 assert(lfs.symlinkattributes(p5 .. "/lib/titan/0.7/target.tpk") == nil)
 assert(lfs.symlinkattributes(p5 .. "/bin/titanc") == nil)

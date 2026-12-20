@@ -243,7 +243,7 @@ distfiles:
 sqlite3-sources: distfiles
 	@set -e; \
 	if test ! -f "sqlite-autoconf-$(SQLITE3_RELEASE)/sqlite3.c"; then \
-	  tar -xzf $(call quote,$(DISTFILES)/sqlite-autoconf-$(SQLITE3_RELEASE).tar.gz); \
+	  tar -xzf - < $(call quote,$(DISTFILES)/sqlite-autoconf-$(SQLITE3_RELEASE).tar.gz); \
 	fi; \
 	test -f "sqlite-autoconf-$(SQLITE3_RELEASE)/sqlite3.c"
 
@@ -402,7 +402,7 @@ compiler-test-run:
 	}; \
 	log=$(call quote,$(TITAN_COMPILER_TEST_BUILD_DIR)/windows.log); \
 	ids=$(call quote,$(TITAN_COMPILER_TEST_BUILD_DIR)/windows.ids); \
-	PATH="$(PREFIX)/bin:$$PATH" \
+	PATH="$$(cygpath -u $(call quote,$(PREFIX)/bin)):$$PATH" \
 	TITAN_ROOT=$(call quote,$(call BROWSER_NATIVE_PATH,$(PREFIX))) \
 	TITAN_PATH_0_7=$(call quote,$(call BROWSER_NATIVE_PATH,$(PREFIX)/lib/titan/0.7)) \
 	TITAN_ABI3_PREFIX=$(call quote,$(call BROWSER_NATIVE_PATH,$(PREFIX))) \

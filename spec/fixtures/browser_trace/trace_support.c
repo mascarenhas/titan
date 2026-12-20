@@ -104,20 +104,34 @@ int trace_fixture_order(const char *text, const char *first, const char *second)
   return a && strstr(a + strlen(first), second) != NULL;
 }
 
-/* The independent capturing state has loaded trace_cases/test, not the parent
- * synthetic runner. D15 preserves these two parent's raw-symbol fallbacks. */
-static int parent_runner_frame(const char *trace, int line, const char *suffix) {
-  char expected[256];
-  const char *found;
-  snprintf(expected, sizeof expected, "trace_cases__test_runner.titan:%d%s", line, suffix);
-  found = strstr(trace, expected);
-  if (!found) {
-    snprintf(expected, sizeof expected, "trace_cases__test_runner.titan%s", suffix);
-    found = strstr(trace, expected);
+/* The parent ABI 3 test runner frames appear symbolized from test.titan. */
+static int parent_runner_frame(const char *trace, const char *suffix) {
+  const char *line = trace;
+  const char *prefix = "test.titan";
+  size_t prefix_len = strlen(prefix);
+  size_t suffix_len = strlen(suffix);
+  int matches = 0;
+  while (*line) {
+    const char *end = strchr(line, '\n');
+    size_t len = end ? (size_t)(end - line) : strlen(line);
+    if (len >= prefix_len + suffix_len &&
+        memcmp(line, prefix, prefix_len) == 0 &&
+        memcmp(line + len - suffix_len, suffix, suffix_len) == 0) {
+      size_t mid = len - prefix_len - suffix_len;
+      const char *p = line + prefix_len;
+      int valid_mid = (mid == 0);
+      if (mid >= 2 && p[0] == ':' && p[1] >= '1' && p[1] <= '9') {
+        valid_mid = 1;
+        for (size_t i = 2; i < mid; ++i) {
+          if (p[i] < '0' || p[i] > '9') { valid_mid = 0; break; }
+        }
+      }
+      if (valid_mid) ++matches;
+    }
+    if (!end) break;
+    line = end + 1;
   }
-  return found && (found == trace || found[-1] == '\n') &&
-    (found[strlen(expected)] == '\0' || found[strlen(expected)] == '\n') &&
-    trace_fixture_count_frame_lines(trace, suffix) == 1;
+  return matches == 1 && trace_fixture_count_frame_lines(trace, suffix) == 1;
 }
 void trace_fixture_emit(const char *label, const char *trace) {
   printf("TRACE-BEGIN %s\n%s\nTRACE-END %s\n", label, trace, label);
@@ -347,8 +361,10 @@ int trace_fixture_allocation(lua_State *parent, int nested) {
     valid = valid && outer && strlen(outer) > (size_t)LUAL_BUFFERSIZE &&
       trace_fixture_count_frame_lines(outer, ": in trace_cases.buffer_capture") == 1 &&
       trace_fixture_count_frame_lines(outer, ": in trace_cases.buffer_outer") == 1 &&
-      parent_runner_frame(outer, 113, ": in titan_test_runner_ℳ_run_test_28_titan") &&
-      parent_runner_frame(outer, 239, ": in titan_test_runner_ℳ_main_titan") &&
+      parent_runner_frame(outer, ": in titan.test.execute") &&
+      parent_runner_frame(outer, ": in titan.test.run") &&
+      trace_fixture_order(outer, ": in trace_cases.buffer_outer", ": in titan.test.execute") &&
+      trace_fixture_order(outer, ": in titan.test.execute", ": in titan.test.run") &&
       !strstr(outer, "(native Titan frames unavailable:");
     if (outer) trace_fixture_emit("nested_outer", outer);
     lua_pop(state, 1);
