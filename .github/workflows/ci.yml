@@ -21,6 +21,7 @@ env:
   TITAN_CHROME_SHA256: "547dcd374e02961bf998f6046a267644f8502225c36bb78ca307dab32a0b3eb4"
   TITAN_CHROME_ROOT: ${{ github.workspace }}/.chrome
   TITAN_PLAYWRIGHT_VERSION: "1.64.1"
+  TITAN_VITE_VERSION: "8.3.6"
   PREFIX: ${{ github.workspace }}/.titan-sdk
   WASI_SDK_PATH: ${{ github.workspace }}/.wasi-sdk
   BINARYEN_ROOT: ${{ github.workspace }}/.binaryen
@@ -790,6 +791,34 @@ jobs:
           make sqlite3-sources PREFIX="$PREFIX" DISTFILES="$DISTFILES"
           node --test spec/browser/vfs-unit.test.mjs
 
+      - name: Build ABI 3 trace-adapter WASI fixtures and run trace-adapter suite
+        run: |
+          set -euo pipefail
+          browser_sdk="$PREFIX/lib/titan-browser/0.7"
+          trace_out="$RUNNER_TEMP/browser-trace-adapter"
+          mkdir -p "$trace_out"
+          compile=(--target=wasm32-wasip1 -mexec-model=reactor -std=c99 -O1
+            -fno-inline -fno-optimize-sibling-calls -gdwarf-4 -gline-tables-only
+            -mexception-handling -mllvm -wasm-enable-sjlj -mllvm -wasm-use-legacy-eh=false
+            -D_WASI_EMULATED_PROCESS_CLOCKS)
+          link=(-Wl,--export=titan_browser_trace_identity -Wl,--export=malloc
+            -Wl,--export=free -lsetjmp -lwasi-emulated-process-clocks)
+          "$WASI_SDK_PATH/bin/clang" "${compile[@]}" \
+            -Ititan-runtime/browser spec/fixtures/browser_trace_adapter/lifecycle.c \
+            -Wl,--export=trace_capture_once "${link[@]}" -o "$trace_out/lifecycle.wasm"
+          "$WASI_SDK_PATH/bin/clang" "${compile[@]}" \
+            -Wall -Wno-unused-function -DTITAN_BUILD_ABI3 -DLUA_USE_BROWSER \
+            -DLUAI_MAXCCALLS=100 -DLUA_USE_OFF_T -Dl_signalT=int \
+            -DTITAN_TARGET_BROWSER=1 -DTITAN_COROUTINE_STACK_SIZE=262144 \
+            -I"$browser_sdk/include/lua" -I"$browser_sdk/include/runtime" -I"$browser_sdk/include/deps" \
+            -Ititan-runtime/browser spec/fixtures/browser_trace_adapter/filter.c \
+            "$browser_sdk/lib/titan-runtime.a" "$browser_sdk/lib/liblua.a" \
+            -Wl,--export=trace_filter_case -Wl,--export=trace_filter_status \
+            "${link[@]}" -o "$trace_out/filter.wasm"
+          TITAN_BROWSER_TRACE_LIFECYCLE_IMAGE="$trace_out/lifecycle.wasm" \
+          TITAN_BROWSER_TRACE_FILTER_IMAGE="$trace_out/filter.wasm" \
+            node --test spec/browser/trace-adapter.test.mjs
+
       - name: Run browser-SDK, WASI, DTS, minicoro, and TCQ6 compiler gates
         run: |
           set -euo pipefail
@@ -811,6 +840,8 @@ jobs:
       TITAN_BRIDGE_OUTPUT: ${{ github.workspace }}/out/browser/playwright-bridge
       TITAN_NET_OUTPUT: ${{ github.workspace }}/out/browser/playwright-net
       TITAN_THREAD_OUTPUT: ${{ github.workspace }}/out/browser/playwright-thread
+      TITAN_DELIVERY_OUTPUT: ${{ github.workspace }}/out/browser/playwright-delivery
+      TITAN_VITE_ROOT: ${{ github.workspace }}/out/vite-tools
       TITAN_REQUIRE_BROWSER_TOOLCHAIN: "1"
     steps:
       - uses: actions/checkout@v4
@@ -934,6 +965,29 @@ jobs:
             --repository "$PWD" --persistent-webkit
           TITAN_PLAYWRIGHT_TEST_ENGINES="$engine" \
             node --test spec/browser/thread.test.mjs
+
+      - name: Build and verify browser chapter complete application (hosted + Node)
+        run: |
+          set -euo pipefail
+          engine="${{ matrix.engine }}"
+          "$PREFIX/bin/lua" -E spec/browser/build-delivery.lua "$TITAN_DELIVERY_OUTPUT"
+          node spec/fixtures/browser_delivery/hosted.mjs --engine "$engine" \
+            --root "$TITAN_DELIVERY_OUTPUT"
+          if [ "$engine" = "chromium" ]; then
+            "$PREFIX/lib/titan-browser/0.7/titan-browser-run" --engine node --timeout 120000 \
+              --root "$TITAN_DELIVERY_OUTPUT" --js-test "$TITAN_DELIVERY_OUTPUT/dod.test.mjs"
+          fi
+
+      - name: Verify browser chapter opening page, Vite bundling, and measurement images (chromium)
+        if: matrix.engine == 'chromium'
+        env:
+          TITAN_REQUIRE_BROWSER_DEPLOYMENT: "1"
+        run: |
+          set -euo pipefail
+          npm install --prefix "$TITAN_VITE_ROOT" --no-save \
+            --package-lock=false --no-audit --no-fund "vite@$TITAN_VITE_VERSION"
+          "$PREFIX/bin/lua" -E scripts/check_browser_docs.lua
+          "$PREFIX/bin/lua" -E spec/browser/build-records.lua "$RUNNER_TEMP/browser-records"
 
   sanitizer:
     name: ASan + UBSan runtime & memory sanitizer (Linux x64)
