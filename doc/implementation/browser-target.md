@@ -3500,7 +3500,8 @@ The ABI 3 browser gate suites under `spec/compiler/titan/compiler_tests/`
 `browser_runtime_gates_test.native.titan`, `browser_gates_test.native.titan`,
 and `minicoro_test.native.titan`) run via `make compiler-browser-gates-test`,
 `make titan-stdlib-browser-test`, and `scripts/check_browser_docs.lua` in the
-[`browser-gate`](continuous-integration.md#browser-toolchain-job) and
+[`browser-gate`](continuous-integration.md#browser-toolchain-job),
+[`test-linux-browser-gates`](continuous-integration.md#browser-toolchain-job), and
 [`browser-playwright`](continuous-integration.md#browser-playwright-job) CI
 jobs, honoring `TITAN_REQUIRE_BROWSER_TOOLCHAIN=1` and
 `TITAN_REQUIRE_BROWSER_DEPLOYMENT=1`.

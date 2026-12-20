@@ -70,10 +70,14 @@ Inside `ci.yml`, `browser-gate` owns the real-toolchain browser gate (`wasi-sdk`
 
 - Runs `make titan-stdlib-browser-lint` (all-rules lint +
   `scripts/check_browser_gate.lua lint-roots` coverage proof).
-- Builds the runner and portable loader fixtures and runs the runner, loader,
-  and VFS suites.
-- Extracts `sqlite3-sources` and runs `make compiler-browser-gates-test`
-  (browser-SDK, WASI, DTS, minicoro, and `TCQ\6` compiler gates).
+- Extracts `sqlite3-sources`, builds the runner and portable loader fixtures,
+  runs the runner, loader, and VFS suites, and builds/runs
+  `spec/browser/trace-adapter.test.mjs`.
+
+The parallel `test-linux-browser-gates` job runs
+`make compiler-browser-gates-test` (all 15 browser-SDK, WASI, DTS, minicoro,
+and `TCQ\6` compiler gate suites) against the same unpacked Linux ABI 3 SDK,
+`wasi-sdk` 34, Binaryen `version_133`, Node 26 JSPI, and Chrome headless shell.
 
 ### `browser-stdlib` job
 

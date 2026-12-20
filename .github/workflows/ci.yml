@@ -767,7 +767,7 @@ jobs:
           set -euo pipefail
           rm -rf "$PREFIX" && mkdir -p "$PREFIX"
           tar -xzf "$RUNNER_TEMP/linux-abi3-sdk.tar.gz" -C "$PREFIX"
-          test -x "$PREFIX/bin/titanc" && test -x "$PREFIX/lib/titan-browser/0.7/titan-browser-run"
+          test -x "$PREFIX/bin/titanc" && test -x "$PREFIX/bin/lua" && test -x "$PREFIX/lib/titan-browser/0.7/titan-browser-run"
           echo "$PREFIX/bin" >> "$GITHUB_PATH"
 
       - name: Install Clang/LLVM 23, libclang-cpp, and OpenSSL
@@ -998,7 +998,7 @@ jobs:
           set -euo pipefail
           rm -rf "$PREFIX" && mkdir -p "$PREFIX"
           tar -xzf "$RUNNER_TEMP/linux-abi3-sdk.tar.gz" -C "$PREFIX"
-          test -x "$PREFIX/bin/titanc" && test -x "$PREFIX/lib/titan-browser/0.7/titan-browser-run"
+          test -x "$PREFIX/bin/titanc" && test -x "$PREFIX/bin/lua" && test -x "$PREFIX/lib/titan-browser/0.7/titan-browser-run"
           echo "$PREFIX/bin" >> "$GITHUB_PATH"
 
       - name: Install Clang/LLVM 23, libclang-cpp, and OpenSSL
