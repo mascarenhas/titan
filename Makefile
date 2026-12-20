@@ -403,7 +403,7 @@ compiler-test-build: compiler-test-inventory | check-titan-test-sdk ## Build cro
 	TITAN_ROOT=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)) \
 	TITAN_PATH_0_7=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)/lib/titan/$(TITAN_LIBRARY_VERSION)) \
 	$(TEST_TITANC) --output $(call make_shell_quote,$(abspath $(TITAN_COMPILER_TEST_BUILD_DIR))) \
-	  --test --incremental --no-uv-bootstrap -j$(TITAN_JOBS) $(TITAN_VERBOSE_FLAG) \
+	  --test --incremental -j$(TITAN_JOBS) $(TITAN_VERBOSE_FLAG) \
 	  $(TITAN_COMPILER_TEST_INCLUDES) $(TITAN_TEST_EXTRA_LINK_FLAGS) \
 	  --tree $(call make_shell_quote,$(abspath src);$(abspath spec/compiler/titan)) \
 	  --test-dir $(call make_shell_quote,$(abspath spec/compiler/titan/compiler_tests)) \
@@ -607,7 +607,7 @@ compiler-browser-test: compiler-test-inventory | check-titan-test-sdk ## Build a
 	build_dir=$(call make_shell_quote,$(abspath $(TITAN_COMPILER_BROWSER_TEST_BUILD_DIR))); \
 	mkdir -p "$$build_dir/images"; \
 	$(BROWSER_SDK_ENV) \
-	  $(TEST_TITANC) --target browser --test --incremental --no-uv-bootstrap \
+	  $(TEST_TITANC) --target browser --test --incremental \
 	  -j$(TITAN_JOBS) $(TITAN_VERBOSE_FLAG) $(TITAN_COMPILER_TEST_INCLUDES) \
 	  --tree $(call make_shell_quote,$(abspath src);$(abspath spec/compiler/titan)) \
 	  --test-dir $(call make_shell_quote,$(abspath spec/compiler/titan/compiler_tests)) \

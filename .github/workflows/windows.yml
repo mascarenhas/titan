@@ -85,13 +85,29 @@ jobs:
             mingw-w64-clang-x86_64-openssl
             mingw-w64-clang-x86_64-pkgconf
 
-      - name: Verify CLANG64 toolchain and Node 26 JSPI visibility
+      # The native suite requires a fixed NTFS volume. Do not use D:, which
+      # runner images may format as ReFS. A short physical path also leaves
+      # room for nested fixture paths; do not introduce a subst or junction.
+      - name: Stage the checkout on local NTFS
+        working-directory: ${{ github.workspace }}
         run: |
           set -euo pipefail
           git config --global core.autocrlf false
+          git config --global protocol.file.allow always
+          git config --global --add safe.directory C:/titan-ci
+          git config --global --add safe.directory /c/titan-ci
+          test ! -e /c/titan-ci
+          cp -a . /c/titan-ci
+          test -f /c/titan-ci/lua-5.5.1/src/lua.h
+          df -h /c
+
+      - name: Verify CLANG64 toolchain and Node 26 JSPI visibility
+        working-directory: C:/titan-ci
+        run: |
+          set -euo pipefail
           node_msys="$(cygpath -u "$TITAN_NODE_WIN_DIR")"
           export PATH="$node_msys:$PATH"
-          echo "$node_msys" >> "$GITHUB_PATH"
+          echo "TITAN_NODE=$(cygpath -m "$TITAN_NODE_WIN_DIR")/node.exe" >> "$GITHUB_ENV"
           clang --version
           llvm-config --version
           command -v node
@@ -99,6 +115,7 @@ jobs:
           node -e "if (typeof WebAssembly.Suspending !== 'function' || typeof WebAssembly.promising !== 'function') process.exit(1)"
 
       - name: Install verified wasi-sdk 34 and Binaryen 133 (Windows x64, keep host clang first)
+        working-directory: C:/titan-ci
         run: |
           set -euo pipefail
           wasi_dir="C:/titan-wasi-sdk"
@@ -125,24 +142,27 @@ jobs:
             tar -xzf "$archive_unix" -C "$bin_unix" --strip-components=1 \
               "binaryen-version_${TITAN_BINARYEN_VERSION}/bin/wasm-opt.exe"
           fi
-          dist_dir="$(cygpath -m "$GITHUB_WORKSPACE/distfiles")"
           echo "WASI_SDK_PATH=$wasi_dir" >> "$GITHUB_ENV"
           echo "WASM_OPT=$bin_dir/bin/wasm-opt.exe" >> "$GITHUB_ENV"
           echo "PREFIX=C:/titan-sdk" >> "$GITHUB_ENV"
           echo "WINDOWS_BUILD_ROOT=C:/titan-build" >> "$GITHUB_ENV"
-          echo "DISTFILES=$dist_dir" >> "$GITHUB_ENV"
+          echo "DISTFILES=C:/titan-ci/distfiles" >> "$GITHUB_ENV"
 
       - name: Prepare Lua 5.5.1, LuaRocks, pinned external rocks, and verified distfiles
+        working-directory: C:/titan-ci
         run: |
           set -euo pipefail
           mingw32-make -f Makefile.win lua luarocks compiler-deps browser-deps distfiles \
             PREFIX="$PREFIX" WINDOWS_BUILD_ROOT="$WINDOWS_BUILD_ROOT" DISTFILES="$DISTFILES"
 
       - name: Build and publish Windows 5-DLL native + browser ABI 3 SDKs sequentially
+        working-directory: C:/titan-ci
         env:
           SEED_SHA256: ${{ inputs.seed_sha256 }}
         run: |
           set -euo pipefail
+          export PATH="$(cygpath -u "$TITAN_NODE_WIN_DIR"):$PATH"
+          unset LD
           node scripts/seed_integrity.mjs verify bootstrap/verified/bundle bootstrap/verified/manifest.json "$SEED_SHA256"
           mingw32-make -f Makefile.win all \
             PREFIX="$PREFIX" WINDOWS_BUILD_ROOT="$WINDOWS_BUILD_ROOT" DISTFILES="$DISTFILES" SEED_SHA256="$SEED_SHA256"
@@ -155,10 +175,13 @@ jobs:
           "$PREFIX/bin/titanc.exe" --print-root
 
       - name: Run Windows compiler, native stdlib, browser stdlib, runner, and VFS suites
+        working-directory: C:/titan-ci
         env:
           TITAN_REQUIRE_BROWSER_TOOLCHAIN: "1"
         run: |
           set -euo pipefail
+          export PATH="$(cygpath -u "$TITAN_NODE_WIN_DIR"):$PATH"
+          unset LD
           mingw32-make -f Makefile.win compiler-lint PREFIX="$PREFIX" WINDOWS_BUILD_ROOT="$WINDOWS_BUILD_ROOT"
           mingw32-make -f Makefile.win compiler-browser-lint PREFIX="$PREFIX" WINDOWS_BUILD_ROOT="$WINDOWS_BUILD_ROOT"
           mingw32-make -f Makefile.win compiler-test PREFIX="$PREFIX" WINDOWS_BUILD_ROOT="$WINDOWS_BUILD_ROOT"

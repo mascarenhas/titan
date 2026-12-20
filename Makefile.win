@@ -104,7 +104,7 @@ COMPILER_ROOTS := $(addprefix titan-compiler.,$(COMPILER_MODULES))
 
 .PHONY: help lua-source lua-source-check lua-build lua lua-check toolchain-check \
 	libbacktrace native-source native native-source-check native-check \
-	luarocks compiler-deps compiler all install check-rocks-tree \
+	luarocks compiler-deps browser-deps distfiles sqlite3-sources compiler all install check-rocks-tree \
 	compiler-lint compiler-test-build compiler-test-run compiler-test \
 	titan-stdlib-test-build titan-stdlib-test-run titan-stdlib-test windows-stdlib-test-native \
 	$(TITAN_WINDOWS_COVERAGE_GOALS) rock-test test FORCE
@@ -388,7 +388,7 @@ compiler-test-build: compiler-test-inventory
 	TITAN_ROOT=$(call quote,$(call BROWSER_NATIVE_PATH,$(PREFIX))) \
 	TITAN_PATH_0_7=$(call quote,$(call BROWSER_NATIVE_PATH,$(PREFIX)/lib/titan/0.7)) \
 	$(call quote,$(PREFIX)/bin/titanc.exe) --output $(call quote,$(call BROWSER_NATIVE_PATH,$(TITAN_COMPILER_TEST_BUILD_DIR))) \
-	  --test --incremental --no-uv-bootstrap -j$(TITAN_JOBS) \
+	  --test --incremental -j$(TITAN_JOBS) \
 	  $(TITAN_COMPILER_TEST_INCLUDES) \
 	  --tree $(call quote,$(call BROWSER_NATIVE_PATH,src);$(call BROWSER_NATIVE_PATH,spec/compiler/titan)) \
 	  --test-dir $(call quote,$(call BROWSER_NATIVE_PATH,spec/compiler/titan/compiler_tests)) \
