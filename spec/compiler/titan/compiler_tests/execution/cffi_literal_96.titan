@@ -1,0 +1,51 @@
+-- S0 ffi_struct_literal_spec.lua@96: C struct literal code generation builds aggregates member by member
+foreign import "cffi_literal_1.h"
+            function point(x: integer, y: integer): integer
+                return ffi.sl_sum(foreign sl_point { x = x as foreign int, y = y as foreign int }) as integer
+            end
+
+            function empty(): integer
+                local p = foreign sl_point {}
+                return p.x as integer * 100 + p.y as integer
+            end
+
+            function omitted(): integer
+                local p = foreign sl_point { y = 7 }
+                return p.x as integer * 100 + p.y as integer
+            end
+
+            function nested(): integer
+                return ffi.sl_area(foreign sl_rect {
+                    min = foreign sl_point { x = 1, y = 2 },
+                    max = foreign sl_point { x = 4, y = 7 },
+                }) as integer
+            end
+
+            function alias_and_union(): integer
+                local h = foreign sl_holder { px = 5, z = 1 }
+                local n = foreign sl_number { d = 2.5 }
+                local zero = foreign sl_number {}
+                return h.p.x as integer + (n.d as float * 2.0) as integer + zero.i as integer
+                    + h.p.y as integer
+            end
+
+            function self_ending_macro(): integer
+                local m = foreign sl_self_macro { sl_self_val = 42, tail = 7 }
+                return ffi.sl_read_self_macro(m) as integer * 10 + m.tail as integer
+            end
+
+            function member_read(): integer
+                return foreign sl_rect { max = foreign sl_point { y = 9 } }.max.y as integer
+            end
+
+            function mutable_copy(): integer
+                local p = foreign sl_point { x = 1, y = 2 }
+                p.x = 8
+                return ffi.sl_sum(p) as integer
+            end
+
+            function const_pointer(): integer
+                return ffi.sl_sum_const(foreign sl_point { x = 3, y = 4 }) as integer
+            end
+
+            initialized: integer = ffi.sl_sum(foreign sl_point { x = 2, y = 5 }) as integer

@@ -1,0 +1,29 @@
+-- S0 ffi_constant_conversion_spec.lua@58: C integer constant conversion code generation delivers the exact constant value to each sink
+foreign import "cffi_constants_1.h"
+            function values(): integer
+                const s: foreign short = ffi.FD_BIG
+                const c: foreign signed char = ffi.FD_NEG
+                const u: foreign fd_u32 = ffi.FD_HIGH
+                const w: foreign uint64_t = ffi.FD_U64MAX
+                const f: foreign unsigned short = ffi.FD_FLAG_A | ffi.FD_FLAG_B
+                return ffi.fd_short_value(s) as integer * 1000
+                    + c as integer * 100
+                    + (u as integer == 2147483648 and 10 or 0)
+                    + ffi.fd_u64_value(w) as integer
+                    + f as integer * 100000000
+            end
+
+            function argument(): integer
+                return ffi.fd_short_value(ffi.FD_SMALL) as integer
+                    + ffi.fd_color_value(ffi.FD_X) as integer * 10
+            end
+
+            function returned(): foreign short
+                return ffi.FD_BIG
+            end
+
+            function bits(): integer
+                local b = foreign fd_bits { u3 = ffi.FD_SMALL, b = ffi.FD_ONE }
+                b.i3 = ffi.FD_ONE
+                return ffi.fd_bits_value(b) as integer
+            end

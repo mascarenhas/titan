@@ -1,0 +1,37 @@
+-- S0 ffi_macro_shadowed_type_spec.lua@90: C type names shadowed by function-like macros declares and reparses a foreign callback alias over the shadowed typedef
+foreign import "cffi_macro_shadowed.h"
+            foreign type BoxCallback = function (int, int): cui_box
+            foreign type StatCallback = function (int): shadow_stat
+
+            local foreign function call(maker: BoxCallback, width: int, height: int): int
+                local box: cui_box = maker(width, height)
+                return box.width * box.height
+            end
+
+            local foreign function call_inline(
+                maker: function (int, int): cui_box, width: int, height: int): int
+                local box: cui_box = maker(width, height)
+                return box.width + box.height
+            end
+
+            -- titan-lint: allow(header-dependent-public-c-export): the 0.6 case exports the header type
+            foreign function pick(doubled: int): function (int, int): cui_box
+                return ffi.cui_box_pick(doubled)
+            end
+
+            -- titan-lint: allow(header-dependent-public-c-export): the 0.6 case exports the header type
+            foreign function make(width: int, height: int): cui_box
+                return ffi.cui_box_make(width, height)
+            end
+
+            function run(): integer
+                const plain: foreign BoxCallback = ffi.cui_box_pick(0)
+                const doubled: foreign BoxCallback = pick(1)
+                local applied = ffi.cui_box_apply(doubled, 1, 2)
+                const status: foreign StatCallback = ffi.shadow_stat_make
+                local made = make(5, 6)
+                return call(plain, 3, 4) + call_inline(doubled, 3, 4)
+                    + applied.width * applied.height + status(7).size
+                    + ffi.cui_box_area(2, 5) + ffi.shadow_stat_size(9)
+                    + made.width * made.height
+            end

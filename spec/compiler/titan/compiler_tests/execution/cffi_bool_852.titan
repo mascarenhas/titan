@@ -1,0 +1,41 @@
+-- S0 ffi_bool_spec.lua@852: C bool and Titan boolean carries false, nil and zero through fixed, variadic and flexible calls
+foreign import "cffi_bool_1.h"
+            local function describe(item: value): string
+                -- Raw equality tells a boolean from the integers 0 and 1.
+                if item == nil then return "nil" end
+                if item == true then return "true" end
+                if item == false then return "false" end
+                if item == 0 then return "zero" end
+                return "other"
+            end
+
+            local function fixed(a: value, b: value, c: value): string
+                return describe(a) .. "," .. describe(b) .. "," .. describe(c)
+            end
+
+            local function variadic(...: value): string
+                local out = ""
+                for i = 1, #... do
+                    if i > 1 then out = out .. "," end
+                    out = out .. describe(...[i])
+                end
+                return out
+            end
+
+            local function flexible(x: integer): (...: value)
+                const raw: foreign bool = x > 0
+                const items: {value} = { raw, 0 }
+                return ...items
+            end
+
+            function through_fixed(): string
+                return fixed(ffi.fb_is_pos(-1), nil, 0)
+            end
+
+            function through_variadic(): string
+                return variadic(ffi.fb_is_pos(-1), nil, 0, ffi.fb_q_is_pos(1))
+            end
+
+            function through_flexible(x: integer): string
+                return variadic(flexible(x))
+            end

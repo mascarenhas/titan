@@ -1,0 +1,77 @@
+-- S0 ffi_bool_spec.lua@288: C bool and Titan boolean erases a C bool to a Lua boolean
+foreign import "cffi_bool_1.h"
+            local function id<|T|>(item: T): T
+                return item
+            end
+
+            local function first(...: value): value
+                return ...[1]
+            end
+
+            local function count_truthy(...: value): integer
+                local n = 0
+                for i = 1, #... do
+                    if ...[i] then n = n + 1 end
+                end
+                return n
+            end
+
+            function as_value(x: integer): value
+                const v: value = ffi.fb_is_pos(x as foreign int)
+                return v
+            end
+
+            function falsy_through_value(x: integer): string
+                const v: value = ffi.fb_is_pos(x as foreign int)
+                if v then return "truthy" end
+                return "falsy"
+            end
+
+            function generic(x: integer): value
+                return id<|foreign bool|>(ffi.fb_is_pos(x as foreign int))
+            end
+
+            function generic_literal(): value
+                return id<|foreign bool|>(false)
+            end
+
+            function generic_back(x: integer): integer
+                const raw: foreign bool = id(ffi.fb_q_is_pos(x as foreign int))
+                return ffi.fb_as_int(raw) as integer
+            end
+
+            function vararg(x: integer): value
+                return first(ffi.fb_is_pos(x as foreign int))
+            end
+
+            function vararg_truthiness(): integer
+                return count_truthy(ffi.fb_is_pos(1), ffi.fb_is_pos(-1),
+                    ffi.fb_q_is_pos(-1), nil, 0)
+            end
+
+            function lua_result(x: integer): foreign bool
+                return ffi.fb_is_pos(x as foreign int)
+            end
+
+            -- titan-lint: allow(header-dependent-public-c-export): the 0.6 case exports the header type
+            function typedef_result(x: integer): foreign QB
+                return ffi.fb_q_is_pos(x as foreign int)
+            end
+
+            function two_results(x: integer): (foreign bool, foreign bool)
+                return ffi.fb_is_pos(x as foreign int), ffi.fb_is_pos((0 - x) as foreign int)
+            end
+
+            function callback(f: function(foreign bool): value, x: integer): value
+                return f(ffi.fb_is_pos(x as foreign int))
+            end
+
+            local function produce(x: integer): foreign bool
+                return ffi.fb_is_pos(x as foreign int)
+            end
+
+            -- A callable adjusted to an erased result type erases too.
+            function adapted(x: integer): value
+                const erased: function(integer): value = produce
+                return erased(x)
+            end

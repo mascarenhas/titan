@@ -1,0 +1,23 @@
+-- Execution cases migrated from spec/coder/ffi_constant_conversion_spec.lua.
+local lua = import "lua"
+local test = import "test"
+local _constants_58 = import "compiler_tests.execution.cffi_constants_58"
+
+local function run(script: string)
+  const chunk = lua.load(script, "=cffi_constants_test", nil)
+  chunk()
+end
+
+-- S0 ffi_constant_conversion_spec.lua@58: C integer constant conversion code generation delivers the exact constant value to each sink
+function test_delivers_the_exact_constant_value_to_each_sink(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_constants_58"
+local ok, err = pcall(function()
+assert(test.values() == 5 * 100000000 + 3553000 - 100 + 10 + 1, test.values())
+assert(test.argument() == 17)
+assert(test.returned() == 3553)
+assert(test.bits() == 711)
+end)
+assert(ok, err)
+]])
+end

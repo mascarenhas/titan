@@ -239,7 +239,8 @@ local function State:owned_copy(expr: Expression, to: types.Type): Expression?
       when pointer(item) then
         case source when tag(_, kind) then
           case kind when c_enum() then return nil end
-          if not source:same(cmodel.normalized(item)) then return nil end
+          -- A scope is storage for one publication and is never copied.
+          if scope_storage(source) or not source:same(cmodel.normalized(item)) then return nil end
           local count: integer?
           case expr.kind when read(place) then
             case place when binding(binding) then count = self.flexible_counts[binding] end

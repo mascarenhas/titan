@@ -1,0 +1,59 @@
+-- Execution cases migrated from spec/coder/ffi_macro_shadowed_type_spec.lua.
+local lua = import "lua"
+local test = import "test"
+local _shadowed_150_shadowed_consumer = import "compiler_tests.execution.cffi_shadowed_150_shadowed_consumer"
+local _shadowed_150_shadowed_provider = import "compiler_tests.execution.cffi_shadowed_150_shadowed_provider.titan"
+local _shadowed_185 = import "compiler_tests.execution.cffi_shadowed_185"
+local _shadowed_77 = import "compiler_tests.execution.cffi_shadowed_77"
+local _shadowed_90 = import "compiler_tests.execution.cffi_shadowed_90.titan"
+
+local function run(script: string)
+  const chunk = lua.load(script, "=cffi_shadowed_test", nil)
+  chunk()
+end
+
+-- S0 ffi_macro_shadowed_type_spec.lua@77: C type names shadowed by function-like macros declares a pointer to an array of the shadowed typedef
+function test_c_type_names_shadowed_by_function_like_macros_declares_a_pointer_to_an(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_shadowed_77"
+local ok, err = pcall(function()
+assert(test.last() == 12)
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 ffi_macro_shadowed_type_spec.lua@90: C type names shadowed by function-like macros declares and reparses a foreign callback alias over the shadowed typedef
+function test_c_type_names_shadowed_by_function_like_macros_declares_and_reparses_a(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_shadowed_90"
+local ok, err = pcall(function()
+assert(test.run() == 12 + 14 + 8 + 7 + 10 + 9 + 30, test.run())
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 ffi_macro_shadowed_type_spec.lua@150: C type names shadowed by function-like macros shares the aliases with a source importer through its generated header
+function test_c_type_names_shadowed_by_function_like_macros_shares_the_aliases_with_a(_: test.Context)
+  run([[
+local shadowed_consumer = require "compiler_tests.execution.cffi_shadowed_150_shadowed_consumer"
+local shadowed_provider = require "compiler_tests.execution.cffi_shadowed_150_shadowed_provider"
+local ok, err = pcall(function()
+assert(shadowed_consumer.run() == 48 + 12 + 5 + 1)
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 ffi_macro_shadowed_type_spec.lua@185: C type names shadowed by function-like macros probes C operators whose operands return the shadowed typedef
+function test_c_type_names_shadowed_by_function_like_macros_probes_c_operators_whose(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_shadowed_185"
+local ok, err = pcall(function()
+assert(test.same(true) == true)
+assert(test.same(false) == false)
+end)
+assert(ok, err)
+]])
+end

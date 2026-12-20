@@ -608,6 +608,81 @@ end]]), {})).functions[1].body.statements
   end
 end
 
+-- S0 ffi_bool_spec.lua@564: `and`/`or` over a C bool follow the boolean rules;
+-- an optional C bool keeps its own result types.
+function test_bool_logic_types(_: test.Context)
+  const prelude = [[foreign import "bool_logic.h"
+local function f(raw: foreign bool, q: foreign QB, b: boolean, v: value, i: integer, opt: (foreign bool)?,
+                 qopt: (foreign QB)?, io: integer?, bo: boolean?)
+  local x = ]]
+  const expected = {
+    {"raw and raw", "boolean"}, {"raw or raw", "boolean"}, {"raw and q", "boolean"}, {"q or raw", "boolean"},
+    {"raw and b", "boolean"}, {"b and raw", "boolean"}, {"raw or b", "boolean"}, {"b or raw", "boolean"},
+    {"raw and v", "value"}, {"v and raw", "boolean?"}, {"raw or v", "value"}, {"v or raw", "value"},
+    {"raw and i", "integer?"}, {"i and raw", "boolean"}, {"raw or i", "boolean"}, {"i or raw", "boolean"},
+    {"io and raw", "boolean?"}, {"io or raw", "boolean"}, {"bo and raw", "boolean?"}, {"bo or raw", "boolean"},
+    {"opt or raw", "foreign bool"}, {"opt and raw", "(foreign bool)?"},
+    {"qopt or q", "foreign QB"}, {"qopt and q", "(foreign QB)?"},
+    {"opt or opt", "(foreign bool)?"}, {"opt and opt", "(foreign bool)?"},
+    {"raw and opt", "(foreign bool)?"}, {"raw or opt", "boolean"},
+    {"opt or b", "boolean"}, {"b or opt", "boolean"}, {"opt and b", "boolean?"}, {"b and opt", "(foreign bool)?"},
+    {"opt or v", "value"}, {"v or opt", "value"},
+    {"not raw", "boolean"}, {"not opt", "boolean"}, {"opt == nil", "boolean"},
+  }
+  local wrong = ""
+  for i = 1, #expected do
+    const item = expected[i]
+    const body = checked(inspect(parse("app", prelude .. item[1] .. "\nend"), {})).functions[1].body
+    -- The local itself is required; its initializer keeps the operator's type.
+    local value = initializer(body.statements[1])
+    case value.kind when adjust(input) then value = input when convert(source) then value = source end
+    const shown = value.ty:display()
+    if shown ~= item[2] then wrong = wrong .. item[1] .. ": expected " .. item[2] .. ", got " .. shown .. "; " end
+  end
+  if wrong ~= "" then raise wrong end
+end
+
+-- S0 csemantics_spec.lua@900: unrelated object pointers compare for equality
+-- (as qualified void pointers) but are not ordered.
+function test_pointer_equality_decisions(_: test.Context)
+  checked(inspect(parse("app", [[foreign import "pointer_decisions.h"
+local function same(cells: foreign pd_cells, items: foreign pd_items): boolean
+  return cells == items or items ~= cells
+end]]), {}))
+  const problem = rejection(inspect(parse("app", [[foreign import "pointer_decisions.h"
+local function before(cells: foreign pd_cells, items: foreign pd_items): boolean
+  return cells < items
+end]]), {}), "Incomparable")
+  test.assert(strings.find(problem:format(), "pointer ordering requires qualification-compatible object types", 1, true) ~= nil)
+end
+
+-- S0 ffi_constant_conversion_spec.lua@95: a C constant is checked against the
+-- destination's own preprocessing; 300 does not fit a byte, 1 does.
+function test_target_constant(_: test.Context)
+  const program = parse("app", [[foreign import "target_constants.h"
+local function f(): foreign uint8_t
+  return ffi.FD_TARGET
+end]])
+  if setting("DESTINATION") == "browser" then
+    checked(inspect(program, {}))
+  else
+    const problem = rejection(inspect(program, {}), "CConstantRange")
+    test.assert(strings.find(problem:format(), "C constant 'FD_TARGET' (= 300) does not fit 'foreign uint8_t'", 1, true) ~= nil)
+  end
+end
+
+-- S0 csemantics_spec.lua@941: a C tag is nominal: the same spelling from
+-- another header is another type, so its pointers are not compatible.
+function test_same_spelled_tags_are_distinct(_: test.Context)
+  const tag = function(root: string): c.CType
+    return c.CType.tag(c.Origin(root, "tag.h", c.Namespace.tag(), "file", "prototype_tag"), c.TagKind.c_struct(), true,
+                       nil, nil)
+  end
+  const first, second = tag("a"), tag("b")
+  test.assert(first:same(tag("a")) and not first:same(second))
+  test.assert(not c.CType.pointer(first):same(c.CType.pointer(second)))
+end
+
 local function vararg_type(expr: checker.Expression): string
   case call(expr).callee when foreign(adapter) then
     case adapter when forward(_, _, _, extras) then return types.Type.foreign(extras[1]):display() end
@@ -820,12 +895,15 @@ function call(t:foreign titan_scope_token):integer return f.relay(t) as integer 
     else raise "wrong owner for transitive adoption" end
   else raise "adoption-bearing helper was copied" end
   const invalid = {"function f() local s=foreign titan_scope.new() local t=s end",
+    "function f() local s=foreign titan_scope.new() local o:owned *titan_scope=s end",
+    "function f(o:owned *titan_scope) local s=foreign titan_scope.new() in s do o=s end end",
     "function f(p:foreign *titan_scope) in p do end end",
     "local foreign function f(n:int) in n do catch end end",
     "local foreign function f(t:titan_scope_token,n:int) in t do local fn=function() return n end catch end end",
     "local foreign function f(t:titan_scope_token):const *char in t do return 'bytes' catch return nil else return nil end end",
     "local foreign function f(t:titan_scope_token) local p:const *char=nil in t do p='bytes' catch end end"}
-  const labels = {"ScopeCopy", "PublishStorage", "AdoptToken", "AdoptCapture", "AdoptEscape", "AdoptEscape"}
+  const labels = {"ScopeCopy", "TypeMismatch", "TypeMismatch", "PublishStorage", "AdoptToken", "AdoptCapture",
+                  "AdoptEscape", "AdoptEscape"}
   for i = 1, #invalid do rejection(inspect(parse("bad", invalid[i]), {}), labels[i]) end
 end
 

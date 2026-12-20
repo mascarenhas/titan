@@ -1,0 +1,25 @@
+-- S0 ffi_struct_literal_spec.lua@353: C struct literal code generation lowers the same literals under --target browser
+-- Built and run on every target, not only the browser.
+local test = import "test"
+foreign import "cffi_literal_1.h"
+
+foreign function raw(n: int): int
+  local p: sl_const_pair = foreign sl_const_pair {
+    first = foreign sl_point { x = n, y = n }, count = 1,
+  }
+  return ffi.sl_const_pair_sum(p)
+end
+
+function test_literals(_: test.Context)
+  ffi.sl_reset()
+  local p = foreign sl_point { y = ffi.sl_note(1), x = ffi.sl_note(2) }
+  test.assert(ffi.sl_logged(0) == 1 and ffi.sl_logged(1) == 2, "written order")
+  test.assert(ffi.sl_sum(p) == 21, "member values")
+  test.assert(ffi.sl_area(foreign sl_rect {
+    max = foreign sl_point { x = 2, y = 3 },
+  }) == 6, "nested literal")
+  test.assert(ffi.sl_sum_const(foreign sl_point { x = 1 }) == 10, "const pointer")
+  local n = foreign sl_named { name = "abcd", id = 1, on = true, mode = 7 }
+  test.assert(ffi.sl_named_check(n) == 4117, "const, bool and bit-field members")
+  test.assert(raw(3) == 7, "foreign function body")
+end

@@ -129,6 +129,11 @@ function f() local x = ffi.AGG_POINTER end
     [[test.titan:2:28: C macro 'AGG_POINTER' is a compound literal that Titan does not import: contains a pointer
 ]])
   out:module([[foreign import "ffi_macro_aggregate/1.h"
+function f() local x = ffi.AGG_INCOMPLETE end
+]],
+    [[test.titan:2:28: C macro 'AGG_INCOMPLETE' is a compound literal that Titan does not import: incomplete type
+]])
+  out:module([[foreign import "ffi_macro_aggregate/1.h"
 function f() local x = ffi.AGG_MEMBER end
 ]],
     [[test.titan:2:28: member 'AGG_MEMBER' not found inside module 'ffi'

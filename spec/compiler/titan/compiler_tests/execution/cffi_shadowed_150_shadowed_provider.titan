@@ -1,0 +1,10 @@
+-- S0 ffi_macro_shadowed_type_spec.lua@150: C type names shadowed by function-like macros shares the aliases with a source importer through its generated header
+foreign import "cffi_macro_shadowed.h"
+                foreign type BoxCallback = function (int, int): cui_box
+                foreign type StatCallback = function (int): shadow_stat
+
+                -- titan-lint: allow(header-dependent-public-c-export): the 0.6 case exports the header type
+                function choose(doubled: boolean): foreign BoxCallback
+                    if doubled then return ffi.cui_box_pick(1) end
+                    return ffi.cui_box_pick(0)
+                end

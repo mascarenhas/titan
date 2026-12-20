@@ -1,0 +1,32 @@
+-- S0 ffi_bool_spec.lua@901: C bool and Titan boolean leaves C variadic arguments and other C numbers alone
+foreign import "cffi_bool_1.h"
+            -- C promotes a `_Bool` variadic argument to `int`; a Titan
+            -- boolean already travels as a C `int`. Neither rule changed.
+            function variadic(b: boolean): integer
+                return ffi.fb_sum(3, b as foreign bool, ffi.fb_is_pos(1), b) as integer
+            end
+
+            -- A C number is a Titan number: truthy, whatever its value.
+            function integer_condition(x: integer): boolean
+                -- titan-lint: allow(c-number-condition): the 0.6 case tests a C number for truth on purpose
+                if ffi.fb_get_int(x as foreign int) then return true end
+                return false
+            end
+
+            function float_condition(x: float): boolean
+                -- titan-lint: allow(c-number-condition): the 0.6 case tests a C number for truth on purpose
+                if ffi.fb_get_double(x as foreign double) then return true end
+                return false
+            end
+
+            function enum_condition(x: integer): boolean
+                -- titan-lint: allow(c-number-condition): the 0.6 case tests a C number for truth on purpose
+                if ffi.fb_get_mode(x as foreign int) then return true end
+                return false
+            end
+
+            function integer_default(x: integer): integer
+                -- titan-lint: allow(c-number-condition): the 0.6 case tests a C number for truth on purpose
+                const chosen = ffi.fb_get_int(x as foreign int) or (5 as foreign int)
+                return chosen as integer
+            end

@@ -1,0 +1,73 @@
+-- S0 ffi_bool_spec.lua@166: C bool and Titan boolean converts to and from boolean at typed sinks
+foreign import "cffi_bool_1.h"
+            record Holder
+                flag: boolean
+                raw: foreign bool
+            end
+
+            local function takes_boolean(b: boolean): integer
+                if b then return 1 end
+                return 0
+            end
+
+            function declaration(x: integer): boolean
+                const b: boolean = ffi.fb_is_pos(x as foreign int)
+                return b
+            end
+
+            function assignment(x: integer): boolean
+                local b = false
+                b = ffi.fb_q_is_pos(x as foreign int)
+                return b
+            end
+
+            function argument(x: integer): integer
+                return takes_boolean(ffi.fb_is_pos(x as foreign int))
+            end
+
+            function result(x: integer): boolean
+                return ffi.fb_is_pos(x as foreign int)
+            end
+
+            function record_field(x: integer): boolean
+                const holder = Holder(ffi.fb_is_pos(x as foreign int), x > 0)
+                holder.flag = ffi.fb_is_pos((0 - x) as foreign int)
+                return holder.flag ~= (holder.raw as boolean)
+            end
+
+            function array_element(x: integer): boolean
+                const items: {boolean} = { ffi.fb_is_pos(x as foreign int) }
+                items[2] = ffi.fb_q_is_pos(x as foreign int)
+                return items[1] == true and items[2] == true
+            end
+
+            function c_argument(b: boolean): integer
+                return ffi.fb_as_int(b) as integer
+            end
+
+            function c_local(b: boolean): integer
+                local raw: foreign bool = b
+                const alias: foreign QB = not b
+                raw = alias
+                return ffi.fb_as_int(raw) as integer
+            end
+
+            function c_field(b: boolean): integer
+                local flags: foreign fb_flags = foreign fb_flags.new()
+                flags.on = b
+                flags.q = not b
+                flags.bit = b
+                return ffi.fb_as_int(flags.on) as integer
+                    + (ffi.fb_as_int(flags.q) as integer) * 100
+                    + (ffi.fb_as_int(flags.bit) as integer) * 10000
+            end
+
+            function out_parameter(x: integer): boolean
+                local on: foreign bool = false
+                ffi.fb_set_out(on, x as foreign int)
+                return on
+            end
+
+            function c_result(x: integer): foreign bool
+                return x > 0
+            end

@@ -1,0 +1,7 @@
+-- S0 ffi_macro_shadowed_type_spec.lua@77: C type names shadowed by function-like macros declares a pointer to an array of the shadowed typedef
+foreign import "cffi_macro_shadowed.h"
+            function last(): integer
+                local grid = ffi.cui_box_grid_make()
+                const rows = grid.rows
+                return rows[0][1].width * rows[0][1].height
+            end
