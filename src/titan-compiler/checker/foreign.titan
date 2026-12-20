@@ -108,9 +108,16 @@ local function State:headers(config: ForeignConfig?, catalog: cmodel.Answer?, pr
       const decl = catalog.declarations[i]
       const name = decl.origin.name
       if not decl.category then
-        if not unit.types[name] then unit.types[name] = decl end
-        case decl.origin.namespace when ordinary() then
+        case decl.origin.namespace
+        when ordinary() then
+          if not unit.types[name] then unit.types[name] = decl end
           if not unit.values[name] then unit.values[name] = decl end
+        else
+          -- Appended canonical tag layouts supply layout evidence for
+          -- cmodel.find_layout, never type-name lookup (typedef wins in C).
+          if (not previous or i <= #previous) and not unit.types[name] then
+            unit.types[name] = decl
+          end
         end
       else unit.values[name] = decl end
     end

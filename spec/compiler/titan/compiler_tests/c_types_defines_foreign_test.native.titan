@@ -1517,4 +1517,71 @@ foreign import "align_full.h"
 function a_slim_pair(): integer return foreign SlimPair.alignof end
 ]], {})
   test.assert(return_const_int(slim_pair_mod, "a_slim_pair") == 4, "SlimPair.alignof must resolve Slim align 4")
+
+  -- R3 same-spelling typedef/tag lookup: appended canonical tag layouts must never
+  -- satisfy secondary type-name queries (typedef takes precedence over same-name tag).
+  const same_h = path.join(work, "same_spelling.h")
+  fs.write_file(same_h, [[
+typedef struct __attribute__((aligned(32))) SlimSame { int x; } SlimSame __attribute__((aligned(4)));
+typedef SlimSame PairLow[2];
+typedef struct WideSame { int x[8]; } WideSame __attribute__((aligned(32)));
+typedef WideSame PairHigh[2];
+typedef struct TinySame { int x; } TinySame __attribute__((aligned(1)));
+typedef TinySame PairTiny[2];
+typedef struct WideSame NaturalWide[2];
+struct TagVsInt { int x; int y; };
+typedef int TagVsInt;
+extern struct TagVsInt tag_vs_int_ext;
+]])
+  const same_cases: const {const {string}} = {
+    {"pair_low", "PairLow", "4", "ok"},
+    {"pair_high", "PairHigh", "32", "bad"},
+    {"pair_tiny", "PairTiny", "1", "ok"},
+    {"nat_wide", "NaturalWide", "4", "ok"},
+  }
+  for k = 1, #same_cases do
+    const row = same_cases[k]
+    const want_align = row[3] == "32" and 32 or (row[3] == "1" and 1 or 4)
+    const mod_name = "same_" .. row[1]
+    const src = "foreign import \"same_spelling.h\"\nfunction measure(): integer return foreign " .. row[2] .. ".alignof end\n"
+    const checked_same = check_ok(linux.spec, client, cfg, mod_name, path.join(work, mod_name .. ".titan"), src, {})
+    test.assert(return_const_int(checked_same, "measure") == want_align,
+      row[2] .. ".alignof without naming element typedef must equal " .. row[3])
+    const pair_decl = checked_same.c_declarations[1]
+    if row[4] == "ok" then
+      const lay = abi.layout(owner_id, {types.Field("field", types.Type.foreign(pair_decl.ty), true, 0)},
+                             linux.spec, nil, checked_same.c_declarations)
+      test.assert(lay.alignment == want_align, row[2] .. " nominal layout alignment mismatch")
+    else
+      local rejected_msg: string? = nil
+      do
+        const _ = abi.layout(owner_id, {types.Field("field", types.Type.foreign(pair_decl.ty), true, 0)},
+                             linux.spec, nil, checked_same.c_declarations)
+      catch
+        if error is abi.LayoutError then rejected_msg = (error as abi.LayoutError).message else raise end
+      end
+      test.assert(rejected_msg ~= nil and strings.find(rejected_msg, "field exceeds Lua payload alignment: field") ~= nil,
+        row[2] .. " nominal field must be rejected, got: " .. (rejected_msg or "<nil>"))
+    end
+  end
+  -- Appended `struct TagVsInt` from `tag_vs_int_ext` must not shadow `typedef int TagVsInt`.
+  const tag_vs_int_mod = check_ok(linux.spec, client, cfg, "tag_vs_int_chk", path.join(work, "tag_vs_int_chk.titan"), [[
+foreign import "same_spelling.h"
+function read_both(): integer
+  local x = ffi.tag_vs_int_ext.x as integer
+  local sz = foreign TagVsInt.sizeof
+  return x + sz
+end
+]], {})
+  local tag_vs_int_sz: integer? = nil
+  for i = 1, #tag_vs_int_mod.c_declarations do
+    const d = tag_vs_int_mod.c_declarations[i]
+    if d.origin.name == "TagVsInt" then
+      case d.origin.namespace when ordinary() then
+        const sz, _ = abi.c_storage(d.ty, linux.spec, tag_vs_int_mod.c_declarations)
+        tag_vs_int_sz = sz
+      end
+    end
+  end
+  test.assert(tag_vs_int_sz == 4, "TagVsInt typedef int (size 4) must win over appended struct TagVsInt (size 8)")
 end
