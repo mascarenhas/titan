@@ -250,6 +250,7 @@ export class Destination {
     this.approved = [];
     this.layers = [];
     this.archives = [];
+    this.dsyms = [];
     this.ir = producer.ir === true;
     // TS1 counts include all framing, SDK mounts and inspection plans. Only
     // the transport sees the complete frames; guest file sizes undercount.
@@ -436,6 +437,16 @@ export class Destination {
       copy(join(out, file), join(this.providers, file));
       this.archives.push(file);
     }
+    if (this.darwin) {
+      for (const file of names) {
+        if (!file.endsWith('.so')) continue;
+        const dsym = file + '.dSYM';
+        if (existsSync(join(out, dsym))) {
+          cpSync(join(out, dsym), join(this.providers, dsym), {recursive: true});
+          this.dsyms.push(dsym);
+        }
+      }
+    }
     this.layers.push({name, modules, plan});
   }
 
@@ -451,6 +462,7 @@ export class Destination {
     assert.deepEqual(snapshot(this.pack), this.baseInventory, 'base pack changed during SDK construction');
     assert.deepEqual(inventoryTools(this.toolInventory.map(tool => tool.name)), this.toolInventory, 'host service changed');
     for (const file of this.archives) copy(join(this.providers, file), join(this.sdk, file));
+    for (const dsym of this.dsyms) cpSync(join(this.providers, dsym), join(this.sdk, dsym), {recursive: true});
     const {abiKey, buildKey} = sealProviders(this.sdk, this.archives);
     assert(abiKey.equals(this.base.abiKey), 'changed the target ABI while sealing providers');
     assert(!buildKey.equals(this.base.buildKey));

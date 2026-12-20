@@ -49,6 +49,7 @@ end
 
 local function prepare_link_cert_dir(_: string) end
 local function remove_link_cert(_: string, _: string, _: diagnostic.Cancel) end
+local function digest_directory(_: resolver.Files, _: string, _: diagnostic.Cancel): string? return nil end
 local function write_link_cert(_: string, _: string, _: string, _: {LinkOutput}, _: diagnostic.Cancel) end
 local function Transaction:guard_link_cert(_: string, _: boolean) end
 

@@ -33,7 +33,12 @@ local const opaque_link_env: const {string} = {
 local record CertRow
   const path: string
   const executable: boolean
+  const is_dir: boolean
   const digest: string
+end
+
+local record DirBudget
+  remaining: integer
 end
 
 local function bytewise_less(a: string, b: string): boolean
@@ -110,35 +115,47 @@ local function expected_outputs(root: string, product: Product, roots: const {st
   when library() then
     const stem = canonical_leaf(path.join(root, slash(common_prefix(roots))))
     case format
-    when coff() then return {LinkOutput(stem .. ".dll", false)}
-    when wasm() then return {LinkOutput(stem .. ".a", false)}
-    else return sort_outputs({LinkOutput(stem .. ".a", false), LinkOutput(stem .. ".so", false)}) end
+    when coff() then return {LinkOutput(stem .. ".dll", false, false)}
+    when wasm() then return {LinkOutput(stem .. ".a", false, false)}
+    when macho() then
+      return sort_outputs({
+        LinkOutput(stem .. ".a", false, false),
+        LinkOutput(stem .. ".so", false, false),
+        LinkOutput(stem .. ".so.dSYM", false, true),
+      })
+    else return sort_outputs({LinkOutput(stem .. ".a", false, false), LinkOutput(stem .. ".so", false, false)}) end
   when program(filename) then
     case format
     when wasm() then
       const leaf = canonical_leaf(filename)
       const stem = strings.sub(leaf, 1, -5)
       const items: {LinkOutput} = {
-        LinkOutput(leaf, false),
-        LinkOutput(stem .. ".wasm", false),
-        LinkOutput(stem .. ".wasm.map", false),
-        LinkOutput(stem .. ".wasm.trace.gz", false),
+        LinkOutput(leaf, false, false),
+        LinkOutput(stem .. ".wasm", false, false),
+        LinkOutput(stem .. ".wasm.map", false, false),
+        LinkOutput(stem .. ".wasm.trace.gz", false, false),
       }
       if row_count == 4 then return sort_outputs(items)
       elseif row_count == 5 then
-        items[5] = LinkOutput(stem .. ".worker.mjs", false)
+        items[5] = LinkOutput(stem .. ".worker.mjs", false, false)
         return sort_outputs(items)
       elseif row_count == 6 then
-        items[5] = LinkOutput(stem .. ".worker.mjs", false)
-        items[6] = LinkOutput(stem .. ".sqlite3.wasm", false)
+        items[5] = LinkOutput(stem .. ".worker.mjs", false, false)
+        items[6] = LinkOutput(stem .. ".sqlite3.wasm", false, false)
         return sort_outputs(items)
       else return nil end
     when coff() then
       local target_name = filename
       if strings.lower(strings.sub(target_name, -4)) ~= ".exe" then target_name = target_name .. ".exe" end
-      return {LinkOutput(canonical_leaf(target_name), false)}
+      return {LinkOutput(canonical_leaf(target_name), false, false)}
+    when macho() then
+      const leaf = canonical_leaf(filename)
+      return sort_outputs({
+        LinkOutput(leaf, true, false),
+        LinkOutput(leaf .. ".dSYM", false, true),
+      })
     else
-      return {LinkOutput(canonical_leaf(filename), true)}
+      return {LinkOutput(canonical_leaf(filename), true, false)}
     end
   else return nil end
 end
@@ -238,6 +255,13 @@ local function Transaction:resolve_link_tools(files: resolver.Files, product: Pr
       if #host.tools.linker > 0 then
         if not self:record_link_tool(files, hash, "ld", host.tools.linker, cancel) then return nil end
       end
+    when macho() then
+      if not self:record_link_tool(files, hash, "ar", host.tools.archiver, cancel) then return nil end
+      if not self:record_link_tool(files, hash, "cc", host.tools.clang, cancel) then return nil end
+      if #host.tools.linker > 0 then
+        if not self:record_link_tool(files, hash, "ld", host.tools.linker, cancel) then return nil end
+      end
+      if not self:record_link_tool(files, hash, "dsymutil", dsymutil_program(host, cancel), cancel) then return nil end
     else
       if not self:record_link_tool(files, hash, "ar", host.tools.archiver, cancel) then return nil end
       if not self:record_link_tool(files, hash, "cc", host.tools.clang, cancel) then return nil end
@@ -273,6 +297,11 @@ local function Transaction:resolve_link_tools(files: resolver.Files, product: Pr
           token(hash, "sdk-absent:" .. name)
         end
       end
+    when macho() then
+      if #host.tools.linker > 0 then
+        if not self:record_link_tool(files, hash, "ld", host.tools.linker, cancel) then return nil end
+      end
+      if not self:record_link_tool(files, hash, "dsymutil", dsymutil_program(host, cancel), cancel) then return nil end
     else
       if #host.tools.linker > 0 then
         if not self:record_link_tool(files, hash, "ld", host.tools.linker, cancel) then return nil end
@@ -288,6 +317,70 @@ local function is_executable_mode(filename: string, mode: integer): boolean
   case executable_access(filename)
   when allowed() then return true
   else return false end
+end
+
+local function sort_names(items: {string}): const {string}
+  const sorted: {string} = {}
+  for i = 1, #items do sorted[i] = items[i] end
+  for i = 2, #sorted do
+    const cur = sorted[i]
+    local j = i - 1
+    while j >= 1 and bytewise_less(cur, sorted[j]) do
+      sorted[j + 1] = sorted[j]
+      j = j - 1
+    end
+    sorted[j + 1] = cur
+  end
+  return sorted as const {string}
+end
+
+local function hash_dir_entries(files: resolver.Files, hash: sha256.Context, dir: string,
+                                rel_prefix: string, budget: DirBudget, cancel: diagnostic.Cancel): boolean
+  const names = sort_names(fs.list(dir))
+  for i = 1, #names do
+    checkpoint(cancel)
+    const name = names[i]
+    const full = path.join(dir, name)
+    const rel = #rel_prefix == 0 and name or (rel_prefix .. "/" .. name)
+    const info? = fs.lstat(full)
+    if not info then return false end
+    if info.kind == "directory" then
+      token(hash, "d")
+      token(hash, rel)
+      if not hash_dir_entries(files, hash, full, rel, budget, cancel) then return false end
+    elseif info.kind == "file" then
+      if info.size > budget.remaining then return false end
+      case files:read(full, budget.remaining)
+      when cancelled() then raise Stop.cancelled()
+      when failed() then return false
+      when ok(data) then
+        budget.remaining = budget.remaining - #data
+        token(hash, "f")
+        token(hash, rel)
+        const flag = strings.char(is_executable_mode(full, info.mode) and 1 or 0)
+        hash:write(flag, 1, 1)
+        const file_digest = sha256.digest(data)
+        hash:write(file_digest, 1, #file_digest)
+      end
+    else
+      return false
+    end
+  end
+  return true
+end
+
+-- Hash a companion directory bundle (e.g. Mach-O .dSYM) recursively in
+-- locale-independent bytewise order, binding member paths, kinds, executable
+-- bits, and file digests while rejecting symlinks and non-regular entries.
+local function digest_directory(files: resolver.Files, root_dir: string, cancel: diagnostic.Cancel): string?
+  checkpoint(cancel)
+  const info? = fs.lstat(root_dir)
+  if not info or info.kind ~= "directory" then return nil end
+  const hash = sha256.Context()
+  token(hash, "titan.link.dir.1")
+  const budget = DirBudget(file_limit)
+  if not hash_dir_entries(files, hash, root_dir, "", budget, cancel) then return nil end
+  return hash:finish()
 end
 
 local function Transaction:verify_link_cert(files: resolver.Files, cert_file: string, expected_key: string,
@@ -322,14 +415,16 @@ local function Transaction:verify_link_cert(files: resolver.Files, cert_file: st
     if plen < 1 or pos + plen + 33 > payload_len + 1 then return nil end
     const out_path = strings.sub(bytes, pos, pos + plen - 1)
     pos = pos + plen
-    const exec_flag = strings.byte(bytes, pos)
+    const kind_flag = strings.byte(bytes, pos)
     pos = pos + 1
-    if exec_flag ~= 0 and exec_flag ~= 1 then return nil end
+    if kind_flag ~= 0 and kind_flag ~= 1 and kind_flag ~= 2 then return nil end
     const expected_digest = strings.sub(bytes, pos, pos + 31)
     pos = pos + 32
     const want = expected[i]
-    if out_path ~= want.path or (exec_flag == 1) ~= want.executable then return nil end
-    rows[i] = CertRow(out_path, exec_flag == 1, expected_digest)
+    const row_is_dir = kind_flag == 2
+    const row_exec = kind_flag == 1
+    if out_path ~= want.path or row_is_dir ~= want.is_dir or row_exec ~= want.executable then return nil end
+    rows[i] = CertRow(out_path, row_exec, row_is_dir, expected_digest)
   end
   if pos ~= payload_len + 1 then return nil end
 
@@ -350,16 +445,22 @@ local function Transaction:verify_link_cert(files: resolver.Files, cert_file: st
     const row = rows[i]
     checkpoint(cancel)
     const info? = fs.lstat(row.path)
-    if not info or info.kind ~= "file" then return nil end
-    if row.executable and not is_executable_mode(row.path, info.mode) then return nil end
-    case files:read(row.path, file_limit)
-    when cancelled() then raise Stop.cancelled()
-    when failed() then return nil
-    when ok(data) then
-      if sha256.digest(data) ~= row.digest then return nil end
-      if is_wasm_prog and row.path == mjs_path then mjs_data = data end
+    if row.is_dir then
+      if not info or info.kind ~= "directory" then return nil end
+      const digest? = digest_directory(files, row.path, cancel)
+      if not digest or digest ~= row.digest then return nil end
+    else
+      if not info or info.kind ~= "file" then return nil end
+      if row.executable and not is_executable_mode(row.path, info.mode) then return nil end
+      case files:read(row.path, file_limit)
+      when cancelled() then raise Stop.cancelled()
+      when failed() then return nil
+      when ok(data) then
+        if sha256.digest(data) ~= row.digest then return nil end
+        if is_wasm_prog and row.path == mjs_path then mjs_data = data end
+      end
+      verified[#verified + 1] = row.path
     end
-    verified[i] = row.path
   end
 
   if is_wasm_prog then
@@ -372,13 +473,14 @@ local function Transaction:verify_link_cert(files: resolver.Files, cert_file: st
     if not needs_sql and fs.lstat(stem .. ".sqlite3.wasm") ~= nil then return nil end
   end
 
-  for i = 1, #verified do
-    const canon = canonical_output(verified[i])
+  for i = 1, #rows do
+    const row = rows[i]
+    const canon = canonical_output(row.path)
     if self.protected[canon] then
-      fail("OutputCollision", "output path overlaps a protected input: " .. verified[i])
+      fail("OutputCollision", "output path overlaps a protected input: " .. row.path)
     end
-    self:claim_existing(verified[i])
-    self:track_linked(verified[i], rows[i].digest)
+    self:claim_existing(row.path)
+    self:track_linked(row.path, row.digest, row.is_dir)
   end
   return verified as const {string}
 end
@@ -433,7 +535,7 @@ local function write_link_cert(root: string, target_id: string, cert_key: string
   const files = resolver.filesystem()
   const raw: {LinkOutput} = {}
   for i = 1, #outputs do
-    raw[i] = LinkOutput(canonical_leaf(outputs[i].path), outputs[i].executable)
+    raw[i] = LinkOutput(canonical_leaf(outputs[i].path), outputs[i].executable, outputs[i].is_dir)
   end
   const sorted = sort_outputs(raw)
   const buf = strings.writer()
@@ -445,14 +547,26 @@ local function write_link_cert(root: string, target_id: string, cert_key: string
     checkpoint(cancel)
     const item = sorted[i]
     const info? = fs.lstat(item.path)
-    if not info or info.kind ~= "file" then
-      fail("OutputKind", "published output is not a regular file: " .. item.path)
-    end
-    const data = take(files:read(item.path, file_limit))
     buf:write(strings.pack("<I4", #item.path))
     buf:write(item.path)
-    buf:write(strings.char(item.executable and 1 or 0))
-    buf:write(sha256.digest(data))
+    if item.is_dir then
+      if not info or info.kind ~= "directory" then
+        fail("OutputKind", "published output is not a directory: " .. item.path)
+      end
+      const digest? = digest_directory(files, item.path, cancel)
+      if not digest then
+        fail("OutputKind", "published output directory contains invalid entries: " .. item.path)
+      end
+      buf:write(strings.char(2))
+      buf:write(digest)
+    else
+      if not info or info.kind ~= "file" then
+        fail("OutputKind", "published output is not a regular file: " .. item.path)
+      end
+      const data = take(files:read(item.path, file_limit))
+      buf:write(strings.char(item.executable and 1 or 0))
+      buf:write(sha256.digest(data))
+    end
   end
   const payload = buf:drain()
   const record_bytes = payload .. sha256.digest(payload)

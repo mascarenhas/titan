@@ -254,6 +254,7 @@ local const opaque_link_vars: const {string} = {
 }
 
 function test_publication_rollback_darwin_windows_link_certs_and_archive_order(_: test.Context)
+  const saved_dsym? = os.getenv("TITAN_DSYMUTIL")
   const saved_env: {string?} = {}
   for i = 1, #opaque_link_vars do
     const name = opaque_link_vars[i]
@@ -261,6 +262,7 @@ function test_publication_rollback_darwin_windows_link_certs_and_archive_order(_
     os.unsetenv(name)
   end
   defer do
+    if saved_dsym ~= nil then os.setenv("TITAN_DSYMUTIL", saved_dsym) else os.unsetenv("TITAN_DSYMUTIL") end
     for i = 1, #opaque_link_vars do
       const prev? = saved_env[i]
       if prev ~= nil then os.setenv(opaque_link_vars[i], prev) else os.unsetenv(opaque_link_vars[i]) end
@@ -335,8 +337,13 @@ function test_publication_rollback_darwin_windows_link_certs_and_archive_order(_
   const argv_log = path.join(root, "clang-argv.txt")
   const fake_cc = path.join(bin_dir, "clang")
   const fake_ld = path.join(bin_dir, "ld")
+  const fake_dsym = path.join(bin_dir, "stub-dsymutil")
   fs.write_file(fake_ld, "#!/bin/sh\n# ld v1\necho 'GNU ld 2.45'\n")
   run_cmd("chmod", {"+x", fake_ld})
+  fs.write_file(fake_dsym, "#!/bin/sh\n# dsym v1\nif [ \"$1\" = '--version' ]; then echo 'dsymutil 23.1'; exit 0; fi\n" ..
+    "mkdir -p \"$2/Contents/Resources/DWARF\"\nprintf 'dwarf' > \"$2/Contents/Resources/DWARF/$3\"\n")
+  run_cmd("chmod", {"+x", fake_dsym})
+  os.setenv("TITAN_DSYMUTIL", fake_dsym)
   fs.write_file(fake_cc, "#!/bin/sh\nif [ \"$1\" = '--version' ]; then echo 'clang 23.1'; exit 0; fi\n" ..
     "out=''\nprev=''\n: > '" .. argv_log .. "'\nfor a in \"$@\"; do\n" ..
     "  printf '%s\\n' \"$a\" >> '" .. argv_log .. "'\n" ..
@@ -427,4 +434,297 @@ function test_publication_rollback_darwin_windows_link_certs_and_archive_order(_
   case resolver.filesystem():read(argv_log, 65536)
   when ok(data) then test.assert(#data > 0)
   else raise "filesystem read failed" end
+end
+
+-- Item 73 + spec/coder/link_certification_spec.lua:343:
+-- Verify Mach-O dsymutil execution (cwd = staged dir, leaf basename, TITAN_DSYMUTIL
+-- override and Clang-sibling fallback), atomic .dSYM directory publish/replace/rollback,
+-- and recursive TLC\1 directory companion certification (missing/modified/added/symlink/
+-- mode-changed members and dsymutil replacement invalidation).
+function test_macho_dsymutil_and_directory_link_certification(_: test.Context)
+  const saved_dsym? = os.getenv("TITAN_DSYMUTIL")
+  const saved_env: {string?} = {}
+  for i = 1, #opaque_link_vars do
+    const name = opaque_link_vars[i]
+    saved_env[i] = os.getenv(name)
+    os.unsetenv(name)
+  end
+  defer do
+    if saved_dsym ~= nil then os.setenv("TITAN_DSYMUTIL", saved_dsym) else os.unsetenv("TITAN_DSYMUTIL") end
+    for i = 1, #opaque_link_vars do
+      const prev? = saved_env[i]
+      if prev ~= nil then os.setenv(opaque_link_vars[i], prev) else os.unsetenv(opaque_link_vars[i]) end
+    end
+  end
+
+  const root = make_temp("dsym73")
+  defer rm_rf(root)
+  const bin_dir = path.join(root, "fakebin")
+  const sdk_dir = path.join(root, "fakesdk")
+  const out_dir = path.join(root, "out")
+  fs.mkdir(bin_dir)
+  fs.mkdir(sdk_dir)
+  fs.mkdir(out_dir)
+
+  const fake_cc = path.join(bin_dir, "clang")
+  const fake_ar = path.join(bin_dir, "ar")
+  const fake_ld = path.join(bin_dir, "ld")
+  const fake_dsym = path.join(bin_dir, "custom-dsymutil")
+  const sibling_dsym = path.join(bin_dir, "dsymutil")
+  const dsym_log = path.join(root, "dsym-call.log")
+  const dsym_fail = path.join(root, "dsym-fail")
+  const dsym_empty = path.join(root, "dsym-empty")
+  const dsym_ver = path.join(root, "dsym-version")
+  fs.write_file(dsym_ver, "v1")
+
+  fs.write_file(fake_ld, "#!/bin/sh\necho 'GNU ld 2.45'\n")
+  fs.write_file(fake_ar, "#!/bin/sh\nif [ \"$1\" = '--version' ]; then echo 'llvm-ar 23.1'; exit 0; fi\n" ..
+    "printf 'fake-archive' > \"$2\"\n")
+  fs.write_file(fake_cc, "#!/bin/sh\nif [ \"$1\" = '--version' ]; then echo 'clang 23.1'; exit 0; fi\n" ..
+    "out=''\nprev=''\nfor a in \"$@\"; do\n" ..
+    "  if [ \"$prev\" = '-o' ]; then out=\"$a\"; fi\n  prev=\"$a\"\ndone\n" ..
+    "printf 'macho-bin' > \"$out\"\nchmod +x \"$out\"\n")
+  const dsym_script = "#!/bin/sh\n" ..
+    "if [ \"$1\" = '--version' ]; then echo 'dsymutil 23.1'; exit 0; fi\n" ..
+    "printf 'cwd=%s\\na1=%s\\na2=%s\\na3=%s\\n' \"$(pwd)\" \"$1\" \"$2\" \"$3\" > '" .. dsym_log .. "'\n" ..
+    "if [ -f '" .. dsym_fail .. "' ]; then echo 'dsymutil boom' >&2; exit 9; fi\n" ..
+    "if [ -f '" .. dsym_empty .. "' ]; then exit 0; fi\n" ..
+    "mkdir -p \"$2/Contents/Resources/DWARF\"\n" ..
+    "printf 'plist-%s' \"$(cat '" .. dsym_ver .. "')\" > \"$2/Contents/Info.plist\"\n" ..
+    "printf 'dwarf-%s-%s' \"$3\" \"$(cat '" .. dsym_ver .. "')\" > \"$2/Contents/Resources/DWARF/$3\"\n"
+  fs.write_file(fake_dsym, dsym_script)
+  fs.write_file(sibling_dsym, "#!/bin/sh\n" ..
+    "if [ \"$1\" = '--version' ]; then echo 'dsymutil 23.1'; exit 0; fi\n" ..
+    "printf 'sibling cwd=%s args=%s %s %s\\n' \"$(pwd)\" \"$1\" \"$2\" \"$3\" > '" .. dsym_log .. "'\n" ..
+    "mkdir -p \"$2/Contents/Resources/DWARF\"\n" ..
+    "printf 'sibling-dwarf-%s' \"$3\" > \"$2/Contents/Resources/DWARF/$3\"\n")
+  run_cmd("chmod", {"+x", fake_cc, fake_ar, fake_ld, fake_dsym, sibling_dsym})
+
+  const rt1 = path.join(sdk_dir, "libtitan.a")
+  const obj1 = path.join(root, "main.o")
+  fs.write_file(rt1, "rt1")
+  fs.write_file(obj1, "obj1")
+  const rt_assets: const {target.Asset} = {target.Asset("libtitan.a", sha256.digest("rt1"))}
+  const rt = target.RuntimeLayout("5.5.1", "darwin", "darwin", "aapcs64", "dwarf", "macho", {}, {})
+  const spec = target.TargetSpec(target.SourceLabel.darwin(), "arm64-apple-macosx14.0.0", "generic", {},
+                                 "e-p:64:64", target.ObjectFormat.macho(), 64, 64, true, 3,
+                                 target.Profile.validation(), rt, strings.rep("d", 32))
+  const pk = target.TargetPack(spec, sdk_dir, "", {}, {}, {}, rt_assets, {}, {}, strings.rep("p", 32))
+  const ch = target.Toolchain(fake_cc, "", fake_ld, fake_ar, "", "", pk.build_key, nil)
+  const tools = build.tools(pk, ch, "", "")
+  defer tools:close()
+
+  -- Name the executable `old` to prove staged `<dir>/new/old` never collides with `<dir>/old` backup!
+  const exe_out = path.join(out_dir, "old")
+  const dsym_out = exe_out .. ".dSYM"
+  const dwarf_file = path.join(dsym_out, "Contents/Resources/DWARF/old")
+  const plist_file = path.join(dsym_out, "Contents/Info.plist")
+  const prod = build.Product.program(exe_out, false)
+  const key = sha256.digest("dsym-prog-key")
+
+  -- 1. Cold link with TITAN_DSYMUTIL override creates `old` + `old.dSYM` using leaf basename and staged cwd.
+  os.setenv("TITAN_DSYMUTIL", fake_dsym)
+  case tools:lock(out_dir, prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link_reuse(prod, {"old"}, key, true, active)
+    when ok(r) then test.assert(r == nil)
+    else raise "cold dsym reuse failed" end
+    case st:link(prod, {"old"}, {obj1}, active, nil, {})
+    when ok() then else raise "cold dsym link failed" end
+    case st:publish(active)
+    when ok(pubs) then
+      test.assert(#pubs == 1 and path.basename(pubs[1]) == "old")
+    else raise "cold dsym publish failed" end
+  else raise "cold dsym lock failed" end
+
+  const logged = fs.read_file(dsym_log)
+  test.assert(strings.find(logged, "/new\n", 1, true) ~= nil, logged)
+  test.assert(strings.find(logged, "a1=-o\na2=old.dSYM\na3=old\n", 1, true) ~= nil, logged)
+  test.assert(fs.read_file(dwarf_file) == "dwarf-old-v1")
+  test.assert(fs.read_file(plist_file) == "plist-v1")
+
+  -- 2. Warm hit validates complete .dSYM directory tree and returns only the primary executable path.
+  case tools:lock(out_dir, prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link_reuse(prod, {"old"}, key, true, active)
+    when ok(r) then test.assert(r ~= nil and #(r as const {string}) == 1)
+    else raise "warm dsym reuse failed" end
+    case st:publish(active) when ok() then else raise "warm dsym publish failed" end
+  else raise "warm dsym lock failed" end
+
+  -- 3. Modifying a byte inside .dSYM invalidates the cert.
+  fs.write_file(dwarf_file, "corrupt")
+  case tools:lock(out_dir, prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link_reuse(prod, {"old"}, key, true, active)
+    when ok(r) then test.assert(r == nil, "modified .dSYM member must miss cert")
+    else raise "modified dsym reuse check failed" end
+  else raise "lock failed" end
+
+  -- 4. Adding an extra file inside .dSYM invalidates the cert.
+  fs.write_file(dwarf_file, "dwarf-old-v1")
+  const extra_file = path.join(dsym_out, "extra.txt")
+  fs.write_file(extra_file, "junk")
+  case tools:lock(out_dir, prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link_reuse(prod, {"old"}, key, true, active)
+    when ok(r) then test.assert(r == nil, "extra .dSYM member must miss cert")
+    else raise "extra dsym reuse check failed" end
+  else raise "lock failed" end
+  fs.unlink(extra_file)
+
+  -- 5. Changing executable mode inside .dSYM invalidates the cert.
+  run_cmd("chmod", {"755", plist_file})
+  case tools:lock(out_dir, prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link_reuse(prod, {"old"}, key, true, active)
+    when ok(r) then test.assert(r == nil, "mode change inside .dSYM must miss cert")
+    else raise "mode dsym reuse check failed" end
+  else raise "lock failed" end
+  run_cmd("chmod", {"644", plist_file})
+
+  -- 6. Replacing a member with a symlink invalidates the cert.
+  const plist_bak = path.join(root, "plist.bak")
+  fs.rename(plist_file, plist_bak)
+  run_cmd("ln", {"-s", plist_bak, plist_file})
+  case tools:lock(out_dir, prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link_reuse(prod, {"old"}, key, true, active)
+    when ok(r) then test.assert(r == nil, "symlink inside .dSYM must miss cert")
+    else raise "symlink dsym reuse check failed" end
+  else raise "lock failed" end
+  fs.unlink(plist_file)
+  fs.rename(plist_bak, plist_file)
+
+  -- 7. Deleting a member inside .dSYM invalidates the cert (link_certification_spec.lua:343).
+  fs.unlink(dwarf_file)
+  case tools:lock(out_dir, prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link_reuse(prod, {"old"}, key, true, active)
+    when ok(r) then test.assert(r == nil, "missing .dSYM member must miss cert")
+    else raise "missing dsym reuse check failed" end
+  else raise "lock failed" end
+
+  -- 8. Replacing an existing .dSYM directory atomically updates both binary and .dSYM contents.
+  fs.write_file(dsym_ver, "v2")
+  case tools:lock(out_dir, prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link(prod, {"old"}, {obj1}, active, nil, {})
+    when ok() then else raise "relink dsym failed" end
+    case st:publish(active) when ok() then else raise "relink dsym publish failed" end
+  else raise "relink dsym lock failed" end
+  test.assert(fs.read_file(dwarf_file) == "dwarf-old-v2")
+  test.assert(fs.read_file(plist_file) == "plist-v2")
+
+  -- 9. Failing dsymutil (exit 9) or omitting .dSYM preserves prior `old` and `old.dSYM` with zero stage leftovers.
+  fs.write_file(dsym_fail, "1")
+  case tools:lock(out_dir, prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link(prod, {"old"}, {obj1}, active, nil, {})
+    when failed(issues) then test.assert(issue_label(issues[1]) == "ToolOutput" or issue_label(issues[1]) == "LinkFailed")
+    else raise "expected LinkFailed when dsymutil fails" end
+  else raise "lock failed" end
+  fs.unlink(dsym_fail)
+  fs.write_file(dsym_empty, "1")
+  case tools:lock(out_dir, prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link(prod, {"old"}, {obj1}, active, nil, {})
+    when failed(issues) then test.assert(issue_label(issues[1]) == "LinkFailed")
+    else raise "expected LinkFailed when dsymutil omits bundle" end
+  else raise "lock failed" end
+  fs.unlink(dsym_empty)
+  test.assert(fs.read_file(dwarf_file) == "dwarf-old-v2")
+  const out_entries = fs.list(out_dir)
+  for i = 1, #out_entries do
+    test.assert(strings.find(out_entries[i], ".titan-stage-", 1, true) == nil, out_entries[i])
+  end
+
+  -- 10. Regular file obstacle at `old.dSYM` rejects publish with OutputKind and rolls back `old`.
+  rm_rf(dsym_out)
+  fs.write_file(dsym_out, "not-a-directory")
+  fs.write_file(exe_out, "prior-exe")
+  case tools:lock(out_dir, prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link(prod, {"old"}, {obj1}, active, nil, {})
+    when ok() then else raise "link before obstacle failed" end
+    case st:publish(active)
+    when failed(issues) then test.assert(issue_label(issues[1]) == "OutputKind")
+    else raise "expected OutputKind when .dSYM destination is a regular file" end
+  else raise "obstacle lock failed" end
+  test.assert(fs.read_file(exe_out) == "prior-exe", "rollback must restore previous executable")
+  test.assert(fs.read_file(dsym_out) == "not-a-directory")
+  fs.unlink(dsym_out)
+
+  -- 11. Replacing dsymutil binary bytes (same --version banner) invalidates the cert.
+  case tools:lock(out_dir, prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link_reuse(prod, {"old"}, key, true, active)
+    when ok(r) then test.assert(r == nil)
+    else raise "re-seed dsym reuse failed" end
+    case st:link(prod, {"old"}, {obj1}, active, nil, {})
+    when ok() then else raise "re-seed dsym link failed" end
+    case st:publish(active) when ok() then else raise "re-seed dsym publish failed" end
+  else raise "lock failed" end
+  case tools:lock(out_dir, prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link_reuse(prod, {"old"}, key, true, active)
+    when ok(r) then test.assert(r ~= nil and #(r as const {string}) == 1, "re-seeded dsym must hit cert")
+    else raise "re-seed warm check failed" end
+  else raise "lock failed" end
+  fs.write_file(fake_dsym, dsym_script .. "# replaced\n")
+  case tools:lock(out_dir, prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link_reuse(prod, {"old"}, key, true, active)
+    when ok(r) then test.assert(r == nil, "replacing dsymutil must miss cert")
+    else raise "dsymutil replace reuse check failed" end
+  else raise "lock failed" end
+
+  -- 12. Mach-O library links pkg.a + pkg.so + pkg.so.dSYM via Clang-sibling dsymutil fallback when TITAN_DSYMUTIL is unset.
+  os.unsetenv("TITAN_DSYMUTIL")
+  const lib_out = path.join(root, "libout")
+  fs.mkdir(lib_out)
+  const lib_prod = build.Product.library()
+  const lib_key = sha256.digest("dsym-lib-key")
+  const lib_dsym_dwarf = path.join(lib_out, "pkg.so.dSYM/Contents/Resources/DWARF/pkg.so")
+  case tools:lock(lib_out, lib_prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link_reuse(lib_prod, {"pkg"}, lib_key, true, active)
+    when ok(r) then test.assert(r == nil)
+    else raise "macho library cold reuse failed" end
+    case st:link(lib_prod, {"pkg"}, {obj1}, active, nil, {})
+    when ok() then else raise "macho library link failed" end
+    case st:publish(active) when ok() then else raise "macho library publish failed" end
+  else raise "macho library lock failed" end
+  test.assert(strings.find(fs.read_file(dsym_log), "sibling cwd=", 1, true) ~= nil)
+  test.assert(fs.read_file(lib_dsym_dwarf) == "sibling-dwarf-pkg.so")
+  case tools:lock(lib_out, lib_prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link_reuse(lib_prod, {"pkg"}, lib_key, true, active)
+    when ok(r) then test.assert(r ~= nil and #(r as const {string}) == 2)
+    else raise "macho library warm reuse failed" end
+  else raise "macho library warm lock failed" end
+  fs.unlink(lib_dsym_dwarf)
+  case tools:lock(lib_out, lib_prod, active)
+  when ok(st) then
+    defer st:close()
+    case st:link_reuse(lib_prod, {"pkg"}, lib_key, true, active)
+    when ok(r) then test.assert(r == nil, "missing pkg.so.dSYM member must miss cert")
+    else raise "macho library missing dsym check failed" end
+  else raise "macho library missing dsym lock failed" end
 end

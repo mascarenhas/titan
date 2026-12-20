@@ -65,11 +65,13 @@ end
 local record LinkedFile
   const path: string
   const digest: string
+  const is_dir: boolean
 end
 
 local record LinkOutput
   const path: string
   const executable: boolean
+  const is_dir: boolean
 end
 
 local record LinkCertState
@@ -138,6 +140,7 @@ local record Pending
   const staged: string?
   const final: string
   const backup: string
+  const is_dir: boolean
   saved: boolean
   installed: boolean
 end
@@ -312,14 +315,22 @@ local function Transaction:track_c_dep(dep: DepDigest)
   self.c_deps[#self.c_deps + 1] = dep
 end
 
-local function Transaction:track_linked(filename: string, digest: string)
-  const key = filename .. "\0" .. digest
+local function Transaction:track_linked(filename: string, digest: string, is_dir: boolean?)
+  const dir_flag = is_dir == true
+  const key = filename .. "\0" .. (dir_flag and "d" or "f") .. "\0" .. digest
   if self.linked_seen[key] then return end
   self.linked_seen[key] = true
-  self.linked_files[#self.linked_files + 1] = LinkedFile(filename, digest)
+  self.linked_files[#self.linked_files + 1] = LinkedFile(filename, digest, dir_flag)
 end
 
-local function check_linked_file(files: resolver.Files, item: LinkedFile)
+local function check_linked_file(files: resolver.Files, item: LinkedFile, cancel: diagnostic.Cancel)
+  if item.is_dir then
+    const digest? = digest_directory(files, item.path, cancel)
+    if not digest or digest ~= item.digest then
+      fail("ChangedInput", "linked output directory changed during build: " .. item.path)
+    end
+    return
+  end
   case take(files:inspect(item.path))
   when file(real) then
     const data = take(files:read(real, file_limit))
@@ -361,14 +372,31 @@ end
 local function Transaction:reserve(final: string): string
   const dir, destination = self:plan_target(final)
   const staged = path.join(dir, staged_name(path.basename(destination)))
-  self.pending[#self.pending + 1] = Pending(staged, destination, path.join(dir, "old"), false, false)
+  self.pending[#self.pending + 1] = Pending(staged, destination, path.join(dir, "old"), false, false, false)
   self.outputs[#self.outputs + 1] = destination
   return staged
 end
 
+-- Stage a Mach-O binary under its real leaf basename inside a private `new/`
+-- subdirectory alongside `<leaf>.dSYM` so dsymutil records `<leaf>` instead of
+-- a transient `.titan-stage-*` name and backups at `old` never collide.
+local function Transaction:reserve_macho(final: string): (string, string)
+  const dir, destination = self:plan_target(final)
+  const leaf = path.basename(destination)
+  const stage_sub = path.join(dir, "new")
+  fs.mkdir(stage_sub)
+  const staged_bin = path.join(stage_sub, leaf)
+  const dsym_dir, dsym_dest = self:plan_target(final .. ".dSYM")
+  const staged_dsym = path.join(stage_sub, leaf .. ".dSYM")
+  self.pending[#self.pending + 1] = Pending(staged_bin, destination, path.join(dir, "old"), false, false, false)
+  self.pending[#self.pending + 1] = Pending(staged_dsym, dsym_dest, path.join(dsym_dir, "old"), true, false, false)
+  self.outputs[#self.outputs + 1] = destination
+  return staged_bin, staged_dsym
+end
+
 local function Transaction:retire(final: string)
   const dir, destination = self:plan_target(final)
-  self.pending[#self.pending + 1] = Pending(nil, destination, path.join(dir, "old"), false, false)
+  self.pending[#self.pending + 1] = Pending(nil, destination, path.join(dir, "old"), false, false, false)
 end
 
 local function remove_tree(dir: string)
@@ -386,7 +414,10 @@ end
 local function Transaction:rollback()
   for i = #self.pending, 1, -1 do
     const item = self.pending[i]
-    if item.installed then fs.unlink(item.final); item.installed = false end
+    if item.installed then
+      if item.is_dir then remove_tree(item.final) else fs.unlink(item.final) end
+      item.installed = false
+    end
     if item.saved then fs.rename(item.backup, item.final); item.saved = false end
   end
 end
@@ -418,7 +449,7 @@ function Transaction:publish(cancel: diagnostic.Cancel): diagnostic.Result<|cons
       end
       for i = 1, #self.linked_files do
         checkpoint(cancel)
-        check_linked_file(files, self.linked_files[i])
+        check_linked_file(files, self.linked_files[i], cancel)
       end
     end
     for i = 1, #self.pending do
@@ -439,7 +470,11 @@ function Transaction:publish(cancel: diagnostic.Cancel): diagnostic.Result<|cons
       const item = self.pending[i]
       const old? = fs.lstat(item.final)
       if old then
-        if old.kind ~= "file" then fail("OutputKind", "cannot replace non-regular output: " .. item.final) end
+        if item.is_dir then
+          if old.kind ~= "directory" then fail("OutputKind", "cannot replace non-directory output: " .. item.final) end
+        else
+          if old.kind ~= "file" then fail("OutputKind", "cannot replace non-regular output: " .. item.final) end
+        end
         fs.rename(item.final, item.backup)
         item.saved = true
       end

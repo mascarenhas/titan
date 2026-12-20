@@ -298,12 +298,25 @@ local function drain_stream(stream: os.InputStream): string
 end
 
 local function execute(program: string, args: {string}, cancel: diagnostic.Cancel, scrub: boolean?,
-                       progress: Progress?)
+                       progress: Progress?, workdir: string?)
   checkpoint(cancel)
   -- Always capture child stdout and stderr off titanc's stdout so noisy C/link
   -- tools can never corrupt machine-readable stdout (e.g. --print-c-objects)
   -- even in -q mode, while preserving all diagnostics on stderr.
+  local previous: string?
+  if workdir then
+    previous = os.cwd()
+    os.chdir(workdir)
+  end
+  defer do
+    if previous then os.chdir(previous) end
+  end
   const child = spawn_tool(program, args, false, cancel, scrub)
+  if previous then
+    const restore = previous
+    previous = nil
+    os.chdir(restore)
+  end
   child.stdin:close()
   defer do if child:is_running() then child:kill("kill"); child:wait() end end
   const watcher = async.run<|nil, nil|>(function(): nil
@@ -421,6 +434,44 @@ local function planned_members(inputs: const {string}, cancel: diagnostic.Cancel
   return members as const {backend.ObjectFile}
 end
 
+local function dsymutil_program(host: Host, cancel: diagnostic.Cancel): string
+  const override? = os.getenv("TITAN_DSYMUTIL")
+  if override and #override > 0 then return override end
+  const selected?, canonical? = resolve_posix_tool(host.tools.clang, cancel)
+  if selected then
+    const sdir = path.dirname(selected)
+    const cand1 = path.join(sdir, "dsymutil")
+    const found1? = check_posix_candidate(cand1)
+    if found1 then return found1 end
+    if canonical then
+      const cdir = path.dirname(canonical)
+      if cdir ~= sdir then
+        const cand2 = path.join(cdir, "dsymutil")
+        const found2? = check_posix_candidate(cand2)
+        if found2 then return found2 end
+      end
+    end
+  end
+  return "dsymutil"
+end
+
+-- Run dsymutil from the staged output directory using the real leaf basename so
+-- Resources/Relocations/<arch>/<leaf>.yml never embeds a transient stage path.
+local function Transaction:run_dsymutil(staged_bin: string, staged_dsym: string,
+                                        cancel: diagnostic.Cancel, progress: Progress?)
+  const dsym = dsymutil_program(self.host, cancel)
+  const resolved? = resolve_posix_tool(dsym, cancel)
+  const candidate = resolved or dsym
+  const exe = strings.find(candidate, "/") ~= nil and absolute(candidate) or candidate
+  const stage_dir = path.dirname(staged_bin)
+  const leaf = path.basename(staged_bin)
+  execute(exe, {"-o", leaf .. ".dSYM", leaf}, cancel, false, progress, stage_dir)
+  const st? = fs.lstat(staged_dsym)
+  if not st or st.kind ~= "directory" then
+    fail("LinkFailed", "dsymutil did not create companion bundle: " .. staged_dsym)
+  end
+end
+
 local function Transaction:audit_library(output: string, planned: (const {backend.ObjectFile})?, archive: string?)
   const files = resolver.filesystem()
   local suffix = ".so"
@@ -448,7 +499,7 @@ local function Transaction:execute(command: Command, inputs: const {string}, out
     const args = {inputs[1], "-o", output}
     append_args(args, optimizer_flags(pack.spec.profile, preserve_frames))
     execute(host.optimizer, args, cancel, false, progress)
-  when program(exported, extra, providers) then
+  when program(exported, extra, providers, dsym) then
     const args = {"-target", pack.spec.triple, "-o", output}
     if #pack.sysroot > 0 then args[#args + 1] = "--sysroot=" .. pack.sysroot end
     -- wasi-sdk's clang selects its matching wasm-ld; --ld-path is a native
@@ -466,8 +517,9 @@ local function Transaction:execute(command: Command, inputs: const {string}, out
     end
     append_args(args, pack.link_inputs)
     execute(host.tools.clang, args, cancel, is_wasm_format(pack.spec.object_format), progress)
+    if dsym then self:run_dsymutil(output, dsym, cancel, progress) end
 
-  when shared(exported, extra, audit, archive) then
+  when shared(exported, extra, audit, archive, dsym) then
     const args = {"-target", pack.spec.triple, "-shared", "-o", output}
     if #host.tools.linker > 0 then args[#args + 1] = "--ld-path=" .. host.tools.linker end
     append_args(args, inputs)
@@ -487,5 +539,6 @@ local function Transaction:execute(command: Command, inputs: const {string}, out
     append_args(args, pack.link_inputs)
     execute(host.tools.clang, args, cancel, false, progress)
     if audit then self:audit_library(output, nil, archive) end
+    if dsym then self:run_dsymutil(output, dsym, cancel, progress) end
   end
 end
