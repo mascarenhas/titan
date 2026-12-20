@@ -353,18 +353,17 @@ Reading `os.stdin` starts lazily on the first `read` or `read_until`; calling
 Calling `close()` on parent `os.stdin`, `os.stdout`, or `os.stderr` is an
 idempotent no-op that never closes the host descriptor or sends a TCP FIN. On
 Unix, opening a parent TTY, pipe, or TCP stream sets `O_NONBLOCK` on the shared
-open file description while the Runtime is active; ordinary Runtime close
-restores blocking mode for any descriptor that started blocking (without
-clearing caller-requested `O_NONBLOCK`). During shutdown cleanup (`os.exit` /
-`async.request_exit`), `kind()` and `is_tty()` on an unopened parent stream
-inspect the descriptor directly without opening it or changing `O_NONBLOCK`,
-and uncached stream I/O raises cancellation before opening a handle. If a
-lower-level path still opens a parent stream after shutdown has started (when
-close-listener registration is closed), blocking mode is restored when another
-Runtime initializes a parent stream or when the Lua state closes. Separately,
-inheriting a parent TTY, pipe, or TCP descriptor into a child process
-(including `with_parent_*`) clears `O_NONBLOCK` on the shared open file
-description.
+open file description while the Runtime is active; Runtime close restores
+blocking mode before `async.loop()` returns for any descriptor that started
+blocking (without clearing caller-requested `O_NONBLOCK`), including
+descriptors first touched during `os.exit` / `async.request_exit` shutdown
+cleanup (where `kind()` and `is_tty()` remain available and uncached stream
+I/O raises cancellation). If a lower-level path opens a parent stream after
+shutdown has started without a prior close listener, blocking mode is restored
+when another Runtime initializes a parent stream or when the Lua state closes.
+Separately, inheriting a parent TTY, pipe, or TCP descriptor into a child
+process (including `with_parent_*`) clears `O_NONBLOCK` on the shared open
+file description.
 
 ### TCP-backed parent streams
 
