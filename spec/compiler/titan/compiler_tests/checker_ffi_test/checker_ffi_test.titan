@@ -747,6 +747,20 @@ end]]), {})).functions[1].body
       else raise "expected a C constant" end
     else raise "expected a C complement" end
   else raise "expected a C binary operator" end
+  -- A non-literal Titan integer enters as lua_Integer, then takes the usual
+  -- conversions as a C value, not a written cast's range check.
+  const added = checked(inspect(parse("app", [[foreign import "variadic_arrays.h"
+local function add(u: foreign unsigned long long, x: integer): foreign unsigned long long
+  return u + x
+end]]), {})).functions[1].body
+  case returned(added).kind when binary(_, _, right) then
+    test.assert(right.ty:display() == "foreign unsigned long long")
+    case right.kind when convert(source) then
+      case source.ty when foreign() then else raise "a Titan integer skipped its C operand type" end
+      case source.kind when convert(input) then test.assert(input.ty:display() == "integer")
+      else raise "expected the Titan integer operand" end
+    else raise "expected a C conversion" end
+  else raise "expected a C binary operator" end
 end
 
 -- S0 c_ffi_owned_types_spec.lua@465: a literal count at a direct local is an

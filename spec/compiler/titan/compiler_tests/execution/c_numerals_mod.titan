@@ -21,6 +21,24 @@ function wraps_u64(x: foreign unsigned long long): boolean
   return x + 0xFFFFFFFFFFFFFFFF == (0 as foreign unsigned long long)
 end
 
+-- A non-literal Titan integer enters as lua_Integer; the usual conversions
+-- then apply as in C, while a written cast keeps its range check.
+function add_u64(x: integer): integer
+  return ((5 as foreign unsigned long long) + x) as integer
+end
+
+function le_u64(x: integer): boolean
+  return x <= (11 as foreign unsigned long long)
+end
+
+function ge_u32(x: integer): boolean
+  return (11 as foreign unsigned int) >= x
+end
+
+function written_u64(x: integer): boolean
+  return (x as foreign unsigned long long) > (11 as foreign unsigned long long)
+end
+
 function read_only_arrays(): integer
   local const fixed = foreign int.new_array(2)
   local const box: foreign cn_box = ffi.cn_seed

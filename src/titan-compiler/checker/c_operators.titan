@@ -415,6 +415,10 @@ local function Frame:c_binary(span: source.Span, left: syntax.Expr, op: syntax.B
                        x:display() .. "' and '" .. y:display() .. "')")
     return nil
   end
+  -- A non-literal Titan number enters as its operand type, so the usual
+  -- conversions then apply between C values, without a written cast's range check.
+  if l and not as_foreign(x) then a = as_c(a, l) end
+  if r and not as_foreign(y) then b = as_c(b, r) end
   -- nil compares as a null pointer of the other operand's type.
   const lc?, rc? = l or r, r or l
   if not lc or not rc then return nil end

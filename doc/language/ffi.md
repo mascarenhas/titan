@@ -228,7 +228,7 @@ When at least one operand of an arithmetic, bitwise, or comparison operator is a
 C-mode operators emit direct C operations with C promotions, C signed/unsigned rules, truncating integer division, and C undefined behavior on signed overflow or invalid shifts:
 
 - An unsuffixed decimal literal next to a C operand takes its C99 type (`int`, `long`, or `long long`); a hexadecimal literal tries unsigned ranks too; a floating literal takes `double`. Thus `c_int + 1` computes in C `int`, not 64-bit Titan `integer`. The usual arithmetic conversions then apply as in C, so `c_unsigned + -1` wraps to the unsigned result instead of rejecting `-1`.
-- A non-literal Titan `integer` or `float` participates as `lua_Integer` or `lua_Number`.
+- A non-literal Titan `integer` or `float` participates as `lua_Integer` or `lua_Number`, and the usual arithmetic conversions then apply as in C: `c_unsigned + x` with `x == -1` wraps, while `x as foreign unsigned int` still checks the range.
 - When you want Titan's wrapping arithmetic, floor division, or range-checked stores, cast to Titan `integer` *before* the operator:
 
 ```titan
