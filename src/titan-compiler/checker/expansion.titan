@@ -98,6 +98,8 @@ local function Frame:spread(expr: syntax.Expr, subject_type: types.Type?): Expre
                        "' because the type has no sound runtime guard")
     return nil
   end
+  -- Each spread element is checked against its type as it is read.
+  self.state:require_nominal(ty)
   return Expression(nil_type, expr.span, ExpressionKind.spread(origin, ty, first, last))
 end
 

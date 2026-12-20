@@ -1,0 +1,13 @@
+-- Each function checks an owner nominal it never names: spread elements,
+-- Interface witness snapshots and adapters, and an Interface downcast.
+local owner = import "compiler_tests.execution.nominal_retention_owner"
+
+local record LocalOnly const name: string end
+
+function spread_array(): integer return owner.pair(...owner.rows()) end
+function spread_map(): integer return owner.pair(...owner.row_map()) end
+function spread_const(): integer return owner.count({...owner.rows()}) end
+function adapted_argument(): integer return owner.handled(owner.tag()) end
+function adapted_result(): integer return owner.got(owner.tag()) end
+function generic_snapshot(): integer return owner.secret(owner.box()) end
+function downcast(): boolean return owner.plain() is LocalOnly end

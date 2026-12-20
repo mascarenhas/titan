@@ -1,0 +1,35 @@
+-- Nominals that nominal_retention_mod reaches only through spreads, Interface
+-- witnesses and downcasts, never by name.
+record Row text: string end
+record Secret value: integer end
+record Tag const name: string end
+
+function Tag:handle(secret: Secret): integer return secret.value end
+function Tag:get(): value return Secret(7) end
+
+interface Handles
+  name: string
+  function handle(secret: value): integer
+end
+interface Gets
+  name: string
+  function get(): Secret
+end
+interface Plain
+  name: string
+end
+
+function rows(): {Row} return {Row("a"), Row("b")} end
+function row_map(): {integer: Row} return {[1] = Row("a"), [2] = Row("b")} end
+function pair(a: Row?, b: Row?): integer return (a and 1 or 0) + (b and 1 or 0) end
+function count(items: const {Row}): integer return #items end
+
+function tag(): Tag return Tag("t") end
+function handled(x: Handles): integer return x:handle(Secret(5)) end
+function got(x: Gets): integer return x:get().value end
+function plain(): Plain return Tag("p") end
+
+record Box<|T|> const item: T end
+interface HasSecret item: Secret end
+function box(): Box<|Secret|> return Box(Secret(42)) end
+function secret(x: HasSecret): integer return x.item.value end

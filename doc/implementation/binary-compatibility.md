@@ -60,10 +60,13 @@ member signature:
   exists at a compatible type, mutability, and storage kind (traced vs. native
   offset/size), while allowing private fields appended after the public prefix
   to change independently when the consumer only calls constructors or methods.
-- **Callable value signatures:** a closure value or a first-class generic
-  instantiation has Lua and strict entries that check its whole signature, so
-  `State:require_signature` requires the shape of every nominal in it, even
-  one the consumer never names (an inferred callback parameter, for example).
+- **Run-time checks on unnamed nominals:** a consumer requires the shape of
+  every nominal that its generated code checks, even one it never names. A
+  closure value or a first-class generic instantiation checks its whole
+  signature in its Lua and strict entries (`State:require_signature`). A spread
+  checks each element. An Interface witness checks erased generic fields as it
+  snapshots them, and its method adapters check arguments and results. An
+  Interface downcast needs the Interface itself.
 - **Closed-union `case` proofs:** `checker/unions.titan` sets
   `uses_inventory = true` only when a `case` matches all declared variants
   (`complete = matched == total`) **and** `exits:stronger_than(unmatched)`

@@ -1,0 +1,18 @@
+local test = import "test"
+local m = import "compiler_tests.execution.nominal_retention_mod"
+
+function test_spread_elements_of_unnamed_records(_: test.Context)
+  test.assert(m.spread_array() == 2)
+  test.assert(m.spread_map() == 2)
+  test.assert(m.spread_const() == 2)
+end
+
+function test_witnesses_over_unnamed_records(_: test.Context)
+  test.assert(m.adapted_argument() == 5)
+  test.assert(m.adapted_result() == 7)
+  test.assert(m.generic_snapshot() == 42)
+end
+
+function test_downcast_from_an_unnamed_interface(_: test.Context)
+  test.assert(not m.downcast())
+end

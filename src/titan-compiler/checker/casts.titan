@@ -38,6 +38,7 @@ local function State:written(from: types.Type, to: types.Type, span: source.Span
     const shape? = self:shape(concrete)
     if not shape then return nil end
     self:require_entry(concrete.module, shape)
+    self:require_nominal(from)
     return types.Adjustment.unwrap(to)
   end
   -- Only the direct pair may wrap a concrete value as an Interface or widen

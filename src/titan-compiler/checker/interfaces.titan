@@ -94,6 +94,8 @@ local function State:snapshots(pair: PendingPair, required: const {types.Field},
         return nil, "field '" .. key .. "' has incompatible type '" .. concrete.ty:display() ..
                     "'; expected '" .. expected.ty:display() .. "'"
       end
+      -- A snapshot of an erased generic field checks it at its applied type.
+      if publish then self:require_projection(field.ty, concrete.ty) end
       mappings[i] = types.FieldMapping(concrete, expected, adjustment)
     end
   else return nil, "expected a record implementation for '" .. pair.concrete:display() .. "'"
@@ -144,7 +146,11 @@ local function State:dispatch_slots(owner: types.Owner, required: const {types.C
                     "'; expected '" .. types.Type.callable(expected.declared):display() .. "'"
       end
     end
-    if publish then self:require_entry(owner.module, types.Export.func(decl)) end
+    if publish then
+      self:require_entry(owner.module, types.Export.func(decl))
+      -- An adapter checks its arguments and results on both sides.
+      if not direct then self:require_callable(actual); self:require_callable(expected) end
+    end
     slots[i] = types.MethodMapping(actual, expected, plan, direct)
   end
   return slots as const {types.MethodMapping}, nil

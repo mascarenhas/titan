@@ -1609,6 +1609,46 @@ function feed(f: function(Row): Row): integer return 0 end]]):declared_interface
   end
 end
 
+-- Spread elements, witness snapshots and adapters, and Interface downcasts
+-- check values at run time against nominals the module may never name.
+function test_checked_nominal_requirements(_: test.Context)
+  const owner = checker.Imported.public(library([[record Row text:string end
+record Secret value:integer end
+record Tag const name:string end
+function Tag:handle(secret:Secret):integer return secret.value end
+function Tag:get():value return Secret(7) end
+interface Handles name:string function handle(secret:value):integer end
+interface Gets name:string function get():Secret end
+interface Plain name:string end
+record Box<|T|> const item:T end
+interface HasSecret item:Secret end
+function rows():{Row} return {} end
+function pair(a:Row?, b:Row?):integer return 0 end
+function tag():Tag return Tag("t") end
+function handled(x:Handles):integer return 0 end
+function got(x:Gets):integer return 0 end
+function plain():Plain return Tag("p") end
+function box():Box<|Secret|> return Box(Secret(1)) end
+function secret(x:HasSecret):integer return 0 end]]):declared_interface())
+  const uses = {"return u.pair(...u.rows())", "return u.handled(u.tag())", "return u.got(u.tag())",
+                "return u.secret(u.box())", "return u.plain() is LocalOnly and 1 or 0", "return #u.rows()"}
+  const wanted = {"Row", "Secret", "Secret", "Secret", "Plain"}
+  for i = 1, #uses do
+    const source = "local u=import 'utils' local record LocalOnly const name:string end function use():integer " ..
+                   uses[i] .. " end"
+    const module = checked(inspect(assemble(file("probe", source, 1)), {owner}))
+    const shapes: {string: boolean} = {}
+    for j = 1, #module.requirements do
+      case module.requirements[j]
+      when record_shape(id) then shapes[id.name] = true
+      when interface_shape(id) then shapes[id.name] = true
+      end
+    end
+    if wanted[i] then test.assert(shapes[wanted[i]], uses[i] .. " lost " .. wanted[i])
+    else test.assert(not shapes["Row"], uses[i] .. " required an element it never checks") end
+  end
+end
+
 function test_spread_constructor_authority(_: test.Context)
   const owner = checker.Imported.public(library([[record Holder item: function(): integer end
 record Scalar number: integer end
