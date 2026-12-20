@@ -442,8 +442,7 @@ TITAN_HOST_TOOL_ENV = \
 	TITAN_CLANG="$$(command -v $(call make_shell_quote,$(CC)) || printf '%s' $(call make_shell_quote,$(CC)))" \
 	TITAN_AR="$$(command -v $(call make_shell_quote,$(AR)) || printf '%s' $(call make_shell_quote,$(AR)))" \
 	TITAN_LLVM_AR="$$(command -v $(call make_shell_quote,$(AR)) || printf '%s' $(call make_shell_quote,$(AR)))" \
-	TITAN_LLD="$$(command -v ld.lld 2>/dev/null || true)" \
-	TITAN_LD_LLD="$$(command -v ld.lld 2>/dev/null || true)" \
+	$(if $(filter Linux,$(HOST_OS)),TITAN_LLD="$$(command -v ld.lld 2>/dev/null || true)" TITAN_LD_LLD="$$(command -v ld.lld 2>/dev/null || true)") \
 	TITAN_NODE="$$(command -v $(call make_shell_quote,$(TITAN_NODE)) || printf '%s' $(call make_shell_quote,$(TITAN_NODE)))"
 
 compiler-posix-test: compiler-test-inventory | check-titan-test-sdk ## Build and run POSIX-host compiler tests (Linux & macOS)
