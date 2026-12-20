@@ -654,6 +654,51 @@ local function macro_tags(browser: boolean)
     test.assert(df.layout:lookup("x") ~= nil and ff.layout:lookup("x") ~= nil)
     test.assert(ds.layout:lookup("y") ~= nil and fs.layout:lookup("y") ~= nil)
   end
+
+  -- Non-definition macro tag references (query-local pointer cast and prototype parameters)
+  -- must receive deterministic ordinals, distinguishing same-name prototype tags.
+  const ref_env = c.Environment("macro_refs",
+    {c.Header(root .. "/source.titan", "macro_tags_ref.h", false)}, {}, {root}, strings.rep("R", 32))
+  const ref_decls = get(client:resolve(p.spec, ref_env, {
+    c.Query.value_name("PTR", where),
+    c.Query.value_name("first", where),
+    c.Query.value_name("second", where),
+  }, Cancel())).declarations
+  case ref_decls[1].ty
+  when pointer(inner) then
+    case inner
+    when tag(p_orig) then
+      test.assert(p_orig.name == "Pending", p_orig.name)
+      test.assert(strings.find(p_orig.scope, ":", 7, true) ~= nil, p_orig.scope)
+    else raise "PTR pointee is not a tag" end
+  else raise "PTR is not a pointer" end
+  local first_scope = ""
+  local second_scope = ""
+  case ref_decls[2].ty
+  when function_type(proto) then
+    case proto.inputs[1]
+    when pointer(inner) then
+      case inner
+      when tag(orig) then
+        test.assert(orig.name == "Parameter", orig.name)
+        first_scope = orig.scope
+      else raise "first parameter pointee is not a tag" end
+    else raise "first parameter is not a pointer" end
+  else raise "first is not a function" end
+  case ref_decls[3].ty
+  when function_type(proto) then
+    case proto.inputs[1]
+    when pointer(inner) then
+      case inner
+      when tag(orig) then
+        test.assert(orig.name == "Parameter", orig.name)
+        second_scope = orig.scope
+      else raise "second parameter pointee is not a tag" end
+    else raise "second parameter is not a pointer" end
+  else raise "second is not a function" end
+  test.assert(strings.find(first_scope, ":", 7, true) ~= nil, first_scope)
+  test.assert(strings.find(second_scope, ":", 7, true) ~= nil, second_scope)
+  test.assert(first_scope ~= second_scope, first_scope .. " vs " .. second_scope)
 end
 
 function test_nested_layout_closure(_: test.Context)

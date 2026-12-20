@@ -512,8 +512,8 @@ class Facts {
             if (!d || !d->getLocation().isMacroID()) return true;
             // Compound literals and typeof expressions reference embedded TagDecl
             // definitions via TypeLoc/Type without placing them directly in a DeclContext.
-            if (d->isThisDeclarationADefinition() && seenDecls.find(d) == seenDecls.end())
-                return TraverseDecl(d);
+            if (!d->isThisDeclarationADefinition()) return record(d);
+            if (seenDecls.find(d) == seenDecls.end()) return TraverseDecl(d);
             return true;
         }
         bool VisitTagDecl(TagDecl *d) { return record(d); }
