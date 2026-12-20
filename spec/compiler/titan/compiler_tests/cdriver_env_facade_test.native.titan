@@ -903,7 +903,7 @@ function test_query_prefers_longest_root_and_keeps_tie_order(_: test.Context)
     dup_ans.declarations[1].origin.relative_path)
 
   -- 5. Synthetic quoted source:* anchors must NOT override a controlling umbrella -I
-  --    (reproduces #2881 order-check and #2882 conflict), and -I order is preserved.
+  --    (shared headers stay under include:1 regardless of earlier sibling includes).
   const work = proc.temp_dir()
   defer proc.remove_tree(work)
   const orig = path.join(work, "orig")
@@ -953,7 +953,7 @@ function test_query_prefers_longest_root_and_keeps_tie_order(_: test.Context)
     b_ans.declarations[1].origin.root .. "/" .. b_ans.declarations[1].origin.relative_path)
 
   -- Among explicit search roots (-I and -isystem), strictly longest trimmed prefix wins,
-  -- breaking equal-length ties by lowest index (Option A, #2886/#2895).
+  -- breaking equal-length ties by lowest index.
   const multi_key = strings.rep("Q", 32)
   const multi_env = c.Environment("nested.multi",
     {c.Header(path.join(nested, "multi.titan"), "shared.h", true)}, {}, {orig, nested}, multi_key)
@@ -962,7 +962,7 @@ function test_query_prefers_longest_root_and_keeps_tie_order(_: test.Context)
               multi_ans.declarations[1].origin.relative_path == "shared.h",
     multi_ans.declarations[1].origin.root .. "/" .. multi_ans.declarations[1].origin.relative_path)
 
-  -- #2892 combined -I and -isystem controls:
+  -- Combined -I and -isystem controls:
   -- 1) -I orig -I orig/nested/subdir -isystem orig/nested/subdir -> include:2 (tie breaks to lower slot)
   -- 2) -I orig -I orig/nested/subdir -isystem orig/nested        -> include:2 (strictly longer)
   const qbin = tool_path("TITAN_QUERY_WORKER", path.join(sdk, "libexec", "titan", "0.7", "query"))
