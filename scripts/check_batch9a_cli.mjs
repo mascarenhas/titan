@@ -363,20 +363,61 @@ await runCases(logFile, [
       assert(!existsSync(join(rejOut, 'consumer.o')));
       assert(!existsSync(join(rejOut, 'sdk_entry.o')));
     }
-    // Consumer, private_consumer, and --test work cleanly with -o
+    // Consumer: cold build compiles installed source fruit.pick, warm hit reuses both, editing installed source misses and recompiles fruit.pick.
+    const c683a = runRaw(['-o', bDir, '--incremental', '-v', 'consumer'], 0, env683, sDir);
+    assert(c683a.stderr.includes('compiled consumer'), c683a.stderr);
+    assert(existsSync(join(bDir, 'fruit/pick/pick.o')), 'expected installed source fruit/pick/pick.o in program output');
+    runExe(join(bDir, 'consumer'), [], 0, runtimeEnv({ TITAN_ROOT: sdkDir, TITAN_PATH_0_7: libDir }));
+    const c683w = runRaw(['-o', bDir, '--incremental', '-v', 'consumer'], 0, env683, sDir);
+    assert(c683w.stderr.includes('reused consumer'), c683w.stderr);
+    assert(c683w.stderr.includes('reused fruit.pick'), c683w.stderr);
+    assert(!c683w.stderr.includes('compiled '), c683w.stderr);
+    write(join(libDir, 'fruit/pick/internal.titan'), 'local function add(n: integer): integer return n + 3 end\n');
+    const c683m = runRaw(['-o', bDir, '--incremental', '-v', 'consumer'], 0, env683, sDir);
+    assert(c683m.stderr.includes('compiled fruit.pick'), c683m.stderr);
+    runExe(join(bDir, 'consumer'), [], 1, runtimeEnv({ TITAN_ROOT: sdkDir, TITAN_PATH_0_7: libDir }));
+    write(join(libDir, 'fruit/pick/internal.titan'), 'local function add(n: integer): integer return n + 2 end\n');
     runRaw(['-o', bDir, '--incremental', 'consumer'], 0, env683, sDir);
     runExe(join(bDir, 'consumer'), [], 0, runtimeEnv({ TITAN_ROOT: sdkDir, TITAN_PATH_0_7: libDir }));
+
+    // Refused -c -o dir fruit.pick must leave a pre-existing object untouched.
+    const keepDir = join(root, 's683/keep-build');
+    const keptObj = join(keepDir, 'fruit/pick/pick.o');
+    write(keptObj, 'keep-existing-fruit-pick-object');
+    const refKeep = runRaw(['-c', '-o', keepDir, 'fruit.pick'], 1, env683, sDir);
+    assert(refKeep.stderr.includes('is installed in the SDK; titanc builds only authored roots'), refKeep.stderr);
+    assert.equal(readFileSync(keptObj, 'utf8'), 'keep-existing-fruit-pick-object');
+
+    // Authored --tree containing fruit/pick overrides the installed SDK source cleanly.
+    const ovDir = join(root, 's683/override');
+    const ovOut = join(root, 's683/ov-out');
+    write(join(ovDir, 'fruit/pick.titan'), 'function answer(): integer return 99 end\n');
+    runRaw(['-t', ovDir, '-o', ovOut, '-c', 'fruit.pick'], 0, env683, sDir);
+    assert(existsSync(join(ovOut, 'fruit/pick.o')));
+
+    // Compiled provider case emits zero fruit/ objects in the consumer build tree.
+    const ovProv = join(root, 's683/ov-prov');
+    const provOut = join(root, 's683/prov-out');
+    runRaw(['-t', ovDir, '-o', ovProv, 'fruit.pick'], 0, env683, sDir);
+    runRaw(['-t', sDir, '--binary-root', ovProv, '-o', provOut, 'consumer'], 0,
+      cliEnv({ TITAN_ROOT: sdkDir, TITAN_PATH_0_7: `${ovProv};${libDir}` }), sDir);
+    assert(!existsSync(join(provOut, 'fruit')), 'compiled provider consumer must not emit fruit/ objects');
+    runExe(join(provOut, 'consumer'), [], 57,
+      runtimeEnv({ TITAN_ROOT: sdkDir, TITAN_PATH_0_7: `${ovProv};${libDir}` }));
+
+    // private_consumer and --test work cleanly with -o.
     runRaw(['-o', bDir, '--incremental', 'private_consumer'], 0, env683, sDir);
     runExe(join(bDir, 'private_consumer'), [], 0, runtimeEnv({ TITAN_ROOT: sdkDir, TITAN_PATH_0_7: libDir }));
     runRaw(['-o', bDir, '--incremental', '--test', 'fixture_test'], 0, env683, sDir);
     const t683 = runExe(join(bDir, 'fixture_test'), [], 0, runtimeEnv({ TITAN_ROOT: sdkDir, TITAN_PATH_0_7: libDir }));
     assert(t683.stdout.includes('fixture_test.test_installed'), t683.stdout);
-    // Library using installed source via public import succeeds; private import fails InstalledCollaboration
+    // Library using installed source via public import succeeds; private import fails InstalledCollaboration.
     const libOut = join(bDir, 'lib');
     runRaw(['-o', libOut, '--incremental', 'uses_sdk'], 0, env683, sDir);
     assert(existsSync(join(libOut, 'uses_sdk.so')) && existsSync(join(libOut, 'uses_sdk.a')));
     const privLibFail = runRaw(['-o', join(bDir, 'privlib'), '--incremental', 'private_library'], 1, env683, sDir);
-    assert(privLibFail.stderr.length > 0);
+    assert(privLibFail.stderr.includes("explicit source import 'fruit.pick.titan' crosses an installed package boundary"),
+      privLibFail.stderr);
     assert(!existsSync(join(libDir, '.titan-build.lock')));
 
     // 2b. @883: compiled nominal owners exposed by an installed source without linking them into a library
@@ -564,9 +605,13 @@ await runCases(logFile, [
     chmodSync(ccWrap, 0o755);
     const envWrap = cliEnv({ TITAN_CLANG: ccWrap });
 
-    // Cold app & test build
+    // Cold app, warm no-op app, & test build
     runRaw(['--incremental', '-v', '-I', src, '-t', src, '-o', out, '--static', '--exe', appExe, 'titan_language_server'], 0, envWrap);
     runExe(appExe, [], 17);
+    const warmApp = runRaw(['--incremental', '-v', '-I', src, '-t', src, '-o', out, '--static', '--exe', appExe, 'titan_language_server'], 0, envWrap);
+    assert(!warmApp.stderr.includes('compiled '), warmApp.stderr);
+    assert(warmApp.stderr.includes('reused fixture.app'), warmApp.stderr);
+    assert(warmApp.stderr.includes('reused titan_language_server'), warmApp.stderr);
     runRaw(['--incremental', '-v', '-I', src, '-t', src, '-o', out, '--static', '--test', '--test-dir', join(src, 'fixture'),
       '--exe', testExe], 0, envWrap);
     const tRun1 = runExe(testExe, [], 0);
@@ -647,56 +692,80 @@ await runCases(logFile, [
     assert.notEqual(stagedTarget, sharedExe, 'linker must write to staged path, not final executable');
     // SIGKILL the first coordinator while its linker child is still alive!
     firstProc.kill('SIGKILL');
-    await new Promise(r => firstProc.once('close', r));
+    const [killCode, killSig] = await new Promise(r => firstProc.once('close', (c, s) => r([c, s])));
+    assert.equal(killCode, null, 'killed coordinator must terminate by signal');
+    assert.equal(killSig, 'SIGKILL', 'killed coordinator must die by SIGKILL');
     // External successor compiles & publishes sharedExe returning 22.
     runRaw(['-t', join(s900, 'second'), '-o', secondOut, '--exe', sharedExe, 'app'], 0, cliEnv(), s900);
     runExe(sharedExe, [], 22);
-    // Release the orphaned linker child from the killed coordinator and wait for it to finish.
+    // Release the orphaned linker child from the killed coordinator and verify it exited 0 cleanly.
     writeFileSync(releaseFile, 'go');
     const waitDone = Date.now() + 10000;
     while (!existsSync(doneMarker) && Date.now() < waitDone) {
       await new Promise(r => setTimeout(r, 50));
     }
     assert(existsSync(doneMarker), 'orphaned linker child did not finish');
+    assert.equal(readFileSync(doneMarker, 'utf8').trim(), '0', 'orphaned linker child must exit 0');
     // Successor's executable MUST remain intact (exit 22, never overwritten by exit 11)!
     runExe(sharedExe, [], 22);
 
-    // 3d. provider_link_pipeline@576: SIGTERM during held library link leaves no published partial outputs
-    const s576 = join(root, 's576');
-    write(join(s576, 'src/pkg/left.titan'), 'function a(): integer return 1 end\n');
-    write(join(s576, 'src/pkg/right.titan'), 'function b(): integer return 2 end\n');
-    const out576 = join(s576, 'out');
-    const start576 = join(s576, 'link-started');
-    const rel576 = join(s576, 'link-release');
-    const cc576 = write(join(s576, 'cc576.sh'), [
-      '#!/bin/sh',
-      'for a in "$@"; do',
-      '  if [ "$a" = "-shared" ]; then',
-      `    printf '1' > "${start576}"`,
-      `    n=0; while [ ! -e "${rel576}" ] && [ "$n" -lt 200 ]; do sleep 0.05; n=$((n+1)); done`,
-      '    break',
-      '  fi',
-      'done',
-      `exec "${clang}" "$@"`,
-      '',
-    ].join('\n'));
-    chmodSync(cc576, 0o755);
-    const sigChild = spawn(tool, ['-t', join(s576, 'src'), '-o', out576, 'pkg.left', 'pkg.right'], {
-      cwd: s576,
-      env: cliEnv({ TITAN_CLANG: cc576 }),
-      stdio: 'ignore',
-    });
-    const w576 = Date.now() + 15000;
-    while (!existsSync(start576) && Date.now() < w576) {
-      await new Promise(r => setTimeout(r, 50));
+    // 3d. provider_link_pipeline@576 (Item 68): TERM/HUP/INT kill & reap the active linker,
+    // remove all .titan-stage-* dirs, leave zero published outputs, and exit 143/129/130.
+    for (const [sigName, wantCode] of [['SIGTERM', 143], ['SIGHUP', 129], ['SIGINT', 130]]) {
+      const s576 = join(root, `s576-${sigName}`);
+      write(join(s576, 'src/pkg/left.titan'), 'function a(): integer return 1 end\n');
+      write(join(s576, 'src/pkg/right.titan'), 'function b(): integer return 2 end\n');
+      const out576 = join(s576, 'out');
+      const start576 = join(s576, 'link-started');
+      const rel576 = join(s576, 'link-release');
+      const done576 = join(s576, 'link-done');
+      const cc576 = write(join(s576, 'cc576.sh'), [
+        '#!/bin/sh',
+        'for a in "$@"; do',
+        '  if [ "$a" = "-shared" ]; then',
+        `    printf '%s' "$$" > "${start576}"`,
+        `    n=0; while [ ! -e "${rel576}" ] && [ "$n" -lt 200 ]; do sleep 0.05; n=$((n+1)); done`,
+        `    "${clang}" "$@"`,
+        '    rc=$?',
+        `    printf '%s' "$rc" > "${done576}"`,
+        '    exit "$rc"',
+        '  fi',
+        'done',
+        `exec "${clang}" "$@"`,
+        '',
+      ].join('\n'));
+      chmodSync(cc576, 0o755);
+      const sigChild = spawn(tool, ['-t', join(s576, 'src'), '-o', out576, 'pkg.left', 'pkg.right'], {
+        cwd: s576,
+        env: cliEnv({ TITAN_CLANG: cc576 }),
+        stdio: 'ignore',
+      });
+      try {
+        const w576 = Date.now() + 15000;
+        while (!existsSync(start576) && Date.now() < w576) {
+          await new Promise(r => setTimeout(r, 50));
+        }
+        assert(existsSync(start576), `${sigName}: shared link never started`);
+        const linkerPid = Number(readFileSync(start576, 'utf8').trim());
+        assert(Number.isInteger(linkerPid) && linkerPid > 0, `${sigName}: invalid linker pid`);
+        sigChild.kill(sigName);
+        const [sigCode, sigSignal] = await new Promise(r => sigChild.once('close', (c, s) => r([c, s])));
+        assert.equal(sigCode, wantCode, `${sigName}: expected exit ${wantCode}, got code=${sigCode} sig=${sigSignal}`);
+        assert.equal(sigSignal, null, `${sigName}: expected graceful signal exit status, not raw signal ${sigSignal}`);
+        let alive = false;
+        try { process.kill(linkerPid, 0); alive = true; } catch (e) { assert.equal(e.code, 'ESRCH'); }
+        assert.equal(alive, false, `${sigName}: linker child pid ${linkerPid} still alive after titanc exited`);
+        assert(!existsSync(done576), `${sigName}: linker child ran to completion after signal`);
+        assert(!existsSync(join(out576, 'pkg.so')), `${sigName}: interrupted build must not publish pkg.so`);
+        assert(!existsSync(join(out576, 'pkg.a')), `${sigName}: interrupted build must not publish pkg.a`);
+        const leftoverStages = existsSync(out576)
+          ? readdirSync(out576).filter(name => name.startsWith('.titan-stage-'))
+          : [];
+        assert.deepEqual(leftoverStages, [], `${sigName}: leftover staging dirs: ${leftoverStages.join(', ')}`);
+      } finally {
+        writeFileSync(rel576, 'go');
+      }
     }
-    assert(existsSync(start576), 'shared link never started');
-    sigChild.kill('SIGTERM');
-    writeFileSync(rel576, 'go');
-    const [sigCode, sigName] = await new Promise(r => sigChild.once('close', (c, s) => r([c, s])));
-    assert(sigCode !== 0 || sigName === 'SIGTERM');
-    assert(!existsSync(join(out576, 'pkg.so')), 'interrupted build must not publish pkg.so');
-    assert(!existsSync(join(out576, 'pkg.a')), 'interrupted build must not publish pkg.a');
   }],
 
   // =========================================================================

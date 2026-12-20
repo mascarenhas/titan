@@ -243,7 +243,29 @@ end
 -- Batch 9A: multi-file publication rollback & link-cert invalidation (build_coordination L55/L71/L86/L96/L110),
 -- Darwin & Windows same-backend linker replacement invalidating final link cert (link_certification L1922),
 -- and Darwin standalone archive order without ELF --start-group (driver_spec L2888).
+local const opaque_link_vars: const {string} = {
+  "LIBRARY_PATH",
+  "COMPILER_PATH",
+  "LD_RUN_PATH",
+  "GCC_EXEC_PREFIX",
+  "DYLD_LIBRARY_PATH",
+  "DYLD_FRAMEWORK_PATH",
+  "DYLD_FALLBACK_LIBRARY_PATH",
+}
+
 function test_publication_rollback_darwin_windows_link_certs_and_archive_order(_: test.Context)
+  const saved_env: {string?} = {}
+  for i = 1, #opaque_link_vars do
+    const name = opaque_link_vars[i]
+    saved_env[i] = os.getenv(name)
+    os.unsetenv(name)
+  end
+  defer do
+    for i = 1, #opaque_link_vars do
+      const prev? = saved_env[i]
+      if prev ~= nil then os.setenv(opaque_link_vars[i], prev) else os.unsetenv(opaque_link_vars[i]) end
+    end
+  end
   const root = make_temp("pub9a")
   defer rm_rf(root)
   const tools = make_tools()

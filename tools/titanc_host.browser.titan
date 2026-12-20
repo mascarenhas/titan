@@ -12,6 +12,10 @@ function stderr_is_tty(): boolean
   return false
 end
 
+function open_interrupt_guard(): (function(): boolean, function(): integer?, function())
+  return function(): boolean return false end, function(): integer? return nil end, function() end
+end
+
 function open_terminal_width(): ((function(): integer?)?, (function())?)
   return nil, nil
 end

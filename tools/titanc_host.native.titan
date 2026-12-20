@@ -21,6 +21,42 @@ catch
   return false
 end
 
+local function signal_exit_code(name: string): integer
+  if name == "hup" then return 129 end
+  if name == "term" then return 143 end
+  return 130
+end
+
+-- Install oneshot signal watchers for graceful linker kill, stage cleanup, and
+-- TTY restoration. Call finish() on every exit path so the loop never hangs.
+function open_interrupt_guard(): (function(): boolean, function(): integer?, function())
+  local names: const {string} = {"hup", "int", "term"}
+  if is_windows() then names = {"int"} end
+  local triggered: integer? = nil
+  local closed = false
+  const tasks: {async.Task<|nil, nil|>} = {}
+  for i = 1, #names do
+    const sig = names[i]
+    tasks[i] = async.run<|nil, nil|>(function(): nil
+      const received = os.wait_signal(sig)
+      if not closed and triggered == nil then triggered = signal_exit_code(received) end
+      return nil
+    catch
+      if not (error is async.OperationError) then raise end
+      return nil
+    end)
+  end
+  const cancelled = function(): boolean return triggered ~= nil end
+  const code = function(): integer? return triggered end
+  const finish = function()
+    if closed then return end
+    closed = true
+    for i = 1, #tasks do tasks[i]:cancel() end
+    for i = 1, #tasks do drain_task(tasks[i]) end
+  end
+  return cancelled, code, finish
+end
+
 -- Query live terminal width via a private /dev/tty descriptor on Unix so fd 2
 -- stays inherited and blocking for child processes and final messages.
 function open_terminal_width(): ((function(): integer?)?, (function())?)
