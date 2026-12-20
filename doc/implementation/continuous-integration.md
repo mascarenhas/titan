@@ -37,7 +37,7 @@ GitHub-hosted `ubuntu-24.04` runners:
 | `browser-playwright` (matrix: `chromium`, `firefox`, `webkit`) | `build-sdk` | 60 min | Builds ABI 3 trace, bridge, net, and thread fixtures and executes live Playwright trace, degraded-mode, bridge, durable storage, net, and thread gates per engine. |
 | `sanitizer` | `build-sdk` | 30 min | Runs `make sanitizer-test` (ASan + UBSan instrumented C runtime views/reflection/closures/protection, dense Array, and minicoro suites). |
 | `packaging-smoke` | `bootstrap-seed` | 45 min | Packs (`node scripts/pack_source_rocks.mjs pack`), audits, offline-installs, relocates, and uninstalls both `titan-0.7.0-1.src.rock` and `titan-browser-0.7.0-1.src.rock`. |
-| `macos` | `bootstrap-seed` | 90 min | Reusable `.github/workflows/macos.yml` (`macos-15` arm64, native + browser). |
+| `macos` | `bootstrap-seed` | 120 min | Reusable `.github/workflows/macos.yml` (`macos-15` arm64, native + browser). |
 | `windows` | `bootstrap-seed` | 90 min | Reusable `.github/workflows/windows.yml` (`windows-latest` MSYS2 CLANG64 x64, native 5-DLL + browser). |
 
 ---

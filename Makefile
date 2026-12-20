@@ -427,9 +427,9 @@ compiler-test-run: ## Run the cross-OS portable compiler test executable and ver
 	TITAN_FILTER=$(call make_shell_quote_value,TITAN_FILTER) \
 	bash -o pipefail -c ' \
 	  if [[ -n $${TITAN_FILTER:-} ]]; then \
-	    "$$1" -v "--filter=$$TITAN_FILTER" | tee "$$2"; \
+	    "$$1" -v "--filter=$$TITAN_FILTER" | "$$TITAN_NODE" scripts/tee_log.mjs "$$2"; \
 	  else \
-	    "$$1" -v | tee "$$2"; \
+	    "$$1" -v | "$$TITAN_NODE" scripts/tee_log.mjs "$$2"; \
 	  fi' -- $(call make_shell_quote,$(abspath $(TITAN_COMPILER_TEST_EXECUTABLE))) "$$log"; \
 	$(call make_shell_quote,$(TEST_LUA)) -E scripts/check_compiler_tests.lua output "$$log" --ids "$$ids"
 
@@ -462,7 +462,7 @@ compiler-posix-test: compiler-test-inventory | check-titan-test-sdk ## Build and
 	TITAN_ABI3_PREFIX=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)) \
 	TITAN_LUA_PREFIX=$(call make_shell_quote,$(PREFIX)) \
 	$(TITAN_HOST_TOOL_ENV) \
-	bash -o pipefail -c '"$$1" -v | tee "$$2"' -- "$$out/compiler_posix_tests" "$$out/posix.log"; \
+	bash -o pipefail -c '"$$1" -v | "$$TITAN_NODE" scripts/tee_log.mjs "$$2"' -- "$$out/compiler_posix_tests" "$$out/posix.log"; \
 	$(call make_shell_quote,$(TEST_LUA)) -E scripts/check_compiler_tests.lua output "$$out/posix.log"
 
 compiler-host-test: compiler-test-inventory | check-titan-test-sdk ## Build and run Linux ELF/DSO/installer compiler host tests
@@ -482,7 +482,7 @@ compiler-host-test: compiler-test-inventory | check-titan-test-sdk ## Build and 
 	TITAN_LUA_PREFIX=$(call make_shell_quote,$(PREFIX)) \
 	TITAN_DISTFILES=$(call make_shell_quote,$(abspath $(DISTFILES))) \
 	$(TITAN_HOST_TOOL_ENV) \
-	bash -o pipefail -c '"$$1" -v | tee "$$2"' -- "$$out/compiler_host_tests" "$$out/host.log"; \
+	bash -o pipefail -c '"$$1" -v | "$$TITAN_NODE" scripts/tee_log.mjs "$$2"' -- "$$out/compiler_host_tests" "$$out/host.log"; \
 	$(call make_shell_quote,$(TEST_LUA)) -E scripts/check_compiler_tests.lua output "$$out/host.log"
 
 compiler-browser-gates-test: compiler-test-inventory | check-titan-test-sdk ## Build and run browser-SDK/WASI/Chrome compiler gate suites
@@ -502,7 +502,7 @@ compiler-browser-gates-test: compiler-test-inventory | check-titan-test-sdk ## B
 	TITAN_LUA_PREFIX=$(call make_shell_quote,$(PREFIX)) \
 	TITAN_QUERY_WORKER=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)/libexec/titan/$(TITAN_LIBRARY_VERSION)/query) \
 	$(TITAN_HOST_TOOL_ENV) \
-	bash -o pipefail -c '"$$1" -v | tee "$$2"' -- "$$out/compiler_browser_gates" "$$out/browser-gates.log"; \
+	bash -o pipefail -c '"$$1" -v | "$$TITAN_NODE" scripts/tee_log.mjs "$$2"' -- "$$out/compiler_browser_gates" "$$out/browser-gates.log"; \
 	$(call make_shell_quote,$(TEST_LUA)) -E scripts/check_compiler_tests.lua output "$$out/browser-gates.log"
 
 compiler-ffi-test: compiler-test-inventory | check-titan-test-sdk ## Run dedicated checker_ffi_test, tir_ffi_test, and clang_test harnesses on both hosts
@@ -624,7 +624,8 @@ compiler-browser-test: compiler-test-inventory | check-titan-test-sdk ## Build a
 	filter=$(call make_shell_quote_value,TITAN_FILTER); \
 	set --; \
 	if test -n "$$filter"; then set -- "--filter=$$filter"; fi; \
-	TITAN_LOG="$$build_dir/browser.log" bash -o pipefail -c '"$$@" | tee "$$TITAN_LOG"' _ \
+	TITAN_NODE="$$(command -v $(call make_shell_quote,$(TITAN_NODE)) || printf '%s' $(call make_shell_quote,$(TITAN_NODE)))" \
+	TITAN_LOG="$$build_dir/browser.log" bash -o pipefail -c '"$$@" | "$$TITAN_NODE" scripts/tee_log.mjs "$$TITAN_LOG"' _ \
 	  $(TITAN_BROWSER_TEST_RUNNER) --engine node --timeout 300000 --grace 2000 \
 	  --root "$$build_dir/images" "$$build_dir/images/compiler_tests.mjs" -- -v "$$@"; \
 	$(call make_shell_quote,$(TEST_LUA)) -E scripts/check_compiler_tests.lua output \
@@ -777,13 +778,14 @@ titan-stdlib-test-run: ## Run the built native stdlib suite, optionally with TIT
 	TITAN_TEST_SDK_ROOT=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)) \
 	TITAN_ROOT=$(call make_shell_quote,$(TITAN_TEST_INSTALL_ROOT)) \
 	TITAN_PROCESS_CHILD=$(call make_shell_quote,$(abspath $(TITAN_TEST_BUILD_DIR)/os_process_host_child)) \
+	TITAN_NODE="$$(command -v $(call make_shell_quote,$(TITAN_NODE)) || printf '%s' $(call make_shell_quote,$(TITAN_NODE)))" \
 	TITAN_FILTER=$(call make_shell_quote_value,TITAN_FILTER) \
 	bash -o pipefail -c ' \
 	  log=$$1; shift; \
 	  if [[ -n $${TITAN_FILTER:-} ]]; then \
 	    set -- "$$@" "--filter=$$TITAN_FILTER"; \
 	  fi; \
-	  bash spec/support/run_with_timeout.sh "$$@" 2>&1 | tee "$$log"' -- \
+	  bash spec/support/run_with_timeout.sh "$$@" 2>&1 | "$$TITAN_NODE" scripts/tee_log.mjs "$$log"' -- \
 	  $(call make_shell_quote,$(TITAN_TEST_RUN_LOG)) \
 	  $(call make_shell_quote,$(TITAN_TEST_TIMEOUT)) \
 	  $(call make_shell_quote,$(TITAN_TEST_EXECUTABLE)) || status=$$?; \

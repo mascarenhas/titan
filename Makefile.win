@@ -413,9 +413,9 @@ compiler-test-run:
 	TITAN_FILTER=$(call make_shell_quote_value,TITAN_FILTER) \
 	bash -o pipefail -c ' \
 	  if [[ -n $${TITAN_FILTER:-} ]]; then \
-	    "$$1" -v "--filter=$$TITAN_FILTER" | tee "$$2"; \
+	    "$$1" -v "--filter=$$TITAN_FILTER" | "$$TITAN_NODE" scripts/tee_log.mjs "$$2"; \
 	  else \
-	    "$$1" -v | tee "$$2"; \
+	    "$$1" -v | "$$TITAN_NODE" scripts/tee_log.mjs "$$2"; \
 	  fi' -- $(call quote,$(TITAN_COMPILER_TEST_EXECUTABLE)) "$$log"; \
 	$(call quote,$(ROCK_LUA)) -E scripts/check_compiler_tests.lua output "$$log" --ids "$$ids"
 

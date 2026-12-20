@@ -484,9 +484,14 @@ creates the owner with `new_tcp_stdio` (`uv.tcp_init`), and adopts the
 duplicate with `uv.tcp_open(native, uv.os_sock_t.from_integer(duplicate))`.
 Until that call succeeds, the lexical `defer` owns the duplicate, and
 `discard_unpublished_stdio` closes an initialized handle whose open failed.
-Afterwards the handle owns it. `uv_tcp_open` sets `O_NONBLOCK` on the shared
-open file description and marks the handle readable and writable without
-consulting earlier shutdown state.
+Afterwards the handle owns it. `uv_tcp_open` (like `uv_pipe_open` and
+`uv_tty_init`) sets `O_NONBLOCK` on the shared open file description and marks
+the handle readable and writable without consulting earlier shutdown state.
+Before libuv opens a non-file parent descriptor on POSIX,
+`initialize_parent_stdio` records whether that descriptor started blocking and
+registers a single `async.add_close_listener` for the loop so Runtime close
+restores blocking mode after `uv.loop_close` (and a failed open restores it
+immediately via `defer`), without ever clearing caller-requested `O_NONBLOCK`.
 
 On Windows, `GetFileType` reports sockets as `FILE_TYPE_PIPE`. libuv maps
 that to `uv.NAMED_PIPE` and never guesses `uv.TCP`. For both `uv.NAMED_PIPE`

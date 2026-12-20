@@ -223,6 +223,20 @@ end
 
 local parent_loop: uv.loop_t? = nil
 local cached_parent_stdio: {Stdio} = {}
+local parent_restore_blocking: {boolean} = {false, false, false}
+local parent_close_registered: boolean = false
+
+local function restore_parent_stdio_blocking()
+  for descriptor = 0, 2 do
+    if parent_restore_blocking[descriptor + 1] then
+      ffi.titan_restore_parent_stdio_blocking(descriptor as foreign int)
+    end
+  end
+  cached_parent_stdio = {}
+  parent_loop = nil
+  parent_restore_blocking = {false, false, false}
+  parent_close_registered = false
+end
 
 local function make_error(code: integer, operation: string): async.OperationError
   return async.OperationError(code, uv.err_name(code), uv.strerror(code), operation)
@@ -908,7 +922,12 @@ end
 
 
 local function initialize_parent_stdio(loop: uv.loop_t, descriptor: integer): Stdio
-  if parent_loop ~= loop then parent_loop = loop; cached_parent_stdio = {} end
+  if parent_loop ~= loop then
+    parent_loop = loop
+    cached_parent_stdio = {}
+    parent_restore_blocking = {false, false, false}
+    parent_close_registered = false
+  end
   const cached? = cached_parent_stdio[descriptor + 1]
   if cached ~= nil and not cached:is_closed() then return cached end
   cached_parent_stdio[descriptor + 1] = nil
@@ -920,11 +939,18 @@ local function initialize_parent_stdio(loop: uv.loop_t, descriptor: integer): St
     return file_stream
   else
   end
+  const was_blocking = (not parent_restore_blocking[descriptor + 1]) and
+    (ffi.titan_parent_stdio_was_blocking(descriptor as foreign int) ~= 0)
   local duplicate = duplicate_descriptor(descriptor as foreign int)
   defer ffi.titan_close_parent_duplicate(duplicate)
   local stream: Stdio? = nil
   local keep = false
-  defer if not keep then discard_unpublished_stdio(stream) end
+  defer if not keep then
+    discard_unpublished_stdio(stream)
+    if was_blocking then
+      ffi.titan_restore_parent_stdio_blocking(descriptor as foreign int)
+    end
+  end
   case kind
   when tty() then
     const native = uv.tty_t()
@@ -977,6 +1003,13 @@ local function initialize_parent_stdio(loop: uv.loop_t, descriptor: integer): St
       end
     end
     duplicate = -1 as foreign int
+  end
+  if was_blocking then
+    if not parent_close_registered then
+      async.add_close_listener(restore_parent_stdio_blocking)
+      parent_close_registered = true
+    end
+    parent_restore_blocking[descriptor + 1] = true
   end
   cached_parent_stdio[descriptor + 1] = stream
   keep = true
