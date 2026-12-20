@@ -369,7 +369,7 @@ export class Destination {
     if (this.runner) {
       const inputs = new Map();
       mounts(src, inputs, name => name.endsWith('.titan'));
-      mounts(this.providers, inputs);
+      mounts(this.providers, inputs, name => !name.includes('.dSYM/'));
       if (support) mounts(this.base.support, inputs);
       const onDsym = this.darwin && dsymName ? (dsymPath, bundleName) => {
         const target = join(dir(out), bundleName);
