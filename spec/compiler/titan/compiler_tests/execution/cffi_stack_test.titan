@@ -4,6 +4,7 @@ local test = import "test"
 local _stack_126 = import "compiler_tests.execution.cffi_stack_126"
 local _stack_280 = import "compiler_tests.execution.cffi_stack_280"
 local _stack_486 = import "compiler_tests.execution.cffi_stack_486.titan"
+local _stack_701 = import "compiler_tests.execution.cffi_stack_701"
 local _stack_715 = import "compiler_tests.execution.cffi_stack_715"
 
 local function run(script: string)
@@ -85,6 +86,17 @@ for _, case in ipairs(cases) do
     end
 end
 assert(#wrong == 0, table.concat(wrong, ", "))
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_stack_objects_spec.lua@701: automatic C object code generation retains every mutable C home across raising callees at -O2
+function test_retains_every_mutable_c_home_across_raising_callees_at_o2(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_stack_701"
+local ok, err = pcall(function()
+assert(test.run() == 0)
 end)
 assert(ok, err)
 ]])

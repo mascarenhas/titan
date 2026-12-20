@@ -4,12 +4,24 @@ local test = import "test"
 local _shadowed_150_shadowed_consumer = import "compiler_tests.execution.cffi_shadowed_150_shadowed_consumer"
 local _shadowed_150_shadowed_provider = import "compiler_tests.execution.cffi_shadowed_150_shadowed_provider.titan"
 local _shadowed_185 = import "compiler_tests.execution.cffi_shadowed_185"
+local _shadowed_58 = import "compiler_tests.execution.cffi_shadowed_58"
 local _shadowed_77 = import "compiler_tests.execution.cffi_shadowed_77"
 local _shadowed_90 = import "compiler_tests.execution.cffi_shadowed_90.titan"
 
 local function run(script: string)
   const chunk = lua.load(script, "=cffi_shadowed_test", nil)
   chunk()
+end
+
+-- S0 ffi_macro_shadowed_type_spec.lua@58: C type names shadowed by function-like macros calls a function value that returns the shadowed typedef
+function test_c_type_names_shadowed_by_function_like_macros_calls_a_function_value(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_shadowed_58"
+local ok, err = pcall(function()
+assert(test.area() == 12)
+end)
+assert(ok, err)
+]])
 end
 
 -- S0 ffi_macro_shadowed_type_spec.lua@77: C type names shadowed by function-like macros declares a pointer to an array of the shadowed typedef

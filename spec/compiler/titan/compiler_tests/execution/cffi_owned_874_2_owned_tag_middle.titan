@@ -1,0 +1,6 @@
+-- S0 c_ffi_owned_types_spec.lua@874: source-written owned C type code generation inherits C scopes through direct and transitive source imports
+local a = import "compiler_tests.execution.cffi_owned_874_2_owned_tag_a.titan"
+function make_alias(): value return a.make_alias() end
+function make_raw(): value return a.make_raw() end
+function make_array(): value return a.make_array() end
+function reader(): value return a.reader() end

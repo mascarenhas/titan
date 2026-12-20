@@ -37,6 +37,7 @@ TITAN_COMPILER_TEST_POSIX_HOST_ROOTS := \
 	compiler_tests.discovery_migration_test \
 	compiler_tests.execution.backtrace_parity_test \
 	compiler_tests.execution.backtrace_test \
+	compiler_tests.execution.cffi_shadowed_incremental_test \
 	compiler_tests.execution.cli_apps_test \
 	compiler_tests.execution.da_dso_test \
 	compiler_tests.execution.dense_arrays_cli_test \

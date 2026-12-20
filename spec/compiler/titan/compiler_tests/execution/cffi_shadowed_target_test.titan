@@ -1,0 +1,16 @@
+-- S0 ffi_macro_shadowed_type_spec.lua@332: shadowed C type names through titanc builds and runs the same modules for the browser target
+-- Built and run on every target, not only the browser.
+local test = import "test"
+local provider = import "compiler_tests.execution.cffi_shadowed_332_provider.titan"
+
+local foreign function call(maker: BoxCallback, scale: int): int
+  local box: cui_box = maker(scale, 2)
+  return box.width * box.height
+end
+
+function test_program(_: test.Context)
+  -- 1*2*4 + 1*2 + 2 + 1
+  const total = call(provider.choose(true), 1) + call(provider.choose(false), 1) + provider.area(1, 2) +
+    ffi.cui_box_area(1, 1)
+  test.assert(total == 13, "shadowed typedefs through a source import")
+end

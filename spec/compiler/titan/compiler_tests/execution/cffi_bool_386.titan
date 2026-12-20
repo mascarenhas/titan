@@ -1,0 +1,32 @@
+-- S0 ffi_bool_spec.lua@386: C bool and Titan boolean accepts a boolean or 0/1 where a value becomes a C bool
+foreign import "cffi_bool_1.h"
+            function strict(v: value): integer
+                local raw: foreign bool = v
+                return ffi.fb_as_int(raw) as integer
+            end
+
+            function dynamic(v: value): integer
+                return ffi.fb_as_int(v as foreign bool) as integer
+            end
+
+            function test_is(v: value): boolean
+                return v is foreign bool
+            end
+
+            function parameter(raw: foreign bool): integer
+                return ffi.fb_as_int(raw) as integer
+            end
+
+            function typedef_parameter(raw: foreign QB): integer
+                return ffi.fb_as_int(raw) as integer
+            end
+
+            function lua_callable(f: function(): foreign bool): integer
+                return ffi.fb_as_int(f()) as integer
+            end
+
+            mutable: foreign bool = false
+
+            function read_mutable(): integer
+                return ffi.fb_as_int(mutable) as integer
+            end

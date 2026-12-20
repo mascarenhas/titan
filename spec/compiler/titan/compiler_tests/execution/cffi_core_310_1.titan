@@ -1,0 +1,26 @@
+-- S0 c_ffi_spec.lua@310: C FFI code generation uses the compiler-selected enum carrier without wide lowering
+foreign import "cffi_core_6.h"
+function tagged_not(): integer
+    return (~ffi.FFI_TAGGED_ZERO) as integer
+end
+function high(): integer
+    return ffi.ffi_high_take(ffi.FFI_HIGH_VALUE) as integer
+end
+function high_wrap(): integer
+    return (ffi.FFI_HIGH_VALUE + ffi.FFI_HIGH_ONE) as integer
+end
+function qualified_objects(): integer
+    return (ffi.ffi_const_enum_object as integer)
+        + (ffi.ffi_volatile_enum_object as integer)
+end
+function same_anonymous_owner(): integer
+    local item = ffi.ffi_shared_enum_left
+    item = ffi.FFI_SHARED_B
+    item = ffi.ffi_shared_enum_right
+    return item as integer
+end
+function wide_zero(): integer
+    local item = ffi.FFI_WIDE_ZERO
+    item = 7
+    return item as integer
+end

@@ -4,7 +4,10 @@ local test = import "test"
 local _bool_166 = import "compiler_tests.execution.cffi_bool_166"
 local _bool_254 = import "compiler_tests.execution.cffi_bool_254"
 local _bool_288 = import "compiler_tests.execution.cffi_bool_288.titan"
+local _bool_386 = import "compiler_tests.execution.cffi_bool_386.titan"
+local _bool_455 = import "compiler_tests.execution.cffi_bool_455"
 local _bool_602 = import "compiler_tests.execution.cffi_bool_602"
+local _bool_747 = import "compiler_tests.execution.cffi_bool_747"
 local _bool_852 = import "compiler_tests.execution.cffi_bool_852"
 local _bool_89 = import "compiler_tests.execution.cffi_bool_89"
 local _bool_901 = import "compiler_tests.execution.cffi_bool_901"
@@ -104,6 +107,87 @@ assert(ok, err)
 ]])
 end
 
+-- S0 ffi_bool_spec.lua@386: C bool and Titan boolean accepts a boolean or 0/1 where a value becomes a C bool
+function test_accepts_a_boolean_or_0_1_where_a_value_becomes_a_c_bool(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_bool_386"
+local ok, err = pcall(function()
+local function rejected(f, ...)
+    local ok, message = pcall(f, ...)
+    assert(not ok, "expected a type error")
+    return message
+end
+for _, name in ipairs({ "strict", "dynamic", "parameter", "typedef_parameter" }) do
+    local f = test[name]
+    assert(f(true) == 10 and f(false) == 20, name)
+    assert(f(1) == 10 and f(0) == 20, name)
+    assert(rejected(f, 2):match("outside the range")
+        or rejected(f, 2):match("representable C%-integer"), name)
+    assert(rejected(f, "x"):match("representable C%-integer but found string"), name)
+    assert(rejected(f, nil):match("but found nil"), name)
+end
+-- A strict observation takes no numeric conversion; the written
+-- cast and a genuine Lua argument keep the integral-float rule.
+assert(rejected(test.strict, 1.0):match("but found number"))
+assert(test.dynamic(1.0) == 10 and test.parameter(0.0) == 20)
+assert(test.test_is(true) and test.test_is(false))
+assert(test.test_is(1) and test.test_is(0))
+assert(not test.test_is(2) and not test.test_is("x") and not test.test_is(nil))
+assert(test.lua_callable(function() return true end) == 10)
+assert(test.lua_callable(function() return false end) == 20)
+assert(test.lua_callable(function() return 1 end) == 10)
+assert(rejected(test.lua_callable, function() return 2 end))
+test.mutable = true
+assert(test.read_mutable() == 10)
+test.mutable = 0
+assert(test.read_mutable() == 20)
+assert(rejected(function() test.mutable = 2 end))
+-- A typed module variable is a typed carrier: Lua reads its slot.
+test.mutable = true
+assert(test.mutable == 1)
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 ffi_bool_spec.lua@455: C bool and Titan boolean treats an optional C bool as present and true
+function test_treats_an_optional_c_bool_as_present_and_true(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_bool_455"
+local ok, err = pcall(function()
+assert(test.condition(0) == "absent")
+assert(test.condition(1) == "false")
+assert(test.condition(2) == "true")
+assert(test.negation(0) == true and test.negation(1) == true and test.negation(2) == false)
+assert(test.presence(0) == false and test.presence(1) == true and test.presence(2) == true)
+for kind = 0, 2 do
+    for _, fallback in ipairs({ true, false }) do
+        local expected = kind == 2 or fallback
+        assert(test.default_raw(kind, fallback) == expected)
+        assert(test.default_boolean(kind, fallback) == expected)
+    end
+end
+assert(test.guard_raw(0, true) == nil and test.guard_raw(1, true) == nil)
+assert(test.guard_raw(2, true) == true and test.guard_raw(2, false) == false)
+assert(test.either(0, 0) == nil and test.either(0, 1) == false)
+assert(test.either(1, 0) == nil and test.either(1, 2) == true)
+assert(test.either(2, 0) == true)
+assert(test.through_value(0) == nil)
+assert(test.through_value(1) == false)
+assert(test.through_value(2) == true)
+assert(test.to_boolean(0) == false and test.to_boolean(1) == false and test.to_boolean(2) == true)
+assert(test.from_value(nil) == "absent")
+assert(test.from_value(false) == "false" and test.from_value(0) == "false")
+assert(test.from_value(true) == "true" and test.from_value(1) == "true")
+assert(not pcall(test.from_value, 2))
+assert(test.optional_result(0) == nil)
+assert(test.optional_result(1) == false)
+assert(test.optional_result(2) == true)
+end)
+assert(ok, err)
+]])
+end
+
 -- S0 ffi_bool_spec.lua@602: C bool and Titan boolean evaluates and/or by C truth with every operand kind
 function test_evaluates_and_or_by_c_truth_with_every_operand_kind(_: test.Context)
   run([[
@@ -154,6 +238,56 @@ assert(test.in_condition(true, true, 2) == 1111)
 assert(test.in_condition(true, false, 1) == 10)
 assert(test.in_condition(false, true, 2) == 1010)
 assert(test.in_condition(false, false, 0) == 0)
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 ffi_bool_spec.lua@747: C bool and Titan boolean keeps typed containers on the integer carrier
+function test_keeps_typed_containers_on_the_integer_carrier(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_bool_747"
+local ok, err = pcall(function()
+local items = test.make_array()
+-- Lua reads the stored slot: the carrier, not a boolean.
+assert(items[1] == 1 and items[2] == 0)
+items[3] = true
+items[4] = false
+items[5] = 1
+items[6] = 0
+assert(items[3] == 1 and items[4] == 0 and items[5] == 1 and items[6] == 0)
+assert(not pcall(function() items[7] = 2 end))
+assert(not pcall(function() items[7] = "x" end))
+assert(#items == 6)
+local seen = {}
+for index, item in ipairs(items) do seen[index] = item end
+assert(table.concat(seen, ",") == "1,0,1,0,1,0")
+assert(test.read_array(items, 3) == "true")
+assert(test.read_array(items, 4) == "false")
+assert(test.read_array(items, 7) == "absent")
+
+for _, entries in ipairs({ test.make_map(), test.literal_map() }) do
+    assert(entries.yes == 1 and entries.no == 0)
+    assert(test.read_map(entries, "yes") == "true")
+    assert(test.read_map(entries, "no") == "false")
+    assert(test.read_map(entries, "none") == "absent")
+    -- A Map is an aliased Lua table: nothing rewrites a Lua
+    -- write. The typed read validates what it finds.
+    entries.yes = false
+    entries.no = true
+    assert(entries.yes == false and entries.no == true)
+    assert(test.read_map(entries, "yes") == "false")
+    assert(test.read_map(entries, "no") == "true")
+    entries.bad = 2
+    entries.worse = "x"
+    assert(not pcall(test.read_map, entries, "bad"))
+    assert(not pcall(test.read_map, entries, "worse"))
+end
+
+assert(test.view_back(1) == 10 and test.view_back(-1) == 20)
+assert(test.view_sees_carrier(1) == true)
+assert(test.view_sees_carrier(-1) == true)
+assert(test.view_value(1) == 1 and test.view_value(-1) == 0)
 end)
 assert(ok, err)
 ]])

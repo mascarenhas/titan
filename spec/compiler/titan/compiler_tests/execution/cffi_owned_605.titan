@@ -1,0 +1,115 @@
+-- S0 c_ffi_owned_types_spec.lua@605: source-written owned C type code generation casts every stable GC representation and C function pointer to void #stress
+foreign import "cffi_owned_9.h"
+foreign import "lua.h"
+
+local array_calls = 0
+local map_calls = 0
+local function_calls = 0
+
+local function make_array(): {integer}
+    array_calls = array_calls + 1
+    return {17}
+end
+
+local function make_map(): {string: integer}
+    map_calls = map_calls + 1
+    return { ["answer"] = 19 }
+end
+
+local function make_function(): function (): (integer)
+    function_calls = function_calls + 1
+    local answer = 23
+    return function(): integer
+        return answer
+    end
+end
+
+local function collect_and_allocate(): integer
+    ffi.lua_gc(L, ffi.LUA_GCCOLLECT)
+    local i = 1
+    while i <= 128 do
+        local values = {i, i + 1, i + 2}
+        local by_name: {string: integer} =
+            { ["value"] = i }
+        i = i + 1
+    end
+    ffi.lua_gc(L, ffi.LUA_GCCOLLECT)
+    return 7
+end
+
+function identities(): integer
+    local values = make_array()
+    local by_name = make_map()
+    local callback = make_function()
+    local score = 0
+    if ffi.ffi_same_identity(
+        values as foreign ffi_void_pointer,
+        values as foreign ffi_void_pointer) ~= 0 then
+        score = score + 1
+    end
+    if ffi.ffi_same_identity(
+        by_name as foreign ffi_void_pointer,
+        by_name as foreign ffi_void_pointer) ~= 0 then
+        score = score + 2
+    end
+    if ffi.ffi_same_identity(
+        callback as foreign ffi_void_pointer,
+        callback as foreign ffi_void_pointer) ~= 0 then
+        score = score + 4
+    end
+    return score + values[1]
+        + by_name["answer"] + callback()
+end
+
+function temporary_once(): integer
+    array_calls = 0
+    map_calls = 0
+    function_calls = 0
+    local score =
+        ffi.ffi_present_after(
+            make_array() as foreign ffi_void_pointer,
+            collect_and_allocate())
+        + ffi.ffi_present_after(
+            make_map() as foreign ffi_void_pointer,
+            collect_and_allocate())
+        + ffi.ffi_present_after(
+            make_function() as foreign ffi_void_pointer,
+            collect_and_allocate())
+    return score
+        + array_calls * 100
+        + map_calls * 10
+        + function_calls
+end
+
+function predicates(): boolean
+    function_calls = 0
+    local real =
+        make_function() is foreign ffi_void_pointer
+    local raw: value = 42
+    local malformed: function (): () = raw
+    local fake =
+        malformed is foreign ffi_void_pointer
+    return real and not fake and function_calls == 1
+end
+
+function malformed_function_cast(): integer
+    local raw: value = 42
+    local malformed: function (): () = raw
+    local pointer =
+        malformed as foreign ffi_void_pointer
+    return ffi.ffi_present_after(pointer, 1)
+end
+
+function c_function_pointer(): integer
+    local callback = ffi.ffi_get_callback()
+    local pointer =
+        callback as foreign ffi_void_pointer
+    return ffi.ffi_present_after(pointer, 1)
+end
+
+function roundtrip_c_function_pointer(): integer
+    local pointer =
+        ffi.ffi_get_callback() as foreign ffi_void_pointer
+    local callback = pointer as foreign ffi_callback_pointer
+    return callback(41) as integer
+end

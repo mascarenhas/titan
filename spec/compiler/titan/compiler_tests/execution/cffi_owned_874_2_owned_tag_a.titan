@@ -1,0 +1,23 @@
+-- S0 c_ffi_owned_types_spec.lua@874: source-written owned C type code generation inherits C scopes through direct and transitive source imports
+foreign import "cffi_owned_12.h"
+foreign type Item = inherited_item
+function make_alias(): value
+    const item: owned *Item = foreign Item.new()
+    item.number = 11
+    return item
+end
+function make_raw(): value
+    const item: owned InheritedPointer = foreign inherited_item.new()
+    item.number = 13
+    return item
+end
+function make_array(): value
+    const items: owned InheritedArray = foreign inherited_item.new_array(2)
+    items[0].number = 17
+    items[1].number = 19
+    return items
+end
+local function read(item: owned *Item): integer
+    return item.number as integer
+end
+function reader(): value return read end

@@ -1,0 +1,77 @@
+-- S0 ffi_bool_spec.lua@455: C bool and Titan boolean treats an optional C bool as present and true
+foreign import "cffi_bool_1.h"
+            local function make(kind: integer): (foreign bool)?
+                if kind == 0 then return nil end
+                local raw: foreign bool = kind > 1
+                return raw
+            end
+
+            function condition(kind: integer): string
+                local opt? = make(kind)
+                if opt then
+                    return "true"
+                else
+                    -- The else branch is "absent or false": never narrowed to nil.
+                    if opt == nil then return "absent" end
+                    return "false"
+                end
+            end
+
+            function negation(kind: integer): boolean
+                local opt? = make(kind)
+                return not opt
+            end
+
+            function presence(kind: integer): boolean
+                local opt? = make(kind)
+                return opt ~= nil
+            end
+
+            function default_raw(kind: integer, fallback: boolean): boolean
+                local opt? = make(kind)
+                local raw: foreign bool = fallback
+                local chosen = opt or raw
+                return chosen
+            end
+
+            function guard_raw(kind: integer, guarded: boolean): value
+                local opt? = make(kind)
+                local raw: foreign bool = guarded
+                local chosen? = opt and raw
+                return chosen
+            end
+
+            function default_boolean(kind: integer, fallback: boolean): boolean
+                local opt? = make(kind)
+                return opt or fallback
+            end
+
+            function either(kind: integer, other: integer): value
+                local left? = make(kind)
+                local right? = make(other)
+                local chosen? = left or right
+                return chosen
+            end
+
+            function through_value(kind: integer): value
+                local opt? = make(kind)
+                local v: value = opt
+                return v
+            end
+
+            function to_boolean(kind: integer): boolean
+                local opt? = make(kind)
+                local b: boolean = opt
+                return b
+            end
+
+            function from_value(v: value): string
+                local opt: (foreign bool)? = v
+                if opt == nil then return "absent" end
+                if opt then return "true" end
+                return "false"
+            end
+
+            function optional_result(kind: integer): (foreign bool)?
+                return make(kind)
+            end

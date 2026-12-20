@@ -1,0 +1,7 @@
+-- S0 c_ffi_spec.lua@1729: C FFI code generation rebases scalar-only foreign module-variable initializers without root slots
+foreign import "cffi_module_initializers.h"
+const first: integer = ffi.initializer_mark(1)
+const second: integer = ffi.initializer_pointer(2)
+const trace: integer = ffi.initializer_read_trace()
+const native_values: integer = ffi.initializer_value
+    + ffi.initializer_array[0] + ffi.initializer_object.number

@@ -1,0 +1,18 @@
+-- S0 ffi_macro_shadowed_type_spec.lua@332: shadowed C type names through titanc builds and runs the same modules for the browser target
+foreign import "cffi_macro_shadowed.h"
+foreign type BoxCallback = function (int, int): cui_box
+
+function choose(doubled: boolean): foreign BoxCallback
+  if doubled then return ffi.cui_box_pick(1) end
+  return ffi.cui_box_pick(0)
+end
+
+local function make(width: integer, height: integer): foreign cui_box
+  return ffi.cui_box_make(width, height)
+end
+
+function area(width: integer, height: integer): integer
+  local maker = make
+  local box = maker(width, height)
+  return box.width * box.height
+end

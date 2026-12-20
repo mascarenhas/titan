@@ -1,0 +1,117 @@
+-- S0 ffi_macro_shadowed_type_spec.lua@310: an importer of a header whose type
+-- names are also function-like macros rebuilds alone, against its provider's
+-- stored C declarations. The 0.6 split into four C parts has no 0.7
+-- counterpart; the program and its incremental reuse are the observables.
+local fs = import "fs"
+local os = import "os"
+local path = import "path"
+local strings = import "string"
+local test = import "test"
+
+local const HEADER = "spec/compiler/titan/compiler_tests/execution/cffi_macro_shadowed.h"
+
+local function titanc_bin(): string
+  const explicit? = os.getenv("TITAN_EXEC_TITANC")
+  if explicit and #explicit > 0 then return explicit end
+  return "titanc"
+end
+
+local function run(exe: string, args: {string}): (integer, string)
+  const proc = os.spawn(exe, args, os.with_merged_output)
+  const out = strings.writer()
+  defer out:close()
+  const stream? = proc.stdout
+  if stream then
+    while true do
+      const chunk? = stream:read()
+      if not chunk then break end
+      out:write(chunk)
+    end
+  end
+  const status = proc:wait()
+  test.assert(status.signal == nil, exe .. " was killed")
+  return status.code, out:drain()
+end
+
+local function remove_tree(dir: string)
+  const info? = fs.lstat(dir)
+  if not info then return end
+  if info.kind == "directory" then
+    const entries = fs.list(dir)
+    for i = 1, #entries do remove_tree(path.join(dir, entries[i])) end
+    fs.rmdir(dir)
+  else
+    fs.unlink(dir)
+  end
+end
+
+local const PROVIDER = [[
+foreign import "macro_shadowed.h"
+foreign type BoxCallback = function (int, int): cui_box
+
+function choose(doubled: boolean): foreign BoxCallback
+  if doubled then return ffi.cui_box_pick(1) end
+  return ffi.cui_box_pick(0)
+end
+
+local function make(width: integer, height: integer): foreign cui_box
+  return ffi.cui_box_make(width, height)
+end
+
+function area(width: integer, height: integer): integer
+  local maker = make
+  local box = maker(width, height)
+  return box.width * box.height
+end
+]]
+
+local function main_source(scale: integer): string
+  return [[
+local provider = import "shadowed.provider.titan"
+
+local foreign function call(maker: BoxCallback, scale: int): int
+  local box: cui_box = maker(scale, 2)
+  return box.width * box.height
+end
+
+function main(_args: {string}): integer
+  local total: integer = call(provider.choose(true), ]] .. scale .. [[)
+    + call(provider.choose(false), ]] .. scale .. [[)
+    + provider.area(1, 2) + ffi.cui_box_area(1, 1)
+  return total
+end
+]]
+end
+
+function test_importer_rebuilds_alone_against_its_provider(ctx: test.Context)
+  const dir = fs.tmpname()
+  fs.unlink(dir)
+  fs.mkdir(dir)
+  ctx:cleanup(function() remove_tree(dir) end)
+  const src = path.join(dir, "src")
+  const package = path.join(src, "shadowed")
+  fs.mkdir(src)
+  fs.mkdir(package)
+  fs.write_file(path.join(package, "macro_shadowed.h"), fs.read_file(HEADER))
+  fs.write_file(path.join(package, "provider.titan"), PROVIDER)
+  const out = path.join(dir, "out")
+  const exe = path.join(dir, "main")
+  const args = {"-t", src, "--incremental", "--no-uv-bootstrap", "-v", "-o", out, "--exe", exe, "shadowed.main"}
+
+  fs.write_file(path.join(package, "main.titan"), main_source(1))
+  local code, log = run(titanc_bin(), args)
+  test.assert(code == 0, log)
+  test.assert(strings.find(log, "compiled shadowed.provider", 1, true) ~= nil, log)
+  code = run(exe, {})
+  test.assert(code == 13, "1*2*4 + 1*2 + 2 + 1 should be 13, got " .. code)
+
+  -- Only the importer changes, so only it is rebuilt.
+  fs.write_file(path.join(package, "main.titan"), main_source(3))
+  code, log = run(titanc_bin(), args)
+  test.assert(code == 0, log)
+  test.assert(strings.find(log, "compiled shadowed.main", 1, true) ~= nil, log)
+  test.assert(strings.find(log, "reused shadowed.provider", 1, true) ~= nil, log)
+  test.assert(strings.find(log, "1 compiled, 1 up to date", 1, true) ~= nil, log)
+  code = run(exe, {})
+  test.assert(code == 33, "3*2*4 + 3*2 + 2 + 1 should be 33, got " .. code)
+end

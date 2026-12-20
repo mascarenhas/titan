@@ -16,10 +16,13 @@ local _core_1416 = import "compiler_tests.execution.cffi_core_1416"
 local _core_1442 = import "compiler_tests.execution.cffi_core_1442"
 local _core_1484 = import "compiler_tests.execution.cffi_core_1484"
 local _core_1523 = import "compiler_tests.execution.cffi_core_1523"
+local _core_156 = import "compiler_tests.execution.cffi_core_156"
 local _core_1585 = import "compiler_tests.execution.cffi_core_1585"
 local _core_1604 = import "compiler_tests.execution.cffi_core_1604"
 local _core_1643 = import "compiler_tests.execution.cffi_core_1643"
 local _core_1667 = import "compiler_tests.execution.cffi_core_1667"
+local _core_1700 = import "compiler_tests.execution.cffi_core_1700"
+local _core_1729 = import "compiler_tests.execution.cffi_core_1729"
 local _core_1744 = import "compiler_tests.execution.cffi_core_1744"
 local _core_180 = import "compiler_tests.execution.cffi_core_180"
 local _core_1845 = import "compiler_tests.execution.cffi_core_1845"
@@ -31,8 +34,10 @@ local _core_1968 = import "compiler_tests.execution.cffi_core_1968"
 local _core_1994 = import "compiler_tests.execution.cffi_core_1994"
 local _core_2017 = import "compiler_tests.execution.cffi_core_2017"
 local _core_230 = import "compiler_tests.execution.cffi_core_230"
+local _core_254 = import "compiler_tests.execution.cffi_core_254"
 local _core_285 = import "compiler_tests.execution.cffi_core_285"
-local _core_310 = import "compiler_tests.execution.cffi_core_310"
+local _core_310_1 = import "compiler_tests.execution.cffi_core_310_1"
+local _core_310_2 = import "compiler_tests.execution.cffi_core_310_2"
 local _core_429 = import "compiler_tests.execution.cffi_core_429"
 local _core_449 = import "compiler_tests.execution.cffi_core_449"
 local _core_470 = import "compiler_tests.execution.cffi_core_470"
@@ -2134,6 +2139,18 @@ assert(ok, err)
 ]])
 end
 
+-- S0 c_ffi_spec.lua@156: C FFI code generation keeps native adapters for literal pointer round trips
+function test_keeps_native_adapters_for_literal_pointer_round_trips(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_core_156"
+local ok, err = pcall(function()
+assert(test.matches("raw"))
+assert(test.raw_matches("raw"))
+end)
+assert(ok, err)
+]])
+end
+
 -- S0 c_ffi_spec.lua@180: C FFI code generation keeps effects around literal foreign arguments in written order
 function test_keeps_effects_around_literal_foreign_arguments_in_written_order(_: test.Context)
   run([[
@@ -2160,6 +2177,19 @@ assert(ok, err)
 ]])
 end
 
+-- S0 c_ffi_spec.lua@254: C FFI code generation probes enum carriers under warning-as-error policies
+function test_probes_enum_carriers_under_warning_as_error_policies(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_core_254"
+local ok, err = pcall(function()
+assert(test.run(-1) == -1)
+assert(test.fit() == 9223372036854775807)
+assert(test.qualified() == 1)
+end)
+assert(ok, err)
+]])
+end
+
 -- S0 c_ffi_spec.lua@285: C FFI code generation executes comparisons against direct libuv-shaped UV_E enumerators
 function test_executes_comparisons_against_direct_libuv_shaped_uv_e_enumerators(_: test.Context)
   run([[
@@ -2174,7 +2204,23 @@ end
 -- S0 c_ffi_spec.lua@310: C FFI code generation uses the compiler-selected enum carrier without wide lowering
 function test_uses_the_compiler_selected_enum_carrier_without_wide_lowering(_: test.Context)
   run([[
-local test = require "compiler_tests.execution.cffi_core_310"
+local test = require "compiler_tests.execution.cffi_core_310_1"
+local ok, err = pcall(function()
+assert(test.tagged_not() == -1)
+local high = test.high()
+local high_wrap = test.high_wrap()
+local qualified = test.qualified_objects()
+local same_owner = test.same_anonymous_owner()
+assert(high == 4294967295)
+assert(high_wrap == 0)
+assert(qualified == 2)
+assert(same_owner == 2)
+assert(test.wide_zero() == 7)
+end)
+assert(ok, err)
+]])
+  run([[
+local test = require "compiler_tests.execution.cffi_core_310_2"
 local ok, err = pcall(function()
 assert(test.short(-128) == -128)
 assert(test.short(-1) == -1)
@@ -2627,6 +2673,38 @@ function test_calls_static_header_functions_and_c_function_pointer_values(_: tes
 local test = require "compiler_tests.execution.cffi_core_1667"
 local ok, err = pcall(function()
 assert(test.sum() == 23)
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_spec.lua@1700: C FFI code generation executes foreign module-variable initializers in declaration order
+function test_executes_foreign_module_variable_initializers_in_declaration_order(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_core_1700"
+local ok, err = pcall(function()
+assert(test.maximum == math.maxinteger)
+assert(test.macro == 17 and test.enumeration == 9)
+assert(test.native_value == 23 and test.field == 11)
+assert(test.indexed == 5)
+assert(test.first == 1 and test.second == 2 and test.trace == 12)
+collectgarbage("collect")
+assert(test.count() == 3)
+assert(not pcall(function() test.first = 9 end))
+test.second = 9
+assert(test.second == 9 and test.trace == 12)
+end)
+assert(ok, err)
+]])
+end
+
+-- S0 c_ffi_spec.lua@1729: C FFI code generation rebases scalar-only foreign module-variable initializers without root slots
+function test_rebases_scalar_only_foreign_module_variable_initializers_without_root(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_core_1729"
+local ok, err = pcall(function()
+assert(test.first == 1 and test.second == 2 and test.trace == 12)
+assert(test.native_values == 37)
 end)
 assert(ok, err)
 ]])

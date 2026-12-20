@@ -1,0 +1,12 @@
+-- S0 c_ffi_spec.lua@254: C FFI code generation probes enum carriers under warning-as-error policies
+foreign import "cffi_core_4.h"
+function run(input: integer): integer
+    local item: foreign ffi_warn_enum = input as foreign ffi_warn_enum
+    return item as integer
+end
+function fit(): integer
+    return ffi.FFI_WARN_FIT as integer
+end
+function qualified(): integer
+    return ffi.ffi_warn_const_object as integer
+end
