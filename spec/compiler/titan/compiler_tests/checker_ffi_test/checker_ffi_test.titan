@@ -338,9 +338,16 @@ function run(): integer
   local mask = foreign Bits {low=ffi.FIELD_LIMIT}
   local flag=ffi.FLAG_ALIAS
   flag=ffi.LOW_FLAG
+  flag=7
   local value=identity(flag)
+  local count:integer=3
+  local counted:foreign Flag=count
   return t.secs as integer
 end]]), {}))
+  -- A local inferred from an enumerator keeps its enum, as in 0.6: it takes
+  -- Titan integers, but another C integer type still needs a written cast.
+  rejection(inspect(parse("bad", header .. "function f() local flag=ffi.LOW_FLAG local n:foreign int=flag end"), {}),
+            "TypeMismatch")
   rejection(inspect(parse("bad", header .. "function f(v:foreign Flag) end"), {}), "PrivateCType")
   rejection(inspect(parse("bad", header .. "foreign function f(v:Flag):Flag return v end"), {}), "PrivateCType")
   const date = declaration(module, "Dated").layout
@@ -523,6 +530,24 @@ end]]), {}))
   else raise "missing interior borrow" end
   case stats[2].kind when bind(bindings) then test.assert(bindings[1].borrow.ty:display() == "app.Row") end
   case stats[3].kind when bind(bindings) then test.assert(not bindings[1].borrow) end
+  -- A C array read out of a temporary owner decays into that owner's storage;
+  -- scalar reads copy and keep nothing alive.
+  const temporaries = checked(inspect(parse("app", [[foreign import "invoke.h"
+local function make():owned *InlineBox return foreign InlineBox.new() end
+function decayed():integer
+  local data:foreign *int=make().data as foreign *int
+  local view:foreign *int=make().data
+  local item:foreign int=make().inner.x
+  local copy:foreign int=make().data[0]
+  return (data[0] as integer)+(view[0] as integer)+(item as integer)+(copy as integer)
+end]]), {}))
+  const reads = temporaries.functions[#temporaries.functions].body.statements
+  for i = 1, 4 do
+    case reads[i].kind when bind(bindings) then
+      if i <= 2 then test.assert(bindings[1].borrow.ty:display() == "owned *InlineBox")
+      else test.assert(not bindings[1].borrow) end
+    else raise "missing temporary read" end
+  end
   const token = declaration(module, "titan_scope_token")
   case c.normalized(token.ty) when tag(_, _, complete, role) then
     test.assert(complete)

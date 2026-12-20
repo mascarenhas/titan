@@ -200,6 +200,16 @@ local function Flow:c_index(owner: tir.Def, key: tir.Def, element: cmodel.CType,
   return image:binary(gep, base, offset)
 end
 
+-- A C count widens by its own signedness. A 64-bit unsigned count beyond
+-- lua_Integer reads as negative, which the byte helpers refuse.
+local function Image:c_count(raw: cmodel.CType, value: integer): integer
+  case cmodel.normalized(raw)
+  when integer(_, bits, signed) then if bits < 64 then return self:cast(signed and sext or zext, value, i64) end
+  when plain_char(signed) then return self:cast(signed and sext or zext, value, i64)
+  end
+  return value
+end
+
 local function Flow:c_bytes(input: tir.Def, count: tir.Def?, test: boolean, span: source.Span): integer
   const image, base = self.image, self:borrow(input)
   local length, capacity = image:integer(0), image:integer(-1)
@@ -209,7 +219,10 @@ local function Flow:c_bytes(input: tir.Def, count: tir.Def?, test: boolean, span
     capacity = image:external("titan_owned_count", i64, {ptr}, {self.values[input]})
     length, counted = capacity, true
   end
-  if count then length = self.values[count] end
+  if count then
+    length = self.values[count]
+    case count.ty when foreign(raw) then length = image:c_count(raw, length) end
+  end
   const explicit = image:int(flag(counted))
   if test then
     return image:external("titan_byte_test", i32, {ptr,i64,i64,i32}, {base,length,capacity,explicit})

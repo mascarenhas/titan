@@ -397,21 +397,7 @@ local function Graph:semantic_op(op: tir.Op, outputs: const {tir.Def}, span: sou
     self:result(outputs, boolean_type, span)
   when c_bytes(input, count, test_only) then
     if not byte_source(input.ty) then raise problem(span, "ByteSource", "expected a C character buffer") end
-    if count then
-      local valid_count = count.ty:same(integer_type)
-      if not valid_count then
-        case count.ty
-        when foreign(ct) then
-          case cmodel.normalized(ct)
-          when plain_char() then valid_count = true
-          when integer(_, bits, _) then valid_count = bits <= 64
-          end
-        end
-      end
-      if not valid_count then
-        raise problem(span, "CType", "expected an integer or <=64-bit C integer count")
-      end
-    end
+    if count and not count.ty:byte_count() then raise problem(span, "ByteCount", "expected an integer byte count") end
     self:result(outputs, test_only and boolean_type or string_type, span)
   when indirect(callee, sig, args, request, input, output, raw_tail) then
     if not callee.ty:same(value_type) then expect(callee, types.Type.callable(sig)) end

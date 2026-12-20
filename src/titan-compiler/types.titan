@@ -528,6 +528,21 @@ function Type:accepts_nil(): boolean
   end
 end
 
+--- A counted string length: a Titan integer, or a C integer or `char` of at
+-- most 64 bits, which keeps its own type until the copy converts it. A C
+-- `bool` or enum is not a count.
+function Type:byte_count(): boolean
+  case self
+  when integer() then return true
+  when foreign(ty) then
+    case cmodel.normalized(ty)
+    when integer(_, bits) then return bits <= 64
+    when plain_char() then return true
+    end
+  end
+  return false
+end
+
 --- A traversal belongs to one binder environment. Reuse its source-identity
 -- memo over every fixed parameter, result and tail, never across environments.
 record Substitution

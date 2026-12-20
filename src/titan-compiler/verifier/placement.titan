@@ -55,6 +55,8 @@ local function Graph:inline_storage(payload: cmodel.CType, count: tir.Def?, stor
       end
     when array(item, extent) then
       if count and extent and item:same(payload) and self:literal_count(count) == extent then return end
+      -- `foreign Fixed.new()` of the member's own fixed-array typedef.
+      if not count and extent and cmodel.normalized(payload):same(cmodel.normalized(expected)) then return end
     end
   end
   raise problem(span, "InlineStorage", "fresh storage does not match the fixed member or trailing allocation")

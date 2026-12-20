@@ -186,6 +186,7 @@ local function accepts_c(from: types.Type, to: cmodel.CType): boolean
   when c_bool() then return from:same(boolean_type) or from:same(integer_type)
   when pointer() then return from:same(nil_type)
   when array(_, count) then return count == nil and from:same(nil_type)
+  when tag(_, _, _, _, carrier) then return carrier ~= nil and from:same(integer_type)
   end
   return false
 end

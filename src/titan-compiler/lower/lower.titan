@@ -92,13 +92,6 @@ local record Mirror
   const root: tir.Home
 end
 
-local record BorrowedCase
-  const ct: cmodel.CType
-  const direct: tir.Def?
-  const carried: tir.Home?
-  const anchor: tir.Home
-end
-
 local function embedded_c_type(ty: types.Type): cmodel.CType?
   case ty
   when foreign(ct) then
@@ -130,8 +123,6 @@ local record Builder
   const lexical_roots: {checker.Binding: tir.Home}
   const param_mirrors: {Mirror}
   has_stable_root: boolean
-  const carried_cases: {checker.Binding: boolean}
-  const borrowed_cases: {checker.Binding: BorrowedCase}
   const regions: {tir.Region}
   scope: Boundary?
   caught: Caught?
@@ -298,7 +289,7 @@ local function function_body(fn: checker.Function, role: tir.Role, unit: Unit, c
     cancel = cancel, blocks = {entry}, unit = unit,
     measure = unit.coverage_enabled and not is_synthesized_constructor(fn),
     role = role, results = results,
-    homes = {}, locations = {}, lexical_roots = {}, param_mirrors = {}, has_stable_root = false, carried_cases = {}, borrowed_cases = {}, regions = {}, current = entry, stopped = false,
+    homes = {}, locations = {}, lexical_roots = {}, param_mirrors = {}, has_stable_root = false, regions = {}, current = entry, stopped = false,
     prune = false, assigned = {}, owner_scheme = owner_scheme, function_scheme = function_scheme,
   }
   builder.vararg = fn.symbol.declared.vararg

@@ -130,17 +130,6 @@ local function Builder:borrow_adjustment(input: tir.Def, ty: types.Type, plan: t
   return nil
 end
 
-local function Builder:borrowed_address(binding: checker.Binding, span: source.Span, checked: boolean): tir.Def?
-  const entry? = self.borrowed_cases[binding]
-  if not entry then return nil end
-  self:use_home(entry.anchor)
-  local ptr: tir.Def
-  if entry.carried then ptr = self:load(entry.carried, span)
-  else ptr = entry.direct as tir.Def end
-  if checked then return self:dereference(ptr, entry.ct, span) end
-  return ptr
-end
-
 -- Follow nested aggregate fields back to the real local storage, or to a
 -- pointer already checked while preparing an intermediate indexed place.
 local function Builder:c_place(receiver: checker.Expression, fields: {cmodel.CField}): CBase?
@@ -148,8 +137,6 @@ local function Builder:c_place(receiver: checker.Expression, fields: {cmodel.CFi
   when read(place) then
     case place
     when binding(binding) then
-      const borrowed? = self:borrowed_address(binding, receiver.span, true)
-      if borrowed then return CBase.address(borrowed) end
       const slot? = self.locations[binding]
       if slot then self:use_home(slot); return CBase.home(slot) end
     when c_value(decl) then

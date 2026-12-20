@@ -173,7 +173,14 @@ local function anchor(expr: Expression?): Binding?
     const ty? = place_owner(place)
     if ty then return Binding("", ty, true, StorageClass.stable(), expr.span) end
   when read(place) then
-    case place when field() then
+    -- An embedded projection, or a C array read in place, still points into
+    -- its owner's storage; any other read is a copy.
+    local interior = false
+    case place when field() then interior = true end
+    case expr.ty when foreign(raw) then
+      case cmodel.normalized(raw) when array() then interior = true end
+    end
+    if interior then
       const ty? = place_owner(place)
       if ty then return Binding("", ty, true, StorageClass.stable(), expr.span) end
     end

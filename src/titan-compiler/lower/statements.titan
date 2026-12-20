@@ -76,8 +76,6 @@ local function Builder:read(plan: checker.PlacePlan, ty: types.Type, span: sourc
     self:keep_owner(address, span)
     return result
   when binding(binding) then
-    const borrowed? = self:borrowed_address(binding, span, true)
-    if borrowed then return self:define(tir.Op.c_load(borrowed), ty, span) end
     const home? = self.locations[binding]
     if home then return self:load(home, span) end
     return self.current:read(binding)
@@ -105,10 +103,7 @@ end
 
 local function Builder:write(place: Place, input: tir.Def, span: source.Span)
   case place
-  when binding(binding) then
-    const borrowed? = self:borrowed_address(binding, span, true)
-    if borrowed then self:store_at(borrowed, {}, input, span)
-    else self:bind(binding, input) end
+  when binding(binding) then self:bind(binding, input)
   when global(module, name) then self:emit(tir.Op.global_write(module, name, input), {}, span)
   when field(owner, field) then self:emit(tir.Op.field_write(owner, field, input), {}, span)
   when c_field(base, path) then

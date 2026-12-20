@@ -145,8 +145,12 @@ local function Frame:case_binding(owner: types.Owner, variant: types.Variant, ct
     end
     return nil
   end
-  const ty = ctx and ctx:rewrite(part.ty) or part.ty
+  local ty = ctx and ctx:rewrite(part.ty) or part.ty
   if ty ~= part.ty then self.state:require_projection(variant.constructor.erased.inputs[part.logical_index + 1], ty) end
+  -- Like a field read, an embedded C part binds a borrowed pointer into the
+  -- payload: assigning the binder rebinds the pointer, never the bytes.
+  const embedded? = embedded_type(ty)
+  if embedded then ty = types.Type.foreign(cmodel.CType.pointer(embedded)) end
   return CaseBinding(self:declare(written.name, ty, false, false, false), part)
 end
 

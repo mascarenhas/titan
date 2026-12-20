@@ -358,11 +358,34 @@ function test_c_pointer_comparison_matrix(_: test.Context)
     ok(c_bytes_graph(types.Type.foreign(cmodel.CType.integer(4, 64, false)), mode))
     ok(c_bytes_graph(types.Type.foreign(cint), mode))
     ok(c_bytes_graph(types.Type.foreign(cmodel.CType.plain_char()), mode))
-    rejected(c_bytes_graph(u128_ty, mode), "CType")
-    rejected(c_bytes_graph(enum_ty, mode), "CType")
-    rejected(c_bytes_graph(cbool_ty, mode), "CType")
-    rejected(c_bytes_graph(types.Type.foreign(cdbl), mode), "CType")
-    rejected(c_bytes_graph(types.Type.float(), mode), "CType")
-    rejected(c_bytes_graph(int:optional(), mode), "CType")
+    rejected(c_bytes_graph(u128_ty, mode), "ByteCount")
+    rejected(c_bytes_graph(enum_ty, mode), "ByteCount")
+    rejected(c_bytes_graph(cbool_ty, mode), "ByteCount")
+    rejected(c_bytes_graph(types.Type.foreign(cdbl), mode), "ByteCount")
+    rejected(c_bytes_graph(types.Type.float(), mode), "ByteCount")
+    rejected(c_bytes_graph(int:optional(), mode), "ByteCount")
   end
+end
+
+local function byte_copy_graph(count: types.Type): diagnostic.Result<|tir.TirModule|>
+  const span = location()
+  const text = types.Type.foreign(cmodel.CType.pointer(cmodel.CType.qualified(cmodel.CType.plain_char(true), true, false)))
+  const base, length, out = tir.Def(text, nil, span), tir.Def(count, nil, span), tir.Def(bool, nil, span)
+  const entry = tir.Block(span)
+  entry:seal(tir.Body({base, length}, {tir.Inst({out}, tir.Op.c_bytes(base, length, true), span)}, tir.Term.ret({out})))
+  return semantic(scalar_symbol({text, count}, {bool}), {entry})
+end
+
+-- A counted string length is a Titan integer or a C integer or char of at
+-- most 64 bits; a wider integer, a C bool or an enum is not a count.
+function test_byte_count_types(_: test.Context)
+  ok(byte_copy_graph(types.Type.integer()))
+  ok(byte_copy_graph(types.Type.foreign(cmodel.CType.integer(4, 64, false))))
+  ok(byte_copy_graph(types.Type.foreign(cmodel.CType.integer(3, 32, true))))
+  ok(byte_copy_graph(types.Type.foreign(cmodel.CType.plain_char(true))))
+  rejected(byte_copy_graph(types.Type.foreign(cmodel.CType.integer(6, 128, false))), "ByteCount")
+  rejected(byte_copy_graph(types.Type.foreign(cmodel.CType.c_bool())), "ByteCount")
+  const origin = cmodel.Origin("r", "a.h", cmodel.Namespace.tag(), "file", "E")
+  rejected(byte_copy_graph(types.Type.foreign(cmodel.CType.tag(origin, cmodel.TagKind.c_enum(), true, nil,
+                                                                cmodel.CInteger(3, 32, false)))), "ByteCount")
 end

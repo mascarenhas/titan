@@ -49,7 +49,7 @@ An imported C environment populates two separate namespaces—values under `ffi.
 
 - **Functions:** Prototypes and header-defined `static` or `inline` functions become callable `ffi.<name>` members, including C variadic functions like `printf` and `snprintf`.
 - **Variables and arrays:** `extern` C variables and arrays are readable via `ffi.<name>`. Direct assignment to a foreign variable name (`ffi.x = 1`) is rejected; write through an array index, pointer, or struct field (or a C setter).
-- **Enum constants and object-like macros:** Top-level enum constants and recognized object-like `#define` macros appear as `ffi.<name>`. An enumerator whose value does not fit `lua_Integer` is rejected where it is used. An enum type whose compiler-selected carrier has values outside `lua_Integer` (for example, the unsigned 64-bit carrier of an enum holding `0x8000000000000000ULL`) is rejected wherever one of its values would enter Titan: as a local, parameter, result, Titan element type, or C call operand, and when indexing a C pointer or array of it or reading a C field of it. Pointers to it, C arrays and aggregates that hold it, and alias declarations that are never used as values remain valid, and its enumerators that fit stay usable.
+- **Enum constants and object-like macros:** Top-level enum constants and recognized object-like `#define` macros appear as `ffi.<name>`. An enumerator whose value does not fit `lua_Integer` is rejected where it is used. An enum type whose compiler-selected carrier has values outside `lua_Integer` (for example, the unsigned 64-bit carrier of an enum holding `0x8000000000000000ULL`) is rejected wherever one of its values would enter Titan: as a local, parameter, result, Titan element type, or C call operand, and when indexing a C pointer or array of it or reading a C field of it. Pointers to it, C arrays and aggregates that hold it, and alias declarations that are never used as values remain valid, and its enumerators that fit stay usable. A local inferred from an enumerator (`local flag = ffi.LOW_FLAG`) has the enum's type: it accepts Titan integers and passes where that enum is expected, while another C integer type still needs a written `as`.
 - **Types:** Typedef names and named file-scope `struct`/`union` tags appear in the foreign type namespace.
 
 Because C value and type namespaces are distinct, a header that declares both a `struct stat` and a function `stat(...)` works cleanly: `ffi.stat(...)` calls the function, while `foreign stat.new()` and `foreign stat.sizeof` refer to the struct tag. Member selectors and foreign type names accept reserved Titan keywords, so C fields or functions named `type`, `when`, `repeat`, or `interface` remain usable as `ffi.type` or `obj.repeat`.
@@ -168,7 +168,7 @@ At typed sinks (annotated locals, assignments, arguments, returns), Titan insert
 | Conversion | Form | Behavior |
 | --- | --- | --- |
 | `foreign bool` ↔ `boolean` | Direct or `as` | `0` is `false`, nonzero is `true`; `false`/`true` become `0`/`1`; boxes to Lua `boolean` |
-| C integer ↔ Titan `integer` | Direct or `as` | Range-checked against target profile / `lua_Integer`; `_Bool` accepts only `0` or `1` |
+| C integer ↔ Titan `integer` | Direct or `as` | Range-checked against target profile / `lua_Integer`; `_Bool` accepts only `0` or `1`; a C enum converts through its carrier |
 | C float ↔ Titan `float` | Direct or `as` | Range-checked when narrowing; preserves finite values, NaNs, and infinities on widening |
 | Proven C integer constant → C integer | Direct | Fallback when ordinary rules do not apply; implicit if fitting target range, enum carrier, or bit-field width (see below) |
 | C value ↔ the same C type with other top-level qualifiers | Direct or `as` | Copies the value; a `const` typedef such as `typedef const struct point point_view` reads as `point` and initializes a `point_view` sink |
@@ -320,7 +320,7 @@ end
 ```
 
 - Accepted sources are pointers to `char`, `signed char`, `unsigned char`, or `void` (including typedefs and qualifiers).
-- `length` must be a Titan or C integer, range-checked against `size_t` and Lua's maximum string length.
+- `length` must be a Titan or C integer (not a C `bool` or enum), range-checked against `size_t` and Lua's maximum string length. A C length keeps its own type through the check, so one outside `lua_Integer` makes `as` raise and `is` answer `false`.
 - `length == 0` returns `""` without dereferencing the pointer (even when `NULL`); positive length with `NULL` raises.
 - `pointer is string(length)` evaluates pointer then length and tests count bounds and zero-or-non-NULL without reading bytes or allocating (`NULL is string(0)` is `true`, whereas `NULL is string` is `false`).
 - Note that parentheses continue a counted cast across a newline; place `;` before a separate parenthesized-call statement.
