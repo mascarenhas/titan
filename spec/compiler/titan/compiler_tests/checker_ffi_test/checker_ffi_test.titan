@@ -933,12 +933,14 @@ function call(t:foreign titan_scope_token):integer return f.relay(t) as integer 
     "function f() local s=foreign titan_scope.new() local o:owned *titan_scope=s end",
     "function f(o:owned *titan_scope) local s=foreign titan_scope.new() in s do o=s end end",
     "function f(p:foreign *titan_scope) in p do end end",
+    "function f(o:(owned *titan_scope)?) in o do end end",
+    "local s:(owned *titan_scope)? = foreign titan_scope.new()\nfunction f() in s do end end",
     "local foreign function f(n:int) in n do catch end end",
     "local foreign function f(t:titan_scope_token,n:int) in t do local fn=function() return n end catch end end",
     "local foreign function f(t:titan_scope_token):const *char in t do return 'bytes' catch return nil else return nil end end",
     "local foreign function f(t:titan_scope_token) local p:const *char=nil in t do p='bytes' catch end end"}
-  const labels = {"ScopeCopy", "TypeMismatch", "TypeMismatch", "PublishStorage", "AdoptToken", "AdoptCapture",
-                  "AdoptEscape", "AdoptEscape"}
+  const labels = {"ScopeCopy", "TypeMismatch", "TypeMismatch", "PublishStorage", "PublishStorage", "PublishStorage",
+                  "AdoptToken", "AdoptCapture", "AdoptEscape", "AdoptEscape"}
   for i = 1, #invalid do rejection(inspect(parse("bad", invalid[i]), {}), labels[i]) end
 end
 

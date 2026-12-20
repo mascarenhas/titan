@@ -63,7 +63,7 @@ local function Frame:publish(span: source.Span, written: syntax.Expr, body: synt
   local place: PlacePlan?
   if storage then
     case storage.kind when read(target) then
-      if published_storage(target, storage.ty:required()) then place = target end
+      if published_storage(target, storage.ty) then place = target end
     end
     if not place then self.state:problem(span, "PublishStorage", "'in' needs a mutable 'titan_scope' local or record field, found " ..
                                           storage.ty:display()) end
@@ -77,7 +77,7 @@ local function Frame:publish(span: source.Span, written: syntax.Expr, body: synt
   const inner = self:fork()
   const checked = inner:block(body)
   self:follow(inner)
-  if place and storage then return StatementKind.publish(place, storage.ty:required(), checked) end
+  if place and storage then return StatementKind.publish(place, storage.ty, checked) end
   return nil
 end
 

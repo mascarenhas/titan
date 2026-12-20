@@ -1077,6 +1077,22 @@ function run(): integer local p: foreign function (): int = d.increment return p
   const code = other.functions[1].entry:body().instructions
   case code[1].op when raw_address(raw) then test.assert(raw.module == "dep" and raw.name == "increment")
   else raise "address-taking selected a consumer-local copy" end
+  -- A copied body calls its owner's public entry through the entry's address.
+  const public = graph([[local d = import 'dep.titan'
+function run(): integer return d.twice(21) as integer end]], [[foreign function mul(x: int, y: int): int return x * y end
+local foreign function twice(x: int): int return mul(x, 2) end]])
+  const twice = verified(public.ordered[2]).functions[2]
+  local addressed = false
+  for i = 1, #twice.blocks do
+    case twice.blocks[i]:body().terminator when invoke(op) then
+      case op when foreign(_, pointer) then
+        if pointer then
+          case producer(twice, pointer) when raw_address(raw) then addressed = raw.module == "dep" and raw.name == "mul" end
+        end
+      end
+    end
+  end
+  test.assert(addressed, "a copied body called its owner's public entry as a local copy")
 end
 
 function test_aliased_recovery(_: test.Context)

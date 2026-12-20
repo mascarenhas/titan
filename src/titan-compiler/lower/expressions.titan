@@ -197,7 +197,18 @@ local function Builder:call_operation(plan: checker.CallPlan, span: source.Span,
     if expr then pointer = self:expression(expr) end
     const args = self:arguments(plan, span)
     return tir.Op.foreign(self.unit:forward(adapter), pointer, args)
-  when raw(symbol) then return tir.Op.raw_call(self.unit:raw(symbol), (self:arguments(plan, span)))
+  when raw(symbol) then
+    const entry = self.unit:raw(symbol)
+    const args = self:arguments(plan, span)
+    -- A copied body reaches its owner's public entry through the entry's
+    -- address, as a direct call from this module would.
+    if not symbol.is_local and symbol.module ~= self.unit.name then
+      const proto = symbol:prototype()
+      const pointer = self:define(tir.Op.raw_address(entry),
+                                  types.Type.foreign(cmodel.CType.pointer(cmodel.CType.function_type(proto))), span)
+      return tir.Op.foreign(self.unit:forward(cmodel.Adapter.forward("", nil, proto, {})), pointer, args)
+    end
+    return tir.Op.raw_call(entry, args)
   when immediate() then raise "immediate call escaped scoped lowering"
   end
 end
