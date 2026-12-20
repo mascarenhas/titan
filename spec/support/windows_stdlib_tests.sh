@@ -190,7 +190,7 @@ if [[ $mode == build ]]; then
   winprefix=$(cygpath -m "$work/sdk")
   winnative=$(cygpath -m "$work/cwd/.titan-tests")
   export CC=${CC:-clang} AR=${AR:-llvm-ar} RANLIB=${RANLIB:-llvm-ranlib}
-  [[ -f $work/sdk/lib/libsqlite3.dll.a ]]
+  [[ -f $work/sdk/lib/titan/0.7/lib/libsqlite3.dll.a ]]
   # Parse configured tool/flag strings without evaluating command substitutions.
   for name in CC; do
     perl -MText::ParseWords=shellwords -e '
@@ -253,7 +253,7 @@ if [[ $mode == build ]]; then
     coverage_args=()
     extra_inc=(-I "$winnative" -DUSING_UV_SHARED=1)
     extra_link=(--ldflag=-Wl,--disable-auto-import --ldflag=-Wl,--stack,8388608
-      -L "$winprefix/lib" -lsqlite3 -luser32 -lws2_32)
+      -L "$winprefix/lib/titan/0.7/lib" -lsqlite3 -luser32 -lws2_32)
     output="$work/sdk"
     if [[ ${TITAN_TEST_COVERAGE:-0} == 1 ]]; then output="$work/coverage"; fi
     if [[ ${TITAN_TEST_COVERAGE:-0} == 1 ]]; then

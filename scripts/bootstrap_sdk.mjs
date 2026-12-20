@@ -617,11 +617,15 @@ end\n`;
       TITAN_AR: stage.tools.ar, ...darwinSsl,
       ...(stage.darwin && stage.darwinSdkRoot ? {SDKROOT: stage.darwinSdkRoot} : {}),
       ...(stage.darwin && process.env.OPENSSL_PKG_CONFIG ? {OPENSSL_PKG_CONFIG: process.env.OPENSSL_PKG_CONFIG} : {}),
+      ...(stage.windows && process.env.TEMP ? {TEMP: process.env.TEMP} : {}),
+      ...(stage.windows && process.env.TMP ? {TMP: process.env.TMP} : {}),
       ...(stage.windows && process.env.SystemRoot ? {SystemRoot: process.env.SystemRoot} : {})};
     for (const mode of stage.windows ? ['dynamic'] : ['static', 'dynamic']) {
       const exe = join(app, mode, `run${exeExt}`);
       runNative(tool, ['-t', '.', '-o', mode, ...(mode === 'static' ? ['--static'] : []), '--exe', exe, 'main'], {env, cwd: app});
       const execution = {cwd: app, env: {PATH: runtimePath, TITAN_PATH_0_7: sdk,
+        ...(stage.windows && process.env.TEMP ? {TEMP: process.env.TEMP} : {}),
+        ...(stage.windows && process.env.TMP ? {TMP: process.env.TMP} : {}),
         ...(stage.windows && process.env.SystemRoot ? {SystemRoot: process.env.SystemRoot} : {})}};
       runNative(exe, [], execution, 37);
       const strict = runNative(exe, ['--bad-tag'], execution, 1).stderr;
