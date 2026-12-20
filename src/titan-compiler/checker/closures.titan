@@ -128,6 +128,8 @@ local function Frame:closure(span: source.Span, params: const {syntax.LambdaPara
   if self.raw then self.state:problem(span, "RawClosure", "a foreign function cannot create a Titan closure"); return nil end
   const sig? = self:lambda_type(span, params, vararg, results, expected)
   if not sig then return nil end
+  -- A closure value has Lua and strict entries that check its whole signature.
+  if not immediate then self.state:require_signature(sig) end
   const context = CaptureContext(self.lambda, span, self.pending, {}, {}, immediate)
   -- Entering a deferred lambda ends eager initialization, including for
   -- immediate calls inside its body. Lexical visibility is still bounded.

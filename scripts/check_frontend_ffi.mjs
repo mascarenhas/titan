@@ -35,7 +35,7 @@ const cases = mode
     'foreign_diagnostics', 'foreign_function_cases', 'foreign_type_alias_cases', 'generic_transient_argument',
     'initializer_c_cases', 'interface_c_signatures', 'macro_aggregate_cases', 'named_available', 'named_bad_labels',
     'named_indirect', 'named_positional_arity', 'named_record_omissions', 'named_unavailable', 'named_variadic',
-    'nominal_storage_cases', 'owned_copies', 'owned_type_cases', 'owner_decay_cases', 'pointer_conversion_cases',
+    'nominal_storage_cases', 'optional_string_borrows', 'owned_copies', 'owned_type_cases', 'owner_decay_cases', 'pointer_conversion_cases',
     'pointer_equality_decisions', 'public_c_export_cases', 'qualified_storage', 'qualified_value_identity', 'query_recovery',
     'same_spelled_tags_are_distinct', 'scope_builtin_cases', 'semantic_c_cases', 'stack_object_cases', 'string_pointer_cases',
     'struct_literal_cases', 'surface_type_cases',

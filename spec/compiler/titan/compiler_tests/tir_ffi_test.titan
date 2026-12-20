@@ -635,10 +635,13 @@ function opt_string_local(s: string?): boolean
     present = p ~= nil
   end
   return present
+end
+function opt_string_required(s: string?): integer
+  return ffi.strlen(s) as integer
 end]]).ordered[1])
   local fn: tir.Func?, emb_fn: tir.Func?, void_fn: tir.Func?, tail_fn: tir.Func?, case_fn: tir.Func?
   local inl_emb: tir.Func?, inl_void: tir.Func?, inl_tail: tir.Func?, inl_defer: tir.Func?
-  local opt_ret: tir.Func?, opt_proj: tir.Func?, opt_loc: tir.Func?
+  local opt_ret: tir.Func?, opt_proj: tir.Func?, opt_loc: tir.Func?, opt_req: tir.Func?
   for i = 1, #ir.functions do
     const f = ir.functions[i]
     if f.symbol.name == "bytes" then fn = f
@@ -652,11 +655,12 @@ end]]).ordered[1])
     elseif f.symbol.name == "inline_defer" then inl_defer = f
     elseif f.symbol.name == "opt_string_return" then opt_ret = f
     elseif f.symbol.name == "opt_string_project" then opt_proj = f
-    elseif f.symbol.name == "opt_string_local" then opt_loc = f end
+    elseif f.symbol.name == "opt_string_local" then opt_loc = f
+    elseif f.symbol.name == "opt_string_required" then opt_req = f end
   end
   test.assert(fn ~= nil and emb_fn ~= nil and void_fn ~= nil and tail_fn ~= nil and case_fn ~= nil)
   test.assert(inl_emb ~= nil and inl_void ~= nil and inl_tail ~= nil and inl_defer ~= nil)
-  test.assert(opt_ret ~= nil and opt_proj ~= nil and opt_loc ~= nil)
+  test.assert(opt_ret ~= nil and opt_proj ~= nil and opt_loc ~= nil and opt_req ~= nil)
   const entry = fn.entry:body()
   const op, block = forward(fn, "take_bytes")
   const _, after = invoked(block)
@@ -790,6 +794,8 @@ end]]).ordered[1])
   check_opt_borrow(opt_ret, "opt_string_return", false)
   check_opt_borrow(opt_proj, "opt_string_project", false)
   check_opt_borrow(opt_loc, "opt_string_local", true)
+  -- Item 76: a non-Option sink borrows a present string after its presence check.
+  check_opt_borrow(opt_req, "opt_string_required", false)
 end
 
 function test_automatic_and_counted_storage(_: test.Context)

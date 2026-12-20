@@ -505,10 +505,18 @@ local function Frame:derived(base: syntax.Expr, pending: PendingFunction, shape:
   return nil
 end
 
+-- A first-class instantiation is a relay whose entries check both its applied
+-- and its erased signature.
+local function State:instantiation(expr: Expression, application: types.Application): Expression
+  self:require_signature(application.applied)
+  self:require_signature(application.erased)
+  return Expression(types.Type.callable(application.applied), expr.span, ExpressionKind.instantiate(expr, application))
+end
+
 local function Selection:instantiate(expr: Expression): Expression?
   const application? = self:finish(self.state, expr.span)
   if not application then return nil end
-  return Expression(types.Type.callable(application.applied), expr.span, ExpressionKind.instantiate(expr, application))
+  return self.state:instantiation(expr, application)
 end
 
 local function Frame:function_value(expr: Expression, fn: types.Callable, receiver: Expression?,
@@ -519,7 +527,7 @@ local function Frame:function_value(expr: Expression, fn: types.Callable, receiv
     pending.selection, pending.offered = use, expr.ty
     if pending.discovery then
       pending.finish = function(app: types.Application): Expression?
-        return Expression(types.Type.callable(app.applied), expr.span, ExpressionKind.instantiate(expr, app))
+        return self.state:instantiation(expr, app)
       end
     end
     return expr

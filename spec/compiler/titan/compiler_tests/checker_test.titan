@@ -1577,6 +1577,38 @@ function test_array_writer_requirements(_: test.Context)
   end
 end
 
+-- A closure value and a first-class instantiation have entries that check
+-- their whole signature, so they need the shapes of nominals the module
+-- never names.
+function test_callable_value_requirements(_: test.Context)
+  const owner = checker.Imported.public(library([[record Row text:string end
+union Shape circle(r: integer) end
+interface Named name: string end
+function apply(f: function(Row, ...: Shape): Named?): integer return 0 end
+function each(f: function(Row)) end
+function ident<|T|>(x: T): T return x end
+function feed(f: function(Row): Row): integer return 0 end]]):declared_interface())
+  const uses = {"return u.apply(function(_, ...) return nil end)",
+                "return u.feed(u.ident)", "u.each(function(_) end) return 0",
+                "return (function(r: integer): integer return r end)(1)"}
+  const wanted: const {const {string}} = {{"Row", "Shape", "Named"}, {"Row"}, {"Row"}, {}}
+  for i = 1, #uses do
+    const source = "local u=import 'utils' function use(): integer " .. uses[i] .. " end"
+    const module = checked(inspect(assemble(file("probe", source, 1)), {owner}))
+    const shapes: {string: boolean} = {}
+    local count = 0
+    for j = 1, #module.requirements do
+      case module.requirements[j]
+      when record_shape(id) then shapes[id.name] = true; count = count + 1
+      when union_shape(id) then shapes[id.name] = true; count = count + 1
+      when interface_shape(id) then shapes[id.name] = true; count = count + 1
+      end
+    end
+    for j = 1, #wanted[i] do test.assert(shapes[wanted[i][j]], uses[i] .. " lost " .. wanted[i][j]) end
+    if #wanted[i] == 0 then test.assert(count == 0, uses[i]) end
+  end
+end
+
 function test_spread_constructor_authority(_: test.Context)
   const owner = checker.Imported.public(library([[record Holder item: function(): integer end
 record Scalar number: integer end

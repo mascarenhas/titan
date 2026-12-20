@@ -1,0 +1,21 @@
+local lua = import "lua"
+local test = import "test"
+local m = import "compiler_tests.execution.callable_values_mod"
+
+function test_closures_over_unnamed_imported_nominals(_: test.Context)
+  test.assert(m.applied() == "named")
+  test.assert(m.fed() == "fed")
+end
+
+-- The closure's Lua entry checks its parameter against the owner's record.
+function test_lua_entry_checks_an_unnamed_imported_record(_: test.Context)
+  m.keep()
+  const chunk = lua.load([[
+local owner = require "compiler_tests.execution.callable_values_owner"
+local f = owner.kept()
+assert(f(owner.row("x")) == 7)
+local ok, err = pcall(f, 42)
+assert(not ok and tostring(err):find("Row", 1, true), tostring(err))
+]])
+  chunk()
+end

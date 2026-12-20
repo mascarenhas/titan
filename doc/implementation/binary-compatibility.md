@@ -60,6 +60,10 @@ member signature:
   exists at a compatible type, mutability, and storage kind (traced vs. native
   offset/size), while allowing private fields appended after the public prefix
   to change independently when the consumer only calls constructors or methods.
+- **Callable value signatures:** a closure value or a first-class generic
+  instantiation has Lua and strict entries that check its whole signature, so
+  `State:require_signature` requires the shape of every nominal in it, even
+  one the consumer never names (an inferred callback parameter, for example).
 - **Closed-union `case` proofs:** `checker/unions.titan` sets
   `uses_inventory = true` only when a `case` matches all declared variants
   (`complete = matched == total`) **and** `exits:stronger_than(unmatched)`

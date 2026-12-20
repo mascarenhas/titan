@@ -102,13 +102,14 @@ local function State:borrow(input: Expression, target: types.Type, explicit: boo
   const raw? = borrow_target(target)
   const owner_type = input.ty:required()
   if not raw or owner_type:same(target:required()) or not borrowable(owner_type, raw, explicit) then return nil end
-  -- Implicit sinks do not chain conversions: an absent owned buffer has no
-  -- storage to lend, and an absent string lends only to an Option, which stays
-  -- absent. A written cast asserts presence.
+  -- Implicit sinks do not chain conversions through an absent owned buffer,
+  -- which has no storage to lend. An absent string stays absent in an Option
+  -- sink, and any other sink requires it present, as a written cast asserts.
   if input.ty ~= owner_type and not explicit then
     case owner_type when owned() then return nil end
-    if target == target:required() then return nil end
-    const plan = types.Adjustment.optional(types.Absence.keep_nil(), true, types.Adjustment.borrow(raw))
+    const optional = target ~= target:required()
+    const absence = optional and types.Absence.keep_nil() or types.Absence.require_present()
+    const plan = types.Adjustment.optional(absence, optional, types.Adjustment.borrow(raw))
     return Expression(target, input.span, ExpressionKind.adjust(input, plan))
   end
   case owner_type

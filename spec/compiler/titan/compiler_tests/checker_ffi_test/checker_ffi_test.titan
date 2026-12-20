@@ -600,6 +600,48 @@ local function copied(stmt: checker.Statement): (string, integer?)
   raise "expected an owned copy"
 end
 
+-- An absent string lends nothing: a non-Option C pointer sink requires it
+-- present, an Option sink keeps it absent, and an absent owner never lends.
+local function borrowed(expr: checker.Expression): (types.Absence?, boolean)
+  case expr.kind
+  when adjust(_, plan) then
+    case plan
+    when optional(absence, wrap, inner) then
+      case inner when borrow() then return absence, wrap end
+    end
+  end
+  return nil, false
+end
+
+function test_optional_string_borrows(_: test.Context)
+  const module = checked(inspect(parse("app", [[foreign import "optional_borrows.h"
+local function length(s: string?): integer return ffi.ob_length(s) as integer end
+local function first(s: string?): integer return ffi.ob_first(s) as integer end
+local function titled(s: string?)
+  local desc = foreign ob_desc {}
+  desc.title = s
+end
+local function kept(s: string?): (foreign const *char)? return s end]]), {}))
+  const present: {checker.Expression} = {call(returned(module.functions[1].body)).actuals[1].expr,
+                                         call(returned(module.functions[2].body)).actuals[1].expr}
+  case module.functions[3].body.statements[2].kind
+  when assign(_, values) then present[3] = values[1]
+  else raise "expected the field assignment" end
+  for i = 1, #present do
+    const absence?, wrap = borrowed(present[i])
+    test.assert(not wrap, "a non-Option sink became optional")
+    case absence when require_present() then else raise "a non-Option sink lost its presence check " .. i end
+  end
+  const absence?, wrap = borrowed(returned(module.functions[4].body))
+  test.assert(wrap, "an Option sink lost its wrap")
+  case absence when keep_nil() then else raise "an Option sink stopped keeping nil" end
+  const refused = {"local function f(o: (owned *int)?): integer return ffi.ob_take(o) end",
+                   "local function f(o: (owned *int)?): (foreign *int)? return o end"}
+  for i = 1, #refused do
+    rejection(inspect(parse("app", "foreign import \"optional_borrows.h\"\n" .. refused[i]), {}), "TypeMismatch")
+  end
+end
+
 -- S0 c_ffi_allocation_constructors_spec.lua@28/@73: an owner sink copies a C
 -- aggregate or a fixed array of its element type; an automatic flexible
 -- object copies its literal count.

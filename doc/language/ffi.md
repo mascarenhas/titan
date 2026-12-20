@@ -209,6 +209,8 @@ local function read_optional(maybe: (owned *int)?): integer
 end
 ```
 
+An optional `string` is the exception: it lends its bytes to a `foreign const *char` or `foreign const *void` sink after a presence check (passing `nil` raises), and an absent string stays `nil` in an Option sink such as `(foreign const *char)?`.
+
 ## C operators, constants, and expressions
 
 When at least one operand of an arithmetic, bitwise, or comparison operator is a C scalar, pointer, or array, Titan evaluates the operator in **C mode**:

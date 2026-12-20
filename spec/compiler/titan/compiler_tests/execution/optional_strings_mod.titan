@@ -1,0 +1,22 @@
+-- An optional string lends its bytes to a C pointer sink: a non-Option sink
+-- requires it present, and an Option sink keeps an absent string absent.
+foreign import "optional_strings.h"
+
+function length(s: string?): integer
+  return ffi.os_length(s) as integer
+end
+
+function first(s: string?): integer
+  return ffi.os_first(s) as integer
+end
+
+function titled(s: string?): integer
+  local desc = foreign os_desc {}
+  desc.title = s
+  return ffi.os_title_length(desc) as integer
+end
+
+function absent(s: string?): boolean
+  const p: (foreign const *char)? = s
+  return p == nil
+end
