@@ -638,3 +638,211 @@ function test_compiler_environment_and_module_facades(_: test.Context)
   test.assert(lua_res.code == 0 and lua_res.signal_number == 0,
     "ABI 3 compiler facade/global check failed:\n" .. lua_res.stderr)
 end
+
+local function find_resolved_obs(ans: c.Answer, candidate: string): c.Observation
+  for i = 1, #ans.observations do
+    const obs = ans.observations[i]
+    if obs.candidate == candidate and obs.resolved ~= nil and obs.digest ~= nil then return obs end
+  end
+  raise "missing resolved observation for " .. candidate
+end
+
+local function expect_same_inode(a: string, b: string, label: string)
+  const sa? = fs.stat(a)
+  const sb? = fs.stat(b)
+  test.assert(sa ~= nil and sb ~= nil and sa.device == sb.device and sa.inode == sb.inode,
+    label .. ": expected identical physical device/inode")
+end
+
+-- Ports spec/cdriver_spec.lua L426 (x2: symlink retarget, hardlink replacement),
+-- L475 (directory-link origins over physically identical nested leaves), and
+-- L1401 (file content identity kept separate from symlink declaring origin).
+-- Note: in 0.7.0, cmodel.Origin retains logical (root role, relative_path, scope, name)
+-- for relocatable reproducibility while cmodel.Observation separates content digest from
+-- physical realpath provenance so incremental certificates invalidate on every link change.
+function test_cdriver_declaring_origin_symlink_hardlink_and_dirlink(_: test.Context)
+  const sdk = proc.abi3_prefix()
+  const p = load_linux_pack(sdk)
+  const tools = make_tools(sdk)
+  const client = clang.open(p, tools)
+  defer client:close()
+  const titanc = path.join(sdk, "bin", "titanc")
+
+  const work = proc.temp_dir()
+  defer proc.remove_tree(work)
+
+  -- L426 (x2): quoted nested declaring origin after symlink retarget & hardlink replacement
+  const t1_src = path.join(work, "t1_src")
+  const t1_out = path.join(work, "t1_out")
+  proc.mkdir_p(t1_src)
+  const shared_bytes = "struct Shared { int value; };\n"
+  const first_h = path.join(t1_src, "first.h")
+  const second_h = path.join(t1_src, "second.h")
+  const link_h = path.join(t1_src, "selected.h")
+  const outer_h = path.join(t1_src, "outer.h")
+  const want_shared = sha256.digest(shared_bytes)
+  fs.write_file(first_h, shared_bytes)
+  fs.write_file(second_h, shared_bytes)
+  const sync_t = proc.spawn_capture("/usr/bin/touch", {"-r", first_h, second_h}, proc.clean_env({}), work)
+  test.assert(sync_t.code == 0, sync_t.stderr)
+  fs.write_file(outer_h, '#include "selected.h"\n')
+  fs.write_file(path.join(t1_src, "mod.titan"), [[
+foreign import "outer.h"
+function get(s: foreign *Shared): integer
+  return s.value as integer
+end
+]])
+  const env1 = c.Environment("origin_mod",
+    {c.Header(path.join(t1_src, "mod.titan"), "outer.h", true)}, {}, {}, strings.rep("H", 32))
+
+  const ln1 = proc.spawn_capture("/usr/bin/ln", {"-s", first_h, link_h}, proc.clean_env({}), work)
+  test.assert(ln1.code == 0, ln1.stderr)
+  const ans1 = resolve_ok(client, p, env1, {q_tag("Shared")})
+  const obs1 = find_resolved_obs(ans1, link_h)
+  test.assert(obs1.resolved == first_h and obs1.digest == want_shared,
+    "initial symlink observation mismatch")
+  test.assert(ans1.declarations[1].origin.relative_path == "selected.h",
+    "expected logical origin selected.h, got " .. ans1.declarations[1].origin.relative_path)
+
+  const b1 = proc.spawn_capture(titanc, {"-c", "-v", "--incremental", "-t", t1_src, "-o", t1_out, "mod"},
+    abi3_compile_env(sdk, {}), work)
+  test.assert(b1.code == 0 and strings.find(b1.stderr, "compiled mod") ~= nil, b1.stderr)
+  const b1w = proc.spawn_capture(titanc, {"-c", "-v", "--incremental", "-t", t1_src, "-o", t1_out, "mod"},
+    abi3_compile_env(sdk, {}), work)
+  test.assert(b1w.code == 0 and strings.find(b1w.stderr, "reused mod") ~= nil, b1w.stderr)
+
+  -- Retarget symlink selected.h -> second.h (byte-identical, identical mtime)
+  fs.unlink(link_h)
+  const ln2 = proc.spawn_capture("/usr/bin/ln", {"-s", second_h, link_h}, proc.clean_env({}), work)
+  test.assert(ln2.code == 0, ln2.stderr)
+  const ans2 = resolve_ok(client, p, env1, {q_tag("Shared")})
+  const obs2 = find_resolved_obs(ans2, link_h)
+  test.assert(obs2.resolved == second_h and obs2.resolved ~= obs1.resolved,
+    "symlink retarget must change physical resolved provenance")
+  test.assert(obs2.digest == obs1.digest and obs2.digest == want_shared,
+    "symlink retarget must keep file content digest unchanged")
+  test.assert(ans2.declarations[1].origin.relative_path == "selected.h")
+
+  const b2 = proc.spawn_capture(titanc, {"-c", "-v", "--incremental", "-t", t1_src, "-o", t1_out, "mod"},
+    abi3_compile_env(sdk, {}), work)
+  test.assert(b2.code == 0 and strings.find(b2.stderr, "compiled mod") ~= nil,
+    "symlink retarget with identical bytes must recompile mod:\n" .. b2.stderr)
+  const b2w = proc.spawn_capture(titanc, {"-c", "-v", "--incremental", "-t", t1_src, "-o", t1_out, "mod"},
+    abi3_compile_env(sdk, {}), work)
+  test.assert(b2w.code == 0 and strings.find(b2w.stderr, "reused mod") ~= nil, b2w.stderr)
+
+  -- Replace symlink with hardlink to first.h (same physical inode as initial target, identical bytes)
+  fs.unlink(link_h)
+  const ln3 = proc.spawn_capture("/usr/bin/ln", {first_h, link_h}, proc.clean_env({}), work)
+  test.assert(ln3.code == 0, ln3.stderr)
+  expect_same_inode(first_h, link_h, "L426 hardlink replacement")
+  const ans3 = resolve_ok(client, p, env1, {q_tag("Shared")})
+  const obs3 = find_resolved_obs(ans3, link_h)
+  test.assert(obs3.resolved == link_h and obs3.resolved ~= obs2.resolved and obs3.resolved ~= obs1.resolved,
+    "hardlink replacement must distinguish resolved declaring path from symlink target")
+  test.assert(obs3.digest == want_shared,
+    "hardlink replacement must keep file content digest unchanged")
+  test.assert(ans3.declarations[1].origin.relative_path == "selected.h")
+
+  const b3 = proc.spawn_capture(titanc, {"-c", "-v", "--incremental", "-t", t1_src, "-o", t1_out, "mod"},
+    abi3_compile_env(sdk, {}), work)
+  test.assert(b3.code == 0 and strings.find(b3.stderr, "compiled mod") ~= nil,
+    "hardlink replacement with identical bytes must recompile mod:\n" .. b3.stderr)
+  const b3w = proc.spawn_capture(titanc, {"-c", "-v", "--incremental", "-t", t1_src, "-o", t1_out, "mod"},
+    abi3_compile_env(sdk, {}), work)
+  test.assert(b3w.code == 0 and strings.find(b3w.stderr, "reused mod") ~= nil, b3w.stderr)
+
+  -- Replace hardlink with symlink to the EXACT SAME inode first.h: must still invalidate
+  fs.unlink(link_h)
+  const ln4 = proc.spawn_capture("/usr/bin/ln", {"-s", first_h, link_h}, proc.clean_env({}), work)
+  test.assert(ln4.code == 0, ln4.stderr)
+  const b4 = proc.spawn_capture(titanc, {"-c", "-v", "--incremental", "-t", t1_src, "-o", t1_out, "mod"},
+    abi3_compile_env(sdk, {}), work)
+  test.assert(b4.code == 0 and strings.find(b4.stderr, "compiled mod") ~= nil,
+    "hardlink-to-symlink same-inode change must recompile mod:\n" .. b4.stderr)
+
+  -- L475: directory-link origins over physically identical hardlinked nested leaves
+  const t2_src = path.join(work, "t2_src")
+  const t2_out = path.join(work, "t2_out")
+  const first_dir = path.join(t2_src, "first")
+  const second_dir = path.join(t2_src, "second")
+  proc.mkdir_p(first_dir)
+  proc.mkdir_p(second_dir)
+  const leaf_bytes = "struct SharedLeaf { int value; };\n"
+  const want_leaf = sha256.digest(leaf_bytes)
+  const first_api = path.join(first_dir, "api.h")
+  const second_api = path.join(second_dir, "api.h")
+  const current_dir = path.join(t2_src, "current")
+  const current_api = path.join(current_dir, "api.h")
+  fs.write_file(first_api, leaf_bytes)
+  const ln_leaf = proc.spawn_capture("/usr/bin/ln", {first_api, second_api}, proc.clean_env({}), work)
+  test.assert(ln_leaf.code == 0, ln_leaf.stderr)
+  expect_same_inode(first_api, second_api, "L475 nested hardlinked leaves")
+  const ln_d1 = proc.spawn_capture("/usr/bin/ln", {"-s", first_dir, current_dir}, proc.clean_env({}), work)
+  test.assert(ln_d1.code == 0, ln_d1.stderr)
+  fs.write_file(path.join(t2_src, "outer.h"), '#include "current/api.h"\n')
+  fs.write_file(path.join(t2_src, "leaf_mod.titan"), [[
+foreign import "outer.h"
+function get(s: foreign *SharedLeaf): integer
+  return s.value as integer
+end
+]])
+  const env2 = c.Environment("dirlink_mod",
+    {c.Header(path.join(t2_src, "leaf_mod.titan"), "outer.h", true)}, {}, {}, strings.rep("I", 32))
+  const d_ans1 = resolve_ok(client, p, env2, {q_tag("SharedLeaf")})
+  const d_obs1 = find_resolved_obs(d_ans1, current_api)
+  test.assert(d_obs1.resolved == first_api and d_obs1.digest == want_leaf)
+  test.assert(d_ans1.declarations[1].origin.relative_path == "current/api.h")
+
+  const db1 = proc.spawn_capture(titanc, {"-c", "-v", "--incremental", "-t", t2_src, "-o", t2_out, "leaf_mod"},
+    abi3_compile_env(sdk, {}), work)
+  test.assert(db1.code == 0 and strings.find(db1.stderr, "compiled leaf_mod") ~= nil, db1.stderr)
+  const db1w = proc.spawn_capture(titanc, {"-c", "-v", "--incremental", "-t", t2_src, "-o", t2_out, "leaf_mod"},
+    abi3_compile_env(sdk, {}), work)
+  test.assert(db1w.code == 0 and strings.find(db1w.stderr, "reused leaf_mod") ~= nil, db1w.stderr)
+
+  fs.unlink(current_dir)
+  const ln_d2 = proc.spawn_capture("/usr/bin/ln", {"-s", second_dir, current_dir}, proc.clean_env({}), work)
+  test.assert(ln_d2.code == 0, ln_d2.stderr)
+  const d_ans2 = resolve_ok(client, p, env2, {q_tag("SharedLeaf")})
+  const d_obs2 = find_resolved_obs(d_ans2, current_api)
+  test.assert(d_obs2.resolved == second_api and d_obs2.resolved ~= d_obs1.resolved,
+    "directory-link retarget over identical leaf inode must change resolved provenance")
+  test.assert(d_obs2.digest == d_obs1.digest and d_obs2.digest == want_leaf)
+  test.assert(d_ans2.declarations[1].origin.relative_path == "current/api.h")
+
+  const db2 = proc.spawn_capture(titanc, {"-c", "-v", "--incremental", "-t", t2_src, "-o", t2_out, "leaf_mod"},
+    abi3_compile_env(sdk, {}), work)
+  test.assert(db2.code == 0 and strings.find(db2.stderr, "compiled leaf_mod") ~= nil,
+    "directory-link retarget over identical leaf inode must recompile leaf_mod:\n" .. db2.stderr)
+  const db2w = proc.spawn_capture(titanc, {"-c", "-v", "--incremental", "-t", t2_src, "-o", t2_out, "leaf_mod"},
+    abi3_compile_env(sdk, {}), work)
+  test.assert(db2w.code == 0 and strings.find(db2w.stderr, "reused leaf_mod") ~= nil, db2w.stderr)
+
+  -- L1401: TCQ6 header payload transport keeps content digest separate from symlink declaring origin
+  const t3_dir = path.join(work, "t3_payload")
+  proc.mkdir_p(t3_dir)
+  const target_bytes = "typedef int link_type;\n"
+  const want_target = sha256.digest(target_bytes)
+  const target_h = path.join(t3_dir, "target.h")
+  const payload_link = path.join(t3_dir, "target.h.link")
+  fs.write_file(target_h, target_bytes)
+  const ln_p1 = proc.spawn_capture("/usr/bin/ln", {"-s", target_h, payload_link}, proc.clean_env({}), work)
+  test.assert(ln_p1.code == 0, ln_p1.stderr)
+  const env3 = c.Environment("payload_mod",
+    {c.Header(path.join(t3_dir, "m.titan"), "target.h.link", true)}, {}, {}, strings.rep("J", 32))
+  const p_ans1 = resolve_ok(client, p, env3, {q_type("link_type")})
+  const p_obs1 = find_resolved_obs(p_ans1, payload_link)
+  test.assert(p_obs1.resolved == target_h and p_obs1.digest == want_target)
+
+  fs.unlink(payload_link)
+  const ln_p2 = proc.spawn_capture("/usr/bin/ln", {target_h, payload_link}, proc.clean_env({}), work)
+  test.assert(ln_p2.code == 0, ln_p2.stderr)
+  expect_same_inode(target_h, payload_link, "L1401 symlink-to-hardlink")
+  const p_ans2 = resolve_ok(client, p, env3, {q_type("link_type")})
+  const p_obs2 = find_resolved_obs(p_ans2, payload_link)
+  test.assert(p_obs2.resolved == payload_link and p_obs2.resolved ~= p_obs1.resolved,
+    "symlink-to-hardlink replacement must change resolved declaring origin")
+  test.assert(p_obs2.digest == p_obs1.digest and p_obs2.digest == want_target,
+    "file content digest must stay equal across symlink-to-hardlink replacement")
+end

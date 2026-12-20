@@ -355,6 +355,7 @@ local record MockQueries
   const store: Store
   const spec: target.TargetSpec
   cancel_on_query: boolean
+  resolved_override: string?
 end
 
 function MockQueries:destination(): target.TargetSpec
@@ -384,7 +385,7 @@ function MockQueries:resolve(spec: target.TargetSpec, environment: cmodel.Enviro
           when ok(data) then
             found_path = real
             found_bytes = data
-            observations[#observations + 1] = cmodel.Observation(candidate, real, sha256.digest(data))
+            observations[#observations + 1] = cmodel.Observation(candidate, self.resolved_override or real, sha256.digest(data))
             break
           end
         else
@@ -461,7 +462,7 @@ function test_recipe_keys_preserve_boundaries_and_domains(_: test.Context)
   -- with an unchanged ForeignConfig.key to prove length-delimited boundaries
   -- and order sensitivity on defines and include_roots independently.
   const cfg_key = strings.rep("f", 32)
-  const q = MockQueries(store, make_spec(), false)
+  const q = MockQueries(store, make_spec(), false, nil)
   store:put("inc1/h.h", "int probe_val(void);")
   store:put("hdr/h.h", "int probe_val(void);")
   store:put("src/cmod.titan", 'foreign import "h.h"\nfunction g(): integer return ffi.probe_val() as integer end\n')
@@ -961,7 +962,7 @@ function test_c_header_observations_negative_misses_and_cancellation(_: test.Con
   })
   const empty_defines: const {string} = {}
   const opts = resolver.Options(checker.ForeignConfig({"inc1", "inc2"}, empty_defines, strings.rep("f", 32)), nil, false)
-  const q = MockQueries(store, make_spec(), false)
+  const q = MockQueries(store, make_spec(), false, nil)
 
   const e1 = WasmEmitter({}, false, nil)
   expect_ok(run_build(store, {"ffi_mod"}, "out", true, e1, nil, nil, q, opts))
@@ -1022,6 +1023,37 @@ function test_c_header_observations_negative_misses_and_cancellation(_: test.Con
   case run_build(store, {"ffi_mod"}, "out", true, WasmEmitter({}, false, nil), nil, nil, q, opts)
   when cancelled() then
   else raise "expected cancelled on C header query cancellation" end
+end
+
+-- Changing only Observation.resolved (same candidate spelling and SHA-256 content
+-- digest) must invalidate incremental reuse and abort mid-build revalidation.
+function test_c_header_resolved_provenance_change_invalidates_and_aborts(_: test.Context)
+  const store = make_store({
+    ["inc/selected.h"] = "int probe_val(void);\n",
+    ["src/ffi_mod.titan"] = 'foreign import "selected.h"\nfunction f(): integer return ffi.probe_val() as integer end\n',
+  })
+  const empty_defines: const {string} = {}
+  const opts = resolver.Options(checker.ForeignConfig({"inc"}, empty_defines, strings.rep("p", 32)), nil, false)
+  const q = MockQueries(store, make_spec(), false, "first/selected.h")
+
+  const e1 = WasmEmitter({}, false, nil)
+  expect_ok(run_build(store, {"ffi_mod"}, "out", true, e1, nil, nil, q, opts))
+  test.assert(#e1.emitted == 1)
+
+  const e2 = WasmEmitter({}, false, nil)
+  const r2 = expect_ok(run_build(store, {"ffi_mod"}, "out", true, e2, nil, nil, q, opts))
+  test.assert(#r2.reused == 1 and #e2.emitted == 0)
+
+  q.resolved_override = "second/selected.h"
+  const e3 = WasmEmitter({}, false, nil)
+  const r3 = expect_ok(run_build(store, {"ffi_mod"}, "out", true, e3, nil, nil, q, opts))
+  test.assert(#r3.compiled == 1 and #r3.reused == 0 and #e3.emitted == 1)
+
+  store:put("src/ffi_mod.titan", 'foreign import "selected.h"\nfunction f(): integer return (ffi.probe_val() as integer) + 1 end\n')
+  const mutator = WasmEmitter({}, false, function(name: string)
+    if name == "ffi_mod" then q.resolved_override = "third/selected.h" end
+  end)
+  expect_failed(run_build(store, {"ffi_mod"}, "out", true, mutator, nil, nil, q, opts), "ChangedInput")
 end
 
 local function make_regular_archive(member_name: string, payload: string): string
