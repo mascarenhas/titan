@@ -751,14 +751,17 @@ native compiler program that `ROCK_TITANC` names, run directly) and the
 controlled runtime/native SDK:
 
 ```sh
-mingw32-make -f Makefile.win install-stdlib PREFIX=/c/Titan/sdk
+mingw32-make -f Makefile.win all PREFIX=/c/Titan/sdk SEED_SHA256="$SEED_SHA256"
+mingw32-make -f Makefile.win install PREFIX=/c/Titan/sdk
 ```
 
-`scripts/bootstrap_sdk.mjs` (invoked through `Makefile.win` / `scripts/abi3.mk`)
-compiles all 26 standard-library roots into the Windows ABI 3 `titan.dll`
-provider (with `titan.a` import archive and `target.tpk` metadata) and
-publishes them into `lib/titan/0.7/` via `scripts/titan_install.lua`, keeping
-all compiled objects and final-link certificates below the stage build root.
+`scripts/bootstrap_sdk.mjs` (invoked through `Makefile.win` / `scripts/abi3.mk`,
+with `install-local` available for direct local prefix publication) compiles
+all 26 standard-library roots into the Windows ABI 3 `titan.dll` provider
+(paired with `target.tpk` metadata; no Titan `.a` import archive is published
+on Windows) and publishes it into `lib/titan/0.7/` via
+`scripts/titan_install.lua`, keeping all compiled objects and final-link
+certificates below the stage build root.
 The provider carries no `ltitanlib.o` and does not export `luaopen_titan`.
 `TITAN_JOBS` bounds concurrent LLVM compilations and C-FFI query workers under
 the coordinator's slot ledger.

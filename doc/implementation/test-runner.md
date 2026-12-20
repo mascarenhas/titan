@@ -785,16 +785,11 @@ reason. An Intel macOS run does not establish Apple Silicon behavior.
 
 Builds retain their reusable outputs; explicit `make clean` removes the
 selected `TITAN_OUTPUT_DIR` (default `out/`) as a Make-owned tree, including
-`out/tests`, `out/compiler-tests`, and `out/browser-tests`. Because Titan 0.7.0
-writes all build artifacts under explicit `--output` trees (and never emits
-`.c`, `.titan.h`, or `.ffi.h` files beside `.titan` sources), removing the
-owned output tree cleanly resets generated test artifacts without scanning
-source directories.
-other owned fixtures. This does not consult Git, so it also works in a source
-rock while preserving author-written C/header fixtures and the ordinary `out/`
-provider stage. `make clean` additionally removes any legacy source-adjacent
-standard-library foreign headers, providers, and `.dSYM` bundles, and the
-checkout support module.
+`out/tests`, `out/compiler-tests`, and `out/browser-tests`. Because Titan 0.7.0 writes all build artifacts under explicit `--output` trees
+(and never emits `.c`, `.titan.h`, or `.ffi.h` files beside `.titan` sources),
+removing the owned output tree cleanly resets generated test artifacts while
+preserving author-written C/header fixtures without scanning source
+directories.
 
 CI runs this aggregate twice: once source-linked with native coverage in the
 `native-coverage` job, and once as an independent ASan+UBSan build in the

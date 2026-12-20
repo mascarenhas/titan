@@ -27,10 +27,10 @@ compiler:
 
 ## The policy module
 
-`source_selection.lua` holds the one copy of the grammar. The driver, the FFI
-header owner, coverage, test-root discovery, the Busted Make audits, and the
-language server all consume it through the driver exports below; none keeps a
-second copy.
+`src/titan-compiler/target.titan` holds the one copy of the grammar. The
+driver, the resolver, coverage, test-root discovery, the compiler test audits,
+and the language server all consume it through `target.SourceLabel`; none keeps
+a second copy.
 
 * `LABELS` is `{ "windows", "darwin", "linux", "browser", "native" }`.
 * `classify(basename)` takes a basename without a directory. A name not ending

@@ -275,7 +275,7 @@ Contributor filenames never become modules or archive metadata keys.
 
 `titan.uv` is the largest. Its sources are enumerated explicitly by the
 Makefile's `UV_TITAN_SOURCES`, not by a wildcard. The list is the source
-inventory the Busted audits read; the compiler's own incremental build
+inventory the compiler test audits read; the compiler's own incremental build
 certifies the module graph, so no listed source is a Make prerequisite of the
 standard-library build. Its main exists only as the `native` variant
 `uv.native.titan`, with no default, so the family lists just that variant

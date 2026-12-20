@@ -3482,7 +3482,7 @@ and Playwright browser runs:
   production program row, which follows the [ordered-subsequence
   contract](#test-images).
 
-The Busted files need `wasi-sdk` 34, Binaryen `version_133`, and the
+The browser gate suites need `wasi-sdk` 34, Binaryen `version_133`, and the
 installed browser Lua; the image,
 protocol, SDK, stdlib closure, entry and stdlib gate, bridge, fixture, budget,
 and minicoro files also need Node 26+ and an installed browser SDK, and all of

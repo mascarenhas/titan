@@ -362,6 +362,6 @@ against an aged receiver when checking a write barrier; a local constant
 string plus a full collection is not a barrier oracle.
 
 Generated accessor shape, compiler boundary-plan selection, metadata
-publication, and ABI compatibility belong in the existing compiler/packaging
-Busted layers. Keep those implementation assertions out of the native public
-API suite.
+publication, and ABI compatibility belong in the compiler and packaging test
+suites under `spec/compiler/titan/compiler_tests/`. Keep those implementation
+assertions out of the native public API suite.
