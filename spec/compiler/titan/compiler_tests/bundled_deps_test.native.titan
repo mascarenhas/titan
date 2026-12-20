@@ -1,5 +1,5 @@
 -- Native regressions migrating:
---   1. spec/check_bundled_deps_spec.lua (all 9 rows)
+--   1. spec/compiler/bundled_deps_suite.lua (all 9 rows, 0.7.0-1 rockspecs)
 --   2. spec/lpeglabel_build_spec.lua (7 retained rows; L341 Make mtime retired)
 --   3. Retained ABI 3 vendor-pin, DSO/archive symbol privacy, stdlib source/TTMD facade,
 --      and Windows libbacktrace allocator receipt invariants from spec/libuv_build_spec.lua.
@@ -90,7 +90,7 @@ local function sha256_hex(bytes: string): string
 end
 
 -- ===========================================================================
--- 1. spec/check_bundled_deps_spec.lua (all 9 rows)
+-- 1. spec/compiler/bundled_deps_suite.lua (all 9 rows, 0.7.0-1 rockspecs)
 -- ===========================================================================
 function test_check_bundled_deps_all_nine_cases(_: test.Context)
   const dir = proc.temp_dir()
@@ -98,8 +98,8 @@ function test_check_bundled_deps_all_nine_cases(_: test.Context)
   const repo = fs.realpath(".")
   const lua_bin = path.join(proc.lua_prefix(), "bin", "lua")
 
-  -- Stage a single-rockspec mirror of the live repo pins (until M6 removes the
-  -- coexisting 0.6.7 rockspec) and run every check_bundled_deps_spec assertion live.
+  -- Stage a single-version 0.7.0-1 mirror of the live repo pins (stripping the
+  -- legacy `inspect` line until Part 2b removes 0.6.7 rockspecs + `inspect` atomically).
   const stage = path.join(dir, "repo")
   proc.mkdir_p(path.join(stage, "scripts"))
   proc.mkdir_p(path.join(stage, "vendor", "windows-native"))
@@ -108,9 +108,8 @@ function test_check_bundled_deps_all_nine_cases(_: test.Context)
   proc.mkdir_p(path.join(stage, "vendor", "uwasi"))
   const copy_list: const {string} = {
     "Makefile",
-    "luarocks.lock",
-    "titan-0.6.7-1.rockspec",
-    "titan-browser-0.6.7-1.rockspec",
+    "titan-0.7.0-1.rockspec",
+    "titan-browser-0.7.0-1.rockspec",
     "scripts/check_bundled_deps.lua",
     "scripts/json_codec.lua",
     "scripts/build_uwasi_bundle.mjs",
@@ -122,11 +121,15 @@ function test_check_bundled_deps_all_nine_cases(_: test.Context)
   for i = 1, #copy_list do
     fs.write_file(path.join(stage, copy_list[i]), fs.read_file(path.join(repo, copy_list[i])))
   end
-  proc.mkdir_p(path.join(stage, "spec"))
-  fs.write_file(path.join(stage, "spec", "check_bundled_deps_spec.lua"),
-                fs.read_file(path.join(repo, "spec", "check_bundled_deps_spec.lua")))
+  const raw_lock = fs.read_file(path.join(repo, "luarocks.lock"))
+  const lock_text = strings.gsub(raw_lock, '[ \\t]*inspect[ \\t]*=[ \\t]*"[^"]*",?\\r?\\n',
+                                 function(_: string): string return "" end)
+  fs.write_file(path.join(stage, "luarocks.lock"), lock_text)
+  proc.mkdir_p(path.join(stage, "spec", "compiler"))
+  fs.write_file(path.join(stage, "spec", "compiler", "bundled_deps_suite.lua"),
+                fs.read_file(path.join(repo, "spec", "compiler", "bundled_deps_suite.lua")))
 
-  const res = run_checked(lua_bin, {"-E", "spec/check_bundled_deps_spec.lua"},
+  const res = run_checked(lua_bin, {"-E", "spec/compiler/bundled_deps_suite.lua"},
                           proc.clean_env({["TMPDIR"] = dir}), stage)
   test.assert(strings.find(res.stdout, "Ran 9 tests (9 passed, 0 failed)") ~= nil,
               res.stdout .. res.stderr)
