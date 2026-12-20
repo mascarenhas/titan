@@ -3,3 +3,4 @@
 vendor/lpeglabel/** whitespace=-trailing-space,-space-before-tab
 vendor/readline/*.patch whitespace=-trailing-space,-space-before-tab
 vendor/libbacktrace/*.patch whitespace=-trailing-space,-space-before-tab
+scripts/wasi-llvm-23.1.7.patch whitespace=-trailing-space,-space-before-tab

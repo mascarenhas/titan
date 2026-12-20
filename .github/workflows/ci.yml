@@ -448,7 +448,8 @@ jobs:
             -DLLVM_ENABLE_DIA_SDK=OFF -DLLVM_BUILD_LLVM_DYLIB=OFF -DLLVM_LINK_LLVM_DYLIB=OFF \
             -DLLVM_APPEND_VC_REV=OFF -DLLVM_ENABLE_WARNINGS=OFF -DLLVM_ENABLE_PLUGINS=OFF
           ninja -C "$work/build" lldWasm LLVMWebAssemblyCodeGen LLVMPasses
-          cp -a "$work/build/lib" "$WASM_LLVM_DIR/build/lib"
+          mkdir -p "$WASM_LLVM_DIR/build/lib"
+          cp -a "$work/build/lib/"lib{LLVM,lld}*.a "$WASM_LLVM_DIR/build/lib/"
           cp -a "$work/build/include" "$WASM_LLVM_DIR/build/include"
           cp -a "$work/src/$project/llvm/include" "$WASM_LLVM_DIR/src/$project/llvm/include"
           cp -a "$work/src/$project/lld/include" "$WASM_LLVM_DIR/src/$project/lld/include"
