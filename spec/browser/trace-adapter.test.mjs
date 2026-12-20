@@ -33,13 +33,15 @@ function map(overrides = {}) {
 const utf8 = new TextEncoder();
 const vlqValues = new Map([...alphabet].map((ch, index) => [ch.charCodeAt(0), index]));
 function decodeVlq(text, cursor) {
-    let number = 0;
-    for (let shift = 0; shift <= 30; shift += 5) {
+    let number = 0, factor = 1;
+    for (let count = 0; count < 7; count++) {
         if (cursor.pos >= text.length) throw new Error('truncated source-map VLQ');
         const n = vlqValues.get(text.charCodeAt(cursor.pos++));
         if (n === undefined) throw new Error('invalid source-map VLQ');
-        number |= (n & 31) << shift;
-        if (n < 32) return (number & 1) ? -(number >> 1) : (number >> 1);
+        number += (n & 31) * factor;
+        if (number > 2 * 0xffffffff + 1) throw new Error('source-map VLQ overflow');
+        if (n < 32) return (number % 2 === 1) ? -Math.floor(number / 2) : Math.floor(number / 2);
+        factor *= 32;
     }
     throw new Error('overlong source-map VLQ');
 }
@@ -623,7 +625,7 @@ async function unitImage(path, table) {
     const trace = createTrace(views);
     const host = {output() {}, options: {env: []}};
     table.catch(() => { /* trace.load reports it after instantiation. */ });
-    const {instance} = await WebAssembly.instantiate(await readFile(resolve(path)), {
+    const {instance} = await WebAssembly.instantiate(await readFile(path), {
         env: {
             titan_browser_trace_capture: (out, capacity) => trace.capture(out, capacity),
             titan_browser_trace_symbolize: (...args) => trace.symbolize(...args),

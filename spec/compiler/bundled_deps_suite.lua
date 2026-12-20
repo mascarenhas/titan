@@ -122,6 +122,10 @@ repository = {
       ["0.7.2-1"] = { { arch = "rockspec" } },
       ["scm-1"] = { { arch = "rockspec" } }
    },
+   example = {
+      ["2.0.rc13-0"] = { { arch = "src" } },
+      ["2.3.0-1"] = { { arch = "src" } }
+   },
    lpeglabel = {
       ["1.6.2-1"] = { { arch = "src" } }
    },
@@ -150,8 +154,9 @@ test("evaluates version and constraint helpers accurately", function()
 end)
 
 test("parses LuaRocks manifests and filters prereleases and non-numeric tags", function()
-    local parsed = mod.parse_luarocks_manifest(SAMPLE_MANIFEST, { "luv", "argparse", "lpeglabel" })
+    local parsed = mod.parse_luarocks_manifest(SAMPLE_MANIFEST, { "luv", "example", "argparse", "lpeglabel" })
     check.equal("1.53.1-0", mod.latest_stable_rock_version(parsed.luv))
+    check.equal("2.3.0-1", mod.latest_stable_rock_version(parsed.example))
     check.equal("0.7.2-1", mod.latest_stable_rock_version(parsed.argparse))
     check.equal("1.6.2-1", mod.latest_stable_rock_version(parsed.lpeglabel))
 end)
@@ -281,8 +286,12 @@ test("classifies end-to-end statuses and OpenSSL 4.* track", function()
         },
     }, SAMPLE_MANIFEST)
 
-    local bundled_list = mod.check_bundled_dependencies(pins, fetcher)
-    local rockspec_list = mod.check_rockspec_dependencies(pins, fetcher)
+    local test_pins = {}
+    for k, v in pairs(pins) do test_pins[k] = v end
+    test_pins.rockspec_test_deps = { { "example", ">= 2.0" } }
+
+    local bundled_list = mod.check_bundled_dependencies(test_pins, fetcher)
+    local rockspec_list = mod.check_rockspec_dependencies(test_pins, fetcher)
     local bundled, rockspec = {}, {}
     for _, item in ipairs(bundled_list) do bundled[item.name] = item end
     for _, item in ipairs(rockspec_list) do rockspec[item.name] = item end
@@ -302,8 +311,10 @@ test("classifies end-to-end statuses and OpenSSL 4.* track", function()
     check.equal("1.53.1-0", rockspec.luv.latest)
     check.equal("up-to-date", rockspec.argparse.status)
     check.equal("up-to-date", rockspec.lpeglabel.status)
+    check.equal("tracked", rockspec.example.status)
+    check.equal("2.3.0-1", rockspec.example.latest)
 
-    local md = mod.render_markdown(pins, bundled_list, rockspec_list, {}, true)
+    local md = mod.render_markdown(test_pins, bundled_list, rockspec_list, {}, true)
     check.truthy(md:find(mod.ISSUE_MARKER, 1, true))
     check.truthy(md:find("openssl", 1, true))
     check.truthy(md:find("4.1.1", 1, true))
