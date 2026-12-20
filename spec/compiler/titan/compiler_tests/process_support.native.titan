@@ -258,8 +258,7 @@ function check_browser_imports(lua_exe: string, wasm_or_mjs: string, classes: co
               "browser import check failed (" .. wasm_or_mjs .. "):\n" .. r.stdout .. r.stderr)
 end
 
--- Exact pure-Lua port of scripts/browser_stdlib.lua:require_evidence against
--- canonical scripts/browser_stdlib_inventory.lua (zero legacy compiler imports).
+-- Pure-Lua evidence verifier against canonical scripts/browser_stdlib_inventory.lua.
 -- Counts only passed cases with zero failed/skipped descendants, parses
 -- OS-STREAMS names, verifies every inventory reference for `owner`, and
 -- optionally asserts an exact count of distinct `<owner>.*` passed cases.

@@ -1,5 +1,5 @@
 -- Browser standard-library operation-status inventory. The maintainer reviews
--- every change to this file; scripts/browser_stdlib.lua checks it against the
+-- every change to this file; scripts/check_browser_gate.lua checks it against the
 -- installed native and browser providers.
 --
 -- `modules` has a row for every native module and every browser-only module:

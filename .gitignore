@@ -91,9 +91,6 @@
 # Legacy compiler-generated native test C. New builds use out/. Authored C
 # fixtures live under spec/fixtures/stdlib/native instead.
 /spec/stdlib/titan/**/*.c
-/luacov.stats.out
-/luacov.report.out
-/luacov.codecov.out
 
 # Local trees for testing and experimentation
 /.local-builds/

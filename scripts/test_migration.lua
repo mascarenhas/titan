@@ -8,8 +8,9 @@
 -- A lane has baseline, lane, host, target, profile, absolute root, cases (file,
 -- line, title, optional fixture_key and outcome) and empty (file -> reason).
 -- Exit 2 for unresolved fixture identities in a lane report, 1 for invalid input.
-local json = dofile((arg[0]:match("^(.*[/\\])") or "") .. "json_codec.lua")
-local sha256 = require "titan-compiler.sha256"
+local script_dir = arg[0]:match("^(.*[/\\])") or ""
+local json = dofile(script_dir .. "json_codec.lua")
+local sha256 = { hex = assert(loadfile(script_dir .. "seed_manifest.lua"))("seed_manifest").sha256 }
 local revision = "0164473319a3b121e920456d72608ac07e120f08"
 local header = "file,registrations,locations,domain,primary_suite,stress,exclusive,c_helper,duplicate_excess"
 local outcomes = { discovered = true, pending = true, unavailable = true,

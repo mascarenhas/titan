@@ -61,7 +61,7 @@ local function base_tool_env(extra)
   return e
 end
 
--- Pure-Lua Wasm import-section allowlist verifier matching scripts/browser_stdlib.lua:
+-- Pure-Lua Wasm import-section allowlist verifier matching scripts/check_browser_gate.lua:
 -- checks module, name, import kind, and exact function/tag signature against scripts/browser_imports.lua.
 local WASM_VALTYPES = {
   [0x7f] = "i32", [0x7e] = "i64", [0x7d] = "f32", [0x7c] = "f64",

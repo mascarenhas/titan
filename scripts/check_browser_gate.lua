@@ -159,7 +159,7 @@ local function parse_wasm_function_names(bytes, path)
     return names
 end
 
--- Exact inventory test reference rules matching scripts/browser_stdlib.lua:818-906.
+-- Inventory test reference rules for scripts/browser_stdlib_inventory.lua.
 local function test_reference(test)
     if type(test) ~= "string" then return nil end
     if test:match("^os%.browser_tests:[^%s]+$") then return "harness" end
