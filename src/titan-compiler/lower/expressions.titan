@@ -46,13 +46,13 @@ local function Builder:adjust(input: tir.Def, plan: types.Conversion, span: sour
       case input.ty
       when foreign() then
         const output = self:define(tir.Op.c_cast(input, target), types.Type.foreign(target), span)
-        if self.borrows and self.borrows[input] then self:companion(output, self.borrows[input]) end
+        self:inherit_owners(output, input)
         return output
       end
     end
   end
   const output = self:define(tir.Op.convert(input, plan, implicit), conversion_type(input, plan), span)
-  if self.borrows and self.borrows[input] then self:companion(output, self.borrows[input]) end
+  self:inherit_owners(output, input)
   return output
 end
 
@@ -140,7 +140,10 @@ local function Builder:map_literal(ty: types.Type, entries: const {checker.MapEn
     for i = 1, #entries do
       const pair = entries[i]
       const k, v? = self:expression(pair.key), (self:expression(pair.item))
-      if v then self:emit(tir.Op.map_init(table, k, v), {}, pair.item.span) end
+      if v then
+        self:emit(tir.Op.map_init(table, k, v), {}, pair.item.span)
+        self:retain_owners(v, span)
+      end
     end
     return table
   else raise "checked Map literal lost its declared shape"
@@ -330,7 +333,15 @@ local function Builder:produce(plan: checker.CallPlan, span: source.Span, inheri
     end
     outputs = results as const {tir.Def}
     self:emit(op, outputs, span)
-    if self.borrows then op:each_input(function(def: tir.Def) self:keep_owner(def, span) end) end
+    if self.borrows then
+      -- A C callee only borrows for the call; a Titan callee can store the
+      -- value, as a record constructor does.
+      case op
+      when foreign() then op:each_input(function(def: tir.Def) self:keep_owner(def, span) end)
+      when raw_call() then op:each_input(function(def: tir.Def) self:keep_owner(def, span) end)
+      else op:each_input(function(def: tir.Def) self:retain_owners(def, span) end)
+      end
+    end
     self:sync_out_roots(plan, span)
     if not finite_indirect and output and output.want ~= 0 then
       return outputs, self:range(tir.RunSource.buffer(output.home), output.home.ty, nil, nil, span)
@@ -365,8 +376,8 @@ local function Builder:expression(expr: checker.Expression, anchor: checker.Bind
   when read(place) then
     const value = self:read(place, ty, span)
     if anchor and self.borrows then
-      const owner? = self.borrows[value]
-      if owner then self:anchor(owner, anchor, span) end
+      const owners? = self.borrows[value]
+      if owners then self:anchor_owners(owners, anchor, span) end
     end
     return value, nil
   when lua_state() then return self:define(tir.Op.lua_state(), ty, span), nil
@@ -380,7 +391,14 @@ local function Builder:expression(expr: checker.Expression, anchor: checker.Bind
     when foreign(pointer) then
       const scalar = self:expression(input)
       const ref = self:define(tir.Op.c_reference(scalar, pointer), ty, span)
-      case self.role when raw() then else self:companion(ref, scalar) end
+      case self.role
+      when raw() then
+      else
+        -- The reference points at a copy of the value, so it borrows what the
+        -- value borrows, not the value itself.
+        self:inherit_owners(ref, scalar)
+        if abi.traced(scalar.ty) then self:companion(ref, scalar) end
+      end
       return ref, nil
     else raise "C rvalue reference requires a const pointer" end
   when lambda(closure) then return self:lambda(closure, ty, span), nil
@@ -450,6 +468,7 @@ local function Builder:expression(expr: checker.Expression, anchor: checker.Bind
     for i = 1, count do
       const input = self:expression(items[i])
       self:emit(tir.Op.array_init(array, i, input), {}, items[i].span)
+      self:retain_owners(input, span)
     end
     if count < #items then self:expression(items[#items]) end
     return array, nil
@@ -464,9 +483,7 @@ local function Builder:expression(expr: checker.Expression, anchor: checker.Bind
     when array_freeze() then plan = types.Adjustment.array_freeze(self.unit.checked:consumes_array(plan))
     end
     const output = self:define(tir.Op.adjust(input, ty, plan), ty, span)
-    if self.borrows and self.borrows[input] then
-      self:companion(output, self.borrows[input])
-    end
+    self:inherit_owners(output, input)
     return output, run
   when type_test(inner, target, plan) then
     return self:define(tir.Op.type_test(self:expression(inner), target, plan), boolean_type, span), nil
@@ -489,6 +506,7 @@ local function Builder:expression(expr: checker.Expression, anchor: checker.Bind
     return result, nil
   when construct_variant(owner, variant, parts) then
     const args = self:values(parts, #parts)
+    for i = 1, #args do self:retain_owners(args[i], span) end
     return self:define(tir.Op.alloc_variant(owner, variant, args), ty, span), nil
   when instantiate(input, app) then
     return self:define(tir.Op.instantiate(self:expression(input), app), ty, span), nil
@@ -515,7 +533,9 @@ local function Builder:expression(expr: checker.Expression, anchor: checker.Bind
     for i = 1, #fields do
       items[i] = tir.CInit(fields[i].field, (self:expression(fields[i].item)))
     end
-    return self:define(tir.Op.c_literal(layout, items as const {tir.CInit}), ty, span), nil
+    const literal = self:define(tir.Op.c_literal(layout, items as const {tir.CInit}), ty, span)
+    for i = 1, #items do self:inherit_owners(literal, items[i].input) end
+    return literal, nil
   when less(left, right) then
     const a, b = self:expression(left), (self:expression(right))
     return self:define(tir.Op.less_signed(a, b), ty, token), nil
@@ -527,6 +547,7 @@ local function Builder:expression(expr: checker.Expression, anchor: checker.Bind
   when map(entries) then return self:map_literal(ty, entries, span), nil
   when record_literal(owner, actuals, slots) then
     const fields = self:project(actuals, slots, span, nil, nil, checker.Construction.record_type(owner))
+    for i = 1, #fields do self:retain_owners(fields[i], span) end
     return self:define(tir.Op.alloc_record(owner, fields), ty, span), nil
   when convert(inner, plan) then
     -- A C arithmetic operand can decay a fixed array implicitly. Comparing
@@ -540,9 +561,8 @@ local function Builder:expression(expr: checker.Expression, anchor: checker.Bind
           case cmodel.normalized(target) when pointer() then
             const input = self:c_base(inner)
             const converted = self:adjust(input, plan, span)
-            if anchor and self.borrows and self.borrows[converted] then
-              self:anchor(self.borrows[converted], anchor, span)
-            end
+            const owners? = anchor and self.borrows and self.borrows[converted]
+            if anchor and owners then self:anchor_owners(owners, anchor, span) end
             return converted, nil
           end
         end
@@ -566,6 +586,7 @@ local function Builder:expression(expr: checker.Expression, anchor: checker.Bind
     return outputs[1], outputs
   when construct(owner, fields) then
     const args = self:values(fields, #fields)
+    for i = 1, #args do self:retain_owners(args[i], span) end
     return self:define(tir.Op.alloc_record(owner, args), ty, span), nil
   end
 end

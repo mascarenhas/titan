@@ -182,7 +182,7 @@ At typed sinks (annotated locals, assignments, arguments, returns), Titan insert
 | Mutable C local/formal `T` → `foreign *T` | Direct call arg | Passes address of local storage for C out-parameters (`const`/temporaries rejected; a field, element, or C variable needs a written `as foreign *T`) |
 | Mutable C pointer local `*T` → `foreign *(*T)` | Direct call arg | Passes address of pointer local preserving qualifiers |
 | By-value C expression `T` → `foreign const *T` | Direct call arg | Materializes read-only address for the duration of the call |
-| Titan `string` → `foreign const *char` / `const *signed char` / `const *unsigned char` / `const *void` | Direct or `as` | Zero-copy borrowed read-only byte pointer (including typedefs); explicit `as` also permits a mutable pointee to assert non-mutating use |
+| Titan `string` → `foreign const *char` / `const *signed char` / `const *unsigned char` / `const *void` | Direct or `as` | Zero-copy borrowed read-only byte pointer (including typedefs); explicit `as` also permits a mutable pointee to assert non-mutating use. The string stays alive through a C call that receives the pointer. If a C value such as a struct literal field, a local, a C store or a record holds the pointer, the string stays alive for the rest of the function |
 | `foreign *char` / `*void` → `string` | Written `as string` | NULL-checked copy through first `\0` |
 | Byte/void pointer → `string` | Written `as string(n)` | Binary copy of exact `n` bytes |
 | `owned char[]` (signed/unsigned/plain) → `string` | Written `as string` | Binary copy of exact allocated length |

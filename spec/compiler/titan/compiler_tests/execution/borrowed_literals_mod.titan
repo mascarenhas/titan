@@ -1,0 +1,60 @@
+-- Each function lends fresh strings to C through a value that outlives
+-- their last Titan use, then lets `collect` run before C reads the bytes.
+foreign import "borrowed_literals.h"
+
+local record Holder t: foreign bl_text end
+
+function direct(s: string, collect: function()): integer
+  return ffi.bl_text_sum(foreign bl_text {
+    a = s .. "x",
+    b = (function(): string collect(); return s .. "y" end)(),
+  }) as integer
+end
+
+function by_value(s: string, collect: function()): integer
+  return ffi.bl_text_value(foreign bl_text {
+    a = s .. "x",
+    b = (function(): string collect(); return s .. "y" end)(),
+  }) as integer
+end
+
+function nested(s: string, collect: function()): integer
+  return ffi.bl_outer_sum(foreign bl_outer {
+    inner = foreign bl_text { a = s .. "x", b = s .. "y" },
+    c = (function(): string collect(); return s .. "z" end)(),
+  }) as integer
+end
+
+function field(s: string, collect: function()): integer
+  return ffi.bl_bytes((foreign bl_text {
+    a = s .. "x",
+    b = (function(): string collect(); return s .. "y" end)(),
+  }).a) as integer
+end
+
+function bound(s: string, collect: function()): integer
+  local t = foreign bl_text { a = s .. "x", b = s .. "y" }
+  collect()
+  return ffi.bl_text_sum(t) as integer
+end
+
+function assigned(s: string, collect: function()): integer
+  local t = foreign bl_text { a = s, b = s }
+  if #s > 0 then t = foreign bl_text { a = s .. "x", b = s .. "y" } end
+  collect()
+  return ffi.bl_text_sum(t) as integer
+end
+
+function stored(s: string, collect: function()): integer
+  const p: owned *bl_text = foreign bl_text.new()
+  p.a = s .. "x"
+  p.b = s .. "y"
+  collect()
+  return ffi.bl_text_sum(p) as integer
+end
+
+function held(s: string, collect: function()): integer
+  const h = Holder(foreign bl_text { a = s .. "x", b = s .. "y" })
+  collect()
+  return ffi.bl_text_sum(h.t) as integer
+end

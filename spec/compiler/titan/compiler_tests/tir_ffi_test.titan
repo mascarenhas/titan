@@ -10,6 +10,7 @@ local clang = import "titan-compiler.clang"
 local c = import "titan-compiler.cmodel"
 local diagnostic = import "titan-compiler.diagnostic"
 local lower = import "titan-compiler.lower"
+local physical = import "titan-compiler.physical"
 local resolver = import "titan-compiler.resolver"
 local source = import "titan-compiler.source"
 local target = import "titan-compiler.target"
@@ -560,6 +561,111 @@ local function invoked(block: tir.Block): (tir.Op, tir.Block)
   case block:body().terminator
   when invoke(op, normal) then return op, normal.continuation.target
   else raise "expected an operation with an exceptional edge" end
+end
+
+-- The strings whose bytes a function lends to C.
+local function borrowed(fn: tir.Func): {tir.Def: boolean}
+  const found: {tir.Def: boolean} = {}
+  for i = 1, #fn.blocks do
+    const code = fn.blocks[i]:body().instructions
+    for j = 1, #code do
+      case code[j].op when borrow(owner) then
+        case owner.ty when string() then found[owner] = true end
+      end
+    end
+  end
+  return found
+end
+
+-- How many owners a C call keeps alive right after it returns.
+local function kept_owners(fn: tir.Func, callee: string): integer
+  const owners = borrowed(fn)
+  const _, block = forward(fn, callee)
+  const _, after = invoked(block)
+  const code = after:body().instructions
+  local count = 0
+  for i = 1, #code do
+    case code[i].op
+    when keep_alive(which) then if owners[which] then count = count + 1 end
+    end
+  end
+  return count
+end
+
+-- How many owners a function roots in slots it never clears.
+local function retained_owners(fn: tir.Func): integer
+  const owners = borrowed(fn)
+  const slots: {tir.Home: boolean} = {}
+  local count = 0
+  for i = 1, #fn.blocks do
+    const code = fn.blocks[i]:body().instructions
+    for j = 1, #code do
+      case code[j].op
+      when store(slot, value) then
+        case slot.kind when root_slot() then
+          if owners[value] then slots[slot], count = true, count + 1 end
+        end
+      end
+    end
+  end
+  for i = 1, #fn.blocks do
+    const code = fn.blocks[i]:body().instructions
+    for j = 1, #code do
+      case code[j].op when root_clear(slot) then if slots[slot] then raise "a stored owner was released" end end
+    end
+  end
+  return count
+end
+
+-- Item 90: a C struct literal borrows through every field, so a C call keeps
+-- each field's owner alive past it, through nested literals, by-value
+-- arguments and field reads. A value stored past its statement, in a local,
+-- in C storage, or through a Titan callee, roots its owners for the frame.
+function test_borrowed_literal_owners(_: test.Context)
+  const sem = verified(graph([[foreign import "borrowed_literals.h"
+local record Holder t: foreign bl_text end
+function direct(x: string, y: string): integer
+  return ffi.bl_text_sum(foreign bl_text { a = x .. "1", b = y .. "2" }) as integer
+end
+function by_value(x: string, y: string): integer
+  return ffi.bl_text_value(foreign bl_text { a = x .. "1", b = y .. "2" }) as integer
+end
+function nested(x: string, y: string, z: string): integer
+  return ffi.bl_outer_sum(foreign bl_outer { inner = foreign bl_text { a = x .. "1", b = y .. "2" }, c = z .. "3" }) as integer
+end
+function field(x: string, y: string): integer
+  return ffi.bl_bytes((foreign bl_text { a = x .. "1", b = y .. "2" }).a) as integer
+end
+function bound(x: string, y: string): integer
+  local t = foreign bl_text { a = x .. "1", b = y .. "2" }
+  return ffi.bl_text_sum(t) as integer
+end
+function assigned(x: string, y: string, flag: boolean): integer
+  local t = foreign bl_text { a = x, b = y }
+  if flag then t = foreign bl_text { a = x .. "1", b = y .. "2" } end
+  return ffi.bl_text_sum(t) as integer
+end
+function stored(x: string): integer
+  const p: owned *bl_text = foreign bl_text.new()
+  p.a = x .. "1"
+  return ffi.bl_text_sum(p) as integer
+end
+function held(x: string, y: string): integer
+  const h = Holder(foreign bl_text { a = x .. "1", b = y .. "2" })
+  return ffi.bl_text_sum(h.t) as integer
+end]]).ordered[1])
+  const fns: {string: tir.Func} = {}
+  for i = 1, #sem.functions do fns[sem.functions[i].symbol.name] = sem.functions[i] end
+  test.assert(kept_owners(fns["direct"], "bl_text_sum") == 2, "a C call lost an owner of its literal")
+  test.assert(kept_owners(fns["by_value"], "bl_text_value") == 2, "a by-value literal lost an owner")
+  test.assert(kept_owners(fns["nested"], "bl_outer_sum") == 3, "a nested literal lost an owner")
+  test.assert(kept_owners(fns["field"], "bl_bytes") == 2, "a field read lost its literal's owners")
+  test.assert(retained_owners(fns["bound"]) == 2, "a local did not root its literal's owners")
+  -- The declaration roots the parameters it borrows; the assignment, its own.
+  test.assert(retained_owners(fns["assigned"]) == 4, "an assignment did not root its literal's owners")
+  test.assert(retained_owners(fns["stored"]) == 1, "a C store did not root its owner")
+  test.assert(retained_owners(fns["held"]) == 2, "a Titan callee did not root its argument's owners")
+  take(verifier.physical(take(physical.lower(sem, active)).ir, active))
 end
 
 function test_borrowed_call_owners(_: test.Context)

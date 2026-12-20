@@ -133,7 +133,7 @@ local record Builder
   prune: boolean
   loop: Loop?
   const assigned: {checker.Binding: boolean}
-  borrows: {tir.Def: tir.Def}?
+  borrows: {tir.Def: {tir.Def}}?
   anchors: Anchor?
 end
 

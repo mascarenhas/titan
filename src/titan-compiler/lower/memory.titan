@@ -42,14 +42,47 @@ local function Builder:release(mark: Anchor?, span: source.Span)
   end
 end
 
+-- A C value records every traced owner whose storage it borrows: a C struct
+-- literal borrows through each of its fields.
 local function Builder:companion(view: tir.Def, owner: tir.Def)
   if not self.borrows then self.borrows = {} end
-  self.borrows[view] = owner
+  const owners? = self.borrows[view]
+  if not owners then
+    self.borrows[view] = {owner}
+    return
+  end
+  for i = 1, #owners do
+    if owners[i] == owner then return end
+  end
+  owners[#owners + 1] = owner
+end
+
+local function Builder:inherit_owners(view: tir.Def, source: tir.Def)
+  const owners? = self.borrows and self.borrows[source]
+  if owners then
+    for i = 1, #owners do self:companion(view, owners[i]) end
+  end
 end
 
 local function Builder:keep_owner(view: tir.Def, span: source.Span)
-  const owner? = self.borrows and self.borrows[view]
-  if owner then self:emit(tir.Op.keep_alive(owner), {}, span) end
+  const owners? = self.borrows and self.borrows[view]
+  if owners then
+    for i = 1, #owners do self:emit(tir.Op.keep_alive(owners[i]), {}, span) end
+  end
+end
+
+-- A C value stored past its statement keeps its owners rooted for the rest
+-- of the frame, as 0.6 kept borrowed temporaries in frame slots. Its scope
+-- is not enough: an assignment can reach a local of an enclosing block.
+local function Builder:retain_owners(value: tir.Def, span: source.Span)
+  const owners? = self.borrows and self.borrows[value]
+  if not owners then return end
+  case self.role when raw() then return end
+  for i = 1, #owners do
+    if abi.traced(owners[i].ty) then
+      self:store(self:home(owners[i].ty, tir.HomeKind.root_slot(), span), owners[i], span)
+    end
+  end
 end
 
 local function Builder:borrow(expr: checker.Expression, target: cmodel.CType, anchor: checker.Binding?,
@@ -66,14 +99,27 @@ local function Builder:anchor(owner: tir.Def, anchor: checker.Binding, span: sou
   self.anchors = Anchor(slot, self.anchors)
 end
 
+-- The binding's own slot holds the first owner; the others get slots of the
+-- same scope.
+local function Builder:anchor_owners(owners: {tir.Def}, anchor: checker.Binding, span: source.Span)
+  self:anchor(owners[1], anchor, span)
+  for i = 2, #owners do
+    const slot = self:home(owners[i].ty, tir.HomeKind.root_slot(), anchor.span)
+    self:store(slot, owners[i], span)
+    self.anchors = Anchor(slot, self.anchors)
+  end
+end
+
 local function Builder:borrowed_value(owner: tir.Def, target: cmodel.CType, anchor: checker.Binding?,
                                        span: source.Span): tir.Def
-  local retained: tir.Def? = owner
+  local retained: {tir.Def}? = {owner}
   case owner.ty
   when foreign() then retained = self.borrows and self.borrows[owner] end
-  if anchor and retained then self:anchor(retained, anchor, span) end
+  if anchor and retained then self:anchor_owners(retained, anchor, span) end
   const view = self:define(tir.Op.borrow(owner, target), types.Type.foreign(target), span)
-  if not anchor and retained then self:companion(view, retained) end
+  if not anchor and retained then
+    for i = 1, #retained do self:companion(view, retained[i]) end
+  end
   return view
 end
 
@@ -81,7 +127,7 @@ local function Builder:wrap_borrowed(view: tir.Def, ty: types.Type, anchor: chec
                                      span: source.Span): tir.Def
   if ty:same(view.ty) then return view end
   const wrapped = self:adjust(view, types.Conversion.wrap(ty), span)
-  if not anchor and self.borrows and self.borrows[view] then self:companion(wrapped, self.borrows[view]) end
+  if not anchor then self:inherit_owners(wrapped, view) end
   return wrapped
 end
 
@@ -204,7 +250,7 @@ local function Builder:c_base(expr: checker.Expression): tir.Def
           when home(slot) then return self:define(tir.Op.c_storage(slot, path), expr.ty, expr.span)
           when address(address) then
             const view = self:define(tir.Op.c_subarray(address, path), expr.ty, expr.span)
-            if self.borrows and self.borrows[address] then self:companion(view, self.borrows[address]) end
+            self:inherit_owners(view, address)
             return view
           end
         end
@@ -219,7 +265,7 @@ local function Builder:c_base(expr: checker.Expression): tir.Def
                 const owner = self:expression(object)
                 const address = self:dereference(owner, pointee, object.span)
                 const view = self:define(tir.Op.c_member(address, field), expr.ty, expr.span)
-                if self.borrows and self.borrows[address] then self:companion(view, self.borrows[address]) end
+                self:inherit_owners(view, address)
                 return view
               end
               const base? = self:c_place(object, {})
@@ -229,7 +275,7 @@ local function Builder:c_base(expr: checker.Expression): tir.Def
                   const pointer = self:field_root(base, object.span)
                   const checked = self:dereference(pointer, ct, object.span)
                   const view = self:define(tir.Op.c_member(checked, field), expr.ty, expr.span)
-                  if self.borrows and self.borrows[pointer] then self:companion(view, self.borrows[pointer]) end
+                  self:inherit_owners(view, pointer)
                   return view
                 end
               end
@@ -284,8 +330,7 @@ local function Builder:index_address(owner: tir.Def, index: tir.Def, element: cm
   const address = self:define(tir.Op.c_index(owner, index, element, bounds), ty, span)
   case owner.ty
   when owned() then self:companion(address, owner)
-  else
-    if self.borrows and self.borrows[owner] then self:companion(address, self.borrows[owner]) end
+  else self:inherit_owners(address, owner)
   end
   return address
 end
@@ -315,9 +360,9 @@ local function Builder:field_address(place: checker.PlacePlan, ty: types.Type, s
   case ty
   when foreign(ct) then
     const address = self:define(tir.Op.c_field_address(pointer, path, ct), ty, span)
-    const owner? = self.borrows and self.borrows[pointer]
-    if owner then
-      if anchor then self:anchor(owner, anchor, span) else self:companion(address, owner) end
+    const owners? = self.borrows and self.borrows[pointer]
+    if owners then
+      if anchor then self:anchor_owners(owners, anchor, span) else self:inherit_owners(address, pointer) end
     end
     return address
   else raise "checked member address requires an exact pointer" end

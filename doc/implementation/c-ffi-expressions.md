@@ -76,6 +76,16 @@ decay:
   returns.
 - A temporary `owned` created inline in a call argument stays anchored for the
   full call duration and is released only after the call completes.
+- Lowering records every traced owner a C value borrows (`Builder.borrows`, a
+  list per value in `lower/memory.titan`). A struct literal, an rvalue
+  reference, a field read and a conversion inherit the owners of their inputs
+  (`Builder:inherit_owners`), so a literal borrows through all of its fields.
+  A C callee gets `keep_alive` for each owner after it returns
+  (`Builder:keep_owner`). A value stored past its statement roots its owners
+  in slots that stay live for the rest of the frame
+  (`Builder:retain_owners`), as 0.6 kept borrowed temporaries in frame slots.
+  Such a value is a declaration, an assignment (including a C store), a
+  record, union, array or Map element, or an argument to a Titan callee.
 - Values of one C type under different top-level qualifiers convert via
   `Conversion.foreign`, which the verifier and LLVM lowering pass through
   unchanged as a value copy.

@@ -59,7 +59,7 @@ local function Builder:read(plan: checker.PlacePlan, ty: types.Type, span: sourc
       -- A flexible member is storage inside the owner, not a loaded value:
       -- the owner lives as long as the view does.
       if not field.is_flexible then self:keep_owner(address, span)
-      elseif self.borrows and self.borrows[address] then self:companion(result, self.borrows[address]) end
+      else self:inherit_owners(result, address) end
       return result
     end
     if storage_item(receiver.ty) then
@@ -67,7 +67,10 @@ local function Builder:read(plan: checker.PlacePlan, ty: types.Type, span: sourc
       when read(place) then return self:define(tir.Op.scope_token(self:scope_place(place, receiver.ty, span)), ty, span)
       end
     end
-    return self:define(tir.Op.c_read(self:expression(receiver), field), ty, span)
+    const value = self:expression(receiver)
+    const result = self:define(tir.Op.c_read(value, field), ty, span)
+    self:inherit_owners(result, value)
+    return result
   when c_value(decl) then return self:define(tir.Op.c_global(decl), ty, span)
   end
   case self:place(plan, span)
@@ -164,14 +167,20 @@ local function Builder:statement(stmt: checker.Statement)
     else
       self:mark_line(span)
       const values = self:values(expressions, #bindings, bindings)
-      for i = 1, #bindings do self:declare(bindings[i], values[i]) end
+      for i = 1, #bindings do
+        if not bindings[i].borrow then self:retain_owners(values[i], span) end
+        self:declare(bindings[i], values[i])
+      end
     end
   when assign(plans, expressions) then
     self:mark_line(span)
     const places: {Place} = {}
     for i = 1, #plans do places[i] = self:place(plans[i], span) end
     const values = self:values(expressions, #plans)
-    for i = 1, #places do self:write(places[i], values[i], span) end
+    for i = 1, #places do
+      self:write(places[i], values[i], span)
+      self:retain_owners(values[i], span)
+    end
   when branch(condition, yes, no) then self:mark_line(condition.span); self:branch(condition, yes, no, span)
   when case_of(subject, arms, otherwise, exhaustive) then self:mark_line(subject.span); self:select_variant(subject, arms, otherwise, exhaustive, span)
   when while_loop(condition, body) then self:while_loop(condition, body, span)

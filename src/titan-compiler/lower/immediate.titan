@@ -64,13 +64,18 @@ local function Builder:inline_call(closure: checker.Closure, args: const {tir.De
   if self.borrows then
     local retained: {tir.Def: boolean}?
     for i = 1, #args do
-      const owner? = self.borrows[args[i]]
-      if owner and abi.traced(owner.ty) and (not retained or not retained[owner]) then
-        if not retained then retained = {} end
-        retained[owner] = true
-        const slot = self:home(owner.ty, tir.HomeKind.root_slot(), span)
-        self:store(slot, owner, span)
-        self.anchors = Anchor(slot, self.anchors)
+      const owners? = self.borrows[args[i]]
+      if owners then
+        for j = 1, #owners do
+          const owner = owners[j]
+          if abi.traced(owner.ty) and (not retained or not retained[owner]) then
+            if not retained then retained = {} end
+            retained[owner] = true
+            const slot = self:home(owner.ty, tir.HomeKind.root_slot(), span)
+            self:store(slot, owner, span)
+            self.anchors = Anchor(slot, self.anchors)
+          end
+        end
       end
     end
   end
