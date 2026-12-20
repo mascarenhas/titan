@@ -496,10 +496,11 @@ carry the same payload and copier. The canonical SDK and providers therefore
 stay outside LuaRocks' manifest. The rockspec uses `build.type = "make"` and
 declares no `modules`.
 
-`titan-uninstall` (`scripts/titan_install.lua`) removes all installed Titan
-rock versions through LuaRocks first. Only when that succeeds does it remove
-the exact external Titan files, including the `make browser-sdk`-owned files
-under `lib/titan-browser/<ver>/` for each matching release. In ABI 3, `scripts/titan_install.lua` tracks owned files per pack via
+`titan-uninstall` (`scripts/titan_install.lua`) removes `titan-browser` first
+when installed in the same tree and then removes all installed `titan` rock
+versions through LuaRocks. Only when that succeeds does it remove the exact
+external Titan files, including the `make browser-sdk`-owned files under
+`lib/titan-browser/<ver>/` for each matching release. In ABI 3, `scripts/titan_install.lua` tracks owned files per pack via
 `sdk-files` receipts (tested by
 `spec/compiler/titan/compiler_tests/browser_sdk_test.native.titan` and
 `installer_test.native.titan`); Lua,
@@ -542,7 +543,8 @@ receipt in reverse order. The installer never truncates a mapped image.
 
 A browser-only uninstall uses just its recorded paths, even if LuaRocks
 has already removed the browser rock. A full removal reads both receipts
-before asking LuaRocks to remove Titan. A malformed or cross-pack receipt,
+before asking LuaRocks to remove `titan-browser` (when installed) and then
+`titan`. A malformed or cross-pack receipt,
 or a redirected directory, stops removal. Only empty directories are
 pruned. Neither removal walks the installed pack to guess ownership, so
 application files and additions to shared directories survive.

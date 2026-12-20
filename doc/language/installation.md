@@ -427,10 +427,9 @@ private. `titan.ssl` links against system OpenSSL 3.0+ (discovered through
 
 Run `titan-uninstall` with no arguments from the installation to remove Titan
 itself (plain `luarocks remove titan` leaves external SDK and provider files
-behind). If `titan-browser` is installed, remove it first with
-`luarocks remove titan-browser` so LuaRocks' dependency check allows `titan` to
-be removed. `titan-uninstall` asks LuaRocks to remove all installed Titan rock
-versions in the tree and, on success, deletes every path recorded in the
+behind). When `titan-browser` is installed in the same tree, `titan-uninstall`
+removes `titan-browser` through LuaRocks first and then removes all installed
+`titan` rock versions. On success, it deletes every path recorded in the
 `lib/titan/0.7/sdk-files` and `lib/titan-browser/0.7/sdk-files` receipts—leaving
 Lua, LuaRocks, dependency rocks, and user archives intact. Pass
 `--luarocks PATH` to select a specific LuaRocks executable.
@@ -443,6 +442,6 @@ name (and optional full rock version) as `titan-uninstall ROCK [VERSION]`; see
 
 | Command | Removes |
 | --- | --- |
-| `titan-uninstall` | Titan rock, native SDK/provider files tracked by `lib/titan/0.7/sdk-files`, and browser SDK files tracked by `lib/titan-browser/0.7/sdk-files` (run `luarocks remove titan-browser` first if `titan-browser` is installed). |
+| `titan-uninstall` | Installed `titan-browser` (when present) and `titan` rocks, native SDK/provider files tracked by `lib/titan/0.7/sdk-files`, and browser SDK files tracked by `lib/titan-browser/0.7/sdk-files`. |
 | `titan-uninstall ROCK [VERSION]` | Selected Titan module rock and its `titan-install`-published files under `lib/titan/0.7/`, `lib/titan-browser/0.7/`, `include/`, and `lib/` ([Uninstalling modules](modules.md#uninstalling)). |
 | `luarocks remove titan-browser` | The `titan-browser` LuaRocks registration and `bin/titan-dts-gen` (`lib/titan-browser/0.7/` files tracked by `sdk-files` are removed by `titan-uninstall` or `uninstall-browser-sdk`). |
