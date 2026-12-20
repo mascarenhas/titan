@@ -103,7 +103,6 @@ class Facts {
     std::string &data;
     std::string &error;
     std::vector<llvm::SmallString<128>> roots;
-    std::vector<uint8_t> rootIsSystem;
     size_t searchRootCount = 0;
     llvm::DenseSet<const RecordDecl *> emittedTag, emittedNatural, customAligned, queued;
     std::vector<const RecordDecl *> pending;
@@ -389,12 +388,8 @@ class Facts {
 
     size_t matchSearchRoots(llvm::StringRef candidate, bool raw, llvm::SmallString<128> &relStorage) const {
         llvm::StringRef rel;
-        size_t bestUser = 0;
-        size_t bestUserLen = 0;
-        llvm::SmallString<128> userRel;
-        size_t bestSys = 0;
-        size_t bestSysLen = 0;
-        llvm::SmallString<128> sysRel;
+        size_t best = 0;
+        size_t bestLen = 0;
         for (size_t i = 0; i < searchRootCount; ++i) {
             llvm::StringRef fullRoot = raw ? llvm::StringRef(request.batch->roots[i]) : llvm::StringRef(roots[i]);
             if (!below(candidate, fullRoot, rel)) continue;
@@ -405,27 +400,13 @@ class Facts {
                     continue;
             }
             const size_t len = fullRoot.rtrim("/\\").size();
-            if (rootIsSystem[i]) {
-                if (!bestSys || len > bestSysLen) {
-                    bestSys = i + 1;
-                    bestSysLen = len;
-                    sysRel = cleaned;
-                }
-            } else if (!bestUser) {
-                bestUser = i + 1;
-                bestUserLen = len;
-                userRel = cleaned;
+            if (!best || len > bestLen) {
+                best = i + 1;
+                bestLen = len;
+                relStorage = cleaned;
             }
         }
-        if (bestSys && (!bestUser || bestSysLen > bestUserLen)) {
-            relStorage = sysRel;
-            return bestSys;
-        }
-        if (bestUser) {
-            relStorage = userRel;
-            return bestUser;
-        }
-        return 0;
+        return best;
     }
 
     size_t matchAnchorRoots(llvm::StringRef candidate, bool raw, llvm::SmallString<128> &relStorage) const {
@@ -448,8 +429,8 @@ class Facts {
     size_t matchRoots(llvm::StringRef candidate, llvm::SmallString<128> &relStorage) const {
         // Explicit search roots (-I, -isystem) precede synthetic quoted/parent
         // origin anchors so later source:* anchors never shadow a controlling -I.
-        // Preserve -I order; only let a strictly longer -isystem root override an
-        // ancestor -I so nested SDK pack:* roots stay attributed to pack:*.
+        // Among explicit search roots, pick the strictly longest trimmed prefix
+        // with lowest index breaking equal-length ties.
         // Keep raw matches ahead of dot-folding; when the candidate itself has
         // '..', check raw anchors before folding into a lexical search root.
         if (size_t hit = matchSearchRoots(candidate, true, relStorage)) return hit;
@@ -1226,13 +1207,12 @@ public:
             roots.emplace_back(request.batch->roots[i]);
             llvm::sys::path::remove_dots(roots.back(), true);
         }
-        rootIsSystem.assign(request.batch->root_count, 0);
         for (size_t i = 0; i + 1 < request.arg_count && searchRootCount < request.batch->root_count; ++i) {
             llvm::StringRef arg(request.args[i]);
             if (arg == "-Xclang") { ++i; continue; }
             if ((arg == "-I" || arg == "-isystem") &&
                 llvm::StringRef(request.args[i + 1]) == request.batch->roots[searchRootCount]) {
-                rootIsSystem[searchRootCount++] = (arg == "-isystem") ? 1 : 0;
+                ++searchRootCount;
                 ++i;
             }
         }

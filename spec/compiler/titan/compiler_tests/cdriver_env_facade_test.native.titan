@@ -952,12 +952,39 @@ function test_query_prefers_longest_root_and_keeps_tie_order(_: test.Context)
               b_ans.declarations[1].origin.relative_path == "b/shared.h",
     b_ans.declarations[1].origin.root .. "/" .. b_ans.declarations[1].origin.relative_path)
 
-  -- Order among explicit -I roots is preserved even when a later -I is more specific.
+  -- Among explicit search roots (-I and -isystem), strictly longest trimmed prefix wins,
+  -- breaking equal-length ties by lowest index (Option A, #2886/#2895).
   const multi_key = strings.rep("Q", 32)
   const multi_env = c.Environment("nested.multi",
     {c.Header(path.join(nested, "multi.titan"), "shared.h", true)}, {}, {orig, nested}, multi_key)
   const multi_ans = resolve_ok(client, p, multi_env, {q_tag("SharedRec")})
-  test.assert(multi_ans.declarations[1].origin.root == multi_key .. "include:1" and
-              multi_ans.declarations[1].origin.relative_path == "nested/shared.h",
+  test.assert(multi_ans.declarations[1].origin.root == multi_key .. "include:2" and
+              multi_ans.declarations[1].origin.relative_path == "shared.h",
     multi_ans.declarations[1].origin.root .. "/" .. multi_ans.declarations[1].origin.relative_path)
+
+  -- #2892 combined -I and -isystem controls:
+  -- 1) -I orig -I orig/nested/subdir -isystem orig/nested/subdir -> include:2 (tie breaks to lower slot)
+  -- 2) -I orig -I orig/nested/subdir -isystem orig/nested        -> include:2 (strictly longer)
+  const qbin = tool_path("TITAN_QUERY_WORKER", path.join(sdk, "libexec", "titan", "0.7", "query"))
+  const res_dir = clang_resources()
+  const hdr_sub: const {c.Header} = {c.Header(path.join(subdir, "use.titan"), "extra.h", true)}
+  const eq_sys: const {string} = {subdir, "/usr/local/include", "/usr/include/x86_64-linux-gnu", "/usr/include"}
+  const eq_client = clang.open(p, target.Toolchain(proc.clang_bin(), qbin, "", "", "", res_dir, "23.1.7", eq_sys))
+  defer eq_client:close()
+  const eq_key = strings.rep("R", 32)
+  const eq_env = c.Environment("nested.eq_sys", hdr_sub, {}, {orig, subdir}, eq_key)
+  const eq_ans = resolve_ok(eq_client, p, eq_env, {q_tag("Extra")})
+  test.assert(eq_ans.declarations[1].origin.root == eq_key .. "include:2" and
+              eq_ans.declarations[1].origin.relative_path == "extra.h",
+    eq_ans.declarations[1].origin.root .. "/" .. eq_ans.declarations[1].origin.relative_path)
+
+  const short_sys: const {string} = {nested, "/usr/local/include", "/usr/include/x86_64-linux-gnu", "/usr/include"}
+  const short_client = clang.open(p, target.Toolchain(proc.clang_bin(), qbin, "", "", "", res_dir, "23.1.7", short_sys))
+  defer short_client:close()
+  const sh_key = strings.rep("S", 32)
+  const sh_env = c.Environment("nested.short_sys", hdr_sub, {}, {orig, subdir}, sh_key)
+  const sh_ans = resolve_ok(short_client, p, sh_env, {q_tag("Extra")})
+  test.assert(sh_ans.declarations[1].origin.root == sh_key .. "include:2" and
+              sh_ans.declarations[1].origin.relative_path == "extra.h",
+    sh_ans.declarations[1].origin.root .. "/" .. sh_ans.declarations[1].origin.relative_path)
 end
