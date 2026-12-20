@@ -2,8 +2,14 @@
 // libclang-cpp out of the compiler image and build a replaceable host tool.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
+
+// Omit -isystem <includedir> when it is a combined C/C++ sysroot (e.g. MSYS2
+// CLANG64) so Clang searches include/c++/v1 before C headers like stdio.h.
+export function cxxIncludeFlags(includedir) {
+  return existsSync(join(includedir, 'stdio.h')) ? [] : ['-isystem', includedir];
+}
 
 export function buildWorker(root) {
   return buildTool(root, 'llvm-worker', ['llvm', 'llvm_main', 'llvm_replay']);
@@ -28,13 +34,14 @@ function buildTool(root, name, sources) {
   const clang = join(bin, `clang${exe}`);
   const clangxx = join(bin, `clang++${exe}`);
   const out = join(root, `${name}${exe}`);
+  const [includedir] = config('--includedir');
   const warnings = ['-Wall', '-Wextra', '-Werror'];
   const objects = [];
   for (const unit of [...sources, 'clang', 'query']) {
     const obj = join(root, `${unit}.o`);
     const cxx = unit === 'clang' || unit === 'query' || unit === 'query_main';
     const flags = cxx ? [...config('--cxxflags').filter(flag => !flag.startsWith('-I')),
-      '-isystem', ...config('--includedir'), '-fexceptions'] : [...config('--cflags'), '-std=c11'];
+      ...cxxIncludeFlags(includedir), '-fexceptions'] : [...config('--cflags'), '-std=c11'];
     execFileSync(cxx ? clangxx : clang, [...flags, ...warnings, '-O1', '-c',
       `src/bridge/${unit}.${cxx ? 'cpp' : 'c'}`, '-o', obj]);
     objects.push(obj);

@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { checkQueries } from './check_clang_queries.mjs';
+import { cxxIncludeFlags } from './llvm_worker.mjs';
 
 for (const key of ['CPATH', 'C_INCLUDE_PATH', 'CPLUS_INCLUDE_PATH', 'OBJC_INCLUDE_PATH', 'LIBRARY_PATH']) {
   delete process.env[key];
@@ -21,8 +22,9 @@ const wasiDriver = join(wasi, 'bin/clang');
 const bridge = ['clang', 'query'].map(name => join(root, `${name}.o`));
 const cflags = ['-std=c11', '-Wall', '-Wextra', '-Werror', '-Isrc/bridge'];
 console.log(`Clang/LLVM ${version}, Node ${process.version}`);
+const [includedir] = config('--includedir');
 const cxxflags = [...config('--cxxflags').filter(flag => !flag.startsWith('-I')),
-  '-isystem', ...config('--includedir'), '-fexceptions', '-Wall', '-Wextra', '-Werror', '-O1'];
+  ...cxxIncludeFlags(includedir), '-fexceptions', '-Wall', '-Wextra', '-Werror', '-O1'];
 for (const [index, name] of ['clang', 'query'].entries()) {
   run('clang++', [...cxxflags, '-c', `src/bridge/${name}.cpp`, '-o', bridge[index]]);
 }
