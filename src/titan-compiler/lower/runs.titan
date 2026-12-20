@@ -158,6 +158,7 @@ local function Builder:collect(ty: types.Type, items: const {checker.Expression}
   for i = 1, #items - 1 do prefix[i] = self:expression(items[i]) end
   const fixed, rest? = self:flatten(items[#items], nil, #items, nil)
   for i = 1, #fixed do prefix[#prefix + 1] = fixed[i] end
+  for i = 1, #prefix do self:retain_owners(prefix[i], span) end
   return self:define(tir.Op.collect(ty, prefix as const {tir.Def}, rest), ty, span)
 end
 

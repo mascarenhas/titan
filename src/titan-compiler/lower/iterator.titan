@@ -5,7 +5,10 @@ local function Builder:apply(input: tir.Def, ty: types.Type, plan: types.Adjustm
   case plan
   when scalar(step) then return self:adjust(input, step, span, implicit)
   when from_foreign(target) then return self:define(tir.Op.from_foreign(input, target), ty, span)
-  else return self:define(tir.Op.adjust(input, ty, plan), ty, span) end
+  end
+  const output = self:define(tir.Op.adjust(input, ty, plan), ty, span)
+  self:inherit_owners(output, input)
+  return output
 end
 
 local function Builder:force(input: tir.Def, span: source.Span): tir.Def
@@ -50,6 +53,9 @@ local function Builder:setup(plan: checker.IteratorPlan, span: source.Span): Set
     until position > 4 or i ~= #plan.values or not run or j > #run
     i = i + 1
   end
+  -- Every step of the loop passes the state and the first control again.
+  if state then self:retain_owners(state, span) end
+  if initial then self:retain_owners(initial, span) end
   return Setup(iterator, state, initial, close)
 end
 

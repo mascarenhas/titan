@@ -83,9 +83,13 @@ local function Builder:logical(left: checker.Expression, right: checker.Expressi
   local value = input
   if short_nil then value = self:adjust(self:nil_value(span), types.Conversion.wrap(ty), span)
   elseif not input.ty:same(ty) then value = self:adjust(input, types.Conversion.present(), span) end
+  -- The selected result cannot name owners defined on one branch only, so
+  -- each branch roots what its value borrows.
+  self:retain_owners(value, span)
   self.current.exit = tir.Term.jump(tir.Edge(selected.block, {value}))
   self.current = evaluate
   const other = self:expression(right)
+  self:retain_owners(other, span)
   self.current.exit = tir.Term.jump(tir.Edge(selected.block, {other}))
   self.current = selected
   return result

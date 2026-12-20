@@ -4,6 +4,11 @@ foreign import "borrowed_literals.h"
 
 local record Holder t: foreign bl_text end
 
+local record Fused
+  t: foreign bl_text
+  const tail: foreign int[]
+end
+
 function direct(s: string, collect: function()): integer
   return ffi.bl_text_sum(foreign bl_text {
     a = s .. "x",
@@ -57,4 +62,48 @@ function held(s: string, collect: function()): integer
   const h = Holder(foreign bl_text { a = s .. "x", b = s .. "y" })
   collect()
   return ffi.bl_text_sum(h.t) as integer
+end
+
+function fused(s: string, collect: function()): integer
+  const f = Fused(foreign bl_text { a = s .. "x", b = s .. "y" }, foreign int.new_array(4))
+  collect()
+  return ffi.bl_text_sum(f.t) as integer
+end
+
+function copied(s: string, collect: function()): integer
+  const p: owned *bl_text = foreign bl_text { a = s .. "x", b = s .. "y" }
+  collect()
+  return ffi.bl_text_sum(p) as integer
+end
+
+function spread(s: string, collect: function()): integer
+  const more: {value} = {}
+  const items: {value} = { (s .. "x") as foreign const *char, ...more }
+  collect()
+  return ffi.bl_bytes(items[1] as foreign const *char) as integer
+end
+
+function offset(s: string, collect: function()): integer
+  return ffi.bl_text_sum(foreign bl_text {
+    a = ((s .. "x") as foreign const *char) + 1,
+    b = (function(): string collect(); return s .. "y" end)(),
+  }) as integer
+end
+
+function chosen(flag: boolean, s: string, collect: function()): integer
+  const p: foreign const *char = flag and ((s .. "x") as foreign const *char) or ((s .. "y") as foreign const *char)
+  collect()
+  return ffi.bl_bytes(p) as integer
+end
+
+function iterated(s: string, collect: function()): integer
+  local result = 0
+  const step = function(state: foreign const *char, control: integer?): integer?
+    collect()
+    if control then return nil end
+    result = ffi.bl_bytes(state) as integer
+    return 1
+  end
+  for _ in step, (s .. "x") as foreign const *char, nil do end
+  return result
 end

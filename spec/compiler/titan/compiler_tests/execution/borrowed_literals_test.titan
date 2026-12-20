@@ -44,3 +44,15 @@ function test_stored_values_keep_their_owners(_: test.Context)
   test.assert(literals.stored(s, churn) == two)
   test.assert(literals.held(s, churn) == two)
 end
+
+function test_copies_and_derived_pointers_keep_their_owners(_: test.Context)
+  const s = seed()
+  const two = bytes(s .. "x") + bytes(s .. "y")
+  test.assert(literals.fused(s, churn) == two)
+  test.assert(literals.copied(s, churn) == two)
+  test.assert(literals.spread(s, churn) == bytes(s .. "x"))
+  test.assert(literals.offset(s, churn) == two - strings.byte(s, 1))
+  test.assert(literals.chosen(true, s, churn) == bytes(s .. "x"))
+  test.assert(literals.chosen(false, s, churn) == bytes(s .. "y"))
+  test.assert(literals.iterated(s, churn) == bytes(s .. "x"))
+end

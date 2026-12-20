@@ -234,6 +234,7 @@ local function Builder:produce(plan: checker.CallPlan, span: source.Span, inheri
                                 prefix: integer?): (const {tir.Def}, tir.Run?)
   if plan.construction then
     const values = self:project(plan.actuals, plan.slots, span, nil, nil, plan.construction)
+    for i = 1, #values do self:retain_owners(values[i], span) end
     const ty = plan.results.fixed[1]
     case plan.construction
     when record_type(owner) then return {self:define(tir.Op.alloc_record(owner, values), ty, span)}, nil
@@ -429,7 +430,17 @@ local function Builder:expression(expr: checker.Expression, anchor: checker.Bind
     return self:define(tir.Op.mul_wrap(a, b), ty, token), nil
   when binary(operator, left, right) then
     const a, b = self:expression(left), (self:expression(right))
-    case ty when foreign() then return self:define(tir.Op.c_binary(arithmetic(operator), a, b), ty, token), nil end
+    case ty
+    when foreign(ct) then
+      const result = self:define(tir.Op.c_binary(arithmetic(operator), a, b), ty, token)
+      -- Pointer arithmetic stays inside the operand's object.
+      case cmodel.normalized(ct)
+      when pointer() then
+        self:inherit_owners(result, a)
+        self:inherit_owners(result, b)
+      end
+      return result, nil
+    end
     return self:define(tir.Op.arithmetic(arithmetic(operator), a, b), ty, token), nil
   when compare(operator, left, right, mode) then
     -- A direct fixed C array comparison uses the actual address, not a
@@ -495,7 +506,8 @@ local function Builder:expression(expr: checker.Expression, anchor: checker.Bind
   when own_c(inner, count) then
     const input = self:copy_source(inner, count, span)
     const result = self:define(tir.Op.own_c(input, count), ty, span)
-    self:keep_owner(input, span)
+    -- The heap copy holds whatever the source borrows.
+    self:retain_owners(input, span)
     return result, nil
   when c_bytes(inner, count, test_only) then
     const input = self:c_base(inner)

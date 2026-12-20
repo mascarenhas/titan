@@ -624,6 +624,10 @@ end
 function test_borrowed_literal_owners(_: test.Context)
   const sem = verified(graph([[foreign import "borrowed_literals.h"
 local record Holder t: foreign bl_text end
+local record Fused
+  t: foreign bl_text
+  const tail: foreign int[]
+end
 function direct(x: string, y: string): integer
   return ffi.bl_text_sum(foreign bl_text { a = x .. "1", b = y .. "2" }) as integer
 end
@@ -653,6 +657,26 @@ end
 function held(x: string, y: string): integer
   const h = Holder(foreign bl_text { a = x .. "1", b = y .. "2" })
   return ffi.bl_text_sum(h.t) as integer
+end
+function fused(x: string, y: string): integer
+  const f = Fused(foreign bl_text { a = x .. "1", b = y .. "2" }, foreign int.new_array(4))
+  return ffi.bl_text_sum(f.t) as integer
+end
+function copied(x: string, y: string): integer
+  const p: owned *bl_text = foreign bl_text { a = x .. "1", b = y .. "2" }
+  return ffi.bl_text_sum(p) as integer
+end
+function offset(x: string): integer
+  return ffi.bl_bytes(((x .. "1") as foreign const *char) + 1) as integer
+end
+function chosen(flag: boolean, x: string, y: string): integer
+  const p: foreign const *char = flag and ((x .. "1") as foreign const *char) or ((y .. "2") as foreign const *char)
+  return ffi.bl_bytes(p) as integer
+end
+function iterated(x: string, step: function(foreign const *char, integer?): integer?): integer
+  local n = 0
+  for _ in step, (x .. "1") as foreign const *char, nil do n = n + 1 end
+  return n
 end]]).ordered[1])
   const fns: {string: tir.Func} = {}
   for i = 1, #sem.functions do fns[sem.functions[i].symbol.name] = sem.functions[i] end
@@ -665,6 +689,11 @@ end]]).ordered[1])
   test.assert(retained_owners(fns["assigned"]) == 4, "an assignment did not root its literal's owners")
   test.assert(retained_owners(fns["stored"]) == 1, "a C store did not root its owner")
   test.assert(retained_owners(fns["held"]) == 2, "a Titan callee did not root its argument's owners")
+  test.assert(retained_owners(fns["fused"]) == 2, "a fused constructor did not root its argument's owners")
+  test.assert(retained_owners(fns["copied"]) == 2, "an owned copy did not root its source's owners")
+  test.assert(kept_owners(fns["offset"], "bl_bytes") == 1, "pointer arithmetic lost its operand's owner")
+  test.assert(retained_owners(fns["chosen"]) == 2, "a logical operand did not root its owner on its branch")
+  test.assert(retained_owners(fns["iterated"]) == 1, "an iteration state did not root its owner")
   take(verifier.physical(take(physical.lower(sem, active)).ir, active))
 end
 
