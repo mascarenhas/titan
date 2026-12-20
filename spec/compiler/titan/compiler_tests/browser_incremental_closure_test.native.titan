@@ -779,19 +779,19 @@ function test_browser_incremental_warm_variant_transplanted_certs_and_target_iso
 
   -- L749: missing --output and mixed-target roots refused in both directions (incl. source-adjacent .titan-target).
   const r_miss_out = proc.spawn_capture(titanc, {"-q", "--target", "browser", "-c", "-t", src, "bundle.first"}, abi3_browser_env())
-  test.assert(r_miss_out.code ~= 0 and strings.find(r_miss_out.stdout .. r_miss_out.stderr, "browser builds require --output") ~= nil)
+  test.assert(r_miss_out.code ~= 0 and strings.find(r_miss_out.stdout .. r_miss_out.stderr, "--target browser requires --output") ~= nil)
 
   const r_b_in_n = proc.spawn_capture(titanc, {"-q", "--target", "browser", "-c", "-t", src, "-o", nat_out, "bundle.first"}, abi3_browser_env())
   test.assert(r_b_in_n.code ~= 0 and strings.find(r_b_in_n.stdout .. r_b_in_n.stderr, "nonempty browser output directory has no target marker") ~= nil,
               r_b_in_n.stdout .. r_b_in_n.stderr)
 
   const r_n_in_b = proc.spawn_capture(titanc, {"-q", "-c", "-t", src, "-o", brw_out, "bundle.first"}, abi3_native_env())
-  test.assert(r_n_in_b.code ~= 0 and strings.find(r_n_in_b.stdout .. r_n_in_b.stderr, "output directory belongs to a different target") ~= nil,
+  test.assert(r_n_in_b.code ~= 0 and strings.find(r_n_in_b.stdout .. r_n_in_b.stderr, "belongs to target 'browser', not 'linux'") ~= nil,
               r_n_in_b.stdout .. r_n_in_b.stderr)
 
   fs.write_file(path.join(src, ".titan-target"), "browser\n")
   const r_adj = proc.spawn_capture(titanc, {"-q", "-c", "-t", src, "-o", src, "bundle.first"}, abi3_native_env())
-  test.assert(r_adj.code ~= 0 and strings.find(r_adj.stdout .. r_adj.stderr, "output directory belongs to a different target") ~= nil,
+  test.assert(r_adj.code ~= 0 and strings.find(r_adj.stdout .. r_adj.stderr, "belongs to target 'browser', not 'linux'") ~= nil,
               r_adj.stdout .. r_adj.stderr)
   fs.unlink(path.join(src, ".titan-target"))
 

@@ -676,6 +676,7 @@ function test_ok(_: test.Context) test.assert(true) end
   run_checked("/usr/bin/cp", {"-a", path.join(bsdk, "target.tpk"), path.join(bsdk, "titan.a"),
                               path.join(bsdk, "include"), path.join(bsdk, "lib"),
                               path.join(bsdk, "sysroot"), no_js_sdk}, proc.clean_env())
+  run_checked("/usr/bin/chmod", {"-R", "u+w", no_js_sdk}, proc.clean_env())
   const miss_env = browser_env({["TITAN_BROWSER_SDK"] = no_js_sdk})
   const r_prog = proc.spawn_capture(titanc, {"-q", "--target", "browser", "-t", miss_src, "-o", miss_out, "prog"}, miss_env)
   test.assert(r_prog.code ~= 0 and strings.find(r_prog.stdout .. r_prog.stderr, "titan-wasm-factory.mjs") ~= nil,

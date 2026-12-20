@@ -6,6 +6,7 @@ end
 
 function main(args: {string}): integer
     if #args ~= 1 then return 18 end
+    const symbol: string = args[1]
     labelled()
-    return ffi.trace_names_resolves(L, args[1], "trace_names.labelled")
+    return ffi.trace_names_resolves(L, symbol, "trace_names.labelled")
 end

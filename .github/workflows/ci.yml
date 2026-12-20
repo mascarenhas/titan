@@ -252,10 +252,99 @@ jobs:
           retention-days: 3
 
   test-linux-compiler:
-    name: Compiler lint, partitions, FFI harnesses, and runtime checks (Linux x64)
+    name: Compiler lint, portable native, and browser JSPI parity (Linux x64)
     needs: [bootstrap-seed, build-sdk]
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Download built Linux ABI 3 SDK archive
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-abi3-sdk
+          path: ${{ runner.temp }}
+
+      - name: Extract Linux ABI 3 SDK with executable modes preserved
+        run: |
+          set -euo pipefail
+          rm -rf "$PREFIX" && mkdir -p "$PREFIX"
+          tar -xzf "$RUNNER_TEMP/linux-abi3-sdk.tar.gz" -C "$PREFIX"
+          test -x "$PREFIX/bin/titanc" && test -x "$PREFIX/bin/lua" && test -x "$PREFIX/lib/titan-browser/0.7/titan-browser-run"
+          echo "$PREFIX/bin" >> "$GITHUB_PATH"
+
+      - name: Install LLVM/Clang 23, libclang-cpp, compiler-rt, and OpenSSL
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates curl gnupg lsb-release libssl-dev make git unzip zip
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-23.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-23 lld-23 llvm-23 llvm-23-dev libclang-23-dev libclang-cpp23-dev libclang-rt-23-dev
+          for tool in clang clang++ ld.lld llvm-ar llvm-ranlib llvm-nm llvm-objcopy llvm-objdump llvm-readelf llvm-dwarfdump llvm-dlltool llvm-config; do
+            sudo ln -sf "/usr/bin/${tool}-23" "/usr/local/bin/${tool}"
+          done
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.TITAN_NODE_VERSION }}
+
+      - name: Restore wasi-sdk 34 and Binaryen 133
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.WASI_SDK_PATH }}
+            ${{ env.BINARYEN_ROOT }}
+          key: ubuntu-24.04-${{ runner.arch }}-wasi-${{ env.TITAN_WASI_SDK_SHA256 }}-bin-${{ env.TITAN_BINARYEN_SHA256 }}
+
+      - name: Install verified wasi-sdk 34 and Binaryen 133 on cache miss (keep host clang first on PATH)
+        run: |
+          set -euo pipefail
+          if [ ! -x "$WASI_SDK_PATH/bin/clang" ]; then
+            archive="$RUNNER_TEMP/wasi-sdk.tar.gz"
+            curl -fsSL -o "$archive" \
+              "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${TITAN_WASI_SDK_VERSION%%.*}/wasi-sdk-${TITAN_WASI_SDK_VERSION}-x86_64-linux.tar.gz"
+            echo "$TITAN_WASI_SDK_SHA256  $archive" | sha256sum -c --strict -
+            rm -rf "$WASI_SDK_PATH" && mkdir -p "$WASI_SDK_PATH"
+            tar -xzf "$archive" -C "$WASI_SDK_PATH" --strip-components=1
+          fi
+          if [ ! -x "$BINARYEN_ROOT/bin/wasm-opt" ]; then
+            archive="$RUNNER_TEMP/binaryen.tar.gz"
+            curl -fsSL -o "$archive" \
+              "https://github.com/WebAssembly/binaryen/releases/download/version_${TITAN_BINARYEN_VERSION}/binaryen-version_${TITAN_BINARYEN_VERSION}-x86_64-linux.tar.gz"
+            echo "$TITAN_BINARYEN_SHA256  $archive" | sha256sum -c --strict -
+            rm -rf "$BINARYEN_ROOT" && mkdir -p "$BINARYEN_ROOT"
+            tar -xzf "$archive" -C "$BINARYEN_ROOT" --strip-components=1 \
+              "binaryen-version_${TITAN_BINARYEN_VERSION}/bin/wasm-opt"
+          fi
+          echo "WASM_OPT=$BINARYEN_ROOT/bin/wasm-opt" >> "$GITHUB_ENV"
+          echo "$BINARYEN_ROOT/bin" >> "$GITHUB_PATH"
+
+      - name: Run dual-host strict compiler lint and zero-drop partition check
+        run: |
+          set -euo pipefail
+          make compiler-lint PREFIX="$PREFIX"
+          make compiler-browser-lint PREFIX="$PREFIX"
+          make compiler-test-inventory PREFIX="$PREFIX"
+
+      - name: Run portable native and browser JSPI compiler tests (exact-ID parity)
+        run: |
+          set -euo pipefail
+          make compiler-test PREFIX="$PREFIX"
+          make compiler-browser-test PREFIX="$PREFIX"
+
+  test-linux-compiler-host:
+    name: Compiler POSIX, Linux-host, FFI/bridge, and runtime checks (Linux x64)
+    needs: [bootstrap-seed, build-sdk]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
@@ -332,21 +421,12 @@ jobs:
           echo "WASM_OPT=$BINARYEN_ROOT/bin/wasm-opt" >> "$GITHUB_ENV"
           echo "$BINARYEN_ROOT/bin" >> "$GITHUB_PATH"
 
-      - name: Run dual-host strict compiler lint and zero-drop partition check
+      - name: Run POSIX, Linux-host, and FFI/bridge compiler tests
         run: |
           set -euo pipefail
-          make compiler-lint PREFIX="$PREFIX"
-          make compiler-browser-lint PREFIX="$PREFIX"
-          make compiler-test-inventory PREFIX="$PREFIX"
-
-      - name: Run portable, POSIX, Linux-host, FFI/bridge, and browser JSPI compiler tests
-        run: |
-          set -euo pipefail
-          make compiler-test PREFIX="$PREFIX"
           make compiler-posix-test PREFIX="$PREFIX"
           make compiler-host-test PREFIX="$PREFIX" DISTFILES="$DISTFILES"
           make compiler-ffi-test PREFIX="$PREFIX"
-          make compiler-browser-test PREFIX="$PREFIX"
 
       - name: Run ABI 3 C runtime, reflection, target-pack, and Clang bridge verifiers
         run: |
@@ -663,7 +743,7 @@ jobs:
           test -s out/coverage/report/coverage.info
 
   browser-gate:
-    name: Browser stdlib, loader/runner/VFS fixtures, and browser compiler gates
+    name: Browser stdlib and loader/runner/VFS fixtures
     needs: [bootstrap-seed, build-sdk]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -897,6 +977,154 @@ jobs:
           TITAN_BROWSER_TRACE_LIFECYCLE_IMAGE="$trace_out/lifecycle.wasm" \
           TITAN_BROWSER_TRACE_FILTER_IMAGE="$trace_out/filter.wasm" \
             node --test spec/browser/trace-adapter.test.mjs
+
+  test-linux-browser-gates:
+    name: Browser-SDK, WASI, DTS, minicoro, and TCQ6 compiler gates
+    needs: [build-sdk]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-abi3-sdk
+          path: ${{ runner.temp }}
+
+      - name: Extract Linux ABI 3 SDK with executable modes preserved
+        run: |
+          set -euo pipefail
+          rm -rf "$PREFIX" && mkdir -p "$PREFIX"
+          tar -xzf "$RUNNER_TEMP/linux-abi3-sdk.tar.gz" -C "$PREFIX"
+          test -x "$PREFIX/bin/titanc" && test -x "$PREFIX/lib/titan-browser/0.7/titan-browser-run"
+          echo "$PREFIX/bin" >> "$GITHUB_PATH"
+
+      - name: Install Clang/LLVM 23, libclang-cpp, and OpenSSL
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates curl gnupg lsb-release libssl-dev make git
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-23.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-23 lld-23 llvm-23 llvm-23-dev libclang-23-dev libclang-cpp23-dev
+          for tool in clang clang++ ld.lld llvm-ar llvm-ranlib llvm-nm llvm-objcopy llvm-objdump llvm-readelf llvm-dwarfdump llvm-dlltool llvm-config; do
+            sudo ln -sf "/usr/bin/${tool}-23" "/usr/local/bin/${tool}"
+          done
+
+      - name: Restore Chrome for Testing headless shell ${{ env.TITAN_CHROME_VERSION }}
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.TITAN_CHROME_ROOT }}
+          key: ubuntu-24.04-${{ runner.arch }}-chrome-headless-shell-${{ env.TITAN_CHROME_VERSION }}-${{ env.TITAN_CHROME_SHA256 }}-v1
+
+      - name: Install Chrome for Testing headless shell ${{ env.TITAN_CHROME_VERSION }}
+        run: |
+          set -euo pipefail
+          chrome="$TITAN_CHROME_ROOT/chrome-headless-shell-linux64/chrome-headless-shell"
+          if [ ! -x "$chrome" ]; then
+            archive="$RUNNER_TEMP/chrome-headless-shell-$TITAN_CHROME_VERSION.zip"
+            curl -fsSL -o "$archive" \
+              "https://storage.googleapis.com/chrome-for-testing-public/$TITAN_CHROME_VERSION/linux64/chrome-headless-shell-linux64.zip"
+            echo "$TITAN_CHROME_SHA256  $archive" | sha256sum -c --strict -
+            rm -rf "$TITAN_CHROME_ROOT"
+            mkdir -p "$TITAN_CHROME_ROOT"
+            "$PREFIX/bin/lua" -E scripts/browser_extract_zip.lua "$archive" "$TITAN_CHROME_ROOT"
+            rm -f "$archive"
+          fi
+          test -x "$chrome"
+          if ldd "$chrome" | grep -q "not found"; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends \
+              libnss3 libnspr4 libatk1.0-0t64 libatk-bridge2.0-0t64 \
+              libatspi2.0-0t64 libcups2t64 libdrm2 libxkbcommon0 \
+              libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 \
+              libpango-1.0-0 libcairo2 libasound2t64 libxshmfence1 \
+              fonts-liberation
+          fi
+          if ldd "$chrome" | grep -q "not found"; then
+            ldd "$chrome" | grep "not found" >&2
+            exit 1
+          fi
+          echo "TITAN_CHROME=$chrome" >> "$GITHUB_ENV"
+          "$chrome" --version
+
+      - name: Allow Chrome's user-namespace sandbox on the CI host
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/browser-chrome-sandbox.log"
+          key=kernel.apparmor_restrict_unprivileged_userns
+          : > "$log"
+          { df -h /dev/shm || true; } | tee -a "$log"
+          clone=/proc/sys/kernel/unprivileged_userns_clone
+          if [ -r "$clone" ]; then
+            echo "unprivileged_userns_clone: $(cat "$clone")" | tee -a "$log"
+          else
+            echo "unprivileged_userns_clone: absent" | tee -a "$log"
+          fi
+          state=$(sysctl -n "$key" 2>/dev/null || true)
+          if [ -z "$state" ]; then
+            echo "$key: absent (host does not restrict unprivileged user namespaces)" | tee -a "$log"
+          else
+            echo "$key: $state before" | tee -a "$log"
+            if [ "$state" != "0" ]; then
+              sudo sysctl -w "$key=0" | tee -a "$log"
+              state=$(sysctl -n "$key")
+              echo "$key: $state after" | tee -a "$log"
+              if [ "$state" != "0" ]; then
+                echo "cannot relax $key; Chrome's sandbox cannot start" >&2
+                exit 1
+              fi
+            fi
+          fi
+          profile=$(mktemp -d "$RUNNER_TEMP/chrome-sandbox-check.XXXXXX")
+          trap 'rm -rf "$profile"' EXIT
+          "$TITAN_CHROME" --headless --disable-gpu --no-first-run \
+            --no-default-browser-check --user-data-dir="$profile" \
+            --dump-dom 'data:text/html,<p id=sandbox>ok</p>' \
+            2>&1 | tee -a "$log"
+          grep -q 'id="sandbox"' "$log"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.TITAN_NODE_VERSION }}
+
+      - name: Restore wasi-sdk 34 and Binaryen 133
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.WASI_SDK_PATH }}
+            ${{ env.BINARYEN_ROOT }}
+          key: ubuntu-24.04-${{ runner.arch }}-wasi-${{ env.TITAN_WASI_SDK_SHA256 }}-bin-${{ env.TITAN_BINARYEN_SHA256 }}
+
+      - name: Install verified wasi-sdk 34 and Binaryen 133 on cache miss (keep host clang first on PATH)
+        run: |
+          set -euo pipefail
+          if [ ! -x "$WASI_SDK_PATH/bin/clang" ]; then
+            archive="$RUNNER_TEMP/wasi-sdk.tar.gz"
+            curl -fsSL -o "$archive" \
+              "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${TITAN_WASI_SDK_VERSION%%.*}/wasi-sdk-${TITAN_WASI_SDK_VERSION}-x86_64-linux.tar.gz"
+            echo "$TITAN_WASI_SDK_SHA256  $archive" | sha256sum -c --strict -
+            rm -rf "$WASI_SDK_PATH" && mkdir -p "$WASI_SDK_PATH"
+            tar -xzf "$archive" -C "$WASI_SDK_PATH" --strip-components=1
+          fi
+          if [ ! -x "$BINARYEN_ROOT/bin/wasm-opt" ]; then
+            archive="$RUNNER_TEMP/binaryen.tar.gz"
+            curl -fsSL -o "$archive" \
+              "https://github.com/WebAssembly/binaryen/releases/download/version_${TITAN_BINARYEN_VERSION}/binaryen-version_${TITAN_BINARYEN_VERSION}-x86_64-linux.tar.gz"
+            echo "$TITAN_BINARYEN_SHA256  $archive" | sha256sum -c --strict -
+            rm -rf "$BINARYEN_ROOT" && mkdir -p "$BINARYEN_ROOT"
+            tar -xzf "$archive" -C "$BINARYEN_ROOT" --strip-components=1 \
+              "binaryen-version_${TITAN_BINARYEN_VERSION}/bin/wasm-opt"
+          fi
+          echo "WASM_OPT=$BINARYEN_ROOT/bin/wasm-opt" >> "$GITHUB_ENV"
+          echo "$BINARYEN_ROOT/bin" >> "$GITHUB_PATH"
 
       - name: Run browser-SDK, WASI, DTS, minicoro, and TCQ6 compiler gates
         run: |

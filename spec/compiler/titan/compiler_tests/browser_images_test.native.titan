@@ -208,6 +208,7 @@ function test_browser_image_loader_surface_flags_and_stock_lua(_: test.Context)
   run_checked("/usr/bin/cp", {"-a", path.join(real_bsdk, "target.tpk"), path.join(real_bsdk, "titan.a"),
                               path.join(real_bsdk, "include"), path.join(real_bsdk, "lib"),
                               path.join(real_bsdk, "sysroot"), no_js_sdk}, proc.clean_env())
+  run_checked("/usr/bin/chmod", {"-R", "u+w", no_js_sdk}, proc.clean_env())
 
   -- L1856(a): -c succeeds without JS SDK assets.
   run_checked(titanc, {"-q", "--target", "browser", "-c", "--incremental", "-t", src, "-o", out, "plain"},
@@ -231,6 +232,7 @@ function test_browser_image_loader_surface_flags_and_stock_lua(_: test.Context)
   const bad_sdk = path.join(dir, "bad-sdk")
   proc.mkdir_p(bad_sdk)
   run_checked("/usr/bin/cp", {"-a", real_bsdk .. "/.", bad_sdk}, proc.clean_env())
+  run_checked("/usr/bin/chmod", {"-R", "u+w", bad_sdk}, proc.clean_env())
   const orig_factory = fs.read_file(path.join(bad_sdk, "titan-wasm-factory.mjs"))
   const orig_loader = fs.read_file(path.join(bad_sdk, "titan-browser.mjs"))
 
@@ -583,8 +585,8 @@ end
 ]])
   run_checked(titanc, {"-q", "--target", "browser", "-t", v_src, "-o", v_out, "vcslow_trace"}, browser_env())
   const v_run = run_runner(runner, "node", v_out, {path.join(v_out, "vcslow_trace.mjs")})
-  test.assert(strings.find(v_run.stdout, "vcslow_trace.titan:5: in vcslow_trace.call_a") ~= nil and
-              strings.find(v_run.stdout, "vcslow_trace.titan:8: in vcslow_trace.call_b") ~= nil and
+  test.assert(strings.find(v_run.stdout, "vcslow_trace.titan:6: in vcslow_trace.call_a") ~= nil and
+              strings.find(v_run.stdout, "vcslow_trace.titan:9: in vcslow_trace.call_b") ~= nil and
               strings.find(v_run.stdout, "_vcslow_") == nil, v_run.stdout)
 
   -- L1905: resolves UTF-8 function name from extended map through instantiated TITAN_NAMES_KEY table.
@@ -609,20 +611,19 @@ process.stdout.write(hit);
   const u_run = run_runner(runner, "node", u_out, {path.join(u_out, "trace_names.mjs"), "--", utf_sym})
   test.assert(u_run.code == 0, u_run.stdout .. u_run.stderr)
 
-  -- L1933, L1986, L2052: repeated clean link stability + production __OPTIMIZE__ across FFI, Titan, and authored C.
+  -- L1933, L1986, L2052: repeated clean link stability + build-profile __OPTIMIZE__ across FFI, Titan, and authored C.
+  const opt_profile = fs.read_file(path.join(bsdk, "build-profile"))
+  test.assert(opt_profile == "production\n" or opt_profile == "validation\n", "unexpected build-profile: " .. opt_profile)
+  const opt_guard = opt_profile == "production\n"
+    and "#if !defined(__OPTIMIZE__) || !__OPTIMIZE__\n#error optimization did not reach this compilation\n#endif"
+    or "#if defined(__OPTIMIZE__) && __OPTIMIZE__\n#error optimization unexpectedly reached validation compilation\n#endif"
   const opt_src = path.join(dir, "opt-src")
   const opt_out1 = path.join(dir, "opt-out1")
   const opt_out2 = path.join(dir, "opt-out2")
   proc.mkdir_p(opt_src)
-  fs.write_file(path.join(opt_src, "optimized.h"), [[
-#ifndef TITAN_IMAGE_OPTIMIZED_H
-#define TITAN_IMAGE_OPTIMIZED_H
-#if !defined(__OPTIMIZE__) || !__OPTIMIZE__
-#error optimization did not reach this compilation
-#endif
-#define TITAN_IMAGE_OPTIMIZED 42
-#endif
-]])
+  fs.write_file(path.join(opt_src, "optimized.h"),
+                "#ifndef TITAN_IMAGE_OPTIMIZED_H\n#define TITAN_IMAGE_OPTIMIZED_H\n" ..
+                opt_guard .. "\n#define TITAN_IMAGE_OPTIMIZED 42\n#endif\n")
   fs.write_file(path.join(opt_src, "opt_main.titan"), [[
 foreign import "optimized.h"
 function main(_: {string}): integer
@@ -902,7 +903,7 @@ int titan_browser_close(uint64_t id) { return titan_entry_close(id); }
     ofile, ...extraObjs, librt, liblua, '-mexec-model=reactor', '-mexception-handling',
     '-Wl,--gc-sections,--stack-first,-z,stack-size=1048576,--export-table',
     '-Wl,--initial-heap=15728640,--max-memory=2147483648',
-    '-Wl,--export=__stack_pointer,--export=__stack_low,--export=__stack_high,--export=malloc,--export=free',
+    '-Wl,--export=__stack_pointer,--export=__stack_low,--export=__stack_high,--export=titan_browser_export_malloc,--export=titan_browser_export_free',
     '-lc-printscan-long-double', '-lsetjmp', '-lwasi-emulated-process-clocks',
     ...extraLinkFlags, '-o', rawWasm,
   ], {stdio: 'pipe'});

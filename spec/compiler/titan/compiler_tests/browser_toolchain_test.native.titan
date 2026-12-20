@@ -362,13 +362,10 @@ function main(_: {string}): integer
   const p = ffi.WASM_POS as integer
   const u32 = ffi.WASM_U32 as integer
   const sz = ffi.wasm_u64_enum_size() as integer
-  const raw_max = ffi.wasm_u64_enum_max()
-  const is_max = ffi.wasm_u64_enum_is_max(raw_max) as integer
   if s ~= -1 then return 11 end
   if p ~= 1 then return 12 end
   if u32 ~= 4294967295 then return 13 end
   if sz ~= 8 then return 14 end
-  if is_max ~= 1 then return 15 end
   return 37
 end
 ]])
@@ -382,7 +379,7 @@ end
   const run_res = proc.spawn_capture(runner, {"--engine", "node", mjs}, env, dir)
   test.assert(run_res.code == 37, "expected 37 got " .. run_res.code .. ": " .. run_res.stdout .. run_res.stderr)
 
-  -- Also verify wasm32 rejects out-of-range u64 enumerator conversion cleanly at runtime
+  -- Also verify wasm32 rejects out-of-range u64 enumerator and wide enum type at compile time
   -- (proving WASM_U64 materialized 18446744073709551615ULL rather than truncating to 32-bit -1).
   fs.write_file(path.join(src_dir, "bad_enum.titan"), [[
 foreign import "wasm_enums.h"
@@ -390,12 +387,26 @@ function main(_: {string}): integer
   return ffi.WASM_U64 as integer
 end
 ]])
-  const bad_mjs = path.join(dir, "out_bad", "bad.mjs")
-  run_checked(path.join(ap, "bin", "titanc"), {
+  const bad_res = proc.spawn_capture(path.join(ap, "bin", "titanc"), {
     "-q", "-T", "browser", "--no-source-records", "-t", src_dir, "-o", path.join(dir, "out_bad"),
-    "--exe", bad_mjs, "bad_enum",
+    "--exe", path.join(dir, "out_bad", "bad.mjs"), "bad_enum",
   }, env, dir)
-  const bad_run = proc.spawn_capture(runner, {"--engine", "node", bad_mjs}, env, dir)
-  const bad_msg = bad_run.stdout .. bad_run.stderr
-  test.assert(bad_run.code ~= 0 and strings.find(bad_msg, "outside the range of integer") ~= nil, bad_msg)
+  const bad_msg = bad_res.stdout .. bad_res.stderr
+  test.assert(bad_res.code ~= 0 and strings.find(bad_msg, "C enumerator 'WASM_U64' is outside the range of lua_Integer") ~= nil, bad_msg)
+
+  fs.write_file(path.join(src_dir, "bad_enum_type.titan"), [[
+foreign import "wasm_enums.h"
+function main(_: {string}): integer
+  const raw_max = ffi.wasm_u64_enum_max()
+  return ffi.wasm_u64_enum_is_max(raw_max) as integer
+end
+]])
+  const bad_type_res = proc.spawn_capture(path.join(ap, "bin", "titanc"), {
+    "-q", "-T", "browser", "--no-source-records", "-t", src_dir, "-o", path.join(dir, "out_bad_type"),
+    "--exe", path.join(dir, "out_bad_type", "bad.mjs"), "bad_enum_type",
+  }, env, dir)
+  const bad_type_msg = bad_type_res.stdout .. bad_type_res.stderr
+  test.assert(bad_type_res.code ~= 0 and
+              strings.find(bad_type_msg, "C enum type 'foreign wasm_u64_enum' has no compiler-selected carrier whose full range fits in lua_Integer") ~= nil,
+              bad_type_msg)
 end
