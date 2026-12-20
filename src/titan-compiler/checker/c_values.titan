@@ -93,17 +93,23 @@ local function State:c_field(layout: cmodel.CRecordLayout, ty: cmodel.CType,
   return nil
 end
 
+-- Why a place cannot be written, or lend a mutable address when `address`
+-- (the sink suffix of the diagnostic) is given.
+local record CFault
+  const label: string
+  const message: string
+end
+
 -- A pointer starts a new storage chain: the pointed qualifiers matter,
 -- but constness of the pointer's own binding or containing field does not.
--- `address`, when given, marks a mutable address and is the sink suffix of
--- its diagnostic.
-local function State:check_c_receiver(base: Expression, at: source.Span, address: string?)
+local function State:c_receiver_fault(base: Expression, address: string?): CFault?
   local raw? = as_foreign(base.ty)
   case base.ty when owned(storage) then raw = storage end
   const pointed? = pointer_item(raw)
-  if not pointed then self:check_c_storage(base, at, address); return end
+  if not pointed then return self:c_storage_fault(base, address) end
   const _, readonly = cmodel.normalized(pointed)
-  if readonly then self:problem(at, "ConstCField", "cannot modify a const C object") end
+  if readonly then return CFault("ConstCField", "cannot modify a const C object") end
+  return nil
 end
 
 -- Clang reports a C array as a nonmodifiable lvalue because it cannot be
@@ -127,7 +133,7 @@ end
 
 -- A by-value member read drops its top-level qualifiers. For a write or a
 -- writable borrow, walk the actual places back to the storage declaration.
-local function State:check_c_storage(expr: Expression, at: source.Span, address: string?)
+local function State:c_storage_fault(expr: Expression, address: string?): CFault?
   case expr.kind
   when read(place) then
     case place
@@ -136,49 +142,54 @@ local function State:check_c_storage(expr: Expression, at: source.Span, address:
       when foreign(ty) then
         const _, immutable = cmodel.normalized(ty)
         if address and binding.is_const then
-          self:problem(at, "ConstCField", "cannot take a mutable C address of inline storage from const local '" ..
-                       binding.name .. "'" .. address)
+          return CFault("ConstCField", "cannot take a mutable C address of inline storage from const local '" ..
+                        binding.name .. "'" .. address)
         elseif immutable or binding.is_const then
-          self:problem(at, "ConstCField", "cannot mutate inline C storage of const local '" .. binding.name .. "'")
+          return CFault("ConstCField", "cannot mutate inline C storage of const local '" .. binding.name .. "'")
         end
-        return
+        return nil
       end
     when c_index(base, _, element, bounds) then
       const _, immutable = cmodel.normalized(element)
-      if immutable then self:problem(at, "ConstCElement", "cannot assign to a const C element")
-      else
-        case bounds
-        when fixed() then self:check_c_storage(base, at, address)
-        when flexible() then self:check_c_storage(base, at, address)
-        end
+      if immutable then return CFault("ConstCElement", "cannot assign to a const C element") end
+      case bounds
+      when fixed() then return self:c_storage_fault(base, address)
+      when flexible() then return self:c_storage_fault(base, address)
       end
-      return
+      return nil
     when c_value(declaration) then
       case declaration.category
       when lvalue(readonly) then
         if c_object_readonly(declaration.ty, readonly) then
-          self:problem(at, "ConstCField", "cannot mutate inline storage of a const C object")
+          return CFault("ConstCField", "cannot mutate inline storage of a const C object")
         end
-        return
+        return nil
       when rvalue() then
         if not address then
-          self:problem(at, "ReadonlyCValue", "cannot assign to C macro constant '" .. declaration.origin.name .. "'")
-          return
+          return CFault("ReadonlyCValue", "cannot assign to C macro constant '" .. declaration.origin.name .. "'")
         end
       end
     when c_field(base, field) then
       const _, immutable = cmodel.normalized(field.ty)
-      if immutable then self:problem(at, "ConstCField", "cannot assign to const C field '" .. field.name .. "'")
-      else self:check_c_receiver(base, at, address) end
-      return
+      if immutable then return CFault("ConstCField", "cannot assign to const C field '" .. field.name .. "'") end
+      return self:c_receiver_fault(base, address)
     end
   end
   if struct_literal(expr) then
-    self:problem(at, "TemporaryCField", "a C struct literal is a temporary; bind it to a local to assign its members")
-    return
+    return CFault("TemporaryCField", "a C struct literal is a temporary; bind it to a local to assign its members")
   end
-  self:problem(at, "TemporaryCField", "C assignment receiver must have persistent storage; expression of type '" ..
-               expr.ty:display() .. "' is a by-value C aggregate")
+  return CFault("TemporaryCField", "C assignment receiver must have persistent storage; expression of type '" ..
+                expr.ty:display() .. "' is a by-value C aggregate")
+end
+
+local function State:check_c_receiver(base: Expression, at: source.Span, address: string?)
+  const fault? = self:c_receiver_fault(base, address)
+  if fault then self:problem(at, fault.label, fault.message) end
+end
+
+local function State:check_c_storage(expr: Expression, at: source.Span, address: string?)
+  const fault? = self:c_storage_fault(expr, address)
+  if fault then self:problem(at, fault.label, fault.message) end
 end
 
 local function Frame:c_member(base: Expression, ty: cmodel.CType, name: syntax.Identifier, write: boolean): Access?

@@ -2,6 +2,7 @@
 local lua = import "lua"
 local test = import "test"
 local _alloc_199 = import "compiler_tests.execution.cffi_alloc_199"
+local _alloc_28 = import "compiler_tests.execution.cffi_alloc_28"
 local _alloc_286 = import "compiler_tests.execution.cffi_alloc_286"
 local _alloc_386 = import "compiler_tests.execution.cffi_alloc_386"
 local _alloc_415 = import "compiler_tests.execution.cffi_alloc_415"
@@ -9,6 +10,18 @@ local _alloc_415 = import "compiler_tests.execution.cffi_alloc_415"
 local function run(script: string)
   const chunk = lua.load(script, "=cffi_alloc_test", nil)
   chunk()
+end
+
+-- S0 c_ffi_allocation_constructors_spec.lua@28: constructor-selected C allocation code generation uses automatic objects and arrays and copies them into owners
+function test_uses_automatic_objects_and_arrays_and_copies_them_into_owners(_: test.Context)
+  run([[
+local test = require "compiler_tests.execution.cffi_alloc_28"
+local ok, err = pcall(function()
+assert(test.exercise() == 27)
+assert(test.nested_arrays() == 30)
+end)
+assert(ok, err)
+]])
 end
 
 -- S0 c_ffi_allocation_constructors_spec.lua@199: constructor-selected C allocation code generation keeps automatic pointer-view slots live through captured and deferred use

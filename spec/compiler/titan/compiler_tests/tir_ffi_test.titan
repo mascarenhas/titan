@@ -1117,6 +1117,32 @@ function use(): integer
 end]]).ordered[1])
 end
 
+-- A value or a fixed array is copied as it is read.
+function test_owned_copies(_: test.Context)
+  const fn = verified(graph([[foreign import "owned_copies.h"
+function use(): integer
+  local pair = foreign oc_pair.new()
+  local pairs = foreign oc_pair.new_array(2)
+  local a: owned *oc_pair = pair
+  local b: owned oc_pair[] = pairs
+  return #b + a.left as integer
+end]]).ordered[1]).functions[1]
+  -- The copy allocates, so it ends its block with an exceptional edge.
+  const sources: {string} = {}
+  const counts: {integer} = {}
+  for i = 1, #fn.blocks do
+    case fn.blocks[i]:body().terminator when invoke(op) then
+      case op when own_c(input, count) then
+        const n = #sources + 1
+        sources[n], counts[n] = input.ty:display(), count or 0
+      end
+    end
+  end
+  test.assert(#sources == 2)
+  test.assert(sources[1] == "foreign oc_pair" and counts[1] == 0)
+  test.assert(sources[2] == "foreign oc_pair[2]" and counts[2] == 2)
+end
+
 function test_variadic_witness(_: test.Context)
   const ir = program([[function f(): integer
   local p = foreign Packed { tag=9, count=52 }

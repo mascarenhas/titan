@@ -420,6 +420,9 @@ union Op
   c_bytes(input: Def, count: Def?, test_only: boolean)
   borrow(owner: Def, target: cmodel.CType)
   allocate_c(payload: cmodel.CType, count: Def?, storage: types.CStorage)
+  -- A fresh owner holding a copy of a C value or fixed array, or of an
+  -- automatic object's flexible member through its address.
+  own_c(input: Def, count: integer?)
   -- Preflight only. This descriptor is confined to one construction; no C
   -- object or raw backing is materialized before its final nominal owner.
   inline_storage(payload: cmodel.CType, count: Def?, storage: types.CStorage, previous: Def?,

@@ -805,14 +805,21 @@ variably extended `T` objects.
 
 ### Copies to owners
 
-`types.coercion` has two narrow directional operations: `c_automatic_to_owned`
-for a matching struct or union and `c_automatic_array_to_owned` for a matching
-fixed array. `coder/values.lua` validates the exact plan; `coder/calls.lua`
-materializes the source once, allocates and stack-roots the owner, copies the
-complete object representation, and only then publishes the owner. A FAM source
-is recognized from its declaration plan, so the copy uses the full extended
-backing and reproduces the logical-count user value. These are allocating
-direct coercions, not structural subtyping or lifted conversions.
+`State:owned_copy` (`checker/c_memory.titan`) runs in `State:adjust` before
+ordinary matching. It turns a struct or union value whose normalized type is
+the owner's payload into `ExpressionKind.own_c(input, nil)`, and a fixed
+`T[N]` array into `own_c(input, N)` for an `owned T[]`. A read of an automatic
+flexible-member local carries its literal count from `flexible_counts`. These
+are allocating direct conversions, not structural subtyping or lifted
+conversions, so an Option or a multiple-result projection does not copy.
+
+Lowering (`Builder:copy_source`) reads a value or fixed array as `c_bytes`
+does, but takes the local's storage address for a counted flexible source,
+because a by-value read holds only the fixed part. `tir.Op.own_c` is a
+construction: `Graph:owned_copy` checks the payload, the extent, or the
+flexible member and its address, and `Flow:own_c` allocates the owner with
+`titan_owned_new`, which stores the count user value, then copies `sizeof T`,
+`count * sizeof E`, or `max(sizeof T, offsetof + count * sizeof E)` bytes.
 
 ### Longjmp-safe aggregate spills
 

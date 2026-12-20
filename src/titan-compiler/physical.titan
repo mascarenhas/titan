@@ -194,6 +194,7 @@ local function output_rep(op: tir.Op, span: source.Span): abi.Rep?
   when c_load() then
   when c_store() then
   when allocate_c() then
+  when own_c() then
   when root_clear() then
   when keep_alive() then
   when c_read() then
@@ -315,6 +316,7 @@ local function Graph:declare(block: tir.Block, body: tir.Body)
     when array_get() then
     when gc_poll() then
     when allocate_c() then
+    when own_c() then
     when inline_storage() then
     when c_index() then
     when scope_publish() then
@@ -858,6 +860,7 @@ local function Graph:operation(op: tir.Op): tir.Op
   when c_bytes(input, count, test) then return tir.Op.c_bytes(self.defs[input], count and self.defs[count], test)
   when borrow(owner, ty) then return tir.Op.borrow(self.defs[owner], ty)
   when allocate_c(ty, count, storage) then return tir.Op.allocate_c(ty, count and self.defs[count], storage)
+  when own_c(input, count) then return tir.Op.own_c(self.defs[input], count)
   when inline_storage(ty, count, storage, previous, owner, tag) then
     return tir.Op.inline_storage(ty, count and self.defs[count], storage, previous and self.defs[previous], owner, tag)
   when root_clear(slot) then return tir.Op.root_clear(self.storage[slot])

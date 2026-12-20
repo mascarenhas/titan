@@ -176,6 +176,7 @@ function effects(op: Op): abi.Effects
   when inline_storage() then return guard
   when allocate_c(_, _, storage) then
     case storage when owned() then return construction else return write end
+  when own_c() then return construction
   when c_storage() then return read
   when c_subarray() then return read
   when c_index() then return guard

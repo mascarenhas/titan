@@ -216,6 +216,7 @@ local function Graph:operation(op: tir.Op, outputs: const {tir.Def}, span: sourc
   when inline_storage(payload, count, storage, previous, owner, variant) then
     self:inline_storage(payload, count, storage, previous, owner, variant, single(outputs, span), span)
   when allocate_c(payload, count, storage) then self:allocation_plan(payload, count, storage, outputs, span)
+  when own_c(input, count) then self:owned_copy(input, count, outputs, span)
   when c_storage(home, path) then
     self:home(home, false)
     self:array_storage(home.ty, path, outputs, span)

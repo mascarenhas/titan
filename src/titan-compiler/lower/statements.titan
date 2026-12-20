@@ -56,7 +56,10 @@ local function Builder:read(plan: checker.PlacePlan, ty: types.Type, span: sourc
       const owner = self:expression(receiver)
       const address = self:dereference(owner, pointee, receiver.span)
       const result = self:define(tir.Op.c_member(address, field), ty, span)
-      self:keep_owner(address, span)
+      -- A flexible member is storage inside the owner, not a loaded value:
+      -- the owner lives as long as the view does.
+      if not field.is_flexible then self:keep_owner(address, span)
+      elseif self.borrows and self.borrows[address] then self:companion(result, self.borrows[address]) end
       return result
     end
     if storage_item(receiver.ty) then

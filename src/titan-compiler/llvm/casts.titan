@@ -220,8 +220,10 @@ local function Numeric:c_constant(value: types.Constant, target: types.Type, spa
   when nil_value() then return image:none()
   when boolean(b) then return image:int(flag(b))
   when integer(n) then
+    -- The checker typed the constant by C99 rules, so its type holds it:
+    -- convert its 64 bits as a C integer, with no range check.
     const bits = image:constant(i64, strings.pack("<i8", n))
-    return self:to_c(types.Type.integer(), bits, ct, span)
+    return self:to_c(types.Type.foreign(cmodel.CType.integer(5, 64, true)), bits, ct, span)
   when float(n) then return self:to_c(types.Type.float(), image:constant(f64, strings.pack("<d", n)), ct, span)
   else raise located(span, "unsupported C literal") end
 end

@@ -344,33 +344,30 @@ local function State:visible_pointee(input: Expression, pointer: cmodel.CType?, 
   return true
 end
 
--- The C99 type of a numeral written beside a C arithmetic operand, through
--- any `-` and `~` around it. The second result says the operand is such a
--- numeral; a numeral that has no C type was reported.
-local function Frame:literal_operand(expr: syntax.Expr): (cmodel.CType?, boolean)
+-- A numeral, possibly signed, complemented or parenthesized.
+local function numeral(expr: syntax.Expr): boolean
   case expr.kind
   when literal(item) then
-    case item
-    when integer(_, spelling) then return self.state:numeral_type(expr.span, spelling), true
-    when float(_, spelling) then
-      if integer_token(spelling) then return self.state:numeral_type(expr.span, spelling), true end
-      return cmodel.CType.floating(cmodel.FloatKind.f64()), true
-    end
+    case item when integer() then return true when float() then return true end
   when unary(op, operand) then
-    local complement = false
-    case op when negate() then complement = false when bit_not() then complement = true else return nil, false end
-    const ty?, literal = self:literal_operand(operand)
-    if not literal or not ty then return nil, literal end
-    if complement and not c_integral(ty) then
-      self.state:problem(expr.span, "COperator", "C unary operator '~' requires a C integer operand, not '" ..
-                         types.Type.foreign(ty):display() .. "'")
-      return nil, true
-    end
-    if c_integral(ty) then return self.state:promote(ty, expr.span), true end
-    return ty, true
-  when group(inner) then return self:literal_operand(inner)
+    case op when negate() then return numeral(operand) when bit_not() then return numeral(operand) end
+  when group(inner) then return numeral(inner)
   end
-  return nil, false
+  return false
+end
+
+-- A numeral written beside a C arithmetic operand is checked as raw C checks
+-- it: each literal takes its C99 type, and each sign or complement promotes
+-- and computes in C.
+local function Frame:c_numeral(expr: syntax.Expr): Expression?
+  case expr.kind
+  when literal(item) then return self:raw_literal(expr.span, item)
+  when unary(op, operand, token) then
+    const input? = self:c_numeral(operand)
+    if input then return self.state:unary(expr.span, op, input, token) end
+  when group(inner) then return self:c_numeral(inner)
+  end
+  return nil
 end
 
 local function literal_operator(op: syntax.BinaryOp): boolean
@@ -385,20 +382,14 @@ local function Frame:c_binary(span: source.Span, left: syntax.Expr, op: syntax.B
   -- An ordinary Titan numeral beside a C number is written C: it takes its own
   -- C type first, and the usual conversions then apply with C semantics.
   if literal_operator(op) then
-    if l and arithmetic_kind(operand_kind(l, x)) and not as_foreign(y) then
-      const ty?, literal = self:literal_operand(right)
-      if literal then
-        if not ty then return nil end
-        b = as_c(b, ty)
-        r, y = ty, b.ty
-      end
-    elseif r and arithmetic_kind(operand_kind(r, y)) and not as_foreign(x) then
-      const ty?, literal = self:literal_operand(left)
-      if literal then
-        if not ty then return nil end
-        a = as_c(a, ty)
-        l, x = ty, a.ty
-      end
+    if l and arithmetic_kind(operand_kind(l, x)) and not as_foreign(y) and numeral(right) then
+      const c? = self:c_numeral(right)
+      if not c then return nil end
+      b, r, y = c, self.state:operand_type(c), c.ty
+    elseif r and arithmetic_kind(operand_kind(r, y)) and not as_foreign(x) and numeral(left) then
+      const c? = self:c_numeral(left)
+      if not c then return nil end
+      a, l, x = c, self.state:operand_type(c), c.ty
     end
   end
   const left_kind, right_kind = operand_kind(l, x), operand_kind(r, y)

@@ -1,0 +1,41 @@
+-- A view into an owner's flexible member keeps that owner alive while the
+-- view is in use: bound to a local, cast, or passed to C.
+foreign import "owner_lifetimes.h"
+local gc = import "gc"
+local iteration = import "iteration"
+
+-- Owners made so far, keyed weakly.
+local const live: {value: value} = {}
+
+local function make_flex(tag: integer): owned *ol_flex
+  gc.ephemeron(live)
+  const flex: owned *ol_flex = foreign ol_flex.new(4)
+  ffi.ol_init(flex, tag)
+  live[flex as value] = tag
+  return flex
+end
+
+-- How many owners survive a full collection.
+function settle(): integer
+  gc.collect()
+  gc.collect()
+  local count = 0
+  for _ in iteration.pairs(live) do count = count + 1 end
+  return count
+end
+
+function bound_view(): (integer, integer)
+  local items: foreign *int = make_flex(5).items
+  const during = settle()
+  return during, items[0] as integer
+end
+
+function cast_view(): (integer, integer)
+  local items = make_flex(6).items as foreign *int
+  const during = settle()
+  return during, items[0] as integer
+end
+
+function call_view(): integer
+  return ffi.ol_read(make_flex(7).items, settle()) as integer
+end

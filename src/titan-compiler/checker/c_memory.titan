@@ -228,6 +228,36 @@ local function State:flexible(expr: Expression): (cmodel.CField?, Expression?, i
   return nil, nil, nil
 end
 
+-- An owner sink copies a C struct or union value, or a fixed C array of its
+-- element type, into fresh owned storage. An automatic local copies its
+-- flexible member with the literal count it was allocated with.
+local function State:owned_copy(expr: Expression, to: types.Type): Expression?
+  case to when owned(storage) then
+    case expr.ty when foreign(raw) then
+      const source = cmodel.normalized(raw)
+      case cmodel.normalized(storage)
+      when pointer(item) then
+        case source when tag(_, kind) then
+          case kind when c_enum() then return nil end
+          if not source:same(cmodel.normalized(item)) then return nil end
+          local count: integer?
+          case expr.kind when read(place) then
+            case place when binding(binding) then count = self.flexible_counts[binding] end
+          end
+          return Expression(to, expr.span, ExpressionKind.own_c(expr, count))
+        end
+      when array(item) then
+        case source when array(element, extent) then
+          if extent and cmodel.normalized(element):same(cmodel.normalized(item)) then
+            return Expression(to, expr.span, ExpressionKind.own_c(expr, extent))
+          end
+        end
+      end
+    end
+  end
+  return nil
+end
+
 -- A C variable declared as an array of unknown length.
 local function c_object(expr: Expression): boolean
   case expr.kind when read(place) then

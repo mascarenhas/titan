@@ -401,6 +401,11 @@ local function Builder:expression(expr: checker.Expression, anchor: checker.Bind
     local n: tir.Def?
     if count then n = self:expression(count) end
     return self:define(tir.Op.allocate_c(payload, n, storage), ty, span), nil
+  when own_c(inner, count) then
+    const input = self:copy_source(inner, count, span)
+    const result = self:define(tir.Op.own_c(input, count), ty, span)
+    self:keep_owner(input, span)
+    return result, nil
   when c_bytes(inner, count, test_only) then
     const input = self:c_base(inner)
     local length: tir.Def?

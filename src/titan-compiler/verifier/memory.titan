@@ -229,3 +229,38 @@ catch
   if not (error is abi.LayoutError) then raise end
   raise problem(span, "CStorage", (error as abi.LayoutError).message)
 end
+
+-- A struct or union owner copies a value of its payload, or with a counted
+-- flexible member the address of the automatic object holding it; an
+-- `owned T[]` copies a fixed `T[count]`.
+local function Graph:owned_copy(input: tir.Def, count: integer?, outputs: const {tir.Def}, span: source.Span)
+  const result = single(outputs, span)
+  case input.ty when foreign(raw) then
+    const source = cmodel.normalized(raw)
+    case result.ty when owned(storage) then
+      case cmodel.normalized(storage)
+      when pointer(item) then
+        const payload = cmodel.normalized(item)
+        case payload when tag(_, kind, complete) then
+          case kind when c_enum() then else
+            if not count then
+              if complete and source:same(payload) then return end
+            elseif count >= 0 and complete then
+              const layout = self.module:c_layout(types.Type.foreign(payload), span, false)
+              const fields = layout:physical_count()
+              if fields > 0 and layout.fields[fields].is_flexible then
+                case source when pointer(object) then if cmodel.normalized(object):same(payload) then return end end
+              end
+            end
+          end
+        end
+      when array(item, extent) then
+        case source when array(element, size) then
+          if not extent and count and count > 0 and size == count
+             and cmodel.normalized(element):same(cmodel.normalized(item)) then return end
+        end
+      end
+    end
+  end
+  raise problem(span, "CStorage", "owned copy does not match its source type or count")
+end

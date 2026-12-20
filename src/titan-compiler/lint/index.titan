@@ -100,6 +100,7 @@ local function Index:expression(e: checker.Expression?)
   when c_bytes(input,count) then self:expression(input); self:expression(count)
   when borrow(base) then self:expression(base)
   when allocate_c(_,count) then self:expression(count)
+  when own_c(input) then self:expression(input)
   when from_foreign(input) then self:expression(input)
   when address(b) then
     self.read[b] = true

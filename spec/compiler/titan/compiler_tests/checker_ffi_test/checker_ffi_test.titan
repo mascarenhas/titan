@@ -570,6 +570,86 @@ local function allocation(stmt: checker.Statement): (string, types.CStorage)
   raise "expected a C allocation"
 end
 
+local function copied(stmt: checker.Statement): (string, integer?)
+  const value = initializer(stmt)
+  case value.kind when own_c(_, count) then return value.ty:display(), count end
+  raise "expected an owned copy"
+end
+
+-- S0 c_ffi_allocation_constructors_spec.lua@28/@73: an owner sink copies a C
+-- aggregate or a fixed array of its element type; an automatic flexible
+-- object copies its literal count.
+function test_owned_copies(_: test.Context)
+  const stats = checked(inspect(parse("app", [[foreign import "owned_copies.h"
+local function use(): integer
+  local pair = foreign oc_pair.new()
+  local pairs = foreign oc_pair.new_array(2)
+  local packet = foreign oc_packet.new(3)
+  local cell = foreign oc_cell.new()
+  local a: owned *oc_pair = pair
+  local b: owned oc_pair[] = pairs
+  local c: owned *oc_packet = packet
+  local d: owned *oc_pair = ffi.oc_make()
+  local e: owned *oc_cell = cell
+  return #b + #c.items
+end]]), {})).functions[1].body.statements
+  const shown = {"owned *oc_pair", "owned oc_pair[]", "owned *oc_packet", "owned *oc_pair", "owned *oc_cell"}
+  const counts = {[2] = 2, [3] = 3}
+  for i = 1, #shown do
+    const ty, count? = copied(stats[i + 4])
+    test.assert(ty == shown[i] and count == counts[i])
+  end
+  const mismatches = {"local f: owned int[] = pairs", "local g: owned *oc_pair = cell",
+                      "local h: owned oc_pair[] = pair", "local k: owned *oc_flag = ffi.OC_LOW"}
+  for i = 1, #mismatches do
+    rejection(inspect(parse("mismatch", 'foreign import "owned_copies.h"\nlocal function use()\n' ..
+      "  local pair = foreign oc_pair.new()\n  local pairs = foreign oc_pair.new_array(2)\n" ..
+      "  local cell = foreign oc_cell.new()\n  " .. mismatches[i] .. "\nend"), {}), "TypeMismatch")
+  end
+end
+
+local function vararg_type(expr: checker.Expression): string
+  case call(expr).callee when foreign(adapter) then
+    case adapter when forward(_, _, _, extras) then return types.Type.foreign(extras[1]):display() end
+  end
+  raise "expected a C variadic call"
+end
+
+-- A read-only C array decays to a const pointer in a C variadic call, and a
+-- writable one to a mutable pointer (C11 6.3.2.1).
+function test_variadic_array_decay(_: test.Context)
+  const stats = checked(inspect(parse("app", [[foreign import "variadic_arrays.h"
+local function use(): integer
+  local const fixed = foreign int.new_array(2)
+  local const packet = foreign va_flex.new(2)
+  local const box = foreign va_box.new()
+  local writable = foreign int.new_array(2)
+  local a = ffi.va_first(1, fixed)
+  local b = ffi.va_first(1, packet.items)
+  local c = ffi.va_first(1, box.arr)
+  local d = ffi.va_first(1, writable)
+  return (a + b + c + d) as integer
+end]]), {})).functions[1].body.statements
+  const shown = {"foreign const *int", "foreign const *int", "foreign const *int", "foreign *int"}
+  for i = 1, #shown do test.assert(vararg_type(initializer(stats[i + 4])) == shown[i]) end
+end
+
+-- A numeral beside a C operand is written C: `~0xFFFFFFFF` complements an
+-- unsigned int constant rather than converting a negative Titan integer.
+function test_c_numeral_operands(_: test.Context)
+  const body = checked(inspect(parse("app", [[foreign import "variadic_arrays.h"
+local function mask(x: foreign unsigned int): foreign unsigned int
+  return x & (~0xFFFFFFFF)
+end]]), {})).functions[1].body
+  case returned(body).kind when binary(_, _, right) then
+    test.assert(right.ty:display() == "foreign unsigned int")
+    case right.kind when unary(_, input) then
+      case input.kind when constant() then test.assert(input.ty:display() == "foreign unsigned int")
+      else raise "expected a C constant" end
+    else raise "expected a C complement" end
+  else raise "expected a C binary operator" end
+end
+
 -- S0 c_ffi_owned_types_spec.lua@465: a literal count at a direct local is an
 -- automatic object; any other count is an owner.
 function test_flexible_provenance(_: test.Context)

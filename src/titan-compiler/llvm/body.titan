@@ -162,6 +162,7 @@ local function Flow:declare(entry: tir.Block, cancel: diagnostic.Cancel): boolea
           when collect() then self.reserve = true
           when flex_append() then self.reserve = true
           when allocate_c() then self.reserve = true
+          when own_c() then self.reserve = true
           when c_bytes() then self.reserve = true
           when array_set() then self.reserve = true
           when length() then self.reserve = true
@@ -397,6 +398,7 @@ local function Flow:operation(inst: tir.Inst): integer
     return 0
   when allocate_c(payload, count, storage) then
     return self:allocate_c(payload, count, storage, inst.outputs[1].ty, inst.span)
+  when own_c(input, count) then return self:own_c(input, count, inst.outputs[1].ty, inst.span)
   when c_bytes(input, count, test) then return self:c_bytes(input, count, test, inst.span)
   when borrow(owner) then return self:borrow(owner)
   when embedded(owner, field) then

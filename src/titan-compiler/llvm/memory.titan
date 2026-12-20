@@ -135,6 +135,17 @@ local function Flow:integer_operand(input: tir.Def, checked: boolean): integer
   else raise located(input.span, "expected an integer C operand") end
 end
 
+local function Flow:owned_new(plan: Owned, length: integer, span: source.Span): integer
+  const image = self.image
+  const mt = image:object_at(self.values[self.owner], plan.slot)
+  const line, column = span:line_column()
+  const obj = image:helper(abi.Helper.owned_new(), {self.state, mt, length, image:integer(plan.minimum),
+      image:integer(plan.prefix), image:integer(plan.stride), self.base,
+      image:c_string(span.file.display_path), image:int(line), image:int(column)})
+  image:external("titan_value_nil", void, {ptr}, {self:slot(0)})
+  return obj
+end
+
 local function Flow:allocate_c(payload: cmodel.CType, count: tir.Def?, storage: types.CStorage,
                                output: types.Type, span: source.Span): integer
   const image = self.image
@@ -143,15 +154,7 @@ local function Flow:allocate_c(payload: cmodel.CType, count: tir.Def?, storage: 
   when owned() then
     case output
     when owned(raw) then
-      const plan = image:owned_spec(raw)
-      const mt = image:object_at(self.values[self.owner], plan.slot)
-      const length = count and self:integer_operand(count, true) or image:integer(1)
-      const line, column = span:line_column()
-      const obj = image:helper(abi.Helper.owned_new(), {self.state, mt, length, image:integer(plan.minimum),
-          image:integer(plan.prefix), image:integer(plan.stride), self.base,
-          image:c_string(span.file.display_path), image:int(line), image:int(column)})
-      image:external("titan_value_nil", void, {ptr}, {self:slot(0)})
-      return obj
+      return self:owned_new(image:owned_spec(raw), count and self:integer_operand(count, true) or image:integer(1), span)
     else raise located(span, "missing owned object type") end
   when automatic_array(n) then extent = n
   when automatic_view(n) then extent = n
@@ -163,6 +166,21 @@ local function Flow:allocate_c(payload: cmodel.CType, count: tir.Def?, storage: 
   const address = image:storage(bytes, object.align)
   image:command(40, strings.pack("<I4I4", address, bytes))
   return address
+end
+
+-- The source bytes are all live: a value or fixed array is complete, and
+-- a counted flexible source is the automatic object's own storage.
+local function Flow:own_c(input: tir.Def, count: integer?, output: types.Type, span: source.Span): integer
+  case output when owned(raw) then
+    const image, plan = self.image, self.image:owned_spec(raw)
+    const length = count or 0
+    const extent = plan.prefix >= 0 and plan.prefix + length * plan.stride or 0
+    const obj = self:owned_new(plan, image:integer(length), span)
+    image:copy_bytes(image:external("titan_value_payload", ptr, {ptr}, {obj}), self.values[input],
+        extent > plan.minimum and extent or plan.minimum)
+    return obj
+  end
+  raise located(span, "missing owned object type")
 end
 
 local function Flow:index_bound(owner: tir.Def, bounds: types.IndexBounds): integer

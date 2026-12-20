@@ -179,6 +179,7 @@ local function Initializer:visit(expr: Expression, exposed: boolean): string?
   when binary(_,a,b) then self:pair(a,b,exposed)
   when concat(items) then self:list(items, exposed)
   when allocate_c(_, count) then if count then self:visit(count, exposed) end
+  when own_c(input) then self:visit(input, exposed)
   when c_bytes(input,count) then self:visit(input, exposed); if count then self:visit(count, exposed) end
   when from_foreign(input) then self:visit(input, exposed)
   when c_reference(input) then self:visit(input, exposed)

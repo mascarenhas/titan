@@ -1,0 +1,14 @@
+local test = import "test"
+local m = import "compiler_tests.execution.owner_lifetimes_mod"
+
+function test_flexible_member_views_keep_their_owner(_: test.Context)
+  test.assert(m.settle() == 0)
+  const bound, first = m.bound_view()
+  test.assert(bound == 1 and first == 5)
+  test.assert(m.settle() == 0)
+  const cast, second = m.cast_view()
+  test.assert(cast == 1 and second == 6)
+  test.assert(m.settle() == 0)
+  test.assert(m.call_view() == 71)
+  test.assert(m.settle() == 0)
+end

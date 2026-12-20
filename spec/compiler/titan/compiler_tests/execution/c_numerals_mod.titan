@@ -1,0 +1,28 @@
+-- A numeral beside a C operand computes in C, and a read-only C array
+-- decays to a const pointer in a C variadic call (doc/language/ffi.md).
+foreign import "c_numerals.h"
+
+function mask_not(x: foreign unsigned int): integer
+  const r: foreign unsigned int = x & (~0xFFFFFFFF)
+  return r as integer
+end
+
+function minus_u32_max(x: foreign unsigned int): integer
+  const r: foreign unsigned int = x + (-0xFFFFFFFF)
+  return r as integer
+end
+
+function minus_one(x: foreign unsigned int): integer
+  const r: foreign unsigned int = x + (-1)
+  return r as integer
+end
+
+function wraps_u64(x: foreign unsigned long long): boolean
+  return x + 0xFFFFFFFFFFFFFFFF == (0 as foreign unsigned long long)
+end
+
+function read_only_arrays(): integer
+  local const fixed = foreign int.new_array(2)
+  local const box: foreign cn_box = ffi.cn_seed
+  return (ffi.cn_first(1, fixed) + ffi.cn_first(1, box.arr)) as integer
+end

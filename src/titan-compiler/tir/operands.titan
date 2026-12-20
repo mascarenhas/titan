@@ -111,6 +111,7 @@ function Op:each_input(visit: function(Def))
   when c_bytes(input, count) then visit(input); if count then visit(count) end
   when borrow(owner) then visit(owner)
   when allocate_c(_, count) then if count then visit(count) end
+  when own_c(input) then visit(input)
   when inline_storage(_, count, _, previous) then
     if count then visit(count) end
     if previous then visit(previous) end

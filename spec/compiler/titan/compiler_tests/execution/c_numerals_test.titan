@@ -1,0 +1,13 @@
+local test = import "test"
+local m = import "compiler_tests.execution.c_numerals_mod"
+
+function test_numerals_compute_in_their_c_types(_: test.Context)
+  test.assert(m.mask_not(7) == 0)
+  test.assert(m.minus_u32_max(5) == 6)
+  test.assert(m.minus_one(5) == 4)
+  test.assert(m.wraps_u64(1))
+end
+
+function test_read_only_arrays_decay_to_const_pointers(_: test.Context)
+  test.assert(m.read_only_arrays() == 7)
+end

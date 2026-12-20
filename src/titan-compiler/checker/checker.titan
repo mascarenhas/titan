@@ -211,6 +211,9 @@ union ExpressionKind
   c_bytes(input: Expression, count: Expression?, test_only: boolean)
   borrow(owner: Expression, target: cmodel.CType)
   allocate_c(payload: cmodel.CType, count: Expression?, storage: types.CStorage)
+  -- Fresh owned storage holding a copy of a C value: `count` elements of a
+  -- fixed array, or a flexible member's literal count.
+  own_c(input: Expression, count: integer?)
   from_foreign(input: Expression, target: types.Type)
   address(binding: Binding)
   c_reference(input: Expression)

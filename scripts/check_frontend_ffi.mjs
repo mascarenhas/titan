@@ -26,19 +26,20 @@ const cases = mode
     'canonical_and_copied_entries', 'captured_const_address', 'checked_index_order', 'closed_catalog', 'headerless_entry',
     'inline_storage_in_lexical_order', 'lua_storage_bridges',
     'mismatched_adapter_and_storage', 'no_hidden_state_in_raw_body', 'numeric_cast_modes', 'numeric_option_equality',
-    'original_interior_owners_survive_reassignment', 'plain_character', 'projected_call_owners', 'promoted_storage',
+    'original_interior_owners_survive_reassignment', 'owned_copies', 'plain_character', 'projected_call_owners', 'promoted_storage',
     'raw_automatic_extent_and_character_array', 'raw_numeric_loop', 'rvalue_field_const_address', 'scope_adoption',
     'stable_subobject_address', 'variadic_witness']
-  : ['aggregate_plans', 'c_completion', 'c_ffi_cases', 'c_operator_cases', 'callable_c_boundaries',
+  : ['aggregate_plans', 'c_completion', 'c_ffi_cases', 'c_numeral_operands', 'c_operator_cases', 'callable_c_boundaries',
     'callback_and_aliases', 'character_identity', 'checker_c_cases', 'closed_completion', 'constant_conversion_cases',
     'counted_string_cases', 'counter_calls', 'declaration_compatibility_cases', 'flexible_provenance',
     'foreign_diagnostics', 'foreign_function_cases', 'foreign_type_alias_cases', 'generic_transient_argument',
     'initializer_c_cases', 'interface_c_signatures', 'macro_aggregate_cases', 'named_available', 'named_bad_labels',
     'named_indirect', 'named_positional_arity', 'named_record_omissions', 'named_unavailable', 'named_variadic',
-    'nominal_storage_cases', 'owned_type_cases', 'owner_decay_cases', 'pointer_conversion_cases',
+    'nominal_storage_cases', 'owned_copies', 'owned_type_cases', 'owner_decay_cases', 'pointer_conversion_cases',
     'public_c_export_cases', 'qualified_storage', 'qualified_value_identity', 'query_recovery', 'scope_builtin_cases',
     'semantic_c_cases', 'stack_object_cases', 'string_pointer_cases', 'struct_literal_cases', 'surface_type_cases',
-    'tag_name_cases', 'target_profile_cases', 'transitive_copies', 'variadic_and_layout_closure', 'wide_enum_carriers'];
+    'tag_name_cases', 'target_profile_cases', 'transitive_copies', 'variadic_and_layout_closure', 'variadic_array_decay',
+    'wide_enum_carriers'];
 const expected = cases.map(name => `${suite}.test_${name}`);
 
 function check(host, destination, status, output) {

@@ -214,6 +214,20 @@ local function Builder:c_base(expr: checker.Expression): tir.Def
   return (self:expression(expr))
 end
 
+-- A by-value read of an automatic object holds only its fixed part; a
+-- counted flexible member is copied from the local's own storage.
+local function Builder:copy_source(expr: checker.Expression, count: integer?, span: source.Span): tir.Def
+  case expr.ty when foreign(raw) then
+    case cmodel.normalized(raw) when tag() then
+      if count then
+        const base? = self:c_place(expr, {})
+        if base then return self:field_root(base, span) end
+      end
+    end
+  end
+  return self:c_base(expr)
+end
+
 local function Builder:index_address(owner: tir.Def, index: tir.Def, element: cmodel.CType,
                                       bounds: types.IndexBounds, span: source.Span): tir.Def
   const ty = types.Type.foreign(cmodel.CType.pointer(element))

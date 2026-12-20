@@ -328,6 +328,8 @@ local function State:adjust(expr: Expression, to: types.Type, context: string, t
     if borrowed then return borrowed end
     if #self.issues > before then return nil end
   end
+  const copy? = self:owned_copy(expr, to)
+  if copy then return copy end
   const plan? = self:match(expr.span, expr.ty, to, context)
   if not plan then return nil end
   return apply_plan(expr, to, plan)

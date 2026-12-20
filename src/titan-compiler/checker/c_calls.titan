@@ -162,15 +162,24 @@ end
 -- Preserve pre-promotion type evidence. Clang performs default promotions
 -- for the destination, never the compiler host. An array argument still
 -- decays to a pointer to its first element (C11 6.3.2.1).
-local function decayed(storage: cmodel.CType): cmodel.CType
-  case cmodel.normalized(storage) when array(item) then return cmodel.CType.pointer(item) end
+-- An array argument decays to a pointer to its first element (C11 6.3.2.1),
+-- which is const when the array is read-only inline storage.
+local function State:decayed(expr: Expression, storage: cmodel.CType): cmodel.CType
+  case cmodel.normalized(storage) when array(item) then
+    case expr.ty when foreign() then
+      if self:c_storage_fault(expr, "") and not c_qualifiers(item) then
+        return cmodel.CType.pointer(cmodel.CType.qualified(item, true, false))
+      end
+    end
+    return cmodel.CType.pointer(item)
+  end
   return storage
 end
 
-local function State:variadic_type(ty: types.Type, span: source.Span): cmodel.CType?
+local function State:variadic_type(expr: Expression, ty: types.Type, span: source.Span): cmodel.CType?
   case ty
-  when foreign(raw) then return decayed(raw)
-  when owned(storage) then return decayed(storage)
+  when foreign(raw) then return self:decayed(expr, raw)
+  when owned(storage) then return self:decayed(expr, storage)
   when integer() then return self:c_builtin("lua_Integer", span)
   when string() then
     const char? = self:c_builtin("char", span)
@@ -210,7 +219,7 @@ local function Frame:c_positional(proto: cmodel.Prototype, subject: string, args
     const context = "argument " .. i .. " of call to " .. subject
     local ty? = proto.inputs[i]
     if not ty then
-      ty = self.state:variadic_type(given.types[i], expr.span)
+      ty = self.state:variadic_type(expr, given.types[i], expr.span)
       if not ty then return nil end
       extras[i - fixed] = ty
     end
