@@ -43,7 +43,7 @@ export async function checkQueries(root, worker, driver, version) {
     const args = ['-q', '-t', 'src;spec/compiler/titan', ...(kind === 'browser' ? ['-T', 'browser'] : [])];
     const suite = 'compiler_tests.clang_test';
     const image = join(out, 'tests');
-    execFileSync('titanc', [...args, '--lint', '--lint-enable=all', '--lint-deny=warnings', '--lint-deny=hints',
+    execFileSync('titanc', [...args, '--test', '--lint', '--lint-enable=all', '--lint-deny=warnings', '--lint-deny=hints',
       'titan-compiler.clang', 'titan-compiler.cmodel', suite]);
     execFileSync('titanc', [...args, '-j2', '--incremental', '-o', out, '--test', '--exe',
       kind === 'native' ? image : `${image}.mjs`, suite]);

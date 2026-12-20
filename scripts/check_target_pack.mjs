@@ -16,9 +16,9 @@ const browser = join(root, 'browser/check.mjs');
 for (const kind of ['native', 'browser']) {
   const out = join(root, kind);
   const args = ['-q', '-t', 'src;spec/backend', ...(kind === 'browser' ? ['-T', 'browser'] : [])];
-  execFileSync('titanc', [...args, '--lint', '--lint-enable=all', '--lint-deny=warnings', '--lint-deny=hints',
+  execFileSync('titanc', [...args, '--test', '--lint', '--lint-enable=all', '--lint-deny=warnings', '--lint-deny=hints',
     'titan-compiler.target', 'pack_check']);
-  execFileSync('titanc', [...args, '--incremental', '-o', out, '--exe', kind === 'native' ? native : browser, 'pack_check']);
+  execFileSync('titanc', [...args, '--source-first', '--incremental', '-o', out, '--exe', kind === 'native' ? native : browser, 'pack_check']);
 }
 const { default: create, compile } = await import(pathToFileURL(browser));
 const bundle = await compile();

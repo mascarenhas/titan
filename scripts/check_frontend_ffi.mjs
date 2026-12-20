@@ -57,7 +57,8 @@ for (const host of ['native', 'browser']) {
   const out = join(root, host);
   const args = ['-q', '-t', 'src;spec/compiler/titan', ...(host === 'browser' ? ['-T', 'browser'] : [])];
   const image = join(out, host === 'browser' ? 'tests.mjs' : 'tests');
-  execFileSync('titanc', [...args, '--lint', '--lint-enable=all', '--lint-deny=warnings', '--lint-deny=hints',
+  // --lint rejects --source-first (check_lint_cli.mjs:68); --test enables source-first resolution without changing lint rules on non-test modules.
+  execFileSync('titanc', [...args, '--test', '--lint', '--lint-enable=all', '--lint-deny=warnings', '--lint-deny=hints',
     'titan-compiler.parser', 'titan-compiler.checker', 'titan-compiler.analysis', suite,
     ...(mode ? ['titan-compiler.tir', 'titan-compiler.lower', 'titan-compiler.verifier', 'titan-compiler.resolver'] : [])], { stdio: 'inherit' });
   execFileSync('titanc', [...args, '--incremental', '--test', '-j4', '-o', out, '--exe', image, suite],

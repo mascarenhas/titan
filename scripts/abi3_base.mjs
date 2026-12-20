@@ -65,7 +65,8 @@ function sources(ctx, names) {
       let fd;
       try {
         fd = openSync(staged, 'r');
-        ctx.run('tar', ['-xzf', '-', '-C', posixPath(ctx.work)], {stdio: [fd, 'pipe', 'pipe']});
+        ctx.run('tar', ['-xzf', '-', '-C', posixPath(ctx.work)],
+          {stdio: [fd, 'pipe', 'pipe'], env: {TMPDIR: posixPath(ctx.work)}});
       } finally {
         if (fd !== undefined) closeSync(fd);
         unlinkSync(staged);
@@ -186,6 +187,7 @@ function windowsNativeSdk(ctx) {
     }
   }
   const winEnv = {TITAN_BUILD_PROFILE: profile, TITAN_JOBS: jobs, OPENSSL_MODE: 'system',
+    TMPDIR: posixPath(work),
     MSYSTEM: process.env.MSYSTEM || 'CLANG64',
     MAKE: process.env.MAKE || 'mingw32-make'};
   for (const lock of ['vendor/windows-native/dependencies.tsv', 'vendor/libbacktrace/dependencies.tsv']) {
@@ -246,7 +248,7 @@ int main(void) { return !TLS_method() || OpenSSL_version_num() != OPENSSL_VERSIO
 function browserLua(ctx, lua) {
   const {base, run, jobs} = ctx;
   run('sh', ['scripts/lua_browser.sh'], {env: {PREFIX: slash(base), LUA_DIR: slash(lua), FORK_REVISION: fork,
-    WASI_SDK_PATH: slash(ctx.wasi), MAKEFLAGS: `-j${jobs}`,
+    WASI_SDK_PATH: slash(ctx.wasi), MAKEFLAGS: `-j${jobs}`, TMPDIR: posixPath(ctx.work),
     LUA_BROWSER_MYCFLAGS: '-fdebug-compilation-dir=. -ffunction-sections -fdata-sections'}});
   const root = join(base, 'lib/browser');
   const record = readFileSync(join(root, 'liblua-config.txt'), 'utf8');
@@ -344,7 +346,7 @@ export function createAbi3Base(root, label, profile, distfiles, probe) {
   let work;
   try {
     work = mkdtempSync(join(tmpdir(), 'titan-base-'));
-    const env = {PATH: process.env.PATH, TZ: 'UTC', LC_ALL: 'C', HOME: work, TMPDIR: posixPath(work),
+    const env = {PATH: process.env.PATH, TZ: 'UTC', LC_ALL: 'C', HOME: work, TMPDIR: work,
       SOURCE_DATE_EPOCH: process.env.SOURCE_DATE_EPOCH || '0'};
     if (process.platform === 'win32') {
       env.TEMP = work;
