@@ -250,8 +250,8 @@ local function Builder:produce(plan: checker.CallPlan, span: source.Span, inheri
         when take(actual_index, position) then kept_actual, kept_pos = actual_index, position
         end
       end
-      const values: {tir.Def} = {}
-      local projected: (const {tir.Def})?
+      local kept: tir.Def?
+      local src: checker.Expression?
       for i = 1, #plan.actuals do
         const actual = plan.actuals[i]
         local item: tir.Def?
@@ -259,26 +259,22 @@ local function Builder:produce(plan: checker.CallPlan, span: source.Span, inheri
           local ka_slot: integer? = nil
           if i == kept_actual then ka_slot = kept_pos end
           const flat = self:flatten(actual.expr, nil, i, nil, true, ka_slot)
-          projected = flat
+          if i == kept_actual and kept_pos > 1 then kept = flat[kept_pos] end
           item = flat[1]
         else
           item = self:expression(actual.expr)
         end
         if item then
-          if i == kept_actual and kept_pos == 1 and skip_keep_alive_conversion(item.ty, actual.conversion) then
-            values[i] = item
+          if i == kept_actual and kept_pos == 1 then
+            src = actual.expr
+            if skip_keep_alive_conversion(item.ty, actual.conversion) then
+              kept = item
+            else
+              kept = self:adjust(item, actual.conversion, actual.expr.span, true)
+            end
           else
-            values[i] = self:adjust(item, actual.conversion, actual.expr.span, true)
+            self:adjust(item, actual.conversion, actual.expr.span, true)
           end
-        end
-      end
-      local kept: tir.Def?
-      local src: checker.Expression?
-      if kept_actual > 0 then
-        if kept_pos == 1 then
-          kept, src = values[kept_actual], plan.actuals[kept_actual].expr
-        elseif projected then
-          kept = projected[kept_pos]
         end
       end
       if kept then

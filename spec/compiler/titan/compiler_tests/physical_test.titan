@@ -1600,9 +1600,17 @@ end
   const dp_ka, _, dp_conv, _, dp_roots = inspect_ka(dp_fn)
   local dp_ka_call = false
   for i = 1, #dp_fn.blocks do
-    case dp_fn.blocks[i]:body().terminator
+    const body = dp_fn.blocks[i]:body()
+    for j = 1, #body.instructions do
+      case body.instructions[j].op
+      when native_call(sym) then if sym.module == "titan.gc" and sym.name == "keep_alive" then dp_ka_call = true end
+      end
+    end
+    case body.terminator
     when invoke(op) then
-      case op when direct(sym) then if sym.module == "titan.gc" and sym.name == "keep_alive" then dp_ka_call = true end end
+      case op
+      when native_call(sym) then if sym.module == "titan.gc" and sym.name == "keep_alive" then dp_ka_call = true end
+      end
     end
   end
   test.assert(dp_ka and not dp_ka_call and not dp_conv and dp_roots == 0)
