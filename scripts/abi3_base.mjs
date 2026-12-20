@@ -17,6 +17,13 @@ const fork = 'bf74ad6ef643eba5b7c9724ffc5378d295a5edef';
 const sha256 = data => createHash('sha256').update(data).digest('hex');
 const mkdir = path => mkdirSync(path, {recursive: true});
 const copy = (source, path) => { mkdir(dirname(path)); copyFileSync(source, path); };
+// MSYS2 tools (perl/FindBin, bash, tar) need POSIX /c/... paths; mixed C:/...
+// forward slashes satisfy both MSYS2 sh and native Win32 tools (mingw32-make).
+export const slash = path => (process.platform === 'win32' ? path.replace(/\\/g, '/') : path);
+export function posixPath(path) {
+  if (process.platform !== 'win32') return path;
+  return execFileSync('cygpath', ['-u', path], {encoding: 'utf8'}).trim();
+}
 const read = path => {
   assert(lstatSync(path).isFile(), `expected a regular file: ${path}`);
   return readFileSync(path);
@@ -58,7 +65,7 @@ function sources(ctx, names) {
       let fd;
       try {
         fd = openSync(staged, 'r');
-        ctx.run('tar', ['-xzf', '-', '-C', ctx.work], {stdio: [fd, 'pipe', 'pipe']});
+        ctx.run('tar', ['-xzf', '-', '-C', posixPath(ctx.work)], {stdio: [fd, 'pipe', 'pipe']});
       } finally {
         if (fd !== undefined) closeSync(fd);
         unlinkSync(staged);
@@ -182,14 +189,15 @@ function windowsNativeSdk(ctx) {
     MSYSTEM: process.env.MSYSTEM || 'CLANG64',
     MAKE: process.env.MAKE || 'mingw32-make'};
   for (const lock of ['vendor/windows-native/dependencies.tsv', 'vendor/libbacktrace/dependencies.tsv']) {
-    run('perl', [resolve('scripts/prepare_windows_native.pl'), winSrc, resolve(lock), 'system'],
-      {cwd: winDist, env: winEnv});
+    run('perl', [posixPath(resolve('scripts/prepare_windows_native.pl')), posixPath(winSrc),
+      posixPath(resolve(lock)), 'system'], {cwd: winDist, env: winEnv});
   }
-  run('bash', [resolve('scripts/build_windows_native.sh'), winBuild, base], {env: winEnv});
+  run('bash', [posixPath(resolve('scripts/build_windows_native.sh')), posixPath(winBuild), posixPath(base)],
+    {env: winEnv});
   const btDir = readdirSync(winSrc).find(name => name.startsWith('libbacktrace-'));
   assert(btDir, 'missing prepared Windows libbacktrace source');
-  run('bash', [resolve('scripts/build_windows_libbacktrace.sh'), join(winSrc, btDir), join(winBuild, 'bt'), base],
-    {env: winEnv});
+  run('bash', [posixPath(resolve('scripts/build_windows_libbacktrace.sh')),
+    posixPath(join(winSrc, btDir)), posixPath(join(winBuild, 'bt')), posixPath(base)], {env: winEnv});
   const dlls = readFileSync(join(winBuild, 'native/openssl-dlls'), 'utf8').trim().split(/\s+/);
   assert.equal(dlls.length, 2, 'expected libcrypto and libssl DLL names');
   return {mode: 'system', dlls};
@@ -237,8 +245,8 @@ int main(void) { return !TLS_method() || OpenSSL_version_num() != OPENSSL_VERSIO
 
 function browserLua(ctx, lua) {
   const {base, run, jobs} = ctx;
-  run('sh', ['scripts/lua_browser.sh'], {env: {PREFIX: base, LUA_DIR: lua, FORK_REVISION: fork,
-    WASI_SDK_PATH: ctx.wasi, MAKEFLAGS: `-j${jobs}`,
+  run('sh', ['scripts/lua_browser.sh'], {env: {PREFIX: slash(base), LUA_DIR: slash(lua), FORK_REVISION: fork,
+    WASI_SDK_PATH: slash(ctx.wasi), MAKEFLAGS: `-j${jobs}`,
     LUA_BROWSER_MYCFLAGS: '-fdebug-compilation-dir=. -ffunction-sections -fdata-sections'}});
   const root = join(base, 'lib/browser');
   const record = readFileSync(join(root, 'liblua-config.txt'), 'utf8');
@@ -336,7 +344,7 @@ export function createAbi3Base(root, label, profile, distfiles, probe) {
   let work;
   try {
     work = mkdtempSync(join(tmpdir(), 'titan-base-'));
-    const env = {PATH: process.env.PATH, TZ: 'UTC', LC_ALL: 'C', HOME: work, TMPDIR: work,
+    const env = {PATH: process.env.PATH, TZ: 'UTC', LC_ALL: 'C', HOME: work, TMPDIR: posixPath(work),
       SOURCE_DATE_EPOCH: process.env.SOURCE_DATE_EPOCH || '0'};
     if (process.platform === 'win32') {
       env.TEMP = work;
