@@ -69,9 +69,8 @@ local function Wrapper:input(ty: types.Type, index: integer, module: integer): i
   const image, state = self.image, self.state
   if not guardable_value(ty) then
     image:reject_unavailable(self.fn, state, ty, self.strict, self.span, self.scope)
-    case abi.parameter(ty)
-    when boxed() then return image:result_slot(ty)
-    else return image:none() end
+    if image:is_snapshot(ty) then return image:result_slot(ty) end
+    return image:none()
   end
   const arg = image:int(index)
   case ty
@@ -216,28 +215,43 @@ local function nonboxable(ty: types.Type): boolean
       return carrier == nil
     when array(_, count) then return count ~= nil
     end
+  when option(base) then return nonboxable(base)
   end
   return false
+end
+
+local function nonboxable_signature(shape: types.Signature): string?
+  for i = 1, #shape.results do
+    if nonboxable(shape.results[i]) then
+      return "return " .. i .. " has type '" .. shape.results[i]:display() ..
+             "', which has no Lua/TValue representation"
+    end
+  end
+  if shape.flex and nonboxable(shape.flex) then
+    return "flexible return has type '" .. shape.flex:display() ..
+           "', which has no Lua/TValue representation"
+  end
+  for i = 1, #shape.inputs do
+    if nonboxable(shape.inputs[i]) then
+      return "parameter " .. i .. " has type '" .. shape.inputs[i]:display() ..
+             "', which has no Lua/TValue representation"
+    end
+  end
+  if shape.vararg and nonboxable(shape.vararg) then
+    return "variadic parameter has type '" .. shape.vararg:display() ..
+           "', which has no Lua/TValue representation"
+  end
+  return nil
 end
 
 local function Image:stack_call(wrapper: Wrapper, carrier: integer, native: Function, receiver: types.Type?,
                                 shape: types.Signature, name: string)
   const state, hidden = wrapper.state, flag(wrapper.strict)
-  for i = 1, #shape.results do
-    if nonboxable(shape.results[i]) then
-      self:helper(abi.Helper.value_error(), {state, self:c_string("return " .. i .. " has type '" ..
-                  shape.results[i]:display() .. "', which has no Lua/TValue representation")})
-      self:command(25, "")
-      return
-    end
-  end
-  for i = 1, #shape.inputs do
-    if nonboxable(shape.inputs[i]) then
-      self:helper(abi.Helper.value_error(), {state, self:c_string("parameter " .. i .. " has type '" ..
-                  shape.inputs[i]:display() .. "', which has no Lua/TValue representation")})
-      self:command(25, "")
-      return
-    end
+  const blocked? = nonboxable_signature(shape)
+  if blocked then
+    self:helper(abi.Helper.value_error(), {state, self:c_string(blocked)})
+    self:command(25, "")
+    return
   end
   const count = #shape.inputs + flag(receiver ~= nil)
   local n, want = 0, 0

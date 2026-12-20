@@ -249,7 +249,7 @@ local function Image:factory(pair: Pair)
     const dest = pair.target.fields[i].ty
     const value = self:boundary(fn, state, module, input, field, item.source.ty, item.target.ty,
                                 dest, item.adjustment, pair.site)
-    self:box(state, self:root_at(state, base, i), dest, value)
+    self:box_carrier(state, self:root_at(state, base, i), dest, value)
   end
   const methods = #pair.witness.methods * self.pointer_bytes
   const object = self:helper(abi.Helper.new_nominal(), {state, self:size(methods), self:int(2 + n),

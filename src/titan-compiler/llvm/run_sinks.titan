@@ -75,7 +75,7 @@ end
 local function Flow:put_index(collection: integer, array: boolean, index: integer,
                               ty: types.Type, value: integer)
   const image = self.image
-  const item = image:boxed(self.state,ty,value)
+  const item = image:boxed_carrier(self.state, ty, value)
   if array then
     case ty
     when array() then
@@ -86,7 +86,7 @@ local function Flow:put_index(collection: integer, array: boolean, index: intege
   else
     const key = image:boxed(self.state,types.Type.integer(),index)
     -- A map insertion can allocate; anchor the projected value first.
-    image:box(self.state,self:slot(0),ty,value)
+    image:box_carrier(self.state, self:slot(0), ty, value)
     image:helper(abi.Helper.map_store(true),{self.state,collection,key,item,image:int(1)})
     image:external("titan_value_nil", void, {ptr}, {self:slot(0)})
   end

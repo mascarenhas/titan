@@ -81,7 +81,11 @@ local function Image:array_writer_bodies(resolver: Function)
     const value = wrapper:input(ty, 1, owner)
     case ty
     when array() then self:external("titan_array_push_backing", void, {ptr,ptr}, {state,value})
-    else wrapper:output(ty, value) end
+    else
+      if is_c_bool_carrier(ty) then
+        self:external("titan_value_push", void, {ptr,ptr}, {state, self:boxed_carrier(state, ty, value)})
+      else wrapper:output(ty, value) end
+    end
     self:ret(self:int(1))
   end
 end
@@ -121,7 +125,7 @@ local function Flow:array_input(input: tir.Def): integer
     image:external("titan_value_map", void, {ptr,ptr,ptr}, {self.state,item,raw})
     return item
   end
-  return image:boxed(self.state,input.ty,raw)
+  return image:boxed_carrier(self.state, input.ty, raw)
 end
 
 local function Flow:array_init(owner: tir.Def, index: integer, input: tir.Def): integer

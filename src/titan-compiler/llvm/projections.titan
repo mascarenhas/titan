@@ -159,7 +159,7 @@ end
 local function Image:project_field(fn: Function, state: integer, object: integer, storage: types.Storage,
                                    ty: types.Type, out: integer)
   if not Projection(self,fn,state,false):field(object,storage,ty,out) then
-    self:box(state,out,ty,self:read_field(state,object,storage,ty))
+    self:box_carrier(state, out, ty, self:read_field(state, object, storage, ty))
   end
 end
 

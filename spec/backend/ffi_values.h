@@ -56,4 +56,7 @@ static inline FfiU128 u128_make(long long hi, long long lo) {
 static inline FfiI128 i128_make(long long hi, long long lo) {
     return (FfiI128)(((FfiU128)(unsigned long long)hi << 64) | (FfiU128)(unsigned long long)lo);
 }
+typedef struct { const int left; const int right; } ConstPair;
+static inline ConstPair const_pair_make(int a, int b) { ConstPair p = { a, b }; return p; }
+static inline int const_pair_score(ConstPair p) { return p.left * 10 + p.right; }
 #endif

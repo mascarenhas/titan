@@ -53,6 +53,39 @@ local function Image:boxed(state: integer, ty: types.Type, value: integer): inte
   return destination
 end
 
+local function is_c_bool_carrier(ty: types.Type): boolean
+  case ty:required()
+  when foreign(ct) then
+    case cmodel.normalized(ct) when c_bool() then return true end
+  end
+  return false
+end
+
+local function Image:box_carrier(state: integer, destination: integer, ty: types.Type, value: integer)
+  if not is_c_bool_carrier(ty) then self:box(state, destination, ty, value); return end
+  case ty
+  when option() then
+    const present, absent, done = self:block(self.active), self:block(self.active), self:block(self.active)
+    self:branch(self:present(ty, value), present, absent)
+    self:position(absent)
+    self:external("titan_value_nil", void, {ptr}, {destination})
+    self:jump(done)
+    self:position(present)
+    self:external("titan_value_integer", void, {ptr, i64}, {destination, self:cast(zext, self:present_item(ty, value), i64)})
+    self:jump(done)
+    self:position(done)
+  else
+    self:external("titan_value_integer", void, {ptr, i64}, {destination, self:cast(zext, value, i64)})
+  end
+end
+
+local function Image:boxed_carrier(state: integer, ty: types.Type, value: integer): integer
+  if not is_c_bool_carrier(ty) then return self:boxed(state, ty, value) end
+  const destination = self:snapshot()
+  self:box_carrier(state, destination, ty, value)
+  return destination
+end
+
 -- The selector is the public TITAN_TYPE_* classification, never the Lua tag
 -- layout or the identity of an address in the compiling process.
 local function type_id(ty: types.Type): integer
@@ -202,9 +235,8 @@ local function Image:checked(fn: Function, state: integer, module: integer, ty: 
                              strict: boolean?, dynamic: boolean?, written: boolean?): integer
   if (strict or (dynamic and not written)) and not guardable_value(ty) then
     self:reject_unavailable(fn, state, ty, strict, span, scope)
-    case abi.parameter(ty)
-    when boxed() then return self:result_slot(ty)
-    else return self:none() end
+    if self:is_snapshot(ty) then return self:result_slot(ty) end
+    return self:none()
   end
   case ty
   when value() then return value
@@ -337,7 +369,7 @@ local function Flow:managed(inst: tir.Inst): integer
   when map_init(owner, key, input) then return self:map_store(owner, key, input, true)
   when map_set(owner, key, input) then return self:map_store(owner, key, input, false)
   when map_get(owner, key) then
-    image:box(state, self:slot(0), key.ty, values[key])
+    image:box_carrier(state, self:slot(0), key.ty, values[key])
     image:helper(abi.Helper.map_lookup(), {state, values[owner], self.base})
     const snapshot = image:copy(state, self:slot(0))
     image:external("titan_value_nil", void, {ptr}, {self:slot(0)})
@@ -388,8 +420,8 @@ end
 
 local function Flow:map_store(owner: tir.Def, key: tir.Def, input: tir.Def, raw: boolean): integer
   const image, state = self.image, self.state
-  const k = image:boxed(state, key.ty, self.values[key])
-  const v = image:boxed(state, input.ty, self.values[input])
+  const k = image:boxed_carrier(state, key.ty, self.values[key])
+  const v = image:boxed_carrier(state, input.ty, self.values[input])
   image:helper(abi.Helper.map_store(raw), {state, self.values[owner], k, v, image:int(flag(raw))})
   return 0
 end

@@ -163,7 +163,7 @@ local function Image:optional_field(state: integer, object: integer, offset: int
     self:external("titan_value_nil", void, {ptr}, {result})
     self:branch(self:binary(ne, self:load(flag_address, i32, integer.alignment), self:int(0)), present, done)
     self:position(present)
-    self:box(state, result, base, self:load(value_address, ty, alignment))
+    self:box_carrier(state, result, base, self:load(value_address, ty, alignment))
   end
   self:jump(done)
   self:position(done)
@@ -195,7 +195,7 @@ end
 
 local function Image:write_field(state: integer, object: integer, storage: types.Storage, ty: types.Type, item: integer)
   case storage
-  when traced(slot) then self:box(state, self:offset(object, self:uv(slot)), ty, item)
+  when traced(slot) then self:box_carrier(state, self:offset(object, self:uv(slot)), ty, item)
   when native(offset, _, alignment) then
     case ty
     when option(base) then
@@ -237,7 +237,7 @@ local function Image:read_access(state: integer, object: integer, out: integer, 
     end
   end
   const item = self:read_field(state, object, storage, field.ty)
-  self:box(state, out, field.ty, item)
+  self:box_carrier(state, out, field.ty, item)
   self:ret()
 end
 

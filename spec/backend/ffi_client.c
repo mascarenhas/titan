@@ -271,7 +271,25 @@ int check(void) {
         "m.c_bool_global = 0; assert(m.c_bool_read_global() == 20 and m.c_bool_global == 0)\n"
         "do local ok,e=pcall(function() m.c_bool_global = 2 end); assert(not ok and e:find('expected representable C-integer but found number',1,true), e) end\n"
         "assert(m.u128_ops_ok())\n"
-        "do local ok,e=pcall(m.u128_float_overflow); assert(not ok and e:find('numeric value is outside the range of foreign float',1,true), e) end\n");
+        "do local ok,e=pcall(m.u128_float_overflow); assert(not ok and e:find('numeric value is outside the range of foreign float',1,true), e) end\n"
+        "do local items = m.c_bool_make_array()\n"
+        "  assert(items[1] == 1 and items[2] == 0)\n"
+        "  items[3] = true; items[4] = false; items[5] = 1; items[6] = 0\n"
+        "  assert(items[3] == 1 and items[4] == 0 and items[5] == 1 and items[6] == 0)\n"
+        "  assert(not pcall(function() items[7] = 2 end) and not pcall(function() items[7] = 'x' end))\n"
+        "  assert(m.c_bool_read_array(items, 3) == 'true' and m.c_bool_read_array(items, 4) == 'false' and m.c_bool_read_array(items, 7) == 'absent')\n"
+        "  for _, entries in ipairs({ m.c_bool_make_map(), m.c_bool_literal_map() }) do\n"
+        "    assert(entries.yes == 1 and entries.no == 0)\n"
+        "    assert(m.c_bool_read_map(entries, 'yes') == 'true' and m.c_bool_read_map(entries, 'no') == 'false' and m.c_bool_read_map(entries, 'none') == 'absent')\n"
+        "    entries.yes = false; entries.no = true\n"
+        "    assert(entries.yes == false and entries.no == true)\n"
+        "    assert(m.c_bool_read_map(entries, 'yes') == 'false' and m.c_bool_read_map(entries, 'no') == 'true')\n"
+        "    entries.bad = 2; assert(not pcall(m.c_bool_read_map, entries, 'bad'))\n"
+        "  end\n"
+        "  assert(m.c_bool_view_value(true) == 1 and m.c_bool_view_value(false) == 0)\n"
+        "  local erased = m.c_bool_erased_array(); assert(erased[1] == true and erased[2] == false)\n"
+        "end\n"
+        "assert(m.indirect_aggregate_ok() == 250)\n");
     if (status != LUA_OK) {
         fprintf(stderr, "foreign client: %s\n", lua_tostring(L, -1));
     } else {

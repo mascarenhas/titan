@@ -722,4 +722,74 @@ function u128_float_overflow(): float
   return ffi.u128_make(-1, -1) as foreign float
 end
 
+function c_bool_make_array(): {foreign bool}
+  const items: {foreign bool} = { true, false }
+  return items
+end
+
+function c_bool_read_array(items: {foreign bool}, i: integer): string
+  const item? = items[i]
+  if item == nil then return "absent" end
+  if item then return "true" end
+  return "false"
+end
+
+function c_bool_make_map(): {string: foreign bool}
+  const entries: {string: foreign bool} = {}
+  entries["yes"] = true
+  entries["no"] = false
+  return entries
+end
+
+function c_bool_literal_map(): {string: foreign bool}
+  const yes: foreign bool = true
+  return { ["yes"] = yes, ["no"] = not yes }
+end
+
+function c_bool_read_map(entries: {string: foreign bool}, key: string): string
+  const item? = entries[key]
+  if item == nil then return "absent" end
+  if item then return "true" end
+  return "false"
+end
+
+local function view_first_cbool<|T|>(items: {T}): T
+  return items[1]
+end
+
+function c_bool_view_value(flag: boolean): value
+  const items: {foreign bool} = { flag }
+  return view_first_cbool<|value|>(items)
+end
+
+function c_bool_erased_array(): {value}
+  const yes: foreign bool = true
+  const no: foreign bool = false
+  return { yes, no }
+end
+
+local function make_const_pair(a: integer): foreign ConstPair
+  return ffi.const_pair_make(a as foreign int, 5)
+end
+
+local function score_const_pair(p: foreign ConstPair): integer
+  return ffi.const_pair_score(p) as integer
+end
+
+local function plural_const_pairs(a: integer, b: integer): (integer, foreign ConstPair, foreign ConstPair)
+  return a + b, ffi.const_pair_make(a as foreign int, 1), ffi.const_pair_make(b as foreign int, 2)
+end
+
+function indirect_aggregate_ok(): integer
+  const f1: function (integer): foreign ConstPair = make_const_pair
+  const f2: function (foreign ConstPair): integer = score_const_pair
+  const f3: function (integer, integer): (integer, foreign ConstPair, foreign ConstPair) = plural_const_pairs
+  const adj: function (integer, integer): (value, foreign ConstPair, foreign ConstPair) = plural_const_pairs
+  const single = f2(f1(3))
+  const s1, p1, p2 = f3(4, 6)
+  const s2, q1, q2 = adj(2, 7)
+  return single + s1 + (ffi.const_pair_score(p1) as integer) + (ffi.const_pair_score(p2) as integer)
+         + (s2 as integer) + (ffi.const_pair_score(q1) as integer) + (ffi.const_pair_score(q2) as integer)
+end
+
 function main(_: {string}): integer return 37 end

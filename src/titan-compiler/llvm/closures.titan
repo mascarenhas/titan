@@ -38,6 +38,37 @@ local function lua_result_kind(ty: types.Type): integer
   else return 0 end
 end
 
+local function indirect_nonboxable(sig: types.Signature, inputs: const {tir.Def}, input_tail: tir.Home?,
+                                   raw_tail: tir.Append?, outputs: const {tir.Def}, output_tail: tir.Flex?): string?
+  const from_sig? = nonboxable_signature(sig)
+  if from_sig then return from_sig end
+  for i = 1, #outputs do
+    if nonboxable(outputs[i].ty) then
+      return "return " .. i .. " has type '" .. outputs[i].ty:display() ..
+             "', which has no Lua/TValue representation"
+    end
+  end
+  if output_tail and nonboxable(output_tail.home.ty) then
+    return "flexible return has type '" .. output_tail.home.ty:display() ..
+           "', which has no Lua/TValue representation"
+  end
+  for i = 1, #inputs do
+    if nonboxable(inputs[i].ty) then
+      return "parameter " .. i .. " has type '" .. inputs[i].ty:display() ..
+             "', which has no Lua/TValue representation"
+    end
+  end
+  if input_tail and nonboxable(input_tail.ty) then
+    return "variadic parameter has type '" .. input_tail.ty:display() ..
+           "', which has no Lua/TValue representation"
+  end
+  if raw_tail and nonboxable(raw_tail.run.element) then
+    return "variadic parameter has type '" .. raw_tail.run.element:display() ..
+           "', which has no Lua/TValue representation"
+  end
+  return nil
+end
+
 local function Flow:indirect(callee: tir.Def, sig: types.Signature, inputs: const {tir.Def}, outputs: const {tir.Def},
                               wanted: integer, input_tail: tir.Home?, output_tail: tir.Flex?,
                               raw_tail: tir.Append?, span: source.Span): integer
@@ -108,75 +139,81 @@ local function Flow:indirect(callee: tir.Def, sig: types.Signature, inputs: cons
   image:jump(join)
   image:position(slow)
   image:location(self.body_scope, span)
-  const tag = image.spec.runtime_layout:structure("TValue")
-  local snapshots = image:none()
-  local nargs = image:int(#inputs)
-  if #inputs > 0 or input_tail then
-    snapshots = image:storage(tag.size * (#inputs + (input_tail and 200 or 0)), tag.alignment)
-    for i = 1, #inputs do
-      const input = inputs[i]
-      image:box(state, image:offset(snapshots, (i - 1) * tag.size), input.ty, self.values[input])
+  const blocked? = indirect_nonboxable(sig, inputs, input_tail, raw_tail, outputs, output_tail)
+  if blocked then
+    image:helper(abi.Helper.value_error(), {state, image:c_string(blocked)})
+    image:command(25, "")
+  else
+    const tag = image.spec.runtime_layout:structure("TValue")
+    local snapshots = image:none()
+    local nargs = image:int(#inputs)
+    if #inputs > 0 or input_tail then
+      snapshots = image:storage(tag.size * (#inputs + (input_tail and 200 or 0)), tag.alignment)
+      for i = 1, #inputs do
+        const input = inputs[i]
+        image:box(state, image:offset(snapshots, (i - 1) * tag.size), input.ty, self.values[input])
+      end
     end
-  end
-  if input_tail then
-    const desc, element = self:local_address(input_tail), input_tail.ty
-    const count = image:tail_count(desc)
-    const start = image:offset(snapshots,tag.size * #inputs)
-    image:each_index(self.fn,count,function(i:integer)
-      image:box(state,image:index(start,i,tag.size),element,image:tail_load(desc,element,i))
-    end)
-    nargs = image:binary(add,nargs,image:cast(trunc,count,i32))
-    if raw_tail then
-      const suffix = raw_tail
-      const raw_n = self:extent(self.values[suffix.run.count], suffix.plan.first, count, image:int(-1), 0, span)
-      const raw_start = image:index(start, count, tag.size)
-      image:each_index(self.fn, raw_n, function(i: integer)
-        const pos = image:binary(add, i, image:integer(suffix.plan.first - 1))
-        const val = self:read_selected(suffix.run, pos, suffix.run.element, span)
-        image:box(state, image:index(raw_start, i, tag.size), suffix.run.element, val)
+    if input_tail then
+      const desc, element = self:local_address(input_tail), input_tail.ty
+      const count = image:tail_count(desc)
+      const start = image:offset(snapshots,tag.size * #inputs)
+      image:each_index(self.fn,count,function(i:integer)
+        image:box(state,image:index(start,i,tag.size),element,image:tail_load(desc,element,i))
       end)
-      nargs = image:binary(add, nargs, image:cast(trunc, raw_n, i32))
+      nargs = image:binary(add,nargs,image:cast(trunc,count,i32))
+      if raw_tail then
+        const suffix = raw_tail
+        const raw_n = self:extent(self.values[suffix.run.count], suffix.plan.first, count, image:int(-1), 0, span)
+        const raw_start = image:index(start, count, tag.size)
+        image:each_index(self.fn, raw_n, function(i: integer)
+          const pos = image:binary(add, i, image:integer(suffix.plan.first - 1))
+          const val = self:read_selected(suffix.run, pos, suffix.run.element, span)
+          image:box(state, image:index(raw_start, i, tag.size), suffix.run.element, val)
+        end)
+        nargs = image:binary(add, nargs, image:cast(trunc, raw_n, i32))
+      end
     end
-  end
-  const lua_want = open_tail and -1 or wanted
-  const base = image:helper(abi.Helper.lua_call(), {state, boxed, snapshots, nargs, image:int(lua_want), mode})
-  local count = 0
-  if open_tail then count = image:helper(abi.Helper.open_results(), {state,base,image:int(#outputs),want}) end
-  const stride = image.spec.runtime_layout:structure("StackValue").size
-  for i = 1, #outputs do
-    const ty = outputs[i].ty
-    const value = image:snapshot()
-    const offset = image:binary(add, base, image:size((i - 1) * stride))
-    image:external("titan_lua_result", void, {ptr, image.size_type, i32, i32, ptr},
-                   {state, offset, image:int(lua_result_kind(ty)), mode, value})
-    const checked = image:checked(self.fn, state, self.values[self.owner], ty, value, span, self.body_scope, false, true)
-    image:store_result(state, slots[i], ty, checked)
-    -- A projected Interface result may be freshly allocated and must
-    -- stay alive while converting every later visible Lua result.
-    case ty:required()
-    when nominal(owner) then
-      case owner.kind
-      when interface_type() then image:box(state, image:root_at(state,base,i - 1), ty, checked) end
+    const lua_want = open_tail and -1 or wanted
+    const base = image:helper(abi.Helper.lua_call(), {state, boxed, snapshots, nargs, image:int(lua_want), mode})
+    local count = 0
+    if open_tail then count = image:helper(abi.Helper.open_results(), {state,base,image:int(#outputs),want}) end
+    const stride = image.spec.runtime_layout:structure("StackValue").size
+    for i = 1, #outputs do
+      const ty = outputs[i].ty
+      const value = image:snapshot()
+      const offset = image:binary(add, base, image:size((i - 1) * stride))
+      image:external("titan_lua_result", void, {ptr, image.size_type, i32, i32, ptr},
+                     {state, offset, image:int(lua_result_kind(ty)), mode, value})
+      const checked = image:checked(self.fn, state, self.values[self.owner], ty, value, span, self.body_scope, false, true)
+      image:store_result(state, slots[i], ty, checked)
+      -- A projected Interface result may be freshly allocated and must
+      -- stay alive while converting every later visible Lua result.
+      case ty:required()
+      when nominal(owner) then
+        case owner.kind
+        when interface_type() then image:box(state, image:root_at(state,base,i - 1), ty, checked) end
+      end
     end
+    if open_tail then
+      const home = output_tail.home
+      const item = home.ty
+      const start = image:binary(add,base,image:size(#outputs * stride))
+      image:each_index(self.fn,count,function(i:integer)
+        image:location(self.body_scope,span)
+        local offset = image:binary(37,i,image:integer(stride))
+        if image.size_type == i32 then offset = image:cast(trunc,offset,i32) end
+        const actual = image:snapshot()
+        image:external("titan_lua_result",void,{ptr,image.size_type,i32,i32,ptr},
+                       {state,image:binary(add,start,offset),image:int(lua_result_kind(item)),mode,actual})
+        const checked = image:checked(self.fn,state,self.values[self.owner],item,actual,span,self.body_scope,false,true)
+        self:write_tail(home,i,checked)
+      end)
+      image:set_count(output,count)
+    end
+    image:external("titan_values_close", void, {ptr, image.size_type}, {state, base})
+    image:jump(join)
   end
-  if open_tail then
-    const home = output_tail.home
-    const item = home.ty
-    const start = image:binary(add,base,image:size(#outputs * stride))
-    image:each_index(self.fn,count,function(i:integer)
-      image:location(self.body_scope,span)
-      local offset = image:binary(37,i,image:integer(stride))
-      if image.size_type == i32 then offset = image:cast(trunc,offset,i32) end
-      const actual = image:snapshot()
-      image:external("titan_lua_result",void,{ptr,image.size_type,i32,i32,ptr},
-                     {state,image:binary(add,start,offset),image:int(lua_result_kind(item)),mode,actual})
-      const checked = image:checked(self.fn,state,self.values[self.owner],item,actual,span,self.body_scope,false,true)
-      self:write_tail(home,i,checked)
-    end)
-    image:set_count(output,count)
-  end
-  image:external("titan_values_close", void, {ptr, image.size_type}, {state, base})
-  image:jump(join)
   image:position(join)
   image:location(self.body_scope, span)
   for i = 2, #outputs do self.values[outputs[i]] = image:load_result(slots[i], outputs[i].ty) end

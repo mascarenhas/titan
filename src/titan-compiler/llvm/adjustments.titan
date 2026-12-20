@@ -138,6 +138,11 @@ local function Image:component(fn: Function, state: integer, module: integer, fr
       return input
     end
   when callable() then case to when callable() then return input end
+  when foreign(a) then
+    case to
+    when foreign(b) then
+      if cmodel.normalized(a):same(cmodel.normalized(b)) then return input end
+    end
   end
   raise Failure("LLVMAdjustment", "no carrier projection from " .. from:display() .. " to " .. to:display())
 end
