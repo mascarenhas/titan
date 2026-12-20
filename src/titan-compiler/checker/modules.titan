@@ -176,10 +176,18 @@ local function State:import_module(alias: syntax.Identifier, path: string, span:
     self:import_entries(members, name, private, docs, self.private_owners)
     case imported
     when source(_, _, headers, raw) then
-      if #headers > 0 or #raw > 0 then self:foreign_unit():inherit(name, members, first, headers, raw) end
+      if #headers > 0 or #raw > 0 then
+        self:foreign_unit():inherit(name, members, first, headers, raw)
+        if first then
+          const entries: {types.Export} = {}
+          for i = 1, #view.exports do entries[i] = view.exports[i] end
+          for i = 1, #private do entries[#entries + 1] = private[i] end
+          self.c_imports[#self.c_imports + 1] = CImport(name, entries as const {types.Export}, span, true)
+        end
+      end
     end
   end
-  if not private then self.c_imports[#self.c_imports + 1] = CImport(name, view.exports, span) end
+  if not private then self.c_imports[#self.c_imports + 1] = CImport(name, view.exports, span, false) end
   self:include_layouts(view)
   self.registered[name] = true
   self.imports[#self.imports + 1] = types.Import(name, required)

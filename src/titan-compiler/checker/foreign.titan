@@ -357,46 +357,63 @@ local function State:imported_c(raw: cmodel.CType, edge: CImport, seen: {string:
   end
 end
 
-local function State:imported_type(ty: types.Type, edge: CImport, seen: {string: boolean})
+local function type_c_types(ty: types.Type, found: {cmodel.CType})
   case ty
-  when foreign(raw) then self:imported_c(raw, edge, seen)
-  when owned(raw) then self:imported_c(raw, edge, seen)
-  when option(inner) then self:imported_type(inner, edge, seen)
-  when array(_, item) then self:imported_type(item, edge, seen)
+  when foreign(raw) then found[#found + 1] = raw
+  when owned(raw) then found[#found + 1] = raw
+  when option(inner) then type_c_types(inner, found)
+  when array(_, item) then type_c_types(item, found)
   when map(key, item) then
-    self:imported_type(key, edge, seen)
-    self:imported_type(item, edge, seen)
-  when callable(sig) then self:imported_signature(sig, edge, seen)
-  when nominal(_, args) then for i = 1, #args do self:imported_type(args[i], edge, seen) end
+    type_c_types(key, found)
+    type_c_types(item, found)
+  when callable(sig) then signature_c_types(sig, found)
+  when nominal(_, args) then for i = 1, #args do type_c_types(args[i], found) end
   end
 end
 
-local function State:imported_signature(sig: types.Signature, edge: CImport, seen: {string: boolean})
-  for i = 1, #sig.inputs do self:imported_type(sig.inputs[i], edge, seen) end
-  for i = 1, #sig.results do self:imported_type(sig.results[i], edge, seen) end
-  if sig.vararg then self:imported_type(sig.vararg, edge, seen) end
-  if sig.flex then self:imported_type(sig.flex, edge, seen) end
+local function signature_c_types(sig: types.Signature, found: {cmodel.CType})
+  for i = 1, #sig.inputs do type_c_types(sig.inputs[i], found) end
+  for i = 1, #sig.results do type_c_types(sig.results[i], found) end
+  if sig.vararg then type_c_types(sig.vararg, found) end
+  if sig.flex then type_c_types(sig.flex, found) end
 end
 
-local function State:imported_declarations(edge: CImport)
-  const seen: {string: boolean} = {}
-  for i = 1, #edge.exports do
-    case edge.exports[i]
-    when func(callable) then self:imported_signature(callable.declared, edge, seen)
-    when variable(_, ty) then self:imported_type(ty, edge, seen)
+-- The C types an import's entries carry, in declaration order.
+local function c_types(entries: const {types.Export}): {cmodel.CType}
+  const found: {cmodel.CType} = {}
+  for i = 1, #entries do
+    case entries[i]
+    when func(callable) then signature_c_types(callable.declared, found)
+    when variable(_, ty) then type_c_types(ty, found)
     when record_type(_, fields, _, constructor) then
-      for j = 1, #fields do self:imported_type(fields[j].ty, edge, seen) end
-      if constructor then self:imported_signature(constructor.declared, edge, seen) end
+      for j = 1, #fields do type_c_types(fields[j].ty, found) end
+      if constructor then signature_c_types(constructor.declared, found) end
     when union_type(_, variants) then
       for j = 1, #variants do
         const parts = variants[j].parts
-        for k = 1, #parts do self:imported_type(parts[k].ty, edge, seen) end
+        for k = 1, #parts do type_c_types(parts[k].ty, found) end
       end
     when interface_type(_, fields, methods) then
-      for j = 1, #fields do self:imported_type(fields[j].ty, edge, seen) end
-      for j = 1, #methods do self:imported_signature(methods[j].declared, edge, seen) end
-    when alias(_, target) then self:imported_type(target, edge, seen)
-    when raw(entry) then self:imported_c(cmodel.CType.function_type(entry.prototype), edge, seen)
+      for j = 1, #fields do type_c_types(fields[j].ty, found) end
+      for j = 1, #methods do signature_c_types(methods[j].declared, found) end
+    when alias(_, target) then type_c_types(target, found)
+    when raw(entry) then found[#found + 1] = cmodel.CType.function_type(entry.prototype)
     end
   end
+  return found
+end
+
+-- An ordinary import must see each C declaration its provider names. A
+-- source import sees them through the inherited headers, and its private
+-- record and union shapes are laid out here even if this module never names
+-- their C types, so it needs only the layouts of the C values its entries
+-- hold by value.
+local function State:imported_declarations(edge: CImport)
+  const found = c_types(edge.exports)
+  if edge.inherited then
+    for i = 1, #found do self:need_layout(found[i], edge.span) end
+    return
+  end
+  const seen: {string: boolean} = {}
+  for i = 1, #found do self:imported_c(found[i], edge, seen) end
 end

@@ -45,6 +45,12 @@ into `A`'s `cmodel.Environment` (`src/titan-compiler/checker/foreign.titan`):
   source directory rather than `A`'s.
 - Ordinary non-`.titan` imports (`import "B"`) never inherit `B`'s C headers
   or private `local foreign function` helpers.
+- `A` asks for the layout of every C type that `B`'s public and private
+  entries hold by value (`State:imported_declarations` with an inherited
+  `CImport`), as `need_layout` would for a written C type. `A` lays out
+  `B`'s private records and unions and passes C structs through `B`'s
+  functions without ever naming them. Pointees stay unasked unless they are
+  callable prototypes.
 
 ---
 

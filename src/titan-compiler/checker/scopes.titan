@@ -40,11 +40,13 @@ local function Scope:put(symbol: Symbol)
   self.names[symbol.name] = symbol
 end
 
--- An ordinary import whose interface may name header C declarations.
+-- An import whose entries may name header C declarations. A source import
+-- inherits its provider's headers, so its entries include the private ones.
 local record CImport
   const provider: string
   const exports: const {types.Export}
   const span: source.Span
+  const inherited: boolean
 end
 
 local record State

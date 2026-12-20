@@ -268,6 +268,38 @@ function f(): integer return dep.increment() as integer end]])
   rejection(inspect(denied, {local_view}), "MissingMember")
 end
 
+local function declared(module: checker.CheckedModule, name: string): c.Declaration?
+  for i = 1, #module.c_declarations do
+    if module.c_declarations[i].origin.name == name then return module.c_declarations[i] end
+  end
+  return nil
+end
+
+-- A source import inherits its provider's headers, so its consumer lays out
+-- the C structs its entries hold by value, including those inside its local
+-- record and union, without writing their C types. An opaque pointee stays
+-- unasked.
+function test_source_import_layouts(_: test.Context)
+  const owner = checked(inspect(parse("owner", [[foreign import "source_layouts.h"
+function make(v: integer): foreign sl_color return ffi.sl_make(v) end
+function red(c: foreign sl_color): integer return ffi.sl_red(c) as integer end
+function none(): foreign *sl_opaque return ffi.sl_none() end
+local record Holder const color: foreign sl_color end
+local union Choice
+  painted(color: foreign sl_color)
+  blank()
+end]]), {}))
+  const uses = {"function f(): integer return o.red(o.make(1)) end",
+                "function f(h: o.Holder): o.Holder return h end",
+                "function f(): boolean return o.none() == nil end"}
+  for i = 1, #uses do
+    const consumer = checked(inspect(parse("app", "local o = import \"owner.titan\"\n" .. uses[i]), {owner:source_view()}))
+    const color? = declared(consumer, "sl_color")
+    test.assert(color ~= nil and color.layout ~= nil, uses[i] .. " lost the layout of sl_color")
+    test.assert(declared(consumer, "sl_opaque") == nil, uses[i] .. " asked for an opaque pointee")
+  end
+end
+
 function test_transitive_copies(_: test.Context)
   const dep = raw_owner()
   const relay = checked(inspect(parse("relay", [[local dep = import "dep.titan"
