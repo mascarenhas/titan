@@ -696,8 +696,8 @@ remain distinct from owner metadata because they include `<case>: <message>`.
 
 The report scanners `validate` and `final_counts` in
 `spec/support/check_stdlib_test_output.lua`, which also audit browser stdout for
-`scripts/check_browser_stdlib.lua`, and that script's diagnostic outcome counter
-accept LF, or one CR immediately before an actual LF, as a line ending.
+`scripts/check_browser_gate.lua`, accept LF, or one CR immediately before an
+actual LF, as a line ending.
 Embedded CR, repeated CR, and a CR that ends an unterminated final line stay in
 the scanned text, so the strict grammar rejects them; an iterator's appended
 sentinel never turns data into a fabricated CRLF boundary. The private native
@@ -784,25 +784,12 @@ and provider settings, selected/passed/skipped/failed counts, and every skip
 reason. An Intel macOS run does not establish Apple Silicon behavior.
 
 Builds retain their reusable outputs; explicit `make clean` removes the
-selected `TITAN_OUTPUT_DIR` (default `out/`) as a Make-owned tree. The test
-cleanup helper (`spec/support/clean_generated_test_artifacts.sh` and
-`spec/support/clean_generated_test_artifacts.lua`) prunes `out/` while
-inspecting synthetic fixtures and, unless `--keep-output` is selected, removes
-the owned `out/tests` and legacy `.titan-tests` directories recursively. First,
-`clean_generated_test_artifacts.lua` inspects every regular, non-symlink `.o`
-file under `spec/`, `titan/`, and the repository root with
-`objects.restore` / `objects.lookup` (`src/titan-compiler/objects/`). When the object
-
-carries a valid primary `.titan.source` record, the helper removes the exact
-recorded `<stem><part.c_suffix>`, `<stem><part.object_suffix>`, and optional
-`<stem><native.private_header>` files; a missing or malformed record deletes
-nothing. Under `spec/`, the shell
-script then removes a primary `<stem>.c` only when a same-stem `<stem>.titan`
-source exists, preserving author-written C fixtures. Generated `.titan.h` and
-`.ffi.h` headers below `spec/` and at `./test.titan.h` and `./test.ffi.h`
-require their exact compiler banner; synthetic `*__test_support.*`,
-`*__test_runner.*`, and `*__test_entrypoint.*` suffixes (together with their
-matching executable and `.dSYM` bundle) and root `test_runner_*` paths identify
+selected `TITAN_OUTPUT_DIR` (default `out/`) as a Make-owned tree, including
+`out/tests`, `out/compiler-tests`, and `out/browser-tests`. Because Titan 0.7.0
+writes all build artifacts under explicit `--output` trees (and never emits
+`.c`, `.titan.h`, or `.ffi.h` files beside `.titan` sources), removing the
+owned output tree cleanly resets generated test artifacts without scanning
+source directories.
 other owned fixtures. This does not consult Git, so it also works in a source
 rock while preserving author-written C/header fixtures and the ordinary `out/`
 provider stage. `make clean` additionally removes any legacy source-adjacent

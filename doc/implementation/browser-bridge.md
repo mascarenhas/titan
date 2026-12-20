@@ -22,7 +22,7 @@ runner, deployment, and fatal engine classifications.
 | Browser-only Titan API, pin table, reflection/options/buffers/events/HandleScope contributors, foreign trampolines, and protected entries | `titan/browser/` folder module (`browser.browser.titan` main + `reflection`, `options`, `buffers`, `events`, `handle_scope`) |
 | Generated image launcher and browser export forwards | `src/titan-compiler/llvm/launcher.titan` and `titan-runtime/abi3_entry.c` |
 | Wasm factory (JSPI owner, WASI imports, bridge imports, trace adapter), loader, storage runtime and worker, and standalone portable peer | the [JavaScript files](#javascript-files) under `titan-runtime/browser/` |
-| Browser runtime/provider staging | `Makefile` and `scripts/browser_sdk.lua` |
+| Browser runtime/provider staging | `scripts/abi3.mk`, `scripts/browser.mk`, and `scripts/bootstrap_sdk.mjs` |
 
 There is no hand-written C runtime file for the browser bridge: `libtitan.a`
 contains the same four objects (`titan.o`, `minicoro.o`, `titan_path.o`,
@@ -1152,7 +1152,7 @@ while the child is live. An earlier object's finalizer then verifies inert
 handle, request and pin closes followed by a binding-error warning. The parent
 and another public child remain usable, and instance disposal succeeds.
 
-Drives themselves are exercised by `spec/coder/browser_scheduler_spec.lua`
+Drives themselves are exercised by `spec/compiler/titan/compiler_tests/browser_runtime_gates_test.native.titan`
 with the fixture `spec/fixtures/browser_scheduler/`: a test-owned mini driver
 (`mini_driver.titan`) runs "jobs" in place of Tasks over the drive interface
 and registers `titan:driver` callables that follow the `async` spawn and
@@ -1298,13 +1298,15 @@ case. A small normal `main` retains the async bootstrap to check `run()` return
 flushing and exit. Native captured printing and this owner share the portable
 test-only `io.print_values` conversion fixture.
 
-Busted owns provider/header/runtime inventories, native-target absence,
-generated bootstrap mechanics, final artifacts, and link integration. The
-JavaScript integration driver exercises public promises, two instances,
-runtime-type marshalling, variant rejections, non-string callable errors, pin
-hold lifetimes, re-export after synchronous release, notification batches,
+The ABI 3 compiler gate suites (`browser_runtime_gates_test.native.titan`,
+`browser_gates_test.native.titan`, and `browser_stdlib_audit_test.native.titan`)
+own provider/header/runtime inventories, native-target absence, generated
+bootstrap mechanics, final artifacts, and link integration. The JavaScript
+integration driver exercises public promises, two instances, runtime-type
+marshalling, variant rejections, non-string callable errors, pin hold
+lifetimes, re-export after synchronous release, notification batches,
 disposal, sinks, requests, and WeakRef ownership with real linked images.
-The separate `environment.mjs` driver, run by `browser_bridge_spec.lua`,
+The separate `environment.mjs` driver, run by `browser_gates_test.native.titan`,
 checks empty and supplied libc environments, validation, UTF-8 round trips,
 mutation, and per-instance isolation under Node and Chromium.
 Test-only `create({ imports })` factories may receive the per-instance `context`

@@ -621,8 +621,9 @@ publication (`record[i].stack_key`) or active `in <token>` adoption
 
 ## ABI 3 runtime qualification
 
-`scripts/check_runtime_coro.mjs` links the native LLVM provider as a
-separate DSO and the browser provider as a second Wasm object. Both use
+Native and browser `coroutine.tests`, `spec/compiler/titan/compiler_tests/minicoro_test.native.titan`,
+and `scripts/check_runtime_views.mjs` exercise separate DSO and Wasm provider
+links using
 real Lua 5.5.1 frames on three minicoro stacks. A tagged yield to the
 outermost resumer leaves two members stacked and a C callback entered
 but not returned. The fixture forces collection and growth of the parked
@@ -671,22 +672,22 @@ Unwinding has three layers:
   from the parent's production preload descriptors, retains a suspended
   nested pair there, and checks that the state's `lua_close` runs each defer
   exactly once and no abandoned `catch` or continuation body.
-  `spec/coder/browser_fixtures_spec.lua` builds the module, with `gc.tests`,
+  `spec/compiler/titan/compiler_tests/browser_gates_test.native.titan` and
+  `make titan-stdlib-browser-test` build and run the module, with `gc.tests`,
   for the browser. The three Lua-host cases (`test_lua_host_*` and
   `test_running_lua_host_preserves_identity`) live in the native contributor
   `lua_boundary_test.native.titan`, so the browser selection (the common
   contributors plus `close.browser.titan`) runs in the browser core stdlib
   suite ([browser test owners](browser-target.md#test-owners-and-the-browser-suite))
   on Node and Chromium.
-- `spec/coder/error_handling_spec.lua` ("unwind boundaries") checks that a
-  finally boundary is initialized with `TITAN_STATUS_FINALLY` and that a
-  catch-only try emits no unwind code. `spec/coder/unwind_stdlib_spec.lua`
-  unwinds a try that has both a catch and a finally; it needs the installed
-  `titan.coroutine`, so it is listed in
-  `spec/support/ci_stdlib_compiler_test_files.txt`.
-- `spec/minicoro_spec.lua` drives `titan_coroutine_enter` from a C entry: an
-  escaped error, an unwind, and an unwind of a coroutine suspended in the
-  floor's error-recovery close. Titan code reaches the escaped-error branch
+- `spec/compiler/titan/compiler_tests/error_handling_ir_test.titan` and
+  `execution/error_test.titan` verify unwind boundaries and catch-only paths,
+  while `spec/compiler/titan/compiler_tests/execution/unwind_stdlib_test.titan`
+  unwinds a try that has both a catch and a finally across `titan.coroutine`.
+- `spec/compiler/titan/compiler_tests/minicoro_test.native.titan` (backed by
+  `spec/compiler/runtime/minicoro_suite.c`) drives `titan_coroutine_enter` from
+  a C entry: an escaped error, an unwind, and an unwind of a coroutine
+  suspended in the floor's error-recovery close. Titan code reaches the escaped-error branch
   only when an error is raised inside `coro_entry`'s own catch, for example on
   allocation failure while pushing the error transfer, so the C harness owns
   it. The `LUA_OK` branch is reached from Lua and has the native case

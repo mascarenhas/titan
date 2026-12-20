@@ -246,11 +246,13 @@ capability-gated JS/SQLite assets detected by `browsertrace.build`.
 `titan-protobuf.mjs` is installed alongside them as a standalone ES module
 that pages import directly (never embedded by `titanc`).
 
-### Publishing the browser semantic pack
+### Publishing the browser source rock
 
-`scripts/browser_semantic_pack.lua` packages the browser semantic artifacts
-and provenance metadata for editor/LSP consumers that need browser analysis
-without installing `wasi-sdk` or Binaryen.
+`scripts/pack_source_rocks.mjs` packages `titan-browser-0.7.0-1.src.rock`
+(embedding the verified `bootstrap/verified/` portable seed, pinned
+`SEED_SHA256`, browser runtime assets, and archive utilities in
+`scripts/archive_util.lua` / `scripts/browser_extract_zip.lua`) for offline
+installation on Linux, macOS, and Windows.
 
 ### Readiness and the missing-SDK diagnostic
 
@@ -312,8 +314,8 @@ Its absent members and type-only `Completion` record are recorded in the
 [status inventory](#subset-parity-gate).
 `ExternalWait` keeps private fields, so a record literal of it
 outside `titan.async` is rejected on both targets, as
-`spec/coder/browser_stdlib_closure_spec.lua` checks against the installed
-native and browser providers. `Completion` remains type-only: no browser
+`spec/compiler/titan/compiler_tests/browser_incremental_closure_test.native.titan`
+checks against the installed native and browser providers. `Completion` remains type-only: no browser
 declaration can produce a value of it, which the gate checks.
 
 `titan.timer`'s flat variant `titan/timer.browser.titan`
@@ -471,8 +473,9 @@ A test is `<owner>.<case>` as the runner reports it (subtests joined by `.`),
 a whole `<owner>`, which only implemented members of core modules may name.
 `absent:*` and `type-only` rows name no test: the gate is their test.
 `M.absent_modules`, the browser-only module set, and the comparison's
-omissions are all derived from this file, and `libuv_build_spec.lua` keeps
-its present and browser-only rows equal to `BROWSER_STDLIB_ROOTS` and its
+omissions are all derived from this file, and
+`spec/compiler/titan/compiler_tests/browser_stdlib_audit_test.native.titan`
+keeps its present and browser-only rows equal to `BROWSER_STDLIB_ROOTS` and its
 present and absent rows equal to `STDLIB_ROOTS`.
 
 **Normalization.** `M.members` flattens an interface into name-keyed rows:
@@ -583,13 +586,13 @@ inventory is the authority for each member.
 | `lua` | yes, from its shared main and browser contributors | `dofile`, `Lua:run_async`, `Lua:run_async_from_loader` | `lua.tests` (portable loading, searcher, preload, synchronous state and browser stock-library cases) | none | none |
 | `http` | yes, from its shared main, `headers.titan`, `options.titan`, and the browser contributor `client.browser.titan` | `ClientResponse:take_upgrade`, `Exchange`, `Handler`, `Request`, `Response`, `Server`, `UpgradedStream`, `listen`, `listen_tls`, `request_upgrade_on` | `http.tests` (portable header, request-option, fail-fast validation and `lua.new()` refusal cases; socket, server and TLS contributors are `.native.titan`); `http.browser_tests` in the [live network harness](#the-live-browser-network-harness) | none | none |
 | `websocket` | yes, from its browser main `websocket.browser.titan`, the shared `types.titan` and `utf8.titan`, and the browser contributor `client.browser.titan` | `AcceptOptions`, `accept`, `Connection:ping`, `Connection:to_transfer_payload`, `Connection.from_transfer_payload`, `Connection.discard_transfer_payload` | `websocket.tests` (portable `DialOptions`, UTF-8 and fail-fast cases; socket, server and transfer contributors are `.native.titan`); `websocket.browser_tests` in the [live network harness](#the-live-browser-network-harness) | none | none |
-| `thread` | yes, from `titan/thread/*.browser.titan`, shared `group.titan`, and `thread.browser.h` (all 53 members) | none | `thread.tests` (run under `--cross-origin-isolated` by `spec/coder/browser_thread_spec.lua`, plus cross-engine `spec/browser/thread.test.mjs`) | reads image identity tag and 128-bit `capKey`, installs `_TITAN_THREAD_BOOTSTRAP`, registers channel resources and cross-worker transfer provider | `channel_retain_sender_native`, `channel_retain_receiver_native`, `channel_release_sender_native`, `channel_release_receiver_native` |
+| `thread` | yes, from `titan/thread/*.browser.titan`, shared `group.titan`, and `thread.browser.h` (all 53 members) | none | `thread.tests` (run under `--cross-origin-isolated` by `spec/compiler/titan/compiler_tests/browser_runtime_gates_test.native.titan`, plus cross-engine `spec/browser/thread.test.mjs`) | reads image identity tag and 128-bit `capKey`, installs `_TITAN_THREAD_BOOTSTRAP`, registers channel resources and cross-worker transfer provider | `channel_retain_sender_native`, `channel_retain_receiver_native`, `channel_release_sender_native`, `channel_release_receiver_native` |
 
 The table (together with `fs` and `sqlite3`) covers all twenty-three shared
-browser modules (17 complete and 6 subsets: 1013 public provider declarations—
-including fields and variants—reported by `scripts/check_browser_stdlib.lua
-inventory`, backed by 751 member status rows and 94 absent members in
-`scripts/browser_stdlib_inventory.lua`). The provider's browser-only
+browser modules (17 complete and 6 subsets, audited against
+`scripts/browser_stdlib_inventory.lua` by
+`spec/compiler/titan/compiler_tests/browser_stdlib_audit_test.native.titan` and
+`scripts/check_browser_gate.lua`). The provider's browser-only
 `titan.browser` has no native counterpart; its owners and tests are described
 in [browser bridge runtime](browser-bridge.md#test-layers).
 
@@ -670,7 +673,7 @@ and the portable helpers `support.common.titan`, `support.runtime.titan`, and
 `support.async.titan`. Cases that need native worker-based Lua execution, `uv`,
 `net`, `ssl`, or a host command live in native-only owners or contributors
 (`thread.tests` runs on the browser under `--cross-origin-isolated` in
-`spec/coder/browser_thread_spec.lua`):
+`spec/compiler/titan/compiler_tests/browser_runtime_gates_test.native.titan`):
 `test.host_tests`, `reflect.lua_tests`, `json.lua_tests`,
 `protobuf.resource_tests`, the `coroutine.tests` contributor
 `tests/lua_boundary_test.native.titan`, the `async.tests` contributors named
@@ -719,7 +722,8 @@ live servers and belongs to `http.browser_tests` and `websocket.browser_tests`,
 outside this root inventory ([live harness](#the-live-browser-network-harness)).
 
 The separate embedding-sensitive owner `os.browser_tests` stays outside this
-root inventory, like `async.browser_tests`. `browser_scheduler_spec.lua`
+root inventory, like `async.browser_tests`.
+`spec/compiler/titan/compiler_tests/browser_runtime_gates_test.native.titan`
 builds it as a normal program and runs `os-streams.mjs` (78 named cases) under
 Node and Chromium with `TZ=Asia/Kolkata`. Public embedding options supply
 delayed and failing streams, input, kinds, end hooks, and environment values.
@@ -751,8 +755,8 @@ test.tests reflect.tests json.tests protobuf.tests protobuf.portable_tests trans
 All twenty-five portable owners are compiled into `images/stdlib.mjs`, with its
 `.wasm`, `.wasm.trace.gz`, and `.wasm.map` siblings (`thread.tests` stays out of
 unisolated `images/stdlib.mjs` and is owned by
-`spec/coder/browser_thread_spec.lua`, which runs it under
-`--cross-origin-isolated`). `TITAN_STDLIB_BROWSER_TEST_ROOTS_CHECK` rejects an
+`spec/compiler/titan/compiler_tests/browser_runtime_gates_test.native.titan`,
+which runs it under `--cross-origin-isolated`). `TITAN_STDLIB_BROWSER_TEST_ROOTS_CHECK` rejects an
 empty or duplicate root inventory before build setup. The compiler's
 [general image bounds](#build-time-image-bounds) apply; the suite has no
 separate image-size budget or partition policy.
@@ -822,8 +826,9 @@ creates it and its `.titan-target` marker on a cold run, because a browser
 output root without a marker must be empty when titanc first claims it
 ([output roots](#output-roots-and-the-target-marker)), and the suite
 directory already holds `images/` and `roots.txt` by then.
-`spec/coder/browser_stdlib_closure_spec.lua` runs the target with one owner
-from a cold and then a warm directory and checks this layout. The
+`spec/compiler/titan/compiler_tests/browser_incremental_closure_test.native.titan`
+runs the target with one owner from a cold and then a warm directory and checks
+this layout. The
 [`browser-stdlib` matrix's `sdk` shard](continuous-integration.md#browser-stdlib-job)
 runs the target unfiltered after the SDK is built and uploads everything but
 `objects/` when that shard fails. It uses Chrome for Testing with the normal
@@ -831,7 +836,7 @@ sandbox and no `HigherRendererMemoryLimit` wrapper.
 
 ### Initialization and fidelity gate
 
-`spec/coder/browser_stdlib_gate_spec.lua` (a real-toolchain gate file) builds
+`spec/compiler/titan/compiler_tests/browser_gates_test.native.titan` builds
 twenty-five `--test` images from `spec/fixtures/browser_stdlib/` with the `test`
 purpose, and runs them through `gate.mjs` under
 `titan-browser-run --js-test` on Node and Chromium. The existing bounded process
@@ -872,10 +877,9 @@ embedding bindings and request lifecycle.
 
 The browser `http` and `websocket` clients need live servers, which a browser
 test image cannot start. The harness in `spec/fixtures/browser_net/` runs from
-two places: `spec/coder/browser_net_spec.lua`, a real-toolchain gate file
-that is pending unless `TITAN_REQUIRE_BROWSER_TOOLCHAIN` is set, builds it
-into `out/browser-net` and runs it on Node and Chromium through the SDK's
-`titan-browser-run`; the
+two places: `spec/compiler/titan/compiler_tests/browser_gates_test.native.titan`
+builds it into `out/browser-net` and runs it on Node and Chromium through the
+SDK's `titan-browser-run`; the
 [`browser-playwright` job](continuous-integration.md#browser-playwright-job)
 runs it on each cell's managed Chromium, Firefox, or WebKit through
 `spec/browser/playwright-run.mjs`, in both build profiles.
@@ -1405,7 +1409,7 @@ classes:
 | `spec/browser/build-net.lua` | `http`: `entry,vfs,process`; `websocket`: `entry,fixture:net` |
 | `spec/browser/build-delivery.lua` | `hello`: `entry`; the chapter's complete application `app`: `entry,vfs,process` |
 | The [`browser-toolchain`](continuous-integration.md#browser-toolchain-job) runner and loader image steps | the runner images and `loader_names`: `entry`; `loader_app`, `fidelity`, and the optimized `loader_app` and `fidelity`: `entry,fixture:loader,fixture:controls` |
-| `spec/support/browser_toolchain.lua` `check_imports`, called by each spec's build | bridge spec: as `build-bridge.lua`; entry gate: the `gate.c` images `entry,fixture:gate,fixture:controls`, the `entry_lifetimes.c` image `entry,fixture:controls`; scheduler: `mini-driver` `entry,fixture:scheduler`, `scheduler` `entry,fixture:scheduler,vfs,process`, `os-streams` `entry,vfs,process`, `os-process-cli` `entry,process`, `stream-kinds` and `bootstrap` `entry`; images spec: `entry-close` `entry,fixture:images`, the other `entry-*`, `stdio-only`, `dynamic-guards`, and real-image cases `entry`; `browser_toolchain_spec`'s exnref image: `entry`; budget probes: `entry,fixture:budget`; stdlib gate: `init_fs` `entry,vfs`, `init_lua` `entry,vfs,process`, `init_sqlite3` `entry,vfs,sqlite3`, `init_thread` `entry,thread`, `init_lua_states` and `init_subset` `entry,vfs,sqlite3,process,thread`, all others `entry`; thread spec (`spec/browser/build-thread.lua`): `control` `entry`, `thread_tests` `entry,vfs,sqlite3,process,thread`, `scenarios` `entry,vfs,sqlite3,thread`, `malloc_fault` `entry,thread`; the documented `hello` image of the documentation gate, the archive-only consumer of `browser_protocol_spec.lua`, and the fixture and minicoro images: `entry` |
+| `scripts/check_browser_gate.lua imports`, called by each ABI 3 browser gate suite | bridge gate: as `build-bridge.lua`; entry gate: the `gate.c` images `entry,fixture:gate,fixture:controls`, the `entry_lifetimes.c` image `entry,fixture:controls`; scheduler: `mini-driver` `entry,fixture:scheduler`, `scheduler` `entry,fixture:scheduler,vfs,process`, `os-streams` `entry,vfs,process`, `os-process-cli` `entry,process`, `stream-kinds` and `bootstrap` `entry`; images gate: `entry-close` `entry,fixture:images`, the other `entry-*`, `stdio-only`, `dynamic-guards`, and real-image cases `entry`; toolchain exnref image: `entry`; budget probes: `entry,fixture:budget`; stdlib gate: `init_fs` `entry,vfs`, `init_lua` `entry,vfs,process`, `init_sqlite3` `entry,vfs,sqlite3`, `init_thread` `entry,thread`, `init_lua_states` and `init_subset` `entry,vfs,sqlite3,process,thread`, all others `entry`; thread gate (`spec/browser/build-thread.lua`): `control` `entry`, `thread_tests` `entry,vfs,sqlite3,process,thread`, `scenarios` `entry,vfs,sqlite3,thread`, `malloc_fault` `entry,thread`; the documented `hello` image of `scripts/check_browser_docs.lua`, archive-only consumers in `browser_providers_test.native.titan`, and the fixture and minicoro images: `entry` |
 
 The trace-adapter units of the `browser-toolchain` job link
 `spec/fixtures/browser_trace_adapter/lifecycle.c` and `filter.c` directly with
@@ -1668,11 +1672,12 @@ compiler hosts write the same bytes without a host compressor. The
 older Lua compiler uses Node zlib for this step; both producers supply
 the same [uncompressed table format](#the-trace-table).
 
-`scripts/check_browsertrace.mjs` compares the native and Wasm compiler
-outputs on real optimized LLVM programs. It checks the stripped Wasm,
-map locations and inflated `TTRC` against the independent Lua writer,
-then runs the strict loader and bounded symbolizer on Node and Chromium.
-The separate pre-mapped path uses Binaryen to rewrite the actual map.
+`spec/compiler/titan/compiler_tests/browsertrace_test.titan`,
+`spec/browser/build-trace.lua`, `spec/browser/trace.test.mjs`, and
+`spec/browser/trace-adapter.test.mjs` verify the pure-Titan stripped Wasm,
+source-map locations, deterministic gzipped `TTRC\1` tables, strict loader, and
+bounded symbolizer on Node and Chromium (including the pre-mapped Binaryen
+path).
 
 ### Source-map extensions and image identity
 
@@ -1943,7 +1948,8 @@ two-word cookie at its low end; the main stack has none because its low bound
 is `0` under `--stack-first`. Memory views are never retained across memory
 growth.
 
-`browser_budgets_spec.lua` measures checked root/coroutine C-stack limits,
+`spec/compiler/titan/compiler_tests/browser_runtime_gates_test.native.titan`
+measures checked root/coroutine C-stack limits,
 engine-stack limits with live Wasm-register canaries across JSPI waits and
 transfers, the catchable Lua C-call limit, forced native allocation failure,
 and the delivered 2-GiB heap boundary. `budget.c` reads the stack bounds the
@@ -2968,9 +2974,9 @@ infrastructure, not an installed SDK binary.
 In Titan 0.7.0, `titanc` validates browser library archives structurally via
 `objects.check_provider` without invoking Node during compilation or
 publication. Live browser execution and protocol checks run in the repository
-test suites (`scripts/check_browser_target.mjs`, `scripts/check_browsertrace.mjs`,
-`scripts/check_runtime_views.mjs`, and `titan-browser-run` / Playwright suites)
-under Node 26+ JSPI and Chromium.
+test suites (`scripts/check_browser_target.mjs`, `scripts/check_runtime_views.mjs`,
+`spec/browser/trace.test.mjs`, `spec/browser/trace-adapter.test.mjs`, and
+`titan-browser-run` / Playwright suites) under Node 26+ JSPI and Chromium.
 
 **Archive-only consumers.** A consumer resolves a browser library from its
 archive alone: `resolver/providers.titan` reads the archive's embedded `TTMD`
@@ -3010,12 +3016,10 @@ backend lifetime boundary without adding a repeatable public bridge API.
 
 ## Baseline
 
-`scripts/browser_baseline.lua` is a measurement harness, not a performance
-gate. It builds the Titan `baseline` program at `-O1` and `-O2` through the
-shared `baseline` profile, plus a native executable, with the JSPI backend and
-separate output trees (there is no fork-interpreter cell). Coroutine and
-external-suspension rows always run, and a cell's single option record drives
-planning, child build, identity, and receipt.
+Release measurements are built and collected through
+`spec/browser/build-records.lua` and `spec/fixtures/browser_records/collect.mjs`
+(not a performance gate) using the ABI 3 JSPI backend with separate output
+trees.
 
 Durable structural observations from the baseline images: `.titan.meta`,
 `.titan.source`, and `.titan.cprobe` are absent from linked `.wasm` binaries
@@ -3146,10 +3150,11 @@ checkout block without the documented clone command are errors, so the check
 fails when the chapter drifts from it. `section(text, heading)` keeps one
 `##` section of a document, ending at the next `##` heading outside a fence,
 and blanks the other lines, so a caller can check one section and its
-diagnostics keep the document's line numbers. `spec/doc_check_spec.lua` tests
-the grammar, section selection, the substitutions and the shell's
-persistence, runs a clean checkout of a scratch Git repository, and plans the
-installation and browser chapters as the clean-checkout job runs them.
+diagnostics keep the document's line numbers.
+`spec/compiler/titan/compiler_tests/doc_check_test.native.titan` tests the
+grammar, section selection, the substitutions and the shell's persistence, runs
+a clean checkout of a scratch Git repository, and plans the installation and
+browser chapters as the clean-checkout job runs them.
 
 `--clean-checkout` is the mode of the [`browser-packaging`
 job](continuous-integration.md#browser-packaging-job). It takes a workspace
@@ -3168,7 +3173,7 @@ cannot stand in for a documented command. The script needs only Lua 5.4 or
 newer, so a job can run it with its distribution's Lua before the clone has
 built its own.
 
-`spec/coder/browser_docs_spec.lua` runs the opening section ("A first web
+`scripts/check_browser_docs.lua` runs the opening section ("A first web
 page") in a workspace with the installation's `bin` on `PATH` and no Titan
 overrides (`TITAN_ROOT`, `TITAN_PATH_0_7`, `TITAN_TARGET`, and the extra-flag
 variables are unset), as a reader's shell would be. It checks the `hello`
@@ -3343,12 +3348,12 @@ and Playwright browser runs:
 * **ABI 3 compiler & toolchain harnesses (`scripts/check_*.mjs`):**
   `scripts/check_target_pack.mjs`, `scripts/check_browser_target.mjs` (browser
   linking, `--ldflag` policy, archive validation, and execution),
-  `scripts/check_browser_isolation.mjs`, `scripts/check_browsertrace.mjs`
-  (pure-Titan DWARF `.debug_line`, `.wasm.map`, deterministic `TTRC\1`
-  `.wasm.trace.gz` parity on Node and Chromium), `scripts/check_objects.mjs`,
-  `scripts/check_runtime_views.mjs`, `scripts/check_runtime_coro.mjs`,
-  `scripts/check_runtime_protect.mjs`, `scripts/check_runtime_reflect.mjs`,
-  and `scripts/check_compiler_host.mjs`.
+  `scripts/check_browser_isolation.mjs`, `scripts/check_objects.mjs`,
+  `scripts/check_runtime_views.mjs`, `scripts/check_runtime_protect.mjs`,
+  `scripts/check_runtime_reflect.mjs`, and `scripts/check_compiler_host.mjs`,
+  alongside `spec/browser/build-trace.lua`, `spec/browser/trace.test.mjs`,
+  `spec/browser/trace-adapter.test.mjs`, `coroutine.tests`, and
+  `spec/compiler/titan/compiler_tests/browsertrace_test.titan`.
 * **Cold offline bootstrap & source-rock proofs:**
   `scripts/bootstrap_stage.mjs` and `scripts/pack_source_rocks.mjs` verify
   byte-identical browser SDK (`lib/titan-browser/0.7/`) and portable Wasm
@@ -3362,7 +3367,8 @@ and Playwright browser runs:
   (`spec/browser/playwright-run.mjs`, covering `http`/`websocket`,
   `os-process`, `thread` under `--cross-origin-isolated`, storage/OPFS/SQLite,
   and browser traces).
-* `spec/coder/browser_bridge_spec.lua`, `spec/browser/build-bridge.lua`,
+* `spec/compiler/titan/compiler_tests/browser_runtime_gates_test.native.titan`,
+  `browser_gates_test.native.titan`, `spec/browser/build-bridge.lua`,
   `spec/fixtures/browser_bridge/`, and the browser-only owner
   `spec/stdlib/titan/browser/` — the persistent bridge gate under Node and
   Chromium: the native `browser.tests` image with its independent-state C
@@ -3376,27 +3382,24 @@ and Playwright browser runs:
   (`responsive.mjs`) ([browser bridge runtime](browser-bridge.md#test-layers)).
   `build-bridge.lua` also builds `images/os-process.mjs` (`os.browser_tests`,
   `entry,vfs,process`) and stages `spec/browser/os-process.test.mjs`, which
-  `browser_scheduler_spec.lua` (Node and Chromium) and `browser-playwright`
-  (Chromium, Firefox, and WebKit, unisolated plus CSP `worker-src 'self'` and
-  `worker-src 'none'`) run alongside the `titan-browser-process.mjs` unit tests
-  in `spec/browser/vfs-unit.test.mjs`.
-  `browser_bridge_spec.lua` also runs `environment.mjs` with the libc
+  `browser_runtime_gates_test.native.titan` (Node and Chromium) and
+  `browser-playwright` (Chromium, Firefox, and WebKit, unisolated plus CSP
+  `worker-src 'self'` and `worker-src 'none'`) run alongside the
+  `titan-browser-process.mjs` unit tests in `spec/browser/vfs-unit.test.mjs`.
+  `browser_gates_test.native.titan` also runs `environment.mjs` with the libc
   environment fixture under Node and Chromium, checking validation, empty
   defaults, UTF-8, mutation, and instance isolation.
-* `spec/coder/browser_docs_spec.lua` with `scripts/doc_check.lua`,
-  `spec/fixtures/browser_docs/docs.mjs`, and
+* `scripts/check_browser_docs.lua` and `browser_gates_test.native.titan` with
+  `scripts/doc_check.lua`, `spec/fixtures/browser_docs/docs.mjs`, and
   `spec/fixtures/browser_docs/http_dev_server_test.titan` — the browser
   chapter's opening run as documented ([documentation
   checks](#documentation-checks)): plain Node, plain HTTP, relocated assets
   through `locateFile`, and a Vite build, with no external Titan loader
-  available, plus the loopback behavior of `http-dev-server.titan`. The
-  server is a native program on `titan.http`, so the file belongs to the
-  installed-stdlib domain: CI runs it in `native-coverage` after the standard
-  provider is installed, where the browser case pends, and in the `chromium`
-  Playwright cells, which require both cases.
-  `spec/doc_check_spec.lua` tests the runner's marker grammar, section
-  selection and substitutions without `wasi-sdk` or Binaryen, and its
-  clean-checkout clone and move on a scratch Git repository.
+  available, plus the loopback behavior of `http-dev-server.titan`.
+  `spec/compiler/titan/compiler_tests/doc_check_test.native.titan` tests the
+  runner's marker grammar, section selection and substitutions without
+  `wasi-sdk` or Binaryen, and its clean-checkout clone and move on a scratch
+  Git repository.
 * `spec/browser/build-delivery.lua` with
   `spec/fixtures/browser_delivery/hosted.mjs`, `dod.test.mjs` and
   `expectations.mjs` — the chapter's complete application built by its
@@ -3489,24 +3492,15 @@ the pinned Vite and Playwright installations named by `TITAN_VITE_ROOT` and
 `TITAN_PLAYWRIGHT_ROOT`; `TITAN_REQUIRE_BROWSER_DEPLOYMENT=1` turns their
 absence into a failure. Its `http-dev-server` case needs only the native
 installation.
-`spec/support/browser_toolchain.lua` discovers these through
-`require({node=true, chrome=true, sdk=true})` (or the subset a file needs)
-and the runner's `--probe`. Its
-`lua_defines(info)` reads the installed record's `lua_defines`, so specs that
-compile C against the browser Lua archive (`spec/wasm_toolchain_spec.lua` and
-`spec/coder/browser_toolchain_spec.lua`) use exactly the archive's macros,
-including `LUAI_MAXCCALLS`; a record without them fails. Each real case is
-pending when a capability is absent; `TITAN_REQUIRE_BROWSER_TOOLCHAIN=1` turns
-absence into a failure, and a present but malformed SDK or probe result always
-fails.
-Three Linux CI jobs run these files with the real toolchain:
-[`browser-toolchain`](continuous-integration.md#browser-toolchain-job) runs
-`spec/wasm_toolchain_spec.lua`, `spec/coder/browser_toolchain_spec.lua`, and
-the trace-map, trace-entry, and budget files beside the loader, runner,
-trace-adapter, and Node trace suites. The two
-[`browser-stdlib` shards](continuous-integration.md#browser-stdlib-job) divide
-the provider, incremental, image, protocol, SDK, stdlib closure, entry, bridge,
-scheduler, network, stdlib gate, fixture, and minicoro files, with the browser
-core stdlib suite running only in the `sdk` shard.
-The Playwright trace, bridge, and documentation gates run in
-[`browser-playwright`](continuous-integration.md#browser-playwright-job).
+The ABI 3 browser gate suites under `spec/compiler/titan/compiler_tests/`
+(`browser_toolchain_test.native.titan`, `browser_sdk_test.native.titan`,
+`browser_providers_test.native.titan`, `browser_images_test.native.titan`,
+`browser_incremental_closure_test.native.titan`,
+`browser_stdlib_audit_test.native.titan`,
+`browser_runtime_gates_test.native.titan`, `browser_gates_test.native.titan`,
+and `minicoro_test.native.titan`) run via `make compiler-browser-gates-test`,
+`make titan-stdlib-browser-test`, and `scripts/check_browser_docs.lua` in the
+[`browser-gate`](continuous-integration.md#browser-toolchain-job) and
+[`browser-playwright`](continuous-integration.md#browser-playwright-job) CI
+jobs, honoring `TITAN_REQUIRE_BROWSER_TOOLCHAIN=1` and
+`TITAN_REQUIRE_BROWSER_DEPLOYMENT=1`.

@@ -408,8 +408,10 @@ the counted key to
 `TITAN_CODEC_HANDOFF_TYPE`, the exact type
 `function (value, value, value, value): (value)`, and raises
 `protobuf: invalid codec handoff` otherwise, so a changed handoff signature
-fails module initialization. `spec/coder/nominal_codec_spec.lua` pins that
-spelling and the `TitanCodecHandoffEntry` typedef to the compiler's own
+fails module initialization.
+`spec/compiler/titan/compiler_tests/execution/nom_codec_test.titan` and
+`nominal_ir_test.titan` pin that spelling and the `TitanCodecHandoffEntry`
+typedef to the compiler's own
 function-type identity and native-entry signature. A generated codec compiled
 against another `transfer.h` relies on the one-SDK rule. A registered resource
 field runs the reflective resource branch with the carried context (resolved

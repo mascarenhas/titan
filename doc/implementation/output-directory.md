@@ -157,11 +157,11 @@ build](windows-build.md).
 
 ## Validation boundaries
 
-`spec/driver_spec.lua` covers mapping and directory preparation. CLI
-integration specs (`spec/coder/incremental_compilation_spec.lua`,
-`spec/coder/build_coordination_spec.lua`, `spec/coder/link_certification_spec.lua`,
-`spec/coder/native_inputs_spec.lua`, `spec/coder/test_runner_spec.lua`)
-compile and run external source trees,
+`spec/compiler/titan/compiler_tests/{driver_test,driver_migration_test,build_test,build_coordination_test.native,coverage_test,test_runner_migration_test}.titan`
+and the ABI 3 CLI harnesses
+(`scripts/check_{driver_cli,incremental_cli,link_cert,final_link_cert,native_inputs,test_cli,coverage_cli}.mjs`)
+cover mapping, directory preparation, and compilation/execution of external
+source trees,
 libraries, folder modules, and test runners with output paths that contain
 spaces. Incremental cases verify reuse
 and header restoration in the selected tree, and coverage cases verify the

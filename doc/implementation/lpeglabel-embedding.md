@@ -433,11 +433,12 @@ pattern never dynamically links to or requires the external module.
 
 Validation:
 
-* `spec/lpeglabel_build_spec.lua` checks the pinned revision and namespace
-  patch, the exact five-member archive with only prefixed definitions, the
-  private registry keys, the pinned upstream suites run through the private
-  opener, and the UTF-8 lead-byte guard.
-* `spec/support/ci_dependency_mode_smoke.sh` rejects an exported
-  `luaopen_lpeglabel` or `titan_lpeglabel_*` symbol in `titan.so`, an
-  unprefixed upstream definition in `titan.a`, and any LPegLabel DSO
-  dependency in the provider or linked executables.
+* `spec/compiler/titan/compiler_tests/bundled_deps_test.native.titan`
+  (`test_lpeglabel_vendor_namespace_visibility_debug_sanitizer_and_suites` and
+  `test_abi3_stdlib_providers_exports_privacy_and_ttmd_invariants`) checks the
+  pinned revision and namespace patch, the exact five-member archive with only
+  prefixed hidden definitions, the private registry keys, the pinned upstream
+  suites run through the private opener, the UTF-8 lead-byte guard, and the
+  absence of exported `luaopen_lpeglabel` / `titan_lpeglabel_*` symbols or
+  unprefixed upstream definitions in `titan.so`, `titan.a`, and linked
+  executables.

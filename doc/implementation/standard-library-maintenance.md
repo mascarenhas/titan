@@ -18,16 +18,15 @@ cost against the hot path rather than removing adapters mechanically.
 
 Library modules depend on each other only through ordinary public imports
 (`import "coroutine"`, `import "os"`); no source under `titan/` uses an
-explicit `.titan` [source import](source-import-visibility.md), and the import
-graph check in `spec/libuv_build_spec.lua` rejects one. Each source module must
-therefore compile against a compatible compiled-only provider of every
-dependency. When a consumer needs a producer's private state, either the
-behavior belongs with the producer (the shell facade lives in `titan.os`, next
-to the Process and streams it owns) or the producer should export one complete
-public operation (`Coroutine:transfer` returns the outcome and trace that
-async needs). There is no second module graph in Make: `titanc --incremental`
-discovers and orders the imports itself, and `spec/libuv_build_spec.lua`
-asserts that no `STDLIB_IMPORTS_*` list or per-module object rule returns. The
+explicit `.titan` [source import](source-import-visibility.md), and the source
+invariant check in `spec/compiler/titan/compiler_tests/bundled_deps_test.native.titan`
+rejects one. Each source module must therefore compile against a compatible
+compiled-only provider of every dependency. When a consumer needs a producer's
+private state, either the behavior belongs with the producer (the shell facade
+lives in `titan.os`, next to the Process and streams it owns) or the producer
+should export one complete public operation (`Coroutine:transfer` returns the
+outcome and trace that async needs). There is no second module graph in Make:
+`titanc --incremental` discovers and orders the imports itself. The
 Makefile's source lists are audit inventories, not prerequisites
 ([Make inventories](target-source-selection.md#make-inventories-and-audits)).
 
@@ -58,10 +57,11 @@ inventory `scripts/browser_stdlib_inventory.lua`:
 
 * A change to a public declaration that both targets have updates every
   implementation that declares it (shared source, `.native.titan`, and
-  `.browser.titan`), both type fixtures
-  (`spec/fixtures/stdlib/titan_stdlib_types.lua` and
-  `titan_stdlib_browser_types.lua`, the latter regenerated with
-  `check_browser_stdlib.lua fixture`), and its inventory row. The browser
+  `.browser.titan`) and its inventory row in
+  `scripts/browser_stdlib_inventory.lua` (checked against the built native and
+  browser `TTMD` providers by `scripts/check_browser_gate.lua` and
+  `spec/compiler/titan/compiler_tests/browser_stdlib_audit_test.native.titan`).
+  The browser
   declaration keeps the native signature exactly, including parameter names,
   generics, and C facts.
 * A delivered module must not declare a public member its native module
@@ -118,10 +118,12 @@ Only these browser files may import `titan.browser`: those of `async`
 `http/client.browser.titan`, and the WebSocket browser main
 `websocket/websocket.browser.titan`, whose import the browser
 `websocket/client.browser.titan` uses within the same module.
-`scripts/browser_stdlib.lua`'s `check_path` continues to forbid `sqlite3.h`,
-`sqlite3ext.h`, and native SQLite paths in browser builds, with one narrow
-carve-out for `titan/sqlite3/*.browser.h` (which declares only Titan's
-`TITAN_WASM_IMPORT` retirement hook, never SQLite C APIs).
+`scripts/check_browser_gate.lua` and
+`spec/compiler/titan/compiler_tests/browser_stdlib_audit_test.native.titan`
+continue to forbid `sqlite3.h`, `sqlite3ext.h`, and native SQLite paths in
+browser builds, with one narrow carve-out for `titan/sqlite3/*.browser.h`
+(which declares only Titan's `TITAN_WASM_IMPORT` retirement hook, never SQLite
+C APIs).
 
 The browser provider's other target-specific module, `titan.browser`
 (`titan/browser.browser.titan`), is the one reviewed browser-only exception.

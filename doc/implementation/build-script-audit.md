@@ -61,8 +61,9 @@ preserved below for repository development workflows:)*
 `Makefile` is the Linux/macOS entry point. `Makefile.win` is the Windows entry
 point for direct builds and for LuaRocks' make backend, which the rockspec
 selects on Windows. LuaRocks owns the compiler's Lua dependencies and
-source-rock deployment on all three platforms. `scripts/install_compiler.mk`
-holds the compiler, rock-tool and `binary-rock` rules shared by both Makefiles.
+source-rock deployment on all three platforms. `scripts/abi3.mk`,
+`scripts/browser.mk`, and `scripts/titan_install.lua` hold the ABI 3 build,
+installation, and rock-tool rules shared across platforms.
 
 This chapter is the canonical home for Lua preparation, the standard-library
 and native-test compiler recipes, the support module, and LuaRocks
@@ -438,7 +439,7 @@ with `+` and `RECURSIVE_WRAPPER_GUARD`, and delegates native parallelism to
 | `install` (LuaRocks pass) | `install-compiler`, `install-rock-tools`, `stage-rock-payload`. |
 | `binary-rock` | `luarocks pack titan`, renaming the `.all.rock` result to the suffix from `luarocks config arch`. |
 | `browser-sdk` | After the compiler is installed, build the browser runtime and LPegLabel archives through the installed `titanc --target browser -c --incremental --print-c-objects`, stage the factory, loader, and runner assets, record the build profile in `build-profile` (browser links under the other profile are refused), publish the browser standard provider `titan.a` (the [browser stdlib](browser-target.md#the-browser-standard-library) roots in `BROWSER_STDLIB_ROOTS`, with LPegLabel as the only `-X` payload and include path) through ordinary library mode, certify its dependency closure, and write `sdk-digests` last, all into `$(TITAN_INSTALL_TREE)/lib/titan-browser/<ver>/` ([The browser SDK](browser-target.md#the-browser-sdk)). With `make lua-browser` and `make titan-stdlib-browser-test`, one of the three Titan targets that need `wasi-sdk` and Binaryen. |
-| `browser-semantic-pack` | Read an already-finished browser SDK and its exact source rock to produce the [offline editor release companion](browser-target.md#publishing-the-browser-semantic-pack). No compiler build, `wasi-sdk`, or Binaryen required. |
+| `pack-source-rocks` | Pack and audit `titan-0.7.0-1.src.rock` and `titan-browser-0.7.0-1.src.rock` via `scripts/pack_source_rocks.mjs` ([browser source rock publishing](browser-target.md#publishing-the-browser-source-rock)). |
 
 Standard-library installation copies the built provider pair, licenses, and
 optional symbols. SDK installation also publishes Titan's own `LICENSE` at
@@ -480,10 +481,8 @@ wrappers for `titan-install` and `titan-uninstall`. The rockspec passes
 `INST_LIBDIR = "$(LIBDIR)"`, so LuaRocks stages the support module in the rock's
 `lib` directory, deploys it to `<tree>/lib/lua/5.5/titan.so`, records it in
 `rock_manifest`, and removes it with the rock like any other native Lua module.
-`scripts/install_compiler.mk` installs it under the last path component of
-`TITAN_SUPPORT_MODULE`, so a build root containing spaces cannot split the
-name. `stage-rock-payload` keeps the built SDK
-and provider pair under `<rock-prefix>/titan-sdk`. The rockspec's
+`scripts/abi3.mk` and `scripts/titan_install.lua` stage the built SDK,
+`target.tpk` packs, and provider pair under `<rock-prefix>/titan-sdk`. The rockspec's
 `post_install` hook runs `<rock-prefix>/installer/titan_install.lua` by
 absolute path to copy that payload into the canonical SDK locations; it needs no
 source directory, Makefile or compiler. The 0.6 SDK digest bootstrap
@@ -500,10 +499,10 @@ declares no `modules`.
 `titan-uninstall` (`scripts/titan_install.lua`) removes all installed Titan
 rock versions through LuaRocks first. Only when that succeeds does it remove
 the exact external Titan files, including the `make browser-sdk`-owned files
-under `lib/titan-browser/<ver>/` for each matching release. For 0.6 this
-uses `installer.browser_sdk_owned` (the [browser SDK file
-list](../language/browser-target.md#installing-the-browser-sdk) in code, which
-`spec/browser_sdk_spec.lua` checks against the files a fresh SDK build writes); Lua,
+under `lib/titan-browser/<ver>/` for each matching release. In ABI 3, `scripts/titan_install.lua` tracks owned files per pack via
+`sdk-files` receipts (tested by
+`spec/compiler/titan/compiler_tests/browser_sdk_test.native.titan` and
+`installer_test.native.titan`); Lua,
 LuaRocks, dependency modules, the fork's `lib/browser/`, user archives under
 `lib/titan-browser/<ver>/`, and shared native dependencies remain. Windows
 callers must close processes that use a
@@ -722,7 +721,7 @@ rejected publication must leave both the old files and their ownership
 records intact. Removing an exact version does not require its target pack
 or a working compiler. The gate also installs both nested target packs,
 checks executable modes and receipt contents, and removes the SDK after
-LuaRocks retires the browser rock. `spec/abi3_sdk_install_spec.lua` covers
+LuaRocks retires the browser rock. `spec/compiler/titan/compiler_tests/installer_test.native.titan` covers
 failed replacement, stale-file retirement, independent browser removal
 and untrusted receipt paths.
 
@@ -735,26 +734,22 @@ in `scripts/` cover LuaRocks acquisition, native source preparation and
 building, libbacktrace and runtime compilation, stdlib compilation, and profile
 selection.
 
-`spec/rockspec_spec.lua` checks what the rocks carry:
+`scripts/pack_source_rocks.mjs` (audited by `make pack-source-rocks`,
+`spec/compiler/titan/compiler_tests/bundled_deps_test.native.titan`, and the
+`packaging-smoke` CI job) checks what the packed rocks carry:
 
-* **Source rock.** It packs and unpacks a copy of the checkout and requires
-  every file the build reads: the standard-library sources from
-  `audited_stdlib_sources()` (`spec/support/source_inventory.lua`), which adds
-  the browser-only sources from the compiler's browser selection to the Make
-  lists; every `*_TITAN_HEADERS` list; `TITAN_RUNTIME_SOURCES`,
-  `BROWSER_RUNTIME_SOURCES`, and the SDK headers; the LPegLabel sources and
-  headers; every `scripts/` file that `Makefile`, `Makefile.win`, or
-  `scripts/install_compiler.mk` names, and the scripts those name in turn;
-  every checkout header that a runtime source includes or a standard-library
-  source foreign-imports, followed through quoted `#include`s (such as
-  `titan-runtime/titan_winloader.h` and `titan/transfer_native.h`); and the
-  browser SDK assets that `scripts/bootstrap_sdk.mjs` (`browserAssets`) names. A short hand list
-
-  holds only what none of these name, such as a Windows Perl module, vendor
-  patches, licenses, `scripts/browser_stdlib_inventory.lua`, and
-  `titan-protobuf.mjs`. There is one standard-library tree: outside `titan/`,
-  `spec/`, and `doc/`, no file may be Titan source or share a basename with a
-  file under `titan/`.
+* **Source rock.** `pack_source_rocks.mjs` packs and audits both
+  `titan-0.7.0-1.src.rock` and `titan-browser-0.7.0-1.src.rock` against the
+  self-hosting input set (`scripts/bootstrap_inputs.tsv` and
+  `scripts/bootstrap_sdk.mjs` `sourceFiles()`): compiler sources under
+  `src/`, `tools/`, and `bootstrap/s1/`; the standard-library tree under
+  `titan/`; `titan-runtime/` sources, headers, and browser JavaScript assets;
+  vendored LPegLabel, llhttp, and SQLite sources and patches; the verified
+  `bootstrap/verified/` seed bundle with pinned `SEED_SHA256`; and the
+  `scripts/` files referenced by `Makefile`, `Makefile.win`,
+  `scripts/abi3.mk`, `scripts/browser.mk`, and `scripts/titan_install.lua`.
+  There is one standard-library tree: outside `titan/`, `spec/`, and `doc/`,
+  no file may be Titan source or share a basename with a file under `titan/`.
 * **Binary rock.** `luarocks pack` copies the retained rock directory and the
   manifest's deployed files, so the installed-prefix test walks both. Neither
   may hold a `*.titan` file outside `doc/`, a `*.browser.titan` file, or any

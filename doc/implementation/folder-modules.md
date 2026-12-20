@@ -305,14 +305,14 @@ Task, wait, combinator, channel, and subscription API. Natively the
 contributors keep the libuv backend (`runtime.native.titan`), external waits
 and retirement barriers (`external.native.titan`), cross-state receivers
 (`receiver.native.titan`), and worker-pool offload (`foreign.native.titan`),
-each with its public declarations, so member order follows contributor order;
-`spec/fixtures/stdlib/titan_stdlib_types.lua` pins the resulting native
-interface. On the browser target the `runtime` and `external` families select
-their `.browser` members (the browser driver and the type-only
-`ExternalWait`), and the `receiver` and `foreign` families, which have no
-browser member, are dropped;
-`spec/fixtures/stdlib/titan_stdlib_browser_types.lua` pins that browser
-interface. The one object owns the `titan/async/async.titan.h` companion. The
+each with its public declarations, so member order follows contributor order
+in the emitted `TTMD` public interface. On the browser target the `runtime`
+and `external` families select their `.browser` members (the browser driver
+and the type-only `ExternalWait`), and the `receiver` and `foreign` families,
+which have no browser member, are dropped (audited against
+`scripts/browser_stdlib_inventory.lua` by
+`spec/compiler/titan/compiler_tests/browser_stdlib_audit_test.native.titan`).
+The
 private C headers `async_receiver_native.h` and `async_signal_platform.h` sit
 beside the main, because quoted headers resolve relative to the selected
 main's directory; only native contributors import them.

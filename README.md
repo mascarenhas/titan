@@ -51,22 +51,24 @@ titanc -o out hello    # compiles hello.titan
   WebSocket, child processes, OS threads with bounded channels, JSON, Protocol
   Buffers, SQLite, parsing expression grammars (`peg`), byte strings and
   regexes, reflection, GC controls, Lua states, and a native test runner—plus
-  21 modules (including typed JavaScript bindings in `browser`) on the
-  WebAssembly browser target.
+  24 modules (including `fs`, `sqlite3`, `thread`, `http`, `websocket`, and
+  typed JavaScript bindings in `browser`) on the WebAssembly browser target.
 
 ## Install
 
 The default Linux and macOS installation puts Lua 5.5.1 (from Titan's fork),
 stock LuaRocks 3.13.0, and Titan under one absolute `PREFIX`. Install the
-system prerequisites first:
+system prerequisites first—including LLVM and Clang 23.1, LLD (`ld.lld`), and
+Node 26+ with WebAssembly JSPI (from your distribution, Homebrew, or upstream
+toolchains):
 
 ```sh
-# Ubuntu/Debian
+# Ubuntu/Debian (plus LLVM/Clang 23.1, LLD, and Node 26+)
 sudo apt-get install build-essential cmake curl git libreadline-dev libssl-dev pkg-config
-# Fedora
-sudo dnf install gcc make cmake curl git readline-devel openssl-devel pkgconf-pkg-config
-# macOS (see the installation guide for Homebrew's keg-only Readline)
-xcode-select --install && brew install cmake readline openssl@3 pkgconf
+# Fedora (plus Node 26+)
+sudo dnf install clang lld llvm-devel clang-devel make cmake curl git readline-devel openssl-devel pkgconf-pkg-config
+# macOS (plus Node 26+; see the installation guide for Homebrew's keg-only Readline)
+xcode-select --install && brew install llvm cmake readline openssl@3 pkgconf
 ```
 
 Then build Lua and LuaRocks into your prefix and install Titan (use `macosx`
@@ -93,22 +95,24 @@ titanc --print-root    # prints $PREFIX
 ```
 
 Keep `$PREFIX/bin` first on `PATH` so `lua`, `luarocks`, and `titanc` come from
-the same installation. The rock build downloads and compiles libuv, llhttp,
-SQLite, and libbacktrace alongside four Lua rocks.
+the same installation. The `titan` source rock bundles the verified portable
+bootstrap compiler and pinned C dependencies (libuv, llhttp, SQLite, and
+libbacktrace) and installs two Lua rocks (`luafilesystem` and `luv`). For
+`--target browser` and the `titan-dts-gen` TypeScript binding generator, also
+install `wasi-sdk` 34, Binaryen `version_133`, and `luarocks install titan-browser`.
 
 ### Other installation options
 
 - [Installing Titan on Linux and macOS](doc/language/installation.md):
   [from a Git checkout](doc/language/installation.md#from-a-git-checkout),
-  [bundled OpenSSL](doc/language/installation.md#bundled-openssl),
+  [OpenSSL](doc/language/installation.md#openssl),
   [Readline on macOS](doc/language/installation.md#readline-on-macos),
   [without Readline](doc/language/installation.md#without-readline),
-  [custom compilers and flags](doc/language/installation.md#your-own-compiler-and-flags),
+  [a stock Lua tree](doc/language/installation.md#a-stock-lua-tree),
+  [toolchain overrides and parallelism](doc/language/installation.md#toolchain-overrides-and-parallelism),
   [separate rocks tree](doc/language/installation.md#a-separate-rocks-tree),
-  [binary rocks](doc/language/installation.md#a-binary-rock),
   [validation debug installs](doc/language/installation.md#a-debug-validation-installation),
   [browser Lua and SDK](doc/language/installation.md#the-browser-lua-and-sdk),
-  [rebuilding the standard library](doc/language/installation.md#building-the-standard-library-from-a-checkout),
   [what gets installed](doc/language/installation.md#what-gets-installed), and
   [uninstalling](doc/language/installation.md#uninstalling).
 - [Installing and using Titan on Windows](doc/language/windows-build.md):
@@ -129,10 +133,10 @@ titanc -o out --test calc_test      # native test executable
   executable (`args[1]` is the first command-line argument).
 - Any other module builds a library. Titan code loads it with `import`; Lua
   code installs Titan's package searcher with `require "titan"` and loads it
-  along `TITAN_PATH_0_6`:
+  along `TITAN_PATH_0_7`:
 
   ```sh
-  TITAN_PATH_0_6='out;;' \
+  TITAN_PATH_0_7='out;;' \
     lua -e 'require "titan"; print(require("greeting").make("Lua"))'
   ```
 
@@ -151,13 +155,14 @@ incremental builds, linking, and native coverage, and
   guide, standard library reference, and appendices.
 - [Titan Style Guide](doc/style-guide.md): idiomatic patterns and conventions
   for writing Titan code.
-- [Implementation Documentation](doc/implementation/index.md): compiler
-  pipeline, generated C, runtime, and contributor workflows.
+- [Implementation Documentation](doc/implementation/index.md): self-hosted
+  compiler pipeline, LLVM backend, ABI 3 runtime, and contributor workflows.
 
 ## Working on Titan
 
-Clone with submodules and run the full mixed test suite in an isolated prefix
-(see [From a Git checkout](doc/language/installation.md#from-a-git-checkout)):
+Clone with submodules, build or install a validation ABI 3 SDK in an isolated
+prefix (see [From a Git checkout](doc/language/installation.md#from-a-git-checkout)),
+and run the full ABI 3 test suite:
 
 ```sh
 export PREFIX="/tmp/titan-$USER-test"
@@ -165,12 +170,12 @@ export PATH="$PREFIX/bin:$PATH"
 make test
 ```
 
-`make test` prepares Lua and LuaRocks if absent, reinstalls Titan, and runs the
-Busted compiler specs and native standard-library tests. See
+`make test` runs the self-hosted Titan compiler test suites (lint, portable,
+POSIX, Linux host, and browser suites when the browser SDK is installed) and
+the native and browser standard-library suites. See
 [Repository workflow](doc/implementation/repository-workflow.md),
-[Test runner](doc/implementation/test-runner.md),
-[Continuous integration](doc/implementation/continuous-integration.md), and
-[Cleaning a checkout](doc/language/installation.md#cleaning-a-checkout).
+[Test runner](doc/implementation/test-runner.md), and
+[Continuous integration](doc/implementation/continuous-integration.md).
 
 ## License
 

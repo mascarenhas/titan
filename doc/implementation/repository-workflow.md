@@ -237,13 +237,10 @@ repository build inputs.
 
 ## Preserve fixture and shared-output ownership
 
-All spec paths are relative to the repository-root CWD. Shared compile/check/run
-helpers live in `spec/support/helpers.lua`; require them as
-`spec.support.helpers`. Set `helpers.verbose = true` to print native commands.
-Required modules load `luassert` explicitly because
-
-they do not inherit Busted's assertion global. Helpers touching checker/coder
-state reset `types.registry` and, for imports, `driver.imported` first.
+All test paths are relative to the repository-root CWD. Self-hosted compiler
+tests live under `spec/compiler/titan/compiler_tests/` and run in isolated
+in-memory sessions (`driver.open`, `resolver.Memory`) or temporary output
+directories without process-global compiler state.
 
 Compiler fixtures remove only their exact artifacts, including the paired
 `.a` from a no-main compile. Treat `titan-runtime/libtitan.a`, the standard
