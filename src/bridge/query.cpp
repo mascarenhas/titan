@@ -381,26 +381,40 @@ class Facts {
 
     size_t matchRoots(llvm::StringRef candidate, llvm::SmallString<128> &relStorage) const {
         llvm::StringRef rel;
+        size_t best = 0;
+        size_t bestLen = 0;
         // Prefer exact raw root match first so a physical symlink/../dir root
         // is never misattributed to a distinct lexical root after dot-folding.
+        // Pick the strictly longest trimmed prefix so an ancestor -I root never
+        // shadows a more specific pack:* root, keeping lowest index on ties.
         for (size_t i = 0; i < request.batch->root_count; ++i) {
+            llvm::StringRef root = llvm::StringRef(request.batch->roots[i]).rtrim("/\\");
             if (below(candidate, request.batch->roots[i], rel)) {
-                relStorage = rel;
-                llvm::sys::path::remove_dots(relStorage, true);
-                if (relStorage == ".." || relStorage.starts_with("../") || relStorage.starts_with("..\\"))
+                llvm::SmallString<128> cleaned(rel);
+                llvm::sys::path::remove_dots(cleaned, true);
+                if (cleaned == ".." || cleaned.starts_with("../") || cleaned.starts_with("..\\"))
                     continue;
-                return i + 1;
+                if (!best || root.size() > bestLen) {
+                    best = i + 1;
+                    bestLen = root.size();
+                    relStorage = cleaned;
+                }
             }
         }
+        if (best) return best;
         llvm::SmallString<128> normPath(candidate);
         llvm::sys::path::remove_dots(normPath, true);
         for (size_t i = 0; i < roots.size(); ++i) {
+            llvm::StringRef root = llvm::StringRef(roots[i]).rtrim("/\\");
             if (below(normPath, roots[i], rel)) {
-                relStorage = rel;
-                return i + 1;
+                if (!best || root.size() > bestLen) {
+                    best = i + 1;
+                    bestLen = root.size();
+                    relStorage = rel;
+                }
             }
         }
-        return 0;
+        return best;
     }
 
     void origin(SourceLocation location, titan_clang_namespace space, llvm::StringRef name,

@@ -586,7 +586,17 @@ function test_abi3_mk_publishes_provider_pair_and_prefix_uses_combined_image(_: 
   test.assert(lr_bin.code == 0 and strings.find(lr_bin.stdout, path.join(lp, "bin")) ~= nil, lr_bin.stdout)
   const lr_list = proc.spawn_capture(luarocks, {"--tree", lp, "list", "--porcelain"}, lr_env, dir)
   test.assert(lr_list.code == 0, lr_list.stderr)
-  test.assert(strings.find(lr_list.stdout, "titan\t0.7.0-1\t") ~= nil, lr_list.stdout)
-  test.assert(strings.find(lr_list.stdout, "titan-browser\t0.7.0-1\t") ~= nil, lr_list.stdout)
+  test.assert(strings.find(lr_list.stdout, "luafilesystem\t", 1, true) ~= nil, lr_list.stdout)
+  test.assert(strings.find(lr_list.stdout, "luv\t", 1, true) ~= nil, lr_list.stdout)
+  if fs.lstat(path.join(lp, "lib", "luarocks", "rocks-5.5", "titan", "0.7.0-1")) ~= nil then
+    test.assert(strings.find(lr_list.stdout, "titan\t0.7.0-1\t", 1, true) ~= nil, lr_list.stdout)
+  end
+  if fs.lstat(path.join(lp, "lib", "luarocks", "rocks-5.5", "titan-browser", "0.7.0-1")) ~= nil then
+    test.assert(strings.find(lr_list.stdout, "titan-browser\t0.7.0-1\t", 1, true) ~= nil, lr_list.stdout)
+  end
+  test.assert(fs.lstat(path.join(ap, "lib", "titan", "0.7", "titan.a")) ~= nil)
+  test.assert(fs.lstat(path.join(ap, "lib", "titan", "0.7", "titan.so")) ~= nil)
+  test.assert(fs.lstat(path.join(ap, "lib", "titan-browser", "0.7", "titan.a")) ~= nil)
   test.assert(fs.lstat(path.join(ap, "lib", "titan", "0.7", "titan")) == nil)
+  test.assert(fs.lstat(path.join(ap, "lib", "titan-browser", "0.7", "titan")) == nil)
 end

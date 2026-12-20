@@ -846,3 +846,59 @@ end
   test.assert(p_obs2.digest == p_obs1.digest and p_obs2.digest == want_target,
     "file content digest must stay equal across symlink-to-hardlink replacement")
 end
+
+-- Item 92: Facts::matchRoots selects the strictly longest trimmed root prefix so
+-- an ancestor -I root (e.g. a CI repo root containing the SDK) never shadows a
+-- more specific pack:* root, while preserving lowest-index priority on exact ties.
+function test_query_prefers_longest_root_and_keeps_tie_order(_: test.Context)
+  const sdk = proc.abi3_prefix()
+  const p = load_linux_pack(sdk)
+  const tools = make_tools(sdk)
+  const client = clang.open(p, tools)
+  defer client:close()
+
+  const hdrs: const {c.Header} = {
+    c.Header("/q.titan", "lua.h", false),
+    c.Header("/q.titan", "titan/scope.h", false),
+  }
+  const queries: const {c.Query} = {q_tag("lua_State"), q_tag("titan_scope")}
+
+  -- 1. Ancestor -I root containing the entire SDK must lose to pack:* for both headers.
+  const anc_env = c.Environment("item92_ancestor", hdrs, {}, {path.dirname(sdk)}, strings.rep("K", 32))
+  const anc_ans = resolve_ok(client, p, anc_env, queries)
+  test.assert(strings.sub(anc_ans.declarations[1].origin.root, 1, 37) == p.spec.abi_key .. "pack:",
+    "lua_State misattributed under ancestor -I: " .. anc_ans.declarations[1].origin.root)
+  test.assert(anc_ans.declarations[1].origin.relative_path == "lua.h",
+    anc_ans.declarations[1].origin.relative_path)
+  test.assert(strings.sub(anc_ans.declarations[2].origin.root, 1, 37) == p.spec.abi_key .. "pack:",
+    "titan_scope misattributed under ancestor -I: " .. anc_ans.declarations[2].origin.root)
+  test.assert(anc_ans.declarations[2].origin.relative_path == "titan/scope.h",
+    anc_ans.declarations[2].origin.relative_path)
+
+  -- 2. SDK root with trailing slash still loses to pack:* (rtrim before length check).
+  const sdk_env = c.Environment("item92_sdk_slash", hdrs, {}, {sdk .. "/"}, strings.rep("L", 32))
+  const sdk_ans = resolve_ok(client, p, sdk_env, queries)
+  test.assert(strings.sub(sdk_ans.declarations[1].origin.root, 1, 37) == p.spec.abi_key .. "pack:",
+    sdk_ans.declarations[1].origin.root)
+  test.assert(strings.sub(sdk_ans.declarations[2].origin.root, 1, 37) == p.spec.abi_key .. "pack:",
+    sdk_ans.declarations[2].origin.root)
+
+  -- 3. Equal-length exact -I root with trailing slash wins over pack:* (lowest index tie-break).
+  const lua_inc = path.join(sdk, "lib", "titan", "0.7", "include", "lua")
+  const tie_key = strings.rep("M", 32)
+  const tie_env = c.Environment("item92_tie", hdrs, {}, {lua_inc .. "/"}, tie_key)
+  const tie_ans = resolve_ok(client, p, tie_env, {q_tag("lua_State")})
+  test.assert(tie_ans.declarations[1].origin.root == tie_key .. "include:1",
+    "equal-length -I root must win over pack:*: " .. tie_ans.declarations[1].origin.root)
+  test.assert(tie_ans.declarations[1].origin.relative_path == "lua.h",
+    tie_ans.declarations[1].origin.relative_path)
+
+  -- 4. Duplicate equal-length -I roots keep lowest index include:1.
+  const dup_key = strings.rep("N", 32)
+  const dup_env = c.Environment("item92_dup", hdrs, {}, {lua_inc .. "/", lua_inc}, dup_key)
+  const dup_ans = resolve_ok(client, p, dup_env, {q_tag("lua_State")})
+  test.assert(dup_ans.declarations[1].origin.root == dup_key .. "include:1",
+    "duplicate equal-length -I roots must pick include:1: " .. dup_ans.declarations[1].origin.root)
+  test.assert(dup_ans.declarations[1].origin.relative_path == "lua.h",
+    dup_ans.declarations[1].origin.relative_path)
+end
