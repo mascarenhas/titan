@@ -135,7 +135,7 @@ Forward references between `foreign type` declarations are resolved in dependenc
 
 Public function signatures, record fields, and union parts may expose C types whenever their full type graph is exportable: built-in primitives, pointers, `foreign *lua_State`, function pointers, eligible `owned` types, and named header typedefs, structs, unions, or fixed arrays (provided embedded aggregates are complete, non-GC, and contain no flexible array member). Enum identities and unnamed aggregates without a typedef remain private.
 
-If a public signature uses header-dependent C types, every importing module must include the original compatible C headers with its own `foreign import`—ordinary imports carry layout and type metadata, not C headers. When designing a header-free public module, convert C values into ordinary Titan records, strings, and numbers at the module boundary.
+If a public signature uses header-dependent C types, every importing module must include the original compatible C headers with its own `foreign import`—ordinary imports carry layout and type metadata, not C headers. The same holds when a module calls a method or function of another module that it reaches only through a value, if that call passes a C struct by value. An explicit `.titan` source import supplies its provider's headers, and `titan_scope` and `titan_scope_token` need no header. When designing a header-free public module, convert C values into ordinary Titan records, strings, and numbers at the module boundary.
 
 ## Calling C functions
 

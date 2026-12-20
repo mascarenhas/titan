@@ -1,0 +1,8 @@
+-- Calls the recovered owner's by-value methods through an ordinary relay.
+foreign import "source_layouts.h"
+local relay = import "compiler_tests.execution.required_layouts_import_relay"
+
+function red_of(v: integer): integer
+  const box = relay.box(v)
+  return box:red(box:make())
+end

@@ -196,9 +196,12 @@ end
 local function State:need_layout(ty: cmodel.CType, at: source.Span)
   const base = cmodel.normalized(ty)
   case base
-  when tag(origin, kind, complete) then
+  when tag(origin, kind, complete, builtin) then
     case kind when c_enum() then return end
     if not complete then self:problem(at, "IncompleteType", "incomplete C type '" .. origin.name .. "'"); return end
+    -- The state-scope builtins come from the pack's titan/scope.h even when
+    -- this module never writes their names.
+    if builtin then self:runtime_header("titan/scope.h", at) end
     const name? = tag_name(ty)
     -- Anonymous records can be reached through a named field chain, never
     -- by a source-level type-name query. Their layout travels with the root.
@@ -401,6 +404,61 @@ local function c_types(entries: const {types.Export}): {cmodel.CType}
     end
   end
   return found
+end
+
+-- The module owning a required declaration and the C types it carries. A
+-- record or union shape lays out its own fields.
+local function requirement_c_types(requirement: types.Requirement, found: {cmodel.CType}): string?
+  case requirement
+  when callable(symbol) then signature_c_types(symbol.declared, found); return symbol.module
+  when variable(owner, _, ty) then type_c_types(ty, found); return owner
+  when interface_shape(owner, fields, methods) then
+    for j = 1, #fields do type_c_types(fields[j].ty, found) end
+    for j = 1, #methods do signature_c_types(methods[j].declared, found) end
+    return owner.module
+  when alias(owner, _, target) then type_c_types(target, found); return owner
+  when raw(symbol) then found[#found + 1] = cmodel.CType.function_type(symbol.prototype); return symbol.module
+  end
+  return nil
+end
+
+-- A named C record from the headers that a value of this type stores.
+local function stored_record(ty: cmodel.CType): boolean
+  case cmodel.normalized(ty)
+  when tag(origin, kind, _, builtin) then
+    case kind when c_enum() then return false end
+    return not builtin and origin.name ~= "" and strings.sub(origin.name, 1, 1) ~= "@"
+  when array(element) then return stored_record(element)
+  end
+  return false
+end
+
+-- A declaration required from another module, possibly one this module
+-- never imports, can hold a C value this module never names. It is laid out
+-- as if written; without headers this module cannot see it at all.
+local function State:required_layouts()
+  -- A requirement has no source position of its own; report at the module.
+  const at = source.Span(self.module.files[1].file, 1, 1)
+  const reported: {string: boolean} = {}
+  for i = 1, #self.requirements do
+    const found: {cmodel.CType} = {}
+    const owner? = requirement_c_types(self.requirements[i], found)
+    if owner then
+      for j = 1, #found do
+        const unit? = self.c
+        if unit and #unit.headers > 0 or scope_builtin(found[j]) then self:need_layout(found[j], at)
+        elseif stored_record(found[j]) then
+          const shown = types.Type.foreign(found[j]):display()
+          if not reported[shown] then
+            reported[shown] = true
+            self:problem(at, "ImportedCType", "imported C declaration '" .. shown .. "' from module '" .. owner ..
+                         "' is not visible with its original identity and layout; " ..
+                         "foreign import its declaring header or use an explicit .titan source import")
+          end
+        end
+      end
+    end
+  end
 end
 
 -- An ordinary import must see each C declaration its provider names. A

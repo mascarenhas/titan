@@ -51,6 +51,13 @@ into `A`'s `cmodel.Environment` (`src/titan-compiler/checker/foreign.titan`):
   `B`'s private records and unions and passes C structs through `B`'s
   functions without ever naming them. Pointees stay unasked unless they are
   callable prototypes.
+- A declaration that `A` requires from any owner, including one reached
+  only through a value, gets the same layout queries for the C values its
+  signature, variable, alias, raw prototype, or Interface members carry
+  (`State:required_layouts`, before `ForeignUnit:finish`). Record and union
+  shapes are not walked, because they lay out their own fields. Without
+  headers, `A` reports `ImportedCType` for such a struct. The state-scope
+  builtins attach the pack's `titan/scope.h` (`State:need_layout`).
 
 ---
 

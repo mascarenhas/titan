@@ -1,0 +1,14 @@
+-- Each user holds a C value that only a required declaration names.
+local import_user = import "compiler_tests.execution.required_layouts_import_user"
+local source_user = import "compiler_tests.execution.required_layouts_source_user"
+local test = import "test"
+local token_user = import "compiler_tests.execution.required_layouts_token_user"
+
+function test_recovered_owner_methods(_: test.Context)
+  test.assert(source_user.red_of(7) == 7)
+  test.assert(import_user.red_of(8) == 8)
+end
+
+function test_scope_token_by_value(_: test.Context)
+  test.assert(token_user.passed() == 7)
+end

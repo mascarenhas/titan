@@ -384,6 +384,7 @@ local function State:program(): CheckedModule?
   elseif #stores > 0 then
     init = Block(stores as const {Statement}, stores[1].span)
   end
+  if not self.probe then self:required_layouts() end
   const unit? = self.c
   if unit then
     unit:finish(self)

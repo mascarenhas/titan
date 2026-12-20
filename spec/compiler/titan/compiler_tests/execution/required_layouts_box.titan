@@ -1,0 +1,10 @@
+-- An owner whose methods take and return a C struct by value. Its users
+-- reach Box only through a relay module and never import this one.
+foreign import "source_layouts.h"
+
+record Box const id: integer end
+
+function Box:make(): foreign sl_color return ffi.sl_make(self.id) end
+function Box:red(c: foreign sl_color): integer return ffi.sl_red(c) as integer end
+
+function box(v: integer): Box return Box(v) end

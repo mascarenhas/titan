@@ -37,8 +37,8 @@ const cases = mode
     'named_indirect', 'named_positional_arity', 'named_record_omissions', 'named_unavailable', 'named_variadic',
     'nominal_storage_cases', 'optional_string_borrows', 'owned_copies', 'owned_type_cases', 'owner_decay_cases', 'pointer_conversion_cases',
     'pointer_equality_decisions', 'public_c_export_cases', 'qualified_storage', 'qualified_value_identity', 'query_recovery',
-    'same_spelled_tags_are_distinct', 'scope_builtin_cases', 'semantic_c_cases', 'source_import_layouts', 'stack_object_cases',
-    'string_pointer_cases', 'struct_literal_cases', 'surface_type_cases',
+    'required_layouts', 'same_spelled_tags_are_distinct', 'scope_builtin_cases', 'semantic_c_cases', 'source_import_layouts',
+    'stack_object_cases', 'string_pointer_cases', 'struct_literal_cases', 'surface_type_cases',
     'tag_name_cases', 'target_constant', 'target_profile_cases', 'transitive_copies', 'variadic_and_layout_closure', 'variadic_array_decay',
     'wide_enum_carriers'];
 const expected = cases.map(name => `${suite}.test_${name}`);

@@ -300,6 +300,73 @@ end]]), {}))
   end
 end
 
+local record Owners
+  const views: {string: types.InterfaceSnapshot}
+end
+
+function Owners:public_view(name: string): types.InterfaceSnapshot?
+  return self.views[name]
+end
+
+local function recovering(tree: syntax.ModuleSyntax, imports: const {checker.Imported}, owners: Owners): checker.Check
+  const service = client()
+  defer service:close()
+  return ok(checker.check(tree, imports, destination().spec, service, running, config(), owners))
+end
+
+-- A declaration required from a recovered owner, which this module never
+-- imports, can hold a C struct by value. It is laid out as if written, and a
+-- module without headers cannot see it. A scope token needs no header.
+function test_required_layouts(_: test.Context)
+  const a = checked(inspect(parse("a", [[foreign import "source_layouts.h"
+record Box const id: integer end
+function Box:make(): foreign sl_color return ffi.sl_make(self.id) end
+function Box:red(c: foreign sl_color): integer return ffi.sl_red(c) as integer end
+function box(v: integer): Box return Box(v) end]]), {}))
+  const owners = Owners({["a"] = a:declared_interface()})
+  const use = "function go(v: integer): integer const bx = b.box(v) return bx:red(bx:make()) end"
+  const source_b = checked(inspect(parse("b", [[local a = import "a.titan"
+function box(v: integer): a.Box return a.box(v) end]]), {a:source_view()}))
+  const through_source = checked(recovering(parse("c", "local b = import \"b.titan\"\n" .. use),
+                                            {source_b:source_view()}, owners))
+  const ordinary_b = checked(inspect(parse("b", [[foreign import "source_layouts.h"
+local a = import "a"
+function box(v: integer): a.Box return a.box(v) end]]), {checker.Imported.public(a:declared_interface())}))
+  const public_b = checker.Imported.public(ordinary_b:declared_interface())
+  const through_import = checked(recovering(parse("c", "foreign import \"source_layouts.h\"\nlocal b = import \"b\"\n" .. use),
+                                            {public_b}, owners))
+  const recovered = {through_source, through_import}
+  for i = 1, #recovered do
+    const color? = declared(recovered[i], "sl_color")
+    test.assert(color ~= nil and color.layout ~= nil, "a recovered method lost the layout of sl_color")
+  end
+  const hidden = rejection(recovering(parse("c", "local b = import \"b\"\n" .. use), {public_b}, owners), "ImportedCType")
+  test.assert(strings.find(hidden.message, "'foreign sl_color' from module 'a'", 1, true) ~= nil, hidden.message)
+  const tokens = checked(inspect(parse("tokens", [[function make(): foreign titan_scope_token
+  const s = foreign titan_scope.new()
+  return s.token
+end
+function accept(t: foreign titan_scope_token): integer return 7 end
+function plain(): integer return 1 end]]), {}))
+  const public_tokens = checker.Imported.public(tokens:declared_interface())
+  const passed = checked(inspect(parse("app", "local t = import \"tokens\"\nfunction go(): integer return t.accept(t.make()) end"),
+                                 {public_tokens}))
+  const token? = declared(passed, "titan_scope_token")
+  test.assert(token ~= nil and token.layout ~= nil, "a passed scope token lost its layout")
+  const unused = checked(inspect(parse("app", "local t = import \"tokens\"\nfunction go(): integer return t.plain() end"),
+                                 {public_tokens}))
+  test.assert(unused.environment == nil, "an unused scope token asked for its header")
+  const private_field = checked(inspect(parse("priv", [[foreign import "source_layouts.h"
+record PrivBox
+  const id: integer
+  local const color: foreign sl_color
+end
+function make(v: integer): PrivBox return PrivBox(v, ffi.sl_make(v)) end]]), {}))
+  const read = checked(inspect(parse("app", "local p = import \"priv\"\nfunction go(): integer return p.make(1).id end"),
+                               {checker.Imported.public(private_field:declared_interface())}))
+  test.assert(read.environment == nil, "a hidden C field asked for its header")
+end
+
 function test_transitive_copies(_: test.Context)
   const dep = raw_owner()
   const relay = checked(inspect(parse("relay", [[local dep = import "dep.titan"

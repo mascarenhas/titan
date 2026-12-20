@@ -1,0 +1,7 @@
+-- Takes and returns a scope token by value without any foreign import.
+function make(): foreign titan_scope_token
+  const scope = foreign titan_scope.new()
+  return scope.token
+end
+
+function accept(_: foreign titan_scope_token): integer return 7 end

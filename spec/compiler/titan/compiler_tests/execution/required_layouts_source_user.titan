@@ -1,0 +1,7 @@
+-- Calls the recovered owner's by-value methods through a source relay.
+local relay = import "compiler_tests.execution.required_layouts_source_relay.titan"
+
+function red_of(v: integer): integer
+  const box = relay.box(v)
+  return box:red(box:make())
+end
