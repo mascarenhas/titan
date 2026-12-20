@@ -11,6 +11,8 @@ function test_witnesses_over_unnamed_records(_: test.Context)
   test.assert(m.adapted_argument() == 5)
   test.assert(m.adapted_result() == 7)
   test.assert(m.generic_snapshot() == 42)
+  test.assert(m.constrained_snapshot() == 99)
+  test.assert(m.direct_generic_slot() == 56)
 end
 
 function test_downcast_from_an_unnamed_interface(_: test.Context)

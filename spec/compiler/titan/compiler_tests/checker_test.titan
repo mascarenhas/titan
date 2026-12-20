@@ -1629,13 +1629,25 @@ function handled(x:Handles):integer return 0 end
 function got(x:Gets):integer return 0 end
 function plain():Plain return Tag("p") end
 function box():Box<|Secret|> return Box(Secret(1)) end
-function secret(x:HasSecret):integer return 0 end]]):declared_interface())
+function secret(x:HasSecret):integer return 0 end
+interface Base name:string end
+record Impl const name:string end
+record CBox<|T:Base|> const item:T end
+interface HasImpl item:Impl end
+interface GenTakes<|U:Base|> function take(x:U):integer end
+function cbox():CBox<|Impl|> return CBox(Impl("i")) end
+function impl(x:HasImpl):integer return 0 end
+function takes(x:GenTakes<|Impl|>):integer return 0 end]]):declared_interface())
+  -- A constrained field is stored as its Interface, and a local direct method
+  -- still needs an adapter when the required method's erased entry differs.
   const uses = {"return u.pair(...u.rows())", "return u.handled(u.tag())", "return u.got(u.tag())",
-                "return u.secret(u.box())", "return u.plain() is LocalOnly and 1 or 0", "return #u.rows()"}
-  const wanted = {"Row", "Secret", "Secret", "Secret", "Plain"}
+                "return u.secret(u.box())", "return u.plain() is LocalOnly and 1 or 0", "return u.impl(u.cbox())",
+                "return u.takes(Handler())", "return #u.rows()"}
+  const wanted = {"Row", "Secret", "Secret", "Secret", "Plain", "Base", "Base"}
   for i = 1, #uses do
-    const source = "local u=import 'utils' local record LocalOnly const name:string end function use():integer " ..
-                   uses[i] .. " end"
+    const source = "local u=import 'utils' local record LocalOnly const name:string end " ..
+                   "local record Handler end function Handler:take(x:u.Impl):integer return #x.name end " ..
+                   "function use():integer " .. uses[i] .. " end"
     const module = checked(inspect(assemble(file("probe", source, 1)), {owner}))
     const shapes: {string: boolean} = {}
     for j = 1, #module.requirements do

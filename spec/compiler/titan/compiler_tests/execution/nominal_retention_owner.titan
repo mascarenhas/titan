@@ -33,3 +33,18 @@ record Box<|T|> const item: T end
 interface HasSecret item: Secret end
 function box(): Box<|Secret|> return Box(Secret(42)) end
 function secret(x: HasSecret): integer return x.item.value end
+
+-- A constrained parameter is stored as its Interface.
+interface Base name: string end
+record Impl
+  const name: string
+  const code: integer
+end
+record Constrained<|T: Base|> const item: T end
+interface HasImpl item: Impl end
+interface Takes<|U: Base|>
+  function take(x: U): integer
+end
+function constrained(): Constrained<|Impl|> return Constrained(Impl("c", 99)) end
+function impl(x: HasImpl): integer return x.item.code end
+function took(x: Takes<|Impl|>): integer return x:take(Impl("g", 55)) end

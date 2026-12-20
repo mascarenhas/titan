@@ -95,7 +95,7 @@ local function State:snapshots(pair: PendingPair, required: const {types.Field},
                     "'; expected '" .. expected.ty:display() .. "'"
       end
       -- A snapshot of an erased generic field checks it at its applied type.
-      if publish then self:require_projection(field.ty, concrete.ty) end
+      if publish then self:require_projection(types.erase(field.ty, source_shape:scheme(), nil), concrete.ty) end
       mappings[i] = types.FieldMapping(concrete, expected, adjustment)
     end
   else return nil, "expected a record implementation for '" .. pair.concrete:display() .. "'"
@@ -148,8 +148,12 @@ local function State:dispatch_slots(owner: types.Owner, required: const {types.C
     end
     if publish then
       self:require_entry(owner.module, types.Export.func(decl))
-      -- An adapter checks its arguments and results on both sides.
-      if not direct then self:require_callable(actual); self:require_callable(expected) end
+      -- An adapter checks its arguments and results on both sides; a direct
+      -- slot still needs one when the erased entries differ.
+      if not direct or not actual.erased:same(expected.erased) then
+        self:require_callable(actual)
+        self:require_callable(expected)
+      end
     end
     slots[i] = types.MethodMapping(actual, expected, plan, direct)
   end
