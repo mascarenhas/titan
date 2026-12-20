@@ -599,6 +599,7 @@ end\n`;
     const tool = join(prefix, `bin/titanc${exeExt}`);
     const linker = stage.linux
       ? (process.env.LD_LLD || process.env.PATH.split(':').map(dir => join(dir, 'ld.lld')).find(existsSync))
+      : stage.darwin ? (process.env.LD_LLD || text('xcrun', ['-f', 'ld']))
       : stage.windows ? (process.env.LD_LLD || join(dirname(stage.tools.clang), 'ld.lld.exe'))
       : '';
     if (stage.linux) assert(linker, 'native Linux destination requires LLD');
