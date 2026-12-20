@@ -841,6 +841,29 @@ function test_union_record_interface_and_generic_metadata_validation(_: test.Con
   reject_meta(metadata.encode_public(snap({types.Export.interface_type(types.Owner("other", "Stream", types.OwnerKind.interface_type()), {types.Field("name", t_str, true, 0)}, {})}), spec), "wrong interface owner")
   reject_meta(metadata.encode_public(snap({types.Export.interface_type(i_owner, {types.Field("name", t_str, true, 1)}, {})}), spec), "hidden field")
   reject_meta(metadata.encode_public(snap({types.Export.interface_type(i_owner, {types.Field("read", t_str, true, 0)}, {i_read})}), spec), "duplicate interface member")
+  -- union_interface L854: mutable Interface field projection rejected
+  reject_meta(metadata.encode_public(snap({types.Export.interface_type(i_owner, {types.Field("name", t_str, false, 0)}, {})}), spec), "mutable interface field")
+  -- union_interface L1108: noncanonical optional type shapes Option(Option(T)) and Option(value) rejected
+  const opt_opt = types.Type.option(types.Type.option(t_str))
+  const opt_val = types.Type.option(types.Type.value())
+  const bad_opt1 = types.Callable("sample", i_owner, "read", {"a"}, types.Type.nominal(i_owner, {}),
+                                  types.Signature({opt_opt}, nil, {}, nil), types.Signature({opt_opt}, nil, {}, nil))
+  const bad_opt2 = types.Callable("sample", i_owner, "read", {"a"}, types.Type.nominal(i_owner, {}),
+                                  types.Signature({opt_val}, nil, {}, nil), types.Signature({opt_val}, nil, {}, nil))
+  reject_meta(metadata.encode_public(snap({types.Export.interface_type(i_owner, {}, {bad_opt1})}), spec), "option type has an invalid schema")
+  reject_meta(metadata.encode_public(snap({types.Export.interface_type(i_owner, {}, {bad_opt2})}), spec), "option type has an invalid schema")
+  -- driver_spec L3189, L3196, L3225: portable C99 compiled-interface validation
+  const c_int = cmodel.CType.integer(3, 32, true)
+  const c_void = cmodel.CType.void_type()
+  reject_meta(metadata.encode_public(snap({types.Export.variable("v", types.Type.foreign(c_void), false)}), spec), "void public C type")
+  const bad_cb_void = cmodel.CType.pointer(cmodel.CType.function_type(cmodel.Prototype({c_void}, {}, c_int, false, cmodel.CallConv.c(), {})))
+  reject_meta(metadata.encode_public(snap({types.Export.variable("cb", types.Type.foreign(bad_cb_void), false)}), spec), "void public C type")
+  reject_meta(metadata.encode_public(snap({types.Export.variable("o", types.Type.owned(c_int), false)}), spec), "owned storage must be a pointer or counted array")
+  reject_meta(metadata.encode_public(snap({types.Export.variable("oa", types.Type.owned(cmodel.CType.array(c_int, 4)), false)}), spec), "owned array has a fixed extent")
+  reject_meta(metadata.encode_public(snap({types.Export.variable("ov", types.Type.owned(cmodel.CType.pointer(c_void)), false)}), spec), "void owned element")
+  reject_meta(metadata.encode_public(snap({types.Export.variable("q0", types.Type.foreign(cmodel.CType.qualified(c_int, false, false)), false)}), spec), "missing C qualifier")
+  const bad_td_o = cmodel.Origin("", "", cmodel.Namespace.ordinary(), "file", "$bad")
+  reject_meta(metadata.encode_public(snap({types.Export.variable("td", types.Type.foreign(cmodel.CType.typedef(bad_td_o, c_int)), false)}), spec), "invalid metadata name")
   const no_recv = types.Callable("sample", i_owner, "bad", {}, nil, types.Signature({}, nil, {}, nil), types.Signature({}, nil, {}, nil))
   reject_meta(metadata.encode_public(snap({types.Export.interface_type(i_owner, {}, {no_recv})}), spec), "interface method has no receiver")
   reject_meta(metadata.encode_public(snap({i_exp, types.Export.func(i_read)}), spec), "interface method outside its owner shape")
@@ -1029,9 +1052,12 @@ end
 ]==])
   test.assert(#good.issues == 0, dump_issues(good.issues))
 
-  -- Exact diagnostic assertions for every negative C FFI relation, option, guard, binary-string,
-  -- dynamic-address (L2687), transient generic (L3349), and callable-tail (L3565) boundary!
-  -- (L2630 optional owned -> optional ptr decay kept pending #2286/#2289 Item 51 State:borrow fix.)
+  -- L2630 positive control: optional string decays cleanly to optional const *char
+  const opt_str_ok = run_c('foreign import "rel.h"\nfunction f(s: string?): (foreign const *char)? return s end\n')
+  test.assert(#opt_str_ok.issues == 0, dump_issues(opt_str_ok.issues))
+
+  -- Exact diagnostic assertions for every negative C FFI relation, option (L2605, L2630), guard,
+  -- binary-string, dynamic-address (L2687), transient generic (L3349), and callable-tail (L3565) boundary!
   const reject_c = function(src: string, needle: string)
     const an = run_c(src)
     test.assert(#an.issues > 0, "expected rejection containing: " .. needle)
@@ -1048,7 +1074,12 @@ end
   reject_c('foreign import "rel.h"\nfunction f(p: foreign const *int): foreign *int return p end\n', "unsafe C conversion from 'foreign const *int' to 'foreign *int' would discard const in return")
   reject_c('foreign import "rel.h"\nfunction f(cb: foreign cb_t): foreign *int return cb end\n', "cannot convert function pointer 'foreign cb_t' to object pointer 'foreign *int' in return")
   reject_c('foreign import "rel.h"\nfunction f(p: foreign *int): foreign cb_t return p end\n', "cannot convert object pointer 'foreign *int' to function pointer 'foreign cb_t' in return")
-  -- L2605 (option of non-TValue C aggregate) kept pending #2302 Batch C1 Option-of-non-TValue fix.
+  -- L2605: options allowed only for types with a TValue representation (reject C aggregate & fixed array)
+  reject_c('foreign import "rel.h"\nfunction f(x: (foreign Item)?) end\n', "has no TValue representation")
+  reject_c('foreign import "rel.h"\nfunction f(x: (foreign int4_t)?) end\n', "has no TValue representation")
+  -- L2630: optional owned storage does NOT decay into optional or non-optional raw pointer
+  reject_c('foreign import "rel.h"\nfunction f(o: (owned *int)?): (foreign *int)? return o end\n', "expected (foreign *int)? but found (owned *int)?")
+  reject_c('foreign import "rel.h"\nfunction f(o: (owned *int)?): foreign *int return o end\n', "expected foreign *int but found (owned *int)?")
   -- L2644: unguardable raw C aggregate / fixed array cannot pass through value
   reject_c('foreign import "rel.h"\nfunction f(x: foreign Item): value return x end\n', "expected value but found foreign Item")
   reject_c('foreign import "rel.h"\nfunction f(v: value): foreign Item return v end\n', "expected foreign Item but found value")

@@ -12,8 +12,12 @@ local strings = import "string"
 local test = import "test"
 local timer = import "timer"
 local build = import "titan-compiler.build"
+local backend = import "titan-compiler.backend"
 local diagnostic = import "titan-compiler.diagnostic"
+local resolver = import "titan-compiler.resolver"
+local sha256 = import "titan-compiler.sha256"
 local target = import "titan-compiler.target"
+local types = import "titan-compiler.types"
 
 local record Active end
 function Active:cancelled(): boolean return false end
@@ -220,4 +224,185 @@ function test_output_locks_create_converge_order_and_reject_substitutes(_: test.
   case tools:lock(sub_sym, build.Product.objects(), active)
   when failed(issues) then test.assert(issue_label(issues[1]) == "OutputLock")
   else raise "expected OutputLock for symlink .titan-build.lock" end
+end
+
+local record BoundaryCancel
+  const watch_file: string
+  const trigger_bytes: string
+  saw_mid: boolean
+end
+function BoundaryCancel:cancelled(): boolean
+  const cur = fs.read_file(self.watch_file)
+  if cur == self.trigger_bytes then
+    self.saw_mid = true
+    return true
+  end
+  return false
+end
+
+-- Batch 9A: multi-file publication rollback & link-cert invalidation (build_coordination L55/L71/L86/L96/L110),
+-- Darwin & Windows same-backend linker replacement invalidating final link cert (link_certification L1922),
+-- and Darwin standalone archive order without ELF --start-group (driver_spec L2888).
+function test_publication_rollback_darwin_windows_link_certs_and_archive_order(_: test.Context)
+  const root = make_temp("pub9a")
+  defer rm_rf(root)
+  const tools = make_tools()
+  defer tools:close()
+  const dummy_view = types.InterfaceSnapshot("mod", strings.rep("a", 32), {}, {}, {}, {}, {})
+
+  -- 1. build_coordination L55/L71/L86/L96/L110: atomic multi-file publish, rollback when a later
+  --    destination cannot be replaced (directory obstacle) or cancelled mid-commit, and duplicate collision!
+  const pub_dir = path.join(root, "pub")
+  fs.mkdir(pub_dir)
+  const comp_path = path.join(pub_dir, "mod.part1.o")
+  const main_path = path.join(pub_dir, "mod.o")
+  fs.write_file(comp_path, "old comp")
+  fs.write_file(main_path, "old main")
+
+  -- 1a. Duplicate output destination rejected before touching predecessor files (L110).
+  case tools:lock(pub_dir, build.Product.objects(), active)
+  when ok(stage) then
+    defer stage:close()
+    const set1 = backend.ObjectSet(backend.ObjectFile("mod.o", "new main"), {})
+    case stage:object(dummy_view, set1, nil, false) when ok() then else raise "first object failed" end
+    const set2 = backend.ObjectSet(backend.ObjectFile("mod.o", "dup main"), {})
+    case stage:object(dummy_view, set2, nil, false)
+    when failed(issues) then test.assert(issue_label(issues[1]) == "OutputCollision")
+    else raise "expected OutputCollision for duplicate destination" end
+  else raise "lock failed" end
+  test.assert(fs.read_file(main_path) == "old main")
+
+  -- 1b. Rollback at commit boundary restores BOTH companion and primary to exact predecessor bytes (L96).
+  case tools:lock(pub_dir, build.Product.objects(), active)
+  when ok(stage) then
+    defer stage:close()
+    const set = backend.ObjectSet(backend.ObjectFile("mod.o", "new main"),
+                                  {backend.ObjectFile("mod.part1.o", "new comp")})
+    case stage:object(dummy_view, set, nil, false) when ok() then else raise "object stage failed" end
+    const watch = BoundaryCancel(comp_path, "new comp", false)
+    case stage:publish(watch)
+    when cancelled() then test.assert(watch.saw_mid)
+    else raise "expected mid-commit cancellation" end
+  else raise "lock failed" end
+  test.assert(fs.read_file(comp_path) == "old comp")
+  test.assert(fs.read_file(main_path) == "old main")
+
+  -- 1c. Final destination unreplaceable (directory) restores earlier committed companion cleanly (L71).
+  const dir_obs = path.join(root, "pub-obs")
+  fs.mkdir(dir_obs)
+  fs.write_file(path.join(dir_obs, "mod.part1.o"), "old comp")
+  fs.mkdir(path.join(dir_obs, "mod.o"))
+  case tools:lock(dir_obs, build.Product.objects(), active)
+  when ok(stage) then
+    defer stage:close()
+    const set = backend.ObjectSet(backend.ObjectFile("mod.o", "new main"),
+                                  {backend.ObjectFile("mod.part1.o", "new comp")})
+    case stage:object(dummy_view, set, nil, false) when ok() then else raise "object stage failed" end
+    case stage:publish(active)
+    when failed(issues) then test.assert(issue_label(issues[1]) == "OutputKind")
+    else raise "expected OutputKind when primary destination is directory" end
+  else raise "lock failed" end
+  test.assert(fs.read_file(path.join(dir_obs, "mod.part1.o")) == "old comp")
+
+  -- 2. link_certification L1922 (darwin & windows same-backend linker replacement) +
+  --    driver_spec L2888 (Darwin standalone archive order without ELF --start-group)!
+  const bin_dir = path.join(root, "fakebin")
+  const sdk_dir = path.join(root, "fakesdk")
+  fs.mkdir(bin_dir)
+  fs.mkdir(sdk_dir)
+  const argv_log = path.join(root, "clang-argv.txt")
+  const fake_cc = path.join(bin_dir, "clang")
+  const fake_ld = path.join(bin_dir, "ld")
+  fs.write_file(fake_ld, "#!/bin/sh\n# ld v1\necho 'GNU ld 2.45'\n")
+  run_cmd("chmod", {"+x", fake_ld})
+  fs.write_file(fake_cc, "#!/bin/sh\nif [ \"$1\" = '--version' ]; then echo 'clang 23.1'; exit 0; fi\n" ..
+    "out=''\nprev=''\n: > '" .. argv_log .. "'\nfor a in \"$@\"; do\n" ..
+    "  printf '%s\\n' \"$a\" >> '" .. argv_log .. "'\n" ..
+    "  if [ \"$prev\" = '-o' ]; then out=\"$a\"; fi\n  prev=\"$a\"\ndone\n" ..
+    "printf 'linked-image' > \"$out\"\nchmod +x \"$out\"\n")
+  run_cmd("chmod", {"+x", fake_cc})
+  const rt1 = path.join(sdk_dir, "libtitan.a")
+  const rt2 = path.join(sdk_dir, "liblua.a")
+  const prov1 = path.join(root, "one.a")
+  const obj1 = path.join(root, "main.o")
+  fs.write_file(rt1, "rt1")
+  fs.write_file(rt2, "rt2")
+  fs.write_file(prov1, "prov1")
+  fs.write_file(obj1, "obj1")
+  const rt_assets: const {target.Asset} = {
+    target.Asset("libtitan.a", sha256.digest("rt1")),
+    target.Asset("liblua.a", sha256.digest("rt2")),
+  }
+
+  for mode = 1, 2 do
+    const is_darwin = mode == 1
+    const sub = path.join(root, is_darwin and "cert-darwin" or "cert-windows")
+    fs.mkdir(sub)
+    const fmt = is_darwin and target.ObjectFormat.macho() or target.ObjectFormat.coff()
+    const lbl = is_darwin and target.SourceLabel.darwin() or target.SourceLabel.windows()
+    const triple = is_darwin and "arm64-apple-macosx14.0.0" or "x86_64-w64-windows-gnu"
+    const rt = target.RuntimeLayout("5.5.1", is_darwin and "darwin" or "ucrt", is_darwin and "darwin" or "windows",
+                                    is_darwin and "aapcs64" or "win64", "dwarf", is_darwin and "macho" or "coff", {}, {})
+    const sp = target.TargetSpec(lbl, triple, "generic", {}, "e-p:64:64", fmt, 64, 64, true, 3,
+                                 target.Profile.validation(), rt, strings.rep("d", 32))
+    const pk = target.TargetPack(sp, sdk_dir, "", {}, {}, {}, rt_assets, {}, {}, strings.rep("p", 32))
+    const ch = target.Toolchain(fake_cc, "", fake_ld, "ar", "", "", pk.build_key, nil)
+    const t = build.tools(pk, ch, "", "")
+    defer t:close()
+    const exe_out = path.join(sub, is_darwin and "app" or "app.exe")
+    const prod = build.Product.program(exe_out, false)
+    const key = sha256.digest("fixed-key")
+
+    -- Cold link writes .titan-links cert.
+    fs.write_file(fake_ld, "#!/bin/sh\n# ld v1\necho 'GNU ld 2.45'\n")
+    case t:lock(sub, prod, active)
+    when ok(st) then
+      defer st:close()
+      case st:link_reuse(prod, {"app"}, key, true, active)
+      when ok(reused) then test.assert(reused == nil, "cold reuse expected nil")
+      else raise "cold reuse check failed" end
+      case st:link(prod, {"app"}, {obj1}, active, nil, {}, nil, nil, false, {prov1})
+      when ok() then else raise "cold link failed" end
+      case st:publish(active) when ok() then else raise "cold publish failed" end
+    else raise "cold lock failed" end
+
+    -- Verify Darwin standalone archive order (L2888): main.o -> one.a -> libtitan.a -> liblua.a, NO --start-group!
+    if is_darwin then
+      const logged = fs.read_file(argv_log)
+      test.assert(strings.find(logged, "--start-group", 1, true) == nil, logged)
+      const p_obj? = strings.find(logged, obj1, 1, true)
+      const p_prov? = strings.find(logged, prov1, 1, true)
+      const p_rt1? = strings.find(logged, rt1, 1, true)
+      const p_rt2? = strings.find(logged, rt2, 1, true)
+      test.assert(p_obj and p_prov and p_rt1 and p_rt2, logged)
+      test.assert((p_obj as integer) < (p_prov as integer) and
+                  (p_prov as integer) < (p_rt1 as integer) and
+                  (p_rt1 as integer) < (p_rt2 as integer), logged)
+    end
+
+    -- Warm link hits cert when ld is unchanged!
+    case t:lock(sub, prod, active)
+    when ok(st) then
+      defer st:close()
+      case st:link_reuse(prod, {"app"}, key, true, active)
+      when ok(reused) then test.assert(reused ~= nil and #(reused as const {string}) == 1, "warm reuse expected hit")
+      else raise "warm reuse failed" end
+      case st:publish(active) when ok() then else raise "warm publish failed" end
+    else raise "warm lock failed" end
+
+    -- Mutating ld (same --version banner, different binary bytes) invalidates the final link cert on BOTH Darwin and Windows!
+    fs.write_file(fake_ld, "#!/bin/sh\n# ld v2 replaced\necho 'GNU ld 2.45'\n")
+    case t:lock(sub, prod, active)
+    when ok(st) then
+      defer st:close()
+      case st:link_reuse(prod, {"app"}, key, true, active)
+      when ok(reused) then test.assert(reused == nil, "replacing ld must invalidate link cert")
+      else raise "post-replace reuse check failed" end
+    else raise "post-replace lock failed" end
+  end
+
+  -- Sanity check resolver.filesystem() reads our logged file cleanly.
+  case resolver.filesystem():read(argv_log, 65536)
+  when ok(data) then test.assert(#data > 0)
+  else raise "filesystem read failed" end
 end

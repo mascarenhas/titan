@@ -1297,4 +1297,109 @@ function test_disk_read_rejects_nonfiles_missing_and_oversized(_: test.Context)
   defer fs.unlink(file_path)
   expect_fail(files:read(file_path, 5), "exceeds")
   test.assert(ok(files:read(file_path, 6)) == "abcdef")
+  -- Empty and multi-chunk (>64 KiB) regular reads preserve exact byte counts and boundaries.
+  const big_path = path.join(dir, "big.a")
+  const big_bytes = strings.rep("0123456789abcdef", 5000) -- 80,000 bytes (> 65536 chunk)
+  fs.write_file(big_path, big_bytes)
+  defer fs.unlink(big_path)
+  expect_fail(files:read(big_path, #big_bytes - 1), "exceeds")
+  test.assert(ok(files:read(big_path, #big_bytes)) == big_bytes)
+  fs.write_file(big_path, "")
+  test.assert(ok(files:read(big_path, 16)) == "")
+end
+
+-- Helper building an indexed BSD/Mach-O archive for a single module with all required protocol symbols.
+local function indexed_macho_archive(obj: string, stem: string): string
+  const names = protocol_names(stem)
+  const sym_names = strings.writer()
+  defer sym_names:close()
+  const offs: {integer} = {}
+  local str_pos = 0
+  for i = 1, #names do
+    offs[i] = str_pos
+    const s = "_" .. names[i] .. "\0"
+    sym_names:write(s)
+    str_pos = str_pos + #s
+  end
+  const names_bytes = pad_to(sym_names:drain(), 8)
+  const ranlib_len = #names * 16
+  const idx_name = "__.SYMDEF_64 SORTED\0\0"
+  const idx_body_size = #idx_name + 8 + ranlib_len + 8 + #names_bytes
+  const obj_offset = 8 + 60 + idx_body_size + (idx_body_size % 2)
+  const tw = strings.writer()
+  defer tw:close()
+  tw:write(idx_name)
+  tw:write(strings.pack("<I8", ranlib_len))
+  for i = 1, #names do tw:write(strings.pack("<I8I8", offs[i], obj_offset)) end
+  tw:write(strings.pack("<I8", #names_bytes))
+  tw:write(names_bytes)
+  return make_archive({
+    ar_member("#1/" .. #idx_name, tw:drain()),
+    ar_member("mod.o/", obj),
+  })
+end
+
+-- linked_provider_composition L1238, coder/static_compiled_modules L1111, staticmetadata L2789:
+-- compares archive vs DSO logical protocols and exported link streams, rejects browser link inputs,
+-- and rejects staged planned-member size/byte changes after manifest creation.
+function test_provider_pair_link_streams_and_staged_mutation(_: test.Context)
+  const macho_t, wasm_t = macho_spec(), wasm_spec()
+  const pair_files = function(ar_view: types.InterfaceSnapshot, so_view: types.InterfaceSnapshot): const {backend.ObjectFile}
+    const ar_env = ok(metadata.encode_public(ar_view, macho_t))
+    const so_env = ok(metadata.encode_public(so_view, macho_t))
+    const ar_bytes = indexed_macho_archive(macho_object(ar_env, MachOpts {}), "pkg_mod")
+    const so_bytes = macho_object(so_env, MachOpts {filetype = 6})
+    return {backend.ObjectFile("pkg.a", ar_bytes), backend.ObjectFile("pkg.so", so_bytes)}
+  end
+
+  -- 1. coder/static_compiled_modules L1111: matching logical protocol passes; differing type metadata fails.
+  const v_empty = types.InterfaceSnapshot("pkg.mod", macho_t.abi_key, {}, {}, {}, {}, {}, nil)
+  const v_var = types.InterfaceSnapshot("pkg.mod", macho_t.abi_key,
+      {types.Export.variable("x", types.Type.integer(), true)}, {}, {}, {}, {}, nil)
+  const rep_eq = ok(objects.check_provider(pair_files(v_empty, v_empty), macho_t, metadata.reader(), running))
+  test.assert(#rep_eq.modules == 1 and rep_eq.modules[1].name == "pkg.mod")
+  expect_fail(objects.check_provider(pair_files(v_empty, v_var), macho_t, metadata.reader(), running),
+              "provider pair mismatch")
+
+  -- 2. linked_provider_composition L1238: exported link stream equality across provider pair
+  --    (exact order, count, kind, and presence) plus refusal on browser (wasm) providers.
+  const la, lb, fa = types.LinkInput.library("a"), types.LinkInput.library("b"), types.LinkInput.framework("a")
+  const base_stream = types.LinkGroup("pkg", {la, lb, la})
+  const v_base = types.InterfaceSnapshot("pkg.mod", macho_t.abi_key, {}, {}, {}, {}, {}, base_stream)
+  const rep_stream = ok(objects.check_provider(pair_files(v_base, v_base), macho_t, metadata.reader(), running))
+  test.assert(#rep_stream.modules == 1)
+  const diffs: const {types.LinkGroup} = {
+    types.LinkGroup("pkg", {lb, la, la}),
+    types.LinkGroup("pkg", {la, lb}),
+    types.LinkGroup("pkg", {la, lb, la, la}),
+    types.LinkGroup("pkg", {fa, lb, la}),
+  }
+  for i = 1, #diffs do
+    const v_other = types.InterfaceSnapshot("pkg.mod", macho_t.abi_key, {}, {}, {}, {}, {}, diffs[i])
+    expect_fail(objects.check_provider(pair_files(v_base, v_other), macho_t, metadata.reader(), running),
+                "provider pair mismatch")
+  end
+  const v_none = types.InterfaceSnapshot("pkg.mod", macho_t.abi_key, {}, {}, {}, {}, {}, nil)
+  expect_fail(objects.check_provider(pair_files(v_base, v_none), macho_t, metadata.reader(), running),
+              "provider pair mismatch")
+  -- Browser providers refuse native exported link inputs (both check_link_group and encoded TTMD).
+  expect_fail(metadata.check_link_group(types.LinkGroup("pkg", {types.LinkInput.library("z")}), wasm_t),
+              "exported link inputs require a Unix native target")
+  const v_wasm_ok = types.InterfaceSnapshot("pkg.mod", wasm_t.abi_key, {}, {}, {}, {}, {}, nil)
+  const v_wasm_bad = types.InterfaceSnapshot("pkg.mod", wasm_t.abi_key, {}, {}, {}, {}, {},
+                                             types.LinkGroup("pkg", {types.LinkInput.library("z")}))
+  test.assert(#ok(metadata.encode_public(v_wasm_ok, wasm_t)) > 48)
+  expect_fail(metadata.encode_public(v_wasm_bad, wasm_t), "exported link inputs require a Unix native target")
+
+  -- 3. staticmetadata L2789: staged file mutated (size grew by 1 byte) after manifest/plan creation fails!
+  const wire = public_envelope(macho_t, "pkg.mod")
+  const orig_obj = macho_object(wire, MachOpts {})
+  const ar_ok = indexed_macho_archive(orig_obj, "pkg_mod")
+  const orig_plan: const {backend.ObjectFile} = {backend.ObjectFile("mod.o", orig_obj)}
+  const rep_planned = ok(objects.check_provider({backend.ObjectFile("pkg.a", ar_ok)}, macho_t,
+                                                metadata.reader(), running, nil, orig_plan))
+  test.assert(#rep_planned.modules == 1)
+  const mutated_plan: const {backend.ObjectFile} = {backend.ObjectFile("mod.o", orig_obj .. "!")}
+  expect_fail(objects.check_provider({backend.ObjectFile("pkg.a", ar_ok)}, macho_t,
+                                     metadata.reader(), running, nil, mutated_plan), "size mismatch")
 end

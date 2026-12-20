@@ -51,6 +51,15 @@ local function Job:load(name: string, providers: Providers?, origin: Provider?, 
     when selected(unit) then return self:source(unit)
     end
   end
+  if explicit_root and not self.probe and self.catalog.options.installed_source then
+    case take(self.sources:select(name, self.cancel, false), self.cancel)
+    when selected(unit) then
+      if unit.installed then
+        return Planned.failed({issue(nil, "InstalledRoot",
+          "module '" .. name .. "' is installed in the SDK; titanc builds only authored roots (pass --tree to a checkout of it)")})
+      end
+    end
+  end
   return Planned.missing()
 catch
   if not (error is Stop) then raise end

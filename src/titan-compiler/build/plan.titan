@@ -486,8 +486,9 @@ local function Job:plan()
     if item.unit.installed and self.request.source_adjacent then
       fail("InstalledOutput", "installed source '" .. name .. "' requires --output DIR")
     end
-    if paths[stem] then fail("OutputCollision", "modules '" .. paths[stem] .. "' and '" .. name .. "' have the same output") end
-    paths[stem], self.by_name[name] = name, item
+    const folded = strings.lower(stem)
+    if paths[folded] then fail("OutputCollision", "modules '" .. paths[folded] .. "' and '" .. name .. "' have the same output") end
+    paths[folded], self.by_name[name] = name, item
     if not (self.synthetic_name and name == self.synthetic_name) then
       for j = 1, #item.tree.files do take(self.stage:protect(item.tree.files[j].file.canonical_path)) end
       for j = 1, #item.checked.observations do

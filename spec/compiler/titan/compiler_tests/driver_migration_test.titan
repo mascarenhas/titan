@@ -777,6 +777,41 @@ function PreflightTools:lock(_: string, _: build.Product, _: diagnostic.Cancel):
 end
 function PreflightTools:close() end
 
+local function coff_object(name: string, pub_meta: string): string
+  const stem = mangle(name)
+  const names: {string} = {"luaopen_" .. stem}
+  for i = 1, #protocol_suffixes do names[#names + 1] = stem .. protocol_suffixes[i] end
+  const strtab = strings.writer()
+  defer strtab:close()
+  local str_offset = 4
+  const syms = strings.writer()
+  defer syms:close()
+  for i = 1, #names do
+    const sym = names[i]
+    if #sym <= 8 then
+      syms:write(strings.pack("<c8I4I2I2BB", sym, 0, 1, 0x20, 2, 0))
+    else
+      const off = str_offset
+      strtab:write(sym .. "\0")
+      str_offset = str_offset + #sym + 1
+      syms:write(strings.pack("<I4I4I4I2I2BB", 0, off, 0, 1, 0x20, 2, 0))
+    end
+  end
+  const text_bytes = strings.rep("\144", 16)
+  const text_off = 20 + 2 * 40
+  const meta_off = text_off + #text_bytes
+  const sym_off = meta_off + #pub_meta
+  const sym_bytes = syms:drain()
+  const str_body = strtab:drain()
+  const out = strings.writer()
+  defer out:close()
+  out:write(strings.pack("<I2I2I4I4I4I2I2", 0x8664, 2, 0, sym_off, #names, 0, 0))
+  out:write(strings.pack("<c8I4I4I4I4I4I4I2I2I4", ".text", 0, 0, #text_bytes, text_off, 0, 0, 0, 0, 0x60000020))
+  out:write(strings.pack("<c8I4I4I4I4I4I4I2I2I4", ".ttmeta", 0, 0, #pub_meta, meta_off, 0, 0, 0, 0, 0x40100040))
+  out:write(text_bytes .. pub_meta .. sym_bytes .. strings.pack("<I4", 4 + #str_body) .. str_body)
+  return out:drain()
+end
+
 local record DummyEmitter
   emit_calls: integer
 end
@@ -785,7 +820,11 @@ function DummyEmitter:emit(module: verifier.VerifiedModule, _: diagnostic.Cancel
   const name = module.ir.name
   const rel = (strings.gsub(name, "\\.", function(_: string): string return "/" end)) .. ".o"
   const meta = expect_ok(metadata.encode_public(module.ir.declared, module.ir.target))
-  return diagnostic.Result.ok(backend.ObjectSet(backend.ObjectFile(rel, wasm_object(name, meta)), {}, nil))
+  local bytes: string
+  case module.ir.target.object_format
+  when coff() then bytes = coff_object(name, meta)
+  else bytes = wasm_object(name, meta) end
+  return diagnostic.Result.ok(backend.ObjectSet(backend.ObjectFile(rel, bytes), {}, nil))
 end
 function DummyEmitter:launcher(entry: string, _: const {backend.Module}, _: diagnostic.Cancel,
                                _: string?, _: boolean?): diagnostic.Result<|backend.ObjectFile|>
@@ -980,4 +1019,175 @@ function main(args: ct.Args): integer return #args end
   const g_shallow = expect_ok(resolver.resolve(shallow_files, {"src"}, pack.spec,
       analysis.Request({"use"}, {}), nil, active, provs))
   test.assert(#g_shallow:diagnostics() == 0)
+
+  -- 6. parallel_compilation L1287: object-output paths differing only by case fail preflight
+  --    with OutputCollision on every host before emitting any object.
+  const case_files = resolver.memory({
+    ["src/Case.titan"] = "function a(): integer return 1 end\n",
+    ["src/case.titan"] = "function b(): integer return 2 end\n",
+  })
+  const r_case, _, em_case = run_build(case_files, {},
+      build.Request({"Case", "case"}, "out", build.Product.objects(), false))
+  expect_failed(r_case, "OutputCollision")
+  test.assert(em_case.emit_calls == 0, "case-only object collision must fail before emit")
+
+  -- 7. compiler_build_scenarios L683 (unit): installed SDK source cannot be built as an explicit root
+  --    (InstalledRoot, emit_calls == 0), and source-adjacent imports of installed SDK sources fail InstalledOutput!
+  const sdk_files = resolver.memory({
+    ["sdk/fruit/pick/pick.titan"] = "function answer(): integer return 42 end\n",
+    ["src/consumer.titan"] = 'local p = import "fruit.pick"\nfunction main(_: {string}): integer return p.answer() - 42 end\n',
+  })
+  const sdk_opts = resolver.Options(nil, "sdk", false)
+  const run_sdk = function(req: build.Request): (diagnostic.Result<|build.Report|>, DummyEmitter)
+    const tools = PreflightTools(nil)
+    const emitter = DummyEmitter(0)
+    const res = build.run(sdk_files, {"src"}, {}, nil, build.Services(pack, emitter, tools), req, active, sdk_opts)
+    return res, emitter
+  end
+  const r_inst_root, em_inst = run_sdk(build.Request({"fruit.pick"}, "out", build.Product.objects(), false))
+  case r_inst_root
+  when failed(issues) then
+    test.assert(issue_label(issues[1]) == "InstalledRoot", issue_label(issues[1]))
+    test.assert(strings.find(issue_message(issues[1]), "is installed in the SDK; titanc builds only authored roots", 1, true) ~= nil)
+  else raise "expected InstalledRoot for explicit SDK source root" end
+  test.assert(em_inst.emit_calls == 0)
+  const r_inst_adj, em_adj = run_sdk(build.Request({"consumer"}, "src", build.Product.infer(false), false, true))
+  expect_failed(r_inst_adj, "InstalledOutput")
+  test.assert(em_adj.emit_calls == 0)
+end
+
+-- Batch 9A tail closure: Darwin/Windows target selection (L215/L349), COFF program & library product
+-- planning and collisions (L1406/L1427/L1613/L1630/L1670), embedded preload numeric checking without
+-- SDK headers or native queries (L7786), and full rich AST/generic/C MissingMain formatting (L15092).
+function test_batch9a_target_coff_embedded_and_rich_main_formatting(_: test.Context)
+  -- 1. L215 (Darwin) & L349 (Windows without uname): source-label resolution and suffixes.
+  const darwin_files = resolver.memory({
+    ["src/mod.darwin.titan"] = "function tag(): string return 'darwin' end\n",
+    ["src/mod.native.titan"] = "function tag(): string return 'native' end\n",
+    ["src/mod.windows.titan"] = "function tag(): string return 'windows' end\n",
+    ["src/mod.titan"] = "function tag(): string return 'common' end\n",
+  })
+  const d_unit = select_unit(darwin_files, {"src"}, target.SourceLabel.darwin(), "mod")
+  test.assert(path.basename(d_unit.files[1].canonical_path) == "mod.darwin.titan")
+  const w_unit = select_unit(darwin_files, {"src"}, target.SourceLabel.windows(), "mod")
+  test.assert(path.basename(w_unit.files[1].canonical_path) == "mod.windows.titan")
+  const l_unit = select_unit(darwin_files, {"src"}, target.SourceLabel.linux(), "mod")
+  test.assert(path.basename(l_unit.files[1].canonical_path) == "mod.native.titan")
+
+  -- 2. L1406, L1427, L1613, L1630, L1670: COFF (Windows) program artifact routing (`bin/<owner>.exe`,
+  --    `bin/<owner>__main.exe`, explicit --exe) and library/symbol-collision preflight.
+  const coff_rt = target.RuntimeLayout("5.5.1", "ucrt", "windows", "win64", "seh", "coff",
+      {target.Scalar("int", 32, 4, 3, true), target.Scalar("lua_Integer", 64, 8, 5, true),
+       target.Scalar("lua_Number", 64, 8, 0, true)},
+      {target.RecordLayout("UValue", 16, 8, {}), target.RecordLayout("TValue", 16, 8, {})})
+  const coff_spec = target.TargetSpec(target.SourceLabel.windows(), "x86_64-w64-windows-gnu", "x86-64", {},
+      "e-p:64:64", target.ObjectFormat.coff(), 64, 64, true, 3, target.Profile.validation(), coff_rt, strings.rep("w", 32))
+  const coff_pack = target.TargetPack(coff_spec, "", "", {}, {}, {}, {}, {}, {}, strings.rep("w", 32))
+  const run_coff = function(files: resolver.Files, req: build.Request): (diagnostic.Result<|build.Report|>, PreflightStage?)
+    const tools = PreflightTools(nil)
+    const emitter = DummyEmitter(0)
+    const res = build.run(files, {"src"}, {}, nil, build.Services(coff_pack, emitter, tools), req, active)
+    return res, tools.stage
+  end
+  const win_files = resolver.memory({
+    ["src/app/main.titan"] = "function main(_: {string}): integer return 0 end\n",
+    ["src/app/dir/dir.titan"] = "function main(_: {string}): integer return 0 end\n",
+    ["src/pkg/alpha.titan"] = "function a(): integer return 1 end\n",
+    ["src/pkg/zeta.titan"] = "function z(): integer return 2 end\n",
+    ["src/pkg-alpha.titan"] = "function clash(): integer return 3 end\n",
+  })
+  const r_wflat, st_wflat? = run_coff(win_files, build.Request({"app.main"}, "out", build.Product.infer(false), false))
+  expect_ok(r_wflat)
+  case (st_wflat as PreflightStage).last_product
+  when program(filename) then test.assert(path.to_slash(filename) == "out/bin/app.main.exe", filename)
+  else raise "expected Windows bin/app.main.exe" end
+  const r_wfold, st_wfold? = run_coff(win_files, build.Request({"app.dir"}, "out", build.Product.infer(false), false))
+  expect_ok(r_wfold)
+  case (st_wfold as PreflightStage).last_product
+  when program(filename) then test.assert(path.to_slash(filename) == "out/bin/app.dir__main.exe", filename)
+  else raise "expected Windows bin/app.dir__main.exe" end
+  const r_wexe, st_wexe? = run_coff(win_files, build.Request({"app.main"}, "out", build.Product.program("custom.exe", false), false))
+  expect_ok(r_wexe)
+  case (st_wexe as PreflightStage).last_product
+  when program(filename) then test.assert(filename == "custom.exe", filename)
+  else raise "expected explicit Windows --exe path" end
+  const r_wstatic, _ = run_coff(win_files, build.Request({"app.main"}, "out", build.Product.infer(true), false))
+  expect_failed(r_wstatic, "StaticTarget")
+  const r_wlib, st_wlib? = run_coff(win_files, build.Request({"pkg.zeta", "pkg.alpha"}, "out", build.Product.library(), false))
+  expect_ok(r_wlib)
+  case (st_wlib as PreflightStage).last_product when library() then else raise "expected COFF library" end
+  const r_wclash, _ = run_coff(win_files, build.Request({"pkg.alpha", "pkg-alpha"}, "out", build.Product.library(), false))
+  expect_failed(r_wclash, "SymbolCollision")
+
+  -- 3. L7786: preloaded in-memory provider checks embedded numeric calls & C sizeof/alignof
+  --    with queries == nil (zero SDK header reads and zero native commands).
+  const spec = wasm_spec()
+  const c_int = cmodel.CType.integer(3, 32, true)
+  const c_dbl = cmodel.CType.floating(cmodel.FloatKind.f64())
+  const f_answer = types.Callable("embedded.numeric", nil, "answer", {}, nil,
+      types.Signature({}, nil, {types.Type.foreign(c_int)}, nil),
+      types.Signature({}, nil, {types.Type.foreign(c_int)}, nil))
+  const f_measure = types.Callable("embedded.numeric", nil, "measure", {}, nil,
+      types.Signature({}, nil, {types.Type.foreign(c_dbl)}, nil),
+      types.Signature({}, nil, {types.Type.foreign(c_dbl)}, nil))
+  const emb_view = types.InterfaceSnapshot("embedded.numeric", spec.abi_key,
+      {types.Export.func(f_answer), types.Export.func(f_measure)}, {}, {}, {}, {})
+  const emb_env = expect_ok(metadata.encode_public(emb_view, spec))
+  const emb_idx = expect_ok(objects.index_from_envelopes({"embedded.numeric"}, {["embedded.numeric"] = emb_env},
+                                                         spec, metadata.reader(), active))
+  const emb_counted = CountingFiles(resolver.memory({
+    ["bin/embedded.a"] = "",
+    ["src/consumer.titan"] = [[
+local provider = import "embedded.numeric"
+function check(): integer
+  local integral: integer = provider.answer()
+  local floating: float = provider.measure()
+  local boxed: value = provider.answer()
+  if floating == 0.0 and boxed == nil then return 0 end
+  return integral + foreign int.sizeof + foreign int.alignof
+end
+]],
+  }), {}, {}, {})
+  const emb_provs = resolver.Providers(emb_counted, {"bin"}, spec, false, metadata.reader())
+  emb_provs:preload("bin/embedded.a", emb_idx, sha256.digest(emb_env), false)
+  const emb_graph = expect_ok(resolver.resolve(emb_counted, {"src"}, spec,
+      analysis.Request({"consumer"}, {}), nil, active, emb_provs))
+  const emb_diags = emb_graph:diagnostics()
+  test.assert(#emb_diags == 0, #emb_diags > 0 and issue_message(emb_diags[1]) or "embedded numeric check failed")
+  test.assert(emb_counted.reads["bin/embedded.a"] == nil, "preloaded archive must not be read from disk")
+
+  -- 4. L15092: rich AST, generic, const/maybe array, map, option, C pointer/array/owned/function,
+  --    vararg, flexret, and multi-root MissingMain formatting.
+  const rich_src = resolver.memory({
+    ["src/pkg.titan"] = "record Pair<|A, B|> a: A; b: B end\nrecord Flag ok: boolean end\n",
+    ["src/rich.titan"] = [[
+local pkg = import "pkg"
+record Box<|T|> x: T end
+function main<|T|>(
+  a: (const {string})?,
+  b: const? {integer},
+  c: {string: integer},
+  d: Box<|integer|>,
+  e: pkg.Pair<|integer, string|>,
+  f: pkg.Flag,
+  g: (function (float, boolean, ...: value): (nil, ...: string))?,
+  ...: value
+): (integer, ...: string)
+  return 0
+end
+]],
+  })
+  const pack = wasm_pack()
+  const r_rich = build.run(rich_src, {"src"}, {}, nil,
+      build.Services(pack, DummyEmitter(0), PreflightTools(nil)),
+      build.Request({"rich"}, "out", build.Product.program("out/rich.mjs"), false), active)
+  case r_rich
+  when failed(issues) then
+    test.assert(issue_label(issues[1]) == "MissingMain", issue_label(issues[1]))
+    const msg = issue_message(issues[1])
+    const expected = "<|T|>((const {string})?, const? {integer}, {string: integer}, Box<|integer|>, " ..
+                     "pkg.Pair<|integer, string|>, pkg.Flag, " ..
+                     "(function (float, boolean, ...: value): (nil, ...: string))?, ...: value): (integer, ...: string)"
+    test.assert(strings.find(msg, expected, 1, true) ~= nil, "rich main mismatch:\n" .. msg)
+  else raise "expected MissingMain for rich signature" end
 end
