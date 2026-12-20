@@ -4,7 +4,7 @@
 --   foreign_functions_spec.lua@1318: real DSO TITAN_NAMES_KEY registry maps UTF-8 U+2133 linkage key to qualified name
 --   foreign_scope_callback_spec.lua@141: installed target-pack titan/scope.h matches repo titan-runtime/titan/scope.h
 --   foreign_scope_callback_spec.lua@149: deep 400/300/50 stack-growth nested state-scope adoption
---   (foreign_functions_spec.lua@259 kept pending verifier/foreign.titan RawBinding propagation for copied local foreign bodies)
+--   foreign_functions_spec.lua@259: copied local foreign inline bodies use declaring owner binding
 local fs = import "fs"
 local os = import "os"
 local path = import "path"
@@ -94,6 +94,83 @@ end
     assert(require("foreign_export_consumer").exercise() == 42)
   ]])
   test.assert(check2.code == 0, "l175 relocated failed: " .. check2.stdout .. check2.stderr)
+
+  -- L259: declaring owner binding in copied local foreign inline bodies (with and without consumer provider import).
+  const s259_p = path.join(dir, "l259_p")
+  const s259_c = path.join(dir, "l259_c")
+  const o259 = path.join(dir, "l259_out")
+  const rel259 = path.join(dir, "l259_reloc")
+  fs.mkdir(s259_p)
+  fs.mkdir(s259_c)
+  fs.mkdir(o259)
+  fs.mkdir(rel259)
+
+  fs.write_file(path.join(s259_p, "foreign_slot_provider.titan"), [[
+foreign function add(left: int, right: int): int
+  return left + right
+end
+foreign function address(): function(int, int): int
+  return add
+end
+]])
+
+  fs.write_file(path.join(s259_c, "foreign_slot_owner.titan"), [[
+local provider = import "foreign_slot_provider"
+local foreign function copied(value: int): int
+  return provider.add(value, 2)
+end
+local foreign function imported_address(): function(int, int): int
+  return provider.add
+end
+]])
+
+  fs.write_file(path.join(s259_c, "foreign_slot_consumer.titan"), [[
+local owner = import "foreign_slot_owner.titan"
+local provider = import "foreign_slot_provider"
+function exercise(): integer
+  if owner.imported_address() ~= provider.address() then return -1 end
+  return owner.copied(40) as integer
+end
+]])
+
+  fs.write_file(path.join(s259_c, "foreign_slot_consumer_noprov.titan"), [[
+local owner = import "foreign_slot_owner.titan"
+function exercise(): integer
+  return owner.copied(40) as integer
+end
+]])
+
+  const _ = run_ok(sup.titanc_bin(), {"-t", s259_p, "-o", o259, "foreign_slot_provider"}, nil)
+  const _ = run_ok(sup.titanc_bin(), {"-t", s259_c, "--binary-root", o259, "-o", o259, "foreign_slot_consumer"}, nil)
+  const _ = run_ok(sup.titanc_bin(), {"-t", s259_c, "--binary-root", o259, "-o", o259, "foreign_slot_consumer_noprov"}, nil)
+
+  const c259_a = sup.run_lua_with_dir(o259, [[
+    assert(require("foreign_slot_consumer").exercise() == 42)
+  ]])
+  test.assert(c259_a.code == 0, "l259 direct consumer failed: " .. c259_a.stdout .. c259_a.stderr)
+  const c259_b = sup.run_lua_with_dir(o259, [[
+    assert(require("foreign_slot_consumer_noprov").exercise() == 42)
+  ]])
+  test.assert(c259_b.code == 0, "l259 direct noprov failed: " .. c259_b.stdout .. c259_b.stderr)
+
+  const fsp_so = "foreign_slot_provider" .. suffix
+  const fsc_so = "foreign_slot_consumer" .. suffix
+  const fsn_so = "foreign_slot_consumer_noprov" .. suffix
+  fs.write_file(path.join(rel259, fsp_so), fs.read_file(path.join(o259, fsp_so)))
+  fs.write_file(path.join(rel259, fsc_so), fs.read_file(path.join(o259, fsc_so)))
+  fs.write_file(path.join(rel259, fsn_so), fs.read_file(path.join(o259, fsn_so)))
+  proc.remove_tree(s259_p)
+  proc.remove_tree(s259_c)
+  proc.remove_tree(o259)
+
+  const c259_rel_a = sup.run_lua_with_dir(rel259, [[
+    assert(require("foreign_slot_consumer").exercise() == 42)
+  ]])
+  test.assert(c259_rel_a.code == 0, "l259 relocated consumer failed: " .. c259_rel_a.stdout .. c259_rel_a.stderr)
+  const c259_rel_b = sup.run_lua_with_dir(rel259, [[
+    assert(require("foreign_slot_consumer_noprov").exercise() == 42)
+  ]])
+  test.assert(c259_rel_b.code == 0, "l259 relocated noprov failed: " .. c259_rel_b.stdout .. c259_rel_b.stderr)
 end
 
 function test_foreign_ucn_object_symbols_scope_header_and_deep_nesting(_: test.Context)

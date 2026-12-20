@@ -108,6 +108,8 @@ local foreign function across_defer(tok: titan_scope_token): fcr_cpair
   end
 end
 
+local stale_adopted = foreign titan_scope.new()
+
 function run_adopted(): string
   trace = ""
   local scope = foreign titan_scope.new()
@@ -117,8 +119,45 @@ function run_adopted(): string
     b = ffi.fcr_cpair_value(from_catch(scope.token)) as integer
     c = ffi.fcr_cpair_value(across_defer(scope.token)) as integer
   end
-  local stale = foreign titan_scope.new()
-  in stale do end
-  const refused = ffi.fcr_cpair_value(from_do(stale.token)) as integer
+  in stale_adopted do end
+  const refused = ffi.fcr_cpair_value(from_do(stale_adopted.token)) as integer
   return trace .. "|" .. a .. "," .. b .. "," .. c .. "," .. refused
+end
+
+-- L262: immediate lambdas, first-class function values, plural fixed results, and adjusted adapters.
+local function single_pair(a: integer): foreign fcr_cpair
+  defer note("s")
+  return ffi.fcr_cpair_make(a as foreign int, 5)
+end
+
+local function plural_pairs(a: integer, b: integer): (integer, foreign fcr_cpair, foreign fcr_cpair)
+  defer note("p")
+  return a + b, ffi.fcr_cpair_make(a as foreign int, 1), ffi.fcr_cpair_make(b as foreign int, 2)
+end
+
+local function plural_direct(a: integer): (foreign fcr_cpair, foreign fcr_cpair)
+  return ffi.fcr_cpair_make(a as foreign int, 3), ffi.fcr_cpair_make((a + 1) as foreign int, 4)
+end
+
+function run_callables_and_plural(): string
+  trace = ""
+  const imm = (function (k: integer): foreign fcr_cpair
+    defer note("i")
+    return ffi.fcr_cpair_make(k as foreign int, 9)
+  end)(2)
+  const fn: function (integer): foreign fcr_cpair = single_pair
+  const vc = fn(3)
+  const sum, p1, p2 = plural_pairs(4, 6)
+  const d1, d2 = plural_direct(7)
+  const pfn: function (integer, integer): (integer, foreign fcr_cpair, foreign fcr_cpair) = plural_pairs
+  const sum2, vp1, vp2 = pfn(1, 2)
+  const adj: function (integer, integer): (value, foreign fcr_cpair, foreign fcr_cpair) = plural_pairs
+  const sum3, ap1, ap2 = adj(3, 5)
+  return trace .. "|"
+    .. (ffi.fcr_cpair_value(imm) as integer) .. ","
+    .. (ffi.fcr_cpair_value(vc) as integer) .. ","
+    .. sum .. "," .. (ffi.fcr_cpair_value(p1) as integer) .. "," .. (ffi.fcr_cpair_value(p2) as integer) .. ","
+    .. (ffi.fcr_cpair_value(d1) as integer) .. "," .. (ffi.fcr_cpair_value(d2) as integer) .. ","
+    .. sum2 .. "," .. (ffi.fcr_cpair_value(vp1) as integer) .. "," .. (ffi.fcr_cpair_value(vp2) as integer) .. ","
+    .. (sum3 as integer) .. "," .. (ffi.fcr_cpair_value(ap1) as integer) .. "," .. (ffi.fcr_cpair_value(ap2) as integer)
 end

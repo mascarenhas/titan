@@ -159,3 +159,25 @@ function exercise_direct_smoke(): boolean
   indirect_keep_alive("ok")
   return true
 end
+
+-- L413: pins its borrowed slot across subsequent churning statements until block exit
+record HoldBox
+  const text: string
+end
+
+record HoldOwner
+  slot: HoldBox?
+end
+
+function hold_across_churn(owner: HoldOwner, check: function (): boolean): boolean
+  gc.keep_alive(owner.slot)
+  owner.slot = nil
+  local total = 0
+  for i = 1, 16 do
+    const t = { HoldBox("c" .. i) }
+    total = total + #t
+  end
+  gc.collect()
+  gc.collect()
+  return check() and total == 16
+end

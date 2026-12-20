@@ -436,3 +436,63 @@ function double_infinity(): float return ffi.ts_double_inf() as float end
 function double_nan(): float return ffi.ts_double_nan() as float end
 function float_infinity(): float return ffi.ts_float_inf() as float end
 function long_double_infinity(): float return ffi.ts_long_double_inf() as float end
+
+-- === L1001: recursive Option dynamic sinks including mutable module variable ===
+maybe_slot: integer? = 1
+
+record OptionBox
+  item: integer?
+end
+
+function new_option_box(): OptionBox return OptionBox(1) end
+function read_option_box(box: OptionBox): integer? return box.item end
+function option_is(v: value): boolean return v is integer? end
+function option_as(v: value): integer? return v as integer? end
+function option_formal(v: integer?): integer? return v end
+function option_result(f: function (): integer?): integer? return f() end
+function new_option_values(): {integer?} return {1} end
+function read_option_values(values: {integer?}): integer? return values[1] end
+
+-- === L1598: C integer & foreign bool bounds before casts, boxing, and mutation ===
+function implicit_i8(v: value): integer
+  const narrowed: foreign ts_i8 = v
+  return narrowed as integer
+end
+function value_is_u8(v: value): boolean return v is foreign ts_u8 end
+function value_as_u8(v: value): integer return (v as foreign ts_u8) as integer end
+function value_is_c_bool(v: value): boolean return v is foreign ts_bool end
+function value_as_c_bool(v: value): integer return (v as foreign ts_bool) as integer end
+function option_is_i8(v: value?): boolean return v is (foreign ts_i8)? end
+function option_as_i8(v: value?): integer
+  const narrowed = v as (foreign ts_i8)?
+  const present: foreign ts_i8 = narrowed
+  return present as integer
+end
+function widest_to_integer(): integer return ffi.ts_ull_max() as integer end
+function explicit_integer_wrap(): integer
+  const wide = 300 as foreign ts_ull
+  const narrow = wide as foreign ts_u8
+  return narrow as integer
+end
+function checked_static_call(v: integer): integer
+  ffi.ts_take_i8(v)
+  return ffi.ts_mutation_count() as integer
+end
+function read_owned_i8(): integer return owned_i8s[0] as integer end
+function new_i8_array(): value
+  const one = 1 as foreign ts_i8
+  return {one}
+end
+function read_i8_array(values: value): integer
+  const typed = values as {foreign ts_i8}
+  return typed[1] as integer
+end
+
+-- === L1800: float-to-integer tests and guarded u128 usual-arithmetic conversion ===
+function double_is_i8(v: float): boolean
+  const src = v as foreign ts_double
+  return src is foreign ts_i8
+end
+function c_operator_u128_to_float(): float
+  return (ffi.ts_u128_max() + (0.0 as foreign ts_float)) as float
+end

@@ -1,0 +1,44 @@
+-- Portable execution fixture for spec/coder/spread_expressions_spec.lua@978.
+foreign import "spread_ffi.h"
+
+local evaluations: integer = 0
+
+local function pair(): {integer}
+  evaluations = evaluations + 1
+  return {4, 2}
+end
+
+local function count(): {integer}
+  evaluations = evaluations + 1
+  return {3}
+end
+
+function direct(): integer
+  evaluations = 0
+  const result = ffi.ffi_spread_join(...pair()) as integer
+  return result * 10 + evaluations
+end
+
+function pointer(): integer
+  evaluations = 0
+  const fn: foreign ffi_spread_binary = ffi.ffi_spread_choose()
+  const result = fn(...pair()) as integer
+  return result * 10 + evaluations
+end
+
+function allocation(): integer
+  evaluations = 0
+  const values: owned ffi_spread_int[] = foreign ffi_spread_int.new_array(...count())
+  return #values * 10 + evaluations
+end
+
+function mutated_automatic(): integer
+  evaluations = 0
+  local box = foreign ffi_spread_box.new()
+  do
+    ffi.ffi_spread_fill(box, ...pair())
+    raise "observe through spill"
+  catch
+    return (box.value as integer) * 10 + evaluations
+  end
+end

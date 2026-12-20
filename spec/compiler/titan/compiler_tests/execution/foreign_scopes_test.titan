@@ -1,4 +1,4 @@
--- Portable ABI 3 execution tests for spec/coder/foreign_scope_callback_spec.lua (L149, L159, L275, L339; L224 pending module-level owned scope).
+-- Portable ABI 3 execution tests for spec/coder/foreign_scope_callback_spec.lua (L149, L159, L224, L275, L339).
 local strings = import "string"
 local test = import "test"
 local scopes = import "compiler_tests.execution.foreign_scopes_mod"
@@ -20,6 +20,10 @@ function test_state_scopes_nested_fault_retract_yield_and_owner_rooting(_: test.
   -- L275: refuses yield that would suspend a publishing coroutine while allowing inner coroutine yield.
   const msg = scopes.run_refuse_yield()
   test.assert(strings.find(msg, "would suspend a stack inside a state scope", 1, true) ~= nil, msg)
+
+  -- L224: module-level owned *titan_scope retracts on return, raise, and break exits.
+  const l224 = scopes.run_l224_retract_exits()
+  test.assert(l224 == 1010, "l224=" .. l224)
 
   -- L339 (C3): reassigned embedded/nested scope owner stays rooted through retraction.
   const c3 = scopes.run_reassigned_owner_c3()

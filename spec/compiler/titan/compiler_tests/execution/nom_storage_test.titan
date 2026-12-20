@@ -122,6 +122,10 @@ function test_nominal_storage_layout_uv_order_fused_arrays_embedded_c_and_fams(_
     local ok3, msg3 = pcall(m.fam_cumulative)
     assert(not ok3 and tostring(msg3):find("size overflow", 1, true), tostring(msg3))
     assert(m.fam_effects == 11)
+
+    -- L387 & L427: qualified aggregate/array initialization and mutable native numeric typedef carriers
+    assert(m.read_qualified_aggregates() == 152)
+    assert(m.read_qualified_scalars())
   ]], "nom_storage_test")
   const _ = chunk()
 end

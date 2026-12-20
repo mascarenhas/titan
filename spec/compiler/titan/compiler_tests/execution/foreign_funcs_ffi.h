@@ -140,4 +140,32 @@ static inline void ff_pointer_sink(void **pointer) { *pointer = (void *)"written
 static inline int ff_written(void) {
   return ff_slot_ptr != 0 && ((const char *)ff_slot_ptr)[0] == 'w';
 }
+
+/* L722: zeroes automatic foreign locals (struct, arrays, FAM, union) at declaration */
+typedef struct ff_result {
+  const unsigned char *message;
+  unsigned long length;
+  int status;
+} ff_result;
+typedef struct ff_tail { int count; int items[]; } ff_tail;
+typedef union ff_wide { char tag; long long big; } ff_wide;
+#define FF_COUNT 4
+static inline int ff_fill(ff_result *out) {
+  if (out->message != 0 || out->length != 0 || out->status != 0) return -1;
+  out->message = (const unsigned char *)"abc";
+  out->length = 3;
+  out->status = 7;
+  return 0;
+}
+static inline int ff_sum(const int *items, int count) {
+  int total = 0;
+  for (int index = 0; index < count; index++) total += items[index];
+  return total;
+}
+static inline int ff_tail_sum(const ff_tail *tail) {
+  return ff_sum(tail->items, tail->count);
+}
+
+/* L826: foreign body lowering shapes (struct + FAM + full shape suite) */
+typedef struct ff_pair { int left; int right; } ff_pair;
 #endif

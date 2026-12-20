@@ -8,6 +8,7 @@ function test_grammar_semantics_module_members_marker_typedefs_and_spreads(_: te
   test.assert(_m.marker_same())
   test.assert(_m.marker_direct())
   test.assert(_m.marker_generic())
+  test.assert(_m.calculate_typedef_alloc() == 15)
   test.assert(_m.catch_adjusted_spread() == 23)
   const chunk = lua.load([[
     local m = require("]] .. MOD .. [[")
@@ -18,6 +19,8 @@ function test_grammar_semantics_module_members_marker_typedefs_and_spreads(_: te
     assert(m.marker_same())
     assert(m.marker_direct())
     assert(m.marker_generic())
+    -- L65
+    assert(m.calculate_typedef_alloc() == 15)
     -- L79
     assert(m.spread_first() == 117)
     assert(m.spread_second(2, 5, 8) == 5)

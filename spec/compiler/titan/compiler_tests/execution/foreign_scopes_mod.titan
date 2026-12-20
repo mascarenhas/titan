@@ -1,4 +1,4 @@
--- Portable execution fixtures for spec/coder/foreign_scope_callback_spec.lua (L149, L159, L275, L339; L224 pending module-level owned scope).
+-- Portable execution fixtures for spec/coder/foreign_scope_callback_spec.lua (L149, L159, L224, L275, L339).
 local coroutine = import "coroutine"
 local gc = import "gc"
 
@@ -196,4 +196,50 @@ function run_reassigned_owner_c3(): integer
     r2 = probe_seven(tok2) as integer
   end
   return r1 * 10 + r2
+end
+
+-- L224: module-level owned *titan_scope retracts on return, raise, and break exits.
+local foreign function l224_probe(tok: titan_scope_token): int
+  in tok do
+    return 1
+  catch
+    return -2
+  else
+    return 0
+  end
+  return -1
+end
+
+local l224_scope = foreign titan_scope.new()
+
+local function l224_by_return(): integer
+  in l224_scope do
+    return l224_probe(l224_scope.token) as integer
+  end
+  return -1
+end
+
+local function l224_by_raise(): integer
+  do
+    in l224_scope do
+      raise "leave"
+    end
+  catch
+  end
+  return l224_probe(l224_scope.token) as integer
+end
+
+local function l224_by_break(): integer
+  local live: integer = 0
+  while true do
+    in l224_scope do
+      live = l224_probe(l224_scope.token) as integer
+      break
+    end
+  end
+  return live * 10 + (l224_probe(l224_scope.token) as integer)
+end
+
+function run_l224_retract_exits(): integer
+  return l224_by_return() * 1000 + l224_by_raise() * 100 + l224_by_break()
 end

@@ -1,5 +1,5 @@
 -- Portable ABI 3 execution tests for spec/coder/foreign_functions_spec.lua
--- (L85, L122, L150, L333, L378, L393, L479, L649, L676, L1050, L1075, L1139, L1179, L1216).
+-- (L85, L122, L150, L333, L378, L393, L479, L649, L676, L722, L826, L1050, L1075, L1139, L1179, L1216).
 local test = import "test"
 local ff = import "compiler_tests.execution.foreign_funcs_mod.titan"
 
@@ -48,6 +48,15 @@ function test_foreign_functions_sequencing_operators_defer_and_casts(_: test.Con
   -- L1179: C ABI for source foreign call statements and deferred calls.
   test.assert(ff.run_l1179_exercise() == 3, "l1179 exercise")
   test.assert(ff.run_l1179_current() == 23, "l1179 current")
+  -- L722: zeroes automatic foreign locals at their declaration (struct, arrays, FAM, union, loops).
+  const obj, arrs, flex, fresh = ff.run_l722_zeroes()
+  test.assert(obj == 7 + 3 + 99, "l722 object=" .. obj)
+  test.assert(arrs == 1111, "l722 arrays=" .. arrs)
+  test.assert(flex == 11, "l722 flexible=" .. flex)
+  test.assert(fresh == 0, "l722 fresh=" .. fresh)
+  -- L826: full foreign function lowering shape suite (test.run() == 75 + all helper shapes).
+  test.assert(ff.run_l826_shapes() == 75, "l826 shapes")
+  test.assert(ff.run_l826_extra_helpers() == 0, "l826 extra")
   -- L1216: raw pointer carriers in written pointer casts.
   test.assert(ff.run_l1216_pointer_cast() == 1, "l1216")
 end

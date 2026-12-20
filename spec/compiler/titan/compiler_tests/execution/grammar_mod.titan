@@ -66,6 +66,17 @@ function spread_tail_count(...: integer): integer
   return #tail + (#... - 1)
 end
 
+-- L65: compiles raw typedef aliases and dedicated allocation expressions
+foreign type Count = int
+function calculate_typedef_alloc(): integer
+  local values = foreign Count.new_array(3)
+  values[0] = 4
+  values[2] = 8
+  const copy: owned Count[] = values
+  values[0] = 99
+  return #values + (copy[0] as integer) + (copy[2] as integer)
+end
+
 -- L105: preserves catch-visible locals read only by an adjusted spread
 function catch_adjusted_spread(): integer
   local changed = 1

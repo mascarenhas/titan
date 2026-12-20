@@ -267,3 +267,54 @@ function fam_cumulative()
   const n = ffi.ns_half_limit() as integer
   const _ = LimitedFam(foreign char.new_array(fam_count(n)), foreign char.new_array(fam_count(n)), fam_later())
 end
+
+-- L387: initializes C-qualified aggregate and array members without C assignment
+local record ReadonlyConst
+  const point: foreign ns_const_point_view
+  const row: foreign ns_const_row
+  const nested: foreign ns_nested_const_member
+end
+local union QualifiedConst
+  some(point: foreign ns_const_point_view, nested: foreign ns_nested_const_member)
+end
+function read_qualified_aggregates(): integer
+  const holder = ReadonlyConst(ffi.ns_qualified_point, ffi.ns_qualified_row, ffi.ns_qualified_nested)
+  const sum = (holder.point.x as integer) + (holder.point.y as integer) + (holder.row[0] as integer)
+    + (holder.row[1] as integer) + (holder.row[2] as integer) + (holder.nested.inner.value as integer)
+  case QualifiedConst.some(ffi.ns_qualified_point, ffi.ns_qualified_nested)
+  when some(point, nested) then
+    return sum + (point.x as integer) + (nested.inner.value as integer)
+  end
+end
+
+-- L427: copies qualified numeric typedefs into mutable native value carriers
+local record QualifiedScalars
+  -- titan-lint: allow(prefer-const-local-field)
+  integer_val: foreign ns_const_integer
+  const floating_val: foreign ns_const_double
+  -- titan-lint: allow(prefer-const-local-field)
+  optional_val: (foreign ns_const_integer)?
+end
+local union QualifiedNumber
+  some(foreign ns_const_integer)
+end
+local foreign function copied_const_int(value: ns_const_integer): ns_const_integer
+  const copy = value
+  return copy
+end
+local function pair_const_nums(i: foreign ns_const_integer, d: foreign ns_const_double):
+    (foreign ns_const_integer, foreign ns_const_double)
+  return i, d
+end
+function read_qualified_scalars(): boolean
+  const i, d = pair_const_nums(ffi.ns_qualified_integer, ffi.ns_qualified_double)
+  const holder = QualifiedScalars(i, d, i)
+  holder.integer_val = copied_const_int(i)
+  holder.optional_val = nil
+  holder.optional_val = i
+  case QualifiedNumber.some(holder.integer_val)
+  when some(v) then
+    return (v as integer) == 7 and (holder.floating_val as float) == 2.5
+      and ((holder.optional_val as foreign ns_const_integer) as integer) == 7
+  end
+end

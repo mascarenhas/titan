@@ -49,6 +49,20 @@ function test_gc_keep_alive_reentrancy_effects_raw_value_and_churn(_: test.Conte
     assert(not pcall(m.written_cast, "not an integer"))
     assert(pcall(m.written_cast, 7))
 
+    -- L413: borrowed slot stays pinned across subsequent churning statements until block exit
+    local weak_churn = setmetatable({}, { __mode = "v" })
+    local hb = m.HoldBox("payload")
+    weak_churn[1] = hb
+    local howner = m.HoldOwner(hb)
+    hb = nil
+    local alive = m.hold_across_churn(howner, function()
+      return weak_churn[1] ~= nil
+    end)
+    assert(alive, "gc.keep_alive slot was overwritten by statement-level slot reuse")
+    collectgarbage("collect")
+    collectgarbage("collect")
+    assert(weak_churn[1] == nil, "gc.keep_alive leaked past block exit")
+
   ]], "gc_keep_alive_test")
   const _ = chunk()
 end

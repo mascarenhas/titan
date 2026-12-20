@@ -1,0 +1,10 @@
+-- Portable ABI 3 execution test for spec/coder/spread_expressions_spec.lua@978.
+local test = import "test"
+local m = import "compiler_tests.execution.spread_ffi_mod"
+
+function test_spread_feeds_c_calls_c_pointers_and_allocations(_: test.Context)
+  test.assert(m.direct() == 421, "direct")
+  test.assert(m.pointer() == 421, "pointer")
+  test.assert(m.allocation() == 31, "allocation")
+  test.assert(m.mutated_automatic() == 421, "mutated_automatic")
+end

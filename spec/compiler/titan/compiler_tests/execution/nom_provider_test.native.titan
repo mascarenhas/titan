@@ -455,4 +455,42 @@ end
     const r3 = exec.run_lua_with_dir(o2, "assert(require('sv_ffi_cons').run() == 42)")
     test.assert(r3.code == 0 and r3.signal_number == 0, "sv_ffi_cons run: " .. r3.stdout .. r3.stderr)
   end
+
+  -- nominal_storage_spec.lua@639: rejects typedef over-aligned native members and tails beyond _Alignof(UValue)
+  do
+    const s639 = path.join(root, "ns639_s")
+    const o639 = path.join(root, "ns639_o")
+    proc.mkdir_p(s639); proc.mkdir_p(o639)
+    fs.write_file(path.join(s639, "over_aligned.h"), [[
+#include "titan/ffi.h"
+typedef struct over_aligned { int value; } over_aligned
+  __attribute__((aligned(2 * _Alignof(UValue))));
+]])
+    fs.write_file(path.join(s639, "oa_member.titan"), [[
+foreign import "over_aligned.h"
+local record Owner
+  const object: foreign over_aligned
+end
+function make(): value
+  return Owner(foreign over_aligned.new())
+end
+]])
+    fs.write_file(path.join(s639, "oa_tail.titan"), [[
+foreign import "over_aligned.h"
+local record Owner
+  const objects: foreign *over_aligned
+end
+function make(): value
+  return Owner(foreign over_aligned.new_array(1))
+end
+]])
+    const r_mem = proc.spawn_capture(exec.titanc_bin(), {"-c", "-t", s639, "-I", s639, "-o", o639, "oa_member"}, nil, nil)
+    test.assert(r_mem.code ~= 0, "oa_member must be rejected for exceeding Lua payload alignment")
+    test.assert(strings.find(r_mem.stdout .. r_mem.stderr, "exceeds Lua payload alignment", 1, true) ~= nil,
+                "unexpected oa_member diagnostic: " .. r_mem.stdout .. r_mem.stderr)
+    const r_tail = proc.spawn_capture(exec.titanc_bin(), {"-c", "-t", s639, "-I", s639, "-o", o639, "oa_tail"}, nil, nil)
+    test.assert(r_tail.code ~= 0, "oa_tail must be rejected for exceeding Lua payload alignment")
+    test.assert(strings.find(r_tail.stdout .. r_tail.stderr, "exceeds the Lua payload alignment", 1, true) ~= nil,
+                "unexpected oa_tail diagnostic: " .. r_tail.stdout .. r_tail.stderr)
+  end
 end
