@@ -51,10 +51,8 @@ local vite_root = os.getenv("TITAN_VITE_ROOT")
 local playwright_root = os.getenv("TITAN_PLAYWRIGHT_ROOT")
 local titan_chrome = os.getenv("TITAN_CHROME")
 
-local tmp_base = os.getenv("TMPDIR") or "/tmp"
-local workspace = common.join(tmp_base,
-  string.format("titan-browser-docs-%d-%d", os.time(), math.random(100000, 999999)))
-common.mkdir(workspace)
+local tmp_base = os.getenv("TMPDIR") or uv.os_tmpdir() or "/tmp"
+local workspace = assert(uv.fs_mkdtemp(common.join(tmp_base, "titan-browser-docs-XXXXXX")))
 
 local function run_check()
   local chapter = "doc/language/browser-target.md"

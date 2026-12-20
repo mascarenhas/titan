@@ -73,13 +73,6 @@ function M.write(file, bytes)
   assert(handle:close())
 end
 
-function M.script_dir(level)
-  local info = debug.getinfo((level or 1) + 1, "S")
-  local src = info and info.source or ""
-  if src:sub(1, 1) == "@" then src = src:sub(2) end
-  return M.dirname(src)
-end
-
 function M.merge_env(extra_env)
   local env = uv.os_environ()
   local upper_map = {}
