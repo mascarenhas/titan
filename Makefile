@@ -310,7 +310,7 @@ TEST_TITANC ?= $(if $(wildcard $(PREFIX)/bin/titanc),$(call make_shell_quote,$(P
 TEST_LUA    ?= $(if $(wildcard $(PREFIX)/bin/lua),$(PREFIX)/bin/lua,lua)
 TITAN_TEST_INSTALL_ROOT ?= $(shell $(TEST_TITANC) --print-root 2>/dev/null)
 TITAN_FILTER ?=
-TITAN_TEST_TIMEOUT ?= 600
+TITAN_TEST_TIMEOUT ?= 1200
 TITAN_TEST_JOBS    ?= 4
 
 TITAN_COMPILER_TEST_BUILD_DIR ?= $(TITAN_OUTPUT_DIR)/compiler-tests

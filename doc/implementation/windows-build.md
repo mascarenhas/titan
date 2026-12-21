@@ -698,6 +698,15 @@ own: it imports only `lua55.dll`, `kernel32.dll`, and UCRT, and has no exports.
 Since it always runs its script, build workers use the `lua.exe` beside it and
 validation subprocesses use `<root>\bin\lua.exe`, never `titanc.exe`.
 
+Multi-input archive, program, and shared-library invocations in
+`src/titan-compiler/build/host.native.titan` write GNU-quoted response files
+(`@<staged>.args.rsp`, escaping `\` and `"` and rejecting NUL/CR/LF bytes)
+inside the transaction's private `.titan-stage-*` directory so links never hit
+Windows's 32,767-character `CreateProcessW` command-line cap. `llvm-ar`
+receives `--rsp-quoting=posix` ahead of `@<staged>.args.rsp` so it matches
+Clang's `TokenizeGNUCommandLine` parser, and each response file is removed via
+`defer` when the tool exits or fails.
+
 Build and native test helpers run `bin/titanc.exe` directly. Relocation,
 `--print-root`, `PATH`-only fallback, and absence of stray `bin/titanc.bat` /
 `bin/titanc.lua` helpers are verified on Windows by `Makefile.win` and

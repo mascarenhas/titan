@@ -539,7 +539,7 @@ in multiple fresh processes. Focused compiler suites use the same `TITAN_FILTER`
 
 `run_with_timeout.sh` uses Bash monitor mode to give the executable its own
 process group and checks completion every 100 milliseconds. Make's default
-`TITAN_TEST_TIMEOUT=600` covers the whole aggregate, including fresh
+`TITAN_TEST_TIMEOUT=1200` covers the whole aggregate, including fresh
 child-fixture compilation under the selected profile. Explicit overrides,
 including the 15-second CI shutdown check, are independent of that default. At
 the deadline it sends `TERM`, then `KILL` after a short grace period, maps the

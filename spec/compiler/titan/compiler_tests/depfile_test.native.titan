@@ -14,9 +14,9 @@ local function eq_list(actual: const {string}, expected: const {string}, label: 
   end
 end
 
-local function expect_depfile_error(action: function (), needle: string, label: string)
+local function expect_build_error(action: function (), expected_code: string, needle: string, label: string)
   action()
-  raise label .. ": expected Depfile error containing '" .. needle .. "', but succeeded"
+  raise label .. ": expected " .. expected_code .. " error containing '" .. needle .. "', but succeeded"
 catch
   if error is build.Stop then
     case error as build.Stop
@@ -24,7 +24,7 @@ catch
       test.assert(#issues > 0, label .. ": empty issue list")
       case issues[1].reason
       when external(_, code, msg) then
-        test.assert(code == "Depfile", label .. ": expected Depfile, got " .. code)
+        test.assert(code == expected_code, label .. ": expected " .. expected_code .. ", got " .. code)
         test.assert(strings.find(msg, needle) ~= nil,
           label .. ": expected '" .. needle .. "', got '" .. msg .. "'")
         return
@@ -32,6 +32,10 @@ catch
     when cancelled() then raise label .. ": unexpected cancellation" end
   end
   raise
+end
+
+local function expect_depfile_error(action: function (), needle: string, label: string)
+  expect_build_error(action, "Depfile", needle, label)
 end
 
 -- Ports spec/depfile_spec.lua L4, L9, L16, L21, L27, L32 (6 rows)
@@ -143,4 +147,45 @@ function test_depfile_rejects_all_eight_malformed_inputs(_: test.Context)
       const _ = build.parse_depfile(c.text, "bad.d", nil)
     end, c.needle, c.label)
   end
+end
+
+function test_response_file_gnu_quoting_large_lists_and_rejections(_: test.Context)
+  test.assert(build.format_response_file({}) == "", "empty arg list")
+
+  const sample: const {string} = {
+    "C:\\titan-build\\a\\b.o",
+    "C:\\dir\\",
+    "C:\\Program Files\\a.o",
+    "-DFOO=\"bar\"",
+    "",
+    "C:\\ação 東京\\x.o",
+  }
+  const expected =
+    "\"C:\\\\titan-build\\\\a\\\\b.o\"\n" ..
+    "\"C:\\\\dir\\\\\"\n" ..
+    "\"C:\\\\Program Files\\\\a.o\"\n" ..
+    "\"-DFOO=\\\"bar\\\"\"\n" ..
+    "\"\"\n" ..
+    "\"C:\\\\ação 東京\\\\x.o\"\n"
+  test.assert(build.format_response_file(sample) == expected, "quoted sample mismatch")
+
+  const large: {string} = {}
+  for i = 1, 500 do
+    large[i] = "C:\\titan-ci\\out\\compiler-tests\\module_name_padding_" .. i .. "\\compiled_unit.o"
+  end
+  const rendered = build.format_response_file(large as const {string})
+  test.assert(#rendered > 35 * 1024, "expected >35 KiB response file, got " .. #rendered)
+  test.assert(strings.find(rendered, "\"C:\\\\titan-ci\\\\out\\\\compiler-tests\\\\module_name_padding_1\\\\compiled_unit.o\"\n") == 1,
+    "first large entry mismatch")
+  test.assert(strings.sub(rendered, -2) == "\"\n", "missing trailing quote+newline")
+
+  expect_build_error(function ()
+    const _ = build.format_response_file({"bad\0arg"})
+  end, "LinkFailed", "unrepresentable control byte", "nul")
+  expect_build_error(function ()
+    const _ = build.format_response_file({"bad\rarg"})
+  end, "LinkFailed", "unrepresentable control byte", "cr")
+  expect_build_error(function ()
+    const _ = build.format_response_file({"bad\narg"})
+  end, "LinkFailed", "unrepresentable control byte", "lf")
 end
