@@ -83,10 +83,12 @@ explicit `--exe` parent directory) serialize on `.titan-build.lock`:
 - **Staging and cleanup:** build outputs (`.o`, `.ll`,
   `.so`/`.a`/`.dll`, executable, and `.mjs`/`.wasm`/`.wasm.map`/`.wasm.trace.gz`/
   `.worker.mjs`/`.sqlite3.wasm`) are written inside an exclusive
-  `.titan-stage-*` sibling directory and published via rollback-capable
-  per-file renames only after the whole transaction succeeds (`TLC\1` records
-  are then persisted separately via `.titan-links/.tmp-*` rename); any failure
-  or cancellation removes the staging directory via `defer`.
+  `.titan-stage-*` directory under the nearest existing destination ancestor
+  and published via rollback-capable per-file renames only after the whole
+  transaction succeeds (missing destination subdirectories are created only
+  during publication and removed on rollback; `TLC\1` records are then
+  persisted separately via `.titan-links/.tmp-*` rename); any failure or
+  cancellation removes the staging directory via `defer`.
 
 ---
 

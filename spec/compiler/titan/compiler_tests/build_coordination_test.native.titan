@@ -11,6 +11,8 @@ local path = import "path"
 local strings = import "string"
 local test = import "test"
 local timer = import "timer"
+local exec = import "compiler_tests.execution.native_exec_support"
+local proc = import "compiler_tests.process_support"
 local build = import "titan-compiler.build"
 local backend = import "titan-compiler.backend"
 local diagnostic = import "titan-compiler.diagnostic"
@@ -831,8 +833,17 @@ function test_macho_dsymutil_and_directory_link_certification(_: test.Context)
   test.assert(fs.read_file(path.join(dash_exe .. ".dSYM", "Contents/Resources/DWARF/-dash")) == "dwarf-./-dash-v2")
 end
 
--- Item 99: stage directories are created only during Transaction:publish (never
--- during plan_target/object), retire never creates missing directories, rollback
+local function find_titanc(): string
+  const explicit? = os.getenv("TITAN_EXEC_TITANC")
+  if explicit and #explicit > 0 then return exec.titanc_bin() end
+  const sdk = proc.abi3_prefix()
+  const candidate = path.join(sdk, "bin", "titanc")
+  if fs.lstat(candidate) ~= nil then return candidate end
+  return exec.titanc_bin()
+end
+
+-- Item 99: missing destination parent directories are created only during
+-- Transaction:publish (never during plan_target/object/compile_c), rollback
 -- removes newly-created empty directories, and non-directory ancestors fail cleanly.
 function test_deferred_stage_directories_and_clean_rollback(_: test.Context)
   const root = make_temp("defer99")
@@ -846,6 +857,7 @@ function test_deferred_stage_directories_and_clean_rollback(_: test.Context)
   fs.mkdir(out)
   case tools:lock(out, build.Product.objects(), active)
   when ok(stage) then
+    defer stage:close()
     const set = backend.ObjectSet(backend.ObjectFile("sub/deep/mod.o", "nested-bytes"), {})
     case stage:object(view, set, nil, false)
     when ok() then else raise "deferred object stage failed" end
@@ -858,31 +870,84 @@ function test_deferred_stage_directories_and_clean_rollback(_: test.Context)
     test.assert(strings.sub(after_abort[i], 1, 13) ~= ".titan-stage-", "leaked staging dir: " .. after_abort[i])
   end
 
-  -- 2. A failing --c-source compile leaves no empty .native/ directory in --output.
-  const c_out = path.join(root, "c-out")
-  fs.mkdir(c_out)
-  const bad_c = path.join(root, "bad.c")
-  fs.write_file(bad_c, "int bad_c(void) { return MISSING_IDENT; }\n")
-  const c_bin = path.join(root, "cbin")
-  fs.mkdir(c_bin)
-  const fail_cc = path.join(c_bin, "clang")
-  fs.write_file(fail_cc, "#!/bin/sh\nif [ \"$1\" = '--version' ]; then echo 'clang 23.1'; exit 0; fi\n" ..
-    "for a in \"$@\"; do if [ \"$a\" = '-E' ]; then out=''; prev=''; for x in \"$@\"; do " ..
-    "if [ \"$prev\" = '-o' ]; then out=\"$x\"; fi; prev=\"$x\"; done; : > \"$out\"; " ..
-    "prev=''; for x in \"$@\"; do if [ \"$prev\" = '-MF' ]; then printf 'titan-native: %s\\n' '" .. bad_c .. "' > \"$x\"; fi; prev=\"$x\"; done; " ..
-    "exit 0; fi; done\necho 'compile failed' >&2\nexit 1\n")
-  run_cmd("chmod", {"+x", fail_cc})
-  const c_pack = make_pack()
-  const c_tools = build.tools(c_pack, target.Toolchain(fail_cc, "", "", "", "", "", c_pack.build_key, nil), "", "")
-  defer c_tools:close()
-  case c_tools:lock(c_out, build.Product.objects(), active)
-  when ok(stage) then
-    defer stage:close()
-    case stage:compile_c({bad_c}, nil, false, false, active)
-    when failed() then
-    else raise "expected compile_c failure" end
-  else raise "c lock failed" end
-  test.assert(fs.lstat(path.join(c_out, ".native")) == nil, "failed compile_c leaked empty .native/")
+  -- 2. Real CLI regressions via native_exec_support.titanc_bin() / process_support.spawn_capture:
+  --    (a) overlapping -I out --output out with #include <sub/hdr.h> succeeds on clean build #1,
+  --        build #2 (which may re-record the newly created sub/), and warm build #3;
+  --    (b) failing build leaves no empty sub/ directory;
+  --    (c) failing --c-source compile leaves no empty .native/ directory;
+  --    (d) nested output beneath a regular file fails with NotDirectory.
+  const cli = find_titanc()
+  const cli_src = path.join(root, "cli-src")
+  const cli_sys = path.join(root, "cli-sys")
+  const cli_out = path.join(root, "cli-out")
+  const cli_fail = path.join(root, "cli-fail")
+  const cli_cfail = path.join(root, "cli-cfail")
+  const cli_nest = path.join(root, "cli-nest")
+  fs.mkdir(cli_src)
+  fs.mkdir(path.join(cli_src, "a"))
+  fs.mkdir(path.join(cli_src, "sub"))
+  fs.mkdir(path.join(cli_src, "nest"))
+  fs.mkdir(path.join(cli_src, "nest/inner"))
+  fs.mkdir(cli_sys)
+  fs.mkdir(path.join(cli_sys, "sub"))
+  fs.mkdir(cli_out)
+  fs.mkdir(cli_fail)
+  fs.mkdir(cli_cfail)
+  fs.mkdir(cli_nest)
+  fs.write_file(path.join(cli_sys, "sub/hdr.h"), "int helper_val(void);\n")
+  fs.write_file(path.join(cli_src, "a/inc.h"), "#include <sub/hdr.h>\n")
+  fs.write_file(path.join(cli_src, "a/mod.titan"), "foreign import \"inc.h\"\nfunction get(): integer return 1 end\n")
+  fs.write_file(path.join(cli_src, "sub/mod.titan"), "function val(): integer return 2 end\n")
+  fs.write_file(path.join(cli_src, "bad.titan"), "function broken(): integer return \"nope\" end\n")
+  fs.write_file(path.join(cli_src, "ok.titan"), "function ok(): integer return 1 end\n")
+  fs.write_file(path.join(cli_src, "nest/inner/mod.titan"), "function v(): integer return 7 end\n")
+  const bad_c = path.join(cli_src, "bad.c")
+  fs.write_file(bad_c, "#error fail_collect_c\n")
+
+  const b1 = proc.spawn_capture(cli, {
+    "-q", "-t", cli_src, "-I", path.join(cli_src, "a"), "-I", cli_out, "-I", cli_sys,
+    "-o", cli_out, "--incremental", "-c", "a.mod", "sub.mod",
+  })
+  test.assert(b1.code == 0 and b1.signal_number == 0, "clean CLI build #1 failed:\n" .. b1.stderr)
+  test.assert(fs.lstat(path.join(cli_out, "a/mod.o")) ~= nil)
+  test.assert(fs.lstat(path.join(cli_out, "sub/mod.o")) ~= nil)
+
+  const b2 = proc.spawn_capture(cli, {
+    "-q", "-t", cli_src, "-I", path.join(cli_src, "a"), "-I", cli_out, "-I", cli_sys,
+    "-o", cli_out, "--incremental", "-c", "a.mod", "sub.mod",
+  })
+  test.assert(b2.code == 0 and b2.signal_number == 0, "CLI build #2 failed:\n" .. b2.stderr)
+  test.assert(fs.lstat(path.join(cli_out, "a/mod.o")) ~= nil)
+  test.assert(fs.lstat(path.join(cli_out, "sub/mod.o")) ~= nil)
+
+  const b3 = proc.spawn_capture(cli, {
+    "-v", "-t", cli_src, "-I", path.join(cli_src, "a"), "-I", cli_out, "-I", cli_sys,
+    "-o", cli_out, "--incremental", "-c", "a.mod", "sub.mod",
+  })
+  test.assert(b3.code == 0 and b3.signal_number == 0, "warm CLI build #3 failed:\n" .. b3.stderr)
+  test.assert(strings.find(b3.stderr, "reused a.mod", 1, true) ~= nil, b3.stderr)
+  test.assert(strings.find(b3.stderr, "reused sub.mod", 1, true) ~= nil, b3.stderr)
+
+  const r_fail = proc.spawn_capture(cli, {
+    "-q", "-t", cli_src, "-o", cli_fail, "-c", "sub.mod", "bad",
+  })
+  test.assert(r_fail.code ~= 0 and r_fail.signal_number == 0, "expected failing build")
+  test.assert(strings.find(r_fail.stderr, "type error", 1, true) ~= nil, r_fail.stderr)
+  test.assert(fs.lstat(path.join(cli_fail, "sub")) == nil, "failed build leaked empty sub/")
+
+  const r_cfail = proc.spawn_capture(cli, {
+    "-q", "-t", cli_src, "--c-source", bad_c, "-o", cli_cfail, "-c", "ok",
+  })
+  test.assert(r_cfail.code ~= 0 and r_cfail.signal_number == 0, "expected failing --c-source build")
+  test.assert(strings.find(r_cfail.stderr, "fail_collect_c", 1, true) ~= nil, r_cfail.stderr)
+  test.assert(fs.lstat(path.join(cli_cfail, ".native")) == nil, "failed --c-source leaked empty .native/")
+
+  fs.write_file(path.join(cli_nest, "nest"), "not a directory")
+  const r_nest = proc.spawn_capture(cli, {
+    "-q", "-t", cli_src, "-o", cli_nest, "-c", "nest.inner.mod",
+  })
+  test.assert(r_nest.code ~= 0 and r_nest.signal_number == 0, "expected NotDirectory for nest.inner.mod")
+  test.assert(strings.find(r_nest.stderr, "expected output directory", 1, true) ~= nil, r_nest.stderr)
 
   -- 3. Mid-publish failure after installing into a newly-created nested directory removes it on rollback.
   const rb_out = path.join(root, "rb-out")

@@ -101,15 +101,16 @@ local function LinkCertState:reset(target: string?, key: string?, hit: boolean)
   self.reused = hit
 end
 
-local function directory(name: string)
+local function directory(name: string, created: {string}?)
   const info? = fs.stat(name)
   if info then
     if info.kind ~= "directory" then fail("NotDirectory", "expected output directory: " .. name) end
     return
   end
   const parent = raw_parent(name)
-  if parent ~= name then directory(parent) end
+  if parent ~= name then directory(parent, created) end
   fs.mkdir(name)
+  if created then created[#created + 1] = name end
 catch
   if not (error is async.OperationError) then raise end
   if (error as async.OperationError).name ~= "EEXIST" then raise end
@@ -135,23 +136,6 @@ catch
     fail("NotDirectory", "expected output directory: " .. name)
   end
   raise
-end
-
-local function ensure_directory(name: string, created: {string})
-  const info? = fs.stat(name)
-  if info then
-    if info.kind ~= "directory" then fail("NotDirectory", "expected output directory: " .. name) end
-    return
-  end
-  const parent = raw_parent(name)
-  if parent ~= name then ensure_directory(parent, created) end
-  fs.mkdir(name)
-  created[#created + 1] = name
-catch
-  if not (error is async.OperationError) then raise end
-  if (error as async.OperationError).name ~= "EEXIST" then raise end
-  const current? = fs.stat(name)
-  if not current or current.kind ~= "directory" then raise end
 end
 
 local function guarded<|T|>(phase: diagnostic.Stage, filename: string?, action: function(): T): diagnostic.Result<|T|>
@@ -604,7 +588,7 @@ function Transaction:publish(cancel: diagnostic.Cancel): diagnostic.Result<|cons
       end
       const staged? = item.staged
       if staged then
-        ensure_directory(raw_parent(item.final), self.created_dirs)
+        directory(raw_parent(item.final), self.created_dirs)
         fs.rename(staged, item.final)
         item.installed = true
       end
