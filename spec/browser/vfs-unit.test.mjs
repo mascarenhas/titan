@@ -136,7 +136,7 @@ EXPORT("probe_posix") int probe_posix(const char *dir) {
 // Data files share a byte quota; a write past it is short, as OPFS's is.
 const opfsSource = String.raw`
 import {appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync} from 'node:fs';
-import {join} from 'node:path';
+import {basename, join} from 'node:path';
 const open = new Set();
 let quota = Infinity, used = 0;
 function busy() { return Object.assign(new Error('locked'), {name: 'NoModificationAllowedError'}); }
@@ -145,7 +145,7 @@ class SyncAccessHandle {
     this.path = path;
     this.log = log;
     this.bytes = new Uint8Array(readFileSync(path));
-    this.data = path.split('/').pop().startsWith('.uwasi.data.');
+    this.data = basename(path).startsWith('.uwasi.data.');
     if (this.data) used += this.bytes.byteLength;
   }
   read(buffer, {at = 0} = {}) {
@@ -176,7 +176,7 @@ class SyncAccessHandle {
   }
 }
 class FileHandle {
-  constructor(path, log) { this.kind = 'file'; this.name = path.split('/').pop(); this.path = path; this.log = log; }
+  constructor(path, log) { this.kind = 'file'; this.name = basename(path); this.path = path; this.log = log; }
   async createSyncAccessHandle() {
     if (open.has(this.path)) throw busy();
     open.add(this.path);
@@ -184,7 +184,7 @@ class FileHandle {
   }
 }
 class DirectoryHandle {
-  constructor(path, log) { this.kind = 'directory'; this.name = path.split('/').pop(); this.path = path; this.log = log; }
+  constructor(path, log) { this.kind = 'directory'; this.name = basename(path); this.path = path; this.log = log; }
   async getFileHandle(name, {create = false} = {}) {
     const path = join(this.path, name);
     if (!existsSync(path)) {
