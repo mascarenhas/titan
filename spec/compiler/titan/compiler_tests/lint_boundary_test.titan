@@ -4,6 +4,7 @@
 -- L1866 (native session isolated across passing/failing browser lints),
 -- L1904 (validate options/directives before analysis with zero file reads),
 -- and L1997 (constant-time '_' rename interval check across deep vs shallow nesting).
+local path = import "path"
 local strings = import "string"
 local test = import "test"
 local timer = import "timer"
@@ -96,13 +97,14 @@ local function lint_files(files: resolver.Files, roots: const {string}, spec: ta
     const checked = ok(an:checked(name))
     const slash = (strings.gsub(name, "\\.", function(_: string): string return "/" end))
     const paths: {string} = {}
-    const flat? = an:syntax("src/" .. slash .. ".titan")
-    if flat then paths[#paths + 1] = "src/" .. slash .. ".titan"
+    const flat_path = path.normalize("src/" .. slash .. ".titan")
+    const flat? = an:syntax(flat_path)
+    if flat then paths[#paths + 1] = flat_path
     else
-      const dir = "src/" .. slash
+      const dir = path.normalize("src/" .. slash)
       const names = ok(files:list(dir))
       for j = 1, #names do
-        const full = dir .. "/" .. names[j]
+        const full = path.join(dir, names[j])
         if an:syntax(full) ~= nil then paths[#paths + 1] = full end
       end
     end
@@ -249,7 +251,7 @@ function test_lint_underscore_rename_interval_is_constant_time(_: test.Context)
   const units: {string: lint.Unit} = {}
   for i = 1, #names do
     const name = names[i]
-    const tree = an:syntax("src/" .. name .. ".titan") as syntax.FileSyntax
+    const tree = an:syntax(path.normalize("src/" .. name .. ".titan")) as syntax.FileSyntax
     const mod = ok(checker.assemble(name, {tree}))
     const chk = ok(an:checked(name))
     units[name] = lint.Unit(mod, checker.Check(chk, {}, {}))
