@@ -369,7 +369,6 @@ export class Destination {
       flags.push('--provider-support', pathArg(join(this.base.support, 'provider.tps')));
       if (this.linux) for (const name of ['ssl', 'crypto', 'rt']) flags.push('--export-lib', name);
       else if (this.darwin) for (const name of ['ssl', 'crypto']) flags.push('--export-lib', name);
-      else if (this.windows) flags.push('--export-lib', 'ws2_32');
     }
     if (this.runner) {
       const inputs = new Map();

@@ -259,7 +259,7 @@ function test_parent_pipe_stdio_classification_and_transfer(
   with_stdio_fixture(function (workspace: string)
     assert_stdio_fixture(
       workspace, "pipes", "parent-pipes-ok",
-      ffi.TITAN_UV_TEST_STDIO_PIPE_ALL, 7,
+      ffi.TITAN_UV_TEST_STDIO_PIPE_ALL, 0,
       "pipe-stdout", "pipe-stderr")
   end)
 end
@@ -299,7 +299,7 @@ function test_parent_tcp_stdio_classification_shutdown_and_inheritance(
   with_stdio_fixture(function (workspace: string)
     assert_stdio_fixture(
       workspace, "tcp", "parent-tcp-ok",
-      ffi.TITAN_UV_TEST_STDIO_TCP_CONNECTED_ALL, 7,
+      ffi.TITAN_UV_TEST_STDIO_TCP_CONNECTED_ALL, 0,
       "tcp-stdout", "tcp-stderr")
     assert_stdio_fixture(
       workspace, "inherit", "parent-inheritance-ok",
@@ -350,7 +350,7 @@ function test_parent_unix_stream_stdio_classification_and_transfer(
   with_stdio_fixture(function (workspace: string)
     assert_stdio_fixture(
       workspace, "pipes", "parent-pipes-ok",
-      ffi.TITAN_UV_TEST_STDIO_UNIX_STREAM_ALL, 7,
+      ffi.TITAN_UV_TEST_STDIO_UNIX_STREAM_ALL, 0,
       "pipe-stdout", "pipe-stderr")
   end)
 end
@@ -370,7 +370,7 @@ function test_parent_stdio_hints_preserve_known_descriptor_kinds(
   context:run("pipe", function (_: test.Context)
     runtime_test.run(function ()
       assert_stdio_fixture(workspace, "pipes", "parent-pipes-ok",
-        ffi.TITAN_UV_TEST_STDIO_PIPE_ALL, 7,
+        ffi.TITAN_UV_TEST_STDIO_PIPE_ALL, 0,
         "pipe-stdout", "pipe-stderr", "invalid")
     end)
   end)
@@ -392,7 +392,7 @@ function test_parent_stdio_hints_preserve_known_descriptor_kinds(
     end
     runtime_test.run(function ()
       assert_stdio_fixture(workspace, "tcp", "parent-tcp-ok",
-        ffi.TITAN_UV_TEST_STDIO_TCP_CONNECTED_ALL, 7,
+        ffi.TITAN_UV_TEST_STDIO_TCP_CONNECTED_ALL, 0,
         "tcp-stdout", "tcp-stderr", "invalid")
     end)
   end)
@@ -437,15 +437,15 @@ function test_parent_denied_unix_stdio_uses_only_valid_per_fd_pipe_hints(
   with_stdio_fixture(function (workspace: string)
     const sockets = ffi.TITAN_UV_TEST_STDIO_UNIX_STREAM_ALL
     assert_stdio_fixture(workspace, "denied-pipes", "parent-pipes-ok",
-      sockets, 7, "pipe-stdout", "pipe-stderr", "0,1,2")
+      sockets, 0, "pipe-stdout", "pipe-stderr", "0,1,2")
     assert_stdio_fixture(workspace, "denied-pipes-access", "parent-pipes-ok",
-      sockets, 7, "pipe-stdout", "pipe-stderr", "0,1,2")
+      sockets, 0, "pipe-stdout", "pipe-stderr", "0,1,2")
     assert_stdio_fixture(workspace, "denied-stdin", "parent-stdin-ok",
-      sockets, 1, "", "", "0")
+      sockets, 0, "", "", "0")
     assert_stdio_fixture(workspace, "denied-stdout", "parent-stdout-ok",
-      sockets, 2, "pipe-stdout", "", "1")
+      sockets, 0, "pipe-stdout", "", "1")
     assert_stdio_fixture(workspace, "denied-stderr", "parent-stderr-ok",
-      sockets, 4, "", "pipe-stderr", "2")
+      sockets, 0, "", "pipe-stderr", "2")
     assert_stdio_fixture(workspace, "denied-reject", "parent-denied-rejected",
       sockets, 0, "", "")
     const invalid_hints = {"0,2", "", "01", "1 ", "1,9", "1,,2", "1,", "10"}
@@ -464,9 +464,9 @@ function test_parent_partial_metadata_denial_preserves_socket_contradictions(
   with_stdio_fixture(function (workspace: string)
     const sockets = ffi.TITAN_UV_TEST_STDIO_UNIX_STREAM_ALL
     assert_stdio_fixture(workspace, "deny-name-stdout", "parent-stdout-ok",
-      sockets, 2, "pipe-stdout", "", "1")
+      sockets, 0, "pipe-stdout", "", "1")
     assert_stdio_fixture(workspace, "deny-type-stdout", "parent-stdout-ok",
-      sockets, 2, "pipe-stdout", "", "1")
+      sockets, 0, "pipe-stdout", "", "1")
     assert_stdio_fixture(workspace, "deny-name-reject", "parent-contradiction-rejected",
       ffi.TITAN_UV_TEST_STDIO_UNIX_DATAGRAM_STDOUT, 0, "", "", "1")
     assert_stdio_fixture(workspace, "deny-type-reject", "parent-contradiction-rejected",

@@ -75,7 +75,7 @@ const optimize = ['--debuginfo', '--stack-check', '--enable-exception-handling',
   '--enable-bulk-memory', '--enable-mutable-globals', '--enable-sign-ext', '--enable-nontrapping-float-to-int',
   '--enable-reference-types'];
 
-const coffDefPattern = /^EXPORTS\n(?:  [A-Za-z0-9_.]+\n)+$/;
+const coffDefPattern = /^EXPORTS\n(?:  [A-Za-z0-9_.\u2133]+\n)+$/;
 
 function resolveDsymutil(clang, override) {
   if (override) return override.includes('/') ? resolve(override) : override;
