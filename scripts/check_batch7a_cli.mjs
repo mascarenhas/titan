@@ -495,7 +495,9 @@ await runCases(logFile, [
     // L470 + L239: failed C compile leaves no new cert and retires scratch!
     const badC = write('c-dup/bad.c', 'int broken( { ;\n');
     runRaw([...valArgs, '-c', '--incremental', '-o', dupOut, '--c-source', badC], 1);
-    const leftovers = readdirSync(join(dupOut, '.native')).filter(n => n.startsWith('.titan-stage-'));
+    const leftovers = [dupOut, join(dupOut, '.native')]
+      .filter(existsSync)
+      .flatMap(dir => readdirSync(dir).filter(n => n.startsWith('.titan-stage-')).map(n => join(dir, n)));
     assert.equal(leftovers.length, 0, 'L239 scratch dirs must be retired after failure');
 
     // L693: POSIX literal-backslash output directory & literal-backslash C source!

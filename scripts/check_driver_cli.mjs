@@ -237,7 +237,7 @@ await runCases(logPath, [
   ['cli.driver.test_output_folders_symlinks_and_ownership_conflicts', () => {
     // L1322 (folder pkg/mod__main vs flat pkg/flat on Linux & Browser),
     // L1341 (recursive relative -o & regular-file refusal),
-    // L1364 + L3393 (output-local staging inside target parent, zero cross-fs renames),
+    // L1364 + L3393 (output-local staging inside nearest existing destination ancestor, zero cross-fs renames),
     // L1387 (POSIX symlink+.. mkdir traversal), L4869 (symlinked output parent),
     // L5195 (single nested root pkg.app -> pkg/app.so & pkg/app.a, no pkg.so, no .lua),
     // L2865 (static link argv actually rescans providers after runtime!),
@@ -281,8 +281,10 @@ await runCases(logPath, [
     const libFiles = walkFiles(libOut);
     assert(libFiles.every(f => !f.endsWith('.lua')), `no .lua files allowed in library outputs: ${libFiles}`);
 
-    // 3. L1364 + L3393: live tool wrapper proves scratch outputs live inside <target_parent>/.titan-stage-*/new
-    // (same parent directory, never /tmp), and zero .titan-stage-* remain after commit.
+    // 3. L1364 + L3393 (Item 99 deferred destination parents): live tool wrapper proves scratch outputs live
+    // inside <nearest_existing_ancestor>/.titan-stage-*/new (never /tmp), and zero .titan-stage-* remain after
+    // commit. On a clean build (pkg/ absent) the anchor is staged-out/deep; once pkg/ exists, a non-incremental
+    // rebuild stages directly inside staged-out/deep/pkg.
     const stageLog = join(root, 'stage-capture.log');
     const stageClang = join(root, 'stage-clang');
     writeFileSync(stageClang, `#!/bin/sh\nprev=""\nfor a in "$@"; do\n  if [ "$prev" = "-o" ]; then printf '%s\\n' "$a" >> '${stageLog}'; fi\n  prev="$a"\ndone\nexec '${clang}' "$@"\n`);
@@ -294,15 +296,30 @@ await runCases(logPath, [
     const stagedOut = join(root, 'staged-out/deep');
     runRaw(['--target-pack', resolve(linuxPack), '-t', 'src-out', '-o', 'staged-out/deep', 'pkg.app'],
       0, cleanEnv({ TITAN_CLANG: stageClang, TITAN_AR: stageAr }));
+    const expectedAnchor = realpathSync(stagedOut);
+    const expectedParent = join(expectedAnchor, 'pkg');
     const stageLines = readFileSync(stageLog, 'utf8').trim().split('\n');
-    const expectedParent = join(realpathSync(stagedOut), 'pkg');
     assert(stageLines.length >= 2, `expected live ar + cc stage paths, got ${stageLines}`);
     for (const line of stageLines) {
       const p = line.startsWith('AR:') ? line.slice(3) : line;
-      assert.equal(dirname(dirname(p)), expectedParent, `scratch output ${p} must sit in target parent ${expectedParent}`);
+      assert.equal(dirname(dirname(p)), expectedAnchor, `clean scratch output ${p} must sit in existing ancestor ${expectedAnchor}`);
+      assert.match(p, /\/\.titan-stage-[^/]+\/new$/, `expected .titan-stage-*/new, got ${p}`);
+    }
+    assert.equal(readdirSync(expectedAnchor).filter(n => n.startsWith('.titan-stage')).length, 0);
+    assert.equal(readdirSync(expectedParent).filter(n => n.startsWith('.titan-stage')).length, 0);
+
+    rmSync(stageLog, { force: true });
+    runRaw(['--target-pack', resolve(linuxPack), '-t', 'src-out', '-o', 'staged-out/deep', 'pkg.app'],
+      0, cleanEnv({ TITAN_CLANG: stageClang, TITAN_AR: stageAr }));
+    const warmLines = readFileSync(stageLog, 'utf8').trim().split('\n');
+    assert(warmLines.length >= 2, `expected live warm ar + cc stage paths, got ${warmLines}`);
+    for (const line of warmLines) {
+      const p = line.startsWith('AR:') ? line.slice(3) : line;
+      assert.equal(dirname(dirname(p)), expectedParent, `warm scratch output ${p} must sit in target parent ${expectedParent}`);
       assert.match(p, /\/\.titan-stage-[^/]+\/new$/, `expected .titan-stage-*/new, got ${p}`);
     }
     assert.equal(readdirSync(expectedParent).filter(n => n.startsWith('.titan-stage')).length, 0);
+    assert.equal(readdirSync(expectedAnchor).filter(n => n.startsWith('.titan-stage')).length, 0);
 
     // 4. L1341: recursive nested relative -o works; regular file as -o fails cleanly.
     const nestedRel = 'nested/deep/output';

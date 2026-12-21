@@ -202,7 +202,7 @@ const hostSpecs = {
     defines: ['LUA_BUILD_AS_DLL', 'LUAI_FUNC=__declspec(dllimport) extern',
       'LUAI_DDEC(dec)=__declspec(dllimport) extern dec', 'LUAI_DDEF=', 'USING_UV_SHARED=1'],
     flags: ['-march=x86-64', '-gdwarf-4'],
-    linkInputs: ['-lm', '-lws2_32', '-ladvapi32', '-ldbghelp', '-lole32', '-lshell32',
+    linkInputs: ['-static-libgcc', '-lm', '-lws2_32', '-ladvapi32', '-ldbghelp', '-lole32', '-lshell32',
       '-luserenv', '-lpsapi', '-liphlpapi', '-lcrypt32', '-lbcrypt'],
   },
 };

@@ -33,9 +33,10 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '../..');
 const browser = join(root, 'titan-runtime/browser');
 const release = /^SQLITE3_RELEASE\s*:=\s*(\d+)/m.exec(readFileSync(join(root, 'Makefile'), 'utf8'))[1];
 const sqliteDir = join(root, `sqlite-autoconf-${release}`);
+const exe = process.platform === 'win32' ? '.exe' : '';
 const wasiSdk = process.env.WASI_SDK_PATH;
 const missing = !wasiSdk ? 'WASI_SDK_PATH is not set' :
-  !existsSync(join(wasiSdk, 'bin/clang')) ? `${wasiSdk} has no bin/clang` :
+  !existsSync(join(wasiSdk, `bin/clang${exe}`)) ? `${wasiSdk} has no bin/clang${exe}` :
   !existsSync(join(sqliteDir, 'sqlite3.c')) ? `${sqliteDir}/sqlite3.c is missing; run 'make sqlite3'` : undefined;
 if (missing && process.env.TITAN_REQUIRE_BROWSER_TOOLCHAIN === '1') throw new Error(missing);
 const wasm = {skip: missing};
@@ -219,7 +220,7 @@ function build() {
   const hash = createHash('sha256').update(service).update(readFileSync(join(sqliteDir, 'sqlite3.c')))
     .update(probeSource).update(serviceFlags.join(' ')).digest('hex').slice(0, 16);
   const dir = join(tmpdir(), `titan-vfs-unit-${hash}`);
-  const clang = join(wasiSdk, 'bin/clang');
+  const clang = join(wasiSdk, `bin/clang${exe}`);
   mkdirSync(dir, {recursive: true});
   if (!existsSync(join(dir, 'titan-sqlite3-service.wasm'))) {
     execFileSync(clang, [...serviceFlags, '-Wall', '-Wextra', '-Werror', '-I', sqliteDir, '-c',
@@ -244,7 +245,7 @@ function build() {
 // The service built to start every slot at the last generation, so the
 // first close of a slot retires it.
 function lastGeneration() {
-  const {dir} = build(), clang = join(wasiSdk, 'bin/clang'), service = join(dir, 'titan-sqlite3-service-last.wasm');
+  const {dir} = build(), clang = join(wasiSdk, `bin/clang${exe}`), service = join(dir, 'titan-sqlite3-service-last.wasm');
   if (!existsSync(service)) {
     execFileSync(clang, [...serviceFlags, '-DTITAN_SQL_SVC_FIRST_GENERATION=0xffffffffu', '-I', sqliteDir, '-c',
       join(browser, 'sqlite3_service.c'), '-o', join(dir, 'service-last.o')]);
@@ -465,7 +466,7 @@ test('the service reactor exports its four entries and imports only the service:
   const imports = WebAssembly.Module.imports(module);
   assert.deepEqual(imports.map(entry => entry.module), imports.map(() => 'wasi_snapshot_preview1'));
   assert.deepEqual(imports.map(entry => entry.name).sort(), serviceImports);
-  const undefinedSymbols = execFileSync(join(wasiSdk, 'bin/llvm-nm'), ['-u', join(dir, 'service.o'), join(dir, 'sqlite3.o')],
+  const undefinedSymbols = execFileSync(join(wasiSdk, `bin/llvm-nm${exe}`), ['-u', join(dir, 'service.o'), join(dir, 'sqlite3.o')],
     {encoding: 'utf8'});
   assert.doesNotMatch(undefinedSymbols, /\b(dlopen|dlsym|dlclose|dlerror|getentropy|__wasi_random_get|lua_\w+)\b/);
 });

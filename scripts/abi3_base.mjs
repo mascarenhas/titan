@@ -103,7 +103,7 @@ function nativeLua(ctx, lua) {
     run(cc, [...ctx.flags, '-std=c99', '-DLUA_BUILD_AS_DLL', '-DLUAI_FUNC=__declspec(dllimport) extern',
       '-DLUAI_DDEC(dec)=__declspec(dllimport) extern dec', '-DLUAI_DDEF=', '-DTITAN_BUILD_ABI3',
       '-Ititan-runtime', `-I${headers}`, '-shared', '-Wl,--exclude-all-symbols,--no-insert-timestamp',
-      'titan-runtime/ltitanlib.c', 'titan-runtime/titan_path.c', def, join(base, 'lib/liblua55.a'), '-o', module]);
+      'titan-runtime/ltitanlib.c', 'titan-runtime/titan_path.c', def, join(base, 'lib/liblua55.a'), '-static-libgcc', '-o', module]);
     return headers;
   }
   run('make', ['-C', src, `-j${jobs}`, darwin ? 'macosx' : 'linux', 'ALL=liblua.a', `CC=${cc} -std=gnu99`,

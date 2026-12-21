@@ -510,8 +510,9 @@ function launcher(stage) {
       '-DLUAI_FUNC=__declspec(dllimport) extern', '-DLUAI_DDEC(dec)=__declspec(dllimport) extern dec',
       '-DLUAI_DDEF=', '-DTITAN_BUILD_ABI3', '-ffunction-sections', '-fdata-sections', '-Wl,--gc-sections', '-O2',
       `-I${stage.pack}/include/runtime`, `-I${stage.pack}/include/lua`, 'tools/titanc_start.c', res,
-      join(stage.pack, 'lib/titan-runtime.a'), join(stage.pack, 'lib/liblua55.a'), '-lm', '-o', start]);
-    const env = {PATH: join(stage.base.base, 'bin'), SystemRoot: process.env.SystemRoot || 'C:\\Windows'};
+      join(stage.pack, 'lib/titan-runtime.a'), join(stage.pack, 'lib/liblua55.a'), '-static-libgcc', '-lm', '-o', start]);
+    const env = {PATH: join(stage.base.base, 'bin'), SystemRoot: process.env.SystemRoot || 'C:\\Windows',
+      ...(process.env.WINDIR ? {WINDIR: process.env.WINDIR} : {})};
     assert.equal(resolve(text(start, ['--print-root'], {env})).toLowerCase(), resolve(stage.prefix).toLowerCase());
     assert.match(runNative(start, [''], {env}, 1).stderr, /cannot start '[^']*\\titanc-driver\.exe'/);
     return;
@@ -551,6 +552,7 @@ function checkLua(stage) {
     TITAN_PATH_0_7: stage.sdk};
   if (stage.linux) env.LD_BIND_NOW = '1';
   if (stage.windows && process.env.SystemRoot) env.SystemRoot = process.env.SystemRoot;
+  if (stage.windows && process.env.WINDIR) env.WINDIR = process.env.WINDIR;
   execFileSync(lua, ['-E', '-', stage.prefix], {input: script, env});
 }
 
@@ -618,14 +620,16 @@ end\n`;
       ...(stage.darwin && process.env.OPENSSL_PKG_CONFIG ? {OPENSSL_PKG_CONFIG: process.env.OPENSSL_PKG_CONFIG} : {}),
       ...(stage.windows && process.env.TEMP ? {TEMP: process.env.TEMP} : {}),
       ...(stage.windows && process.env.TMP ? {TMP: process.env.TMP} : {}),
-      ...(stage.windows && process.env.SystemRoot ? {SystemRoot: process.env.SystemRoot} : {})};
+      ...(stage.windows && process.env.SystemRoot ? {SystemRoot: process.env.SystemRoot} : {}),
+      ...(stage.windows && process.env.WINDIR ? {WINDIR: process.env.WINDIR} : {})};
     for (const mode of stage.windows ? ['dynamic'] : ['static', 'dynamic']) {
       const exe = join(app, mode, `run${exeExt}`);
       runNative(tool, ['-t', '.', '-o', mode, ...(mode === 'static' ? ['--static'] : []), '--exe', exe, 'main'], {env, cwd: app});
       const execution = {cwd: app, env: {PATH: runtimePath, TITAN_PATH_0_7: sdk,
         ...(stage.windows && process.env.TEMP ? {TEMP: process.env.TEMP} : {}),
         ...(stage.windows && process.env.TMP ? {TMP: process.env.TMP} : {}),
-        ...(stage.windows && process.env.SystemRoot ? {SystemRoot: process.env.SystemRoot} : {})}};
+        ...(stage.windows && process.env.SystemRoot ? {SystemRoot: process.env.SystemRoot} : {}),
+        ...(stage.windows && process.env.WINDIR ? {WINDIR: process.env.WINDIR} : {})}};
       runNative(exe, [], execution, 37);
       const strict = runNative(exe, ['--bad-tag'], execution, 1).stderr;
       assert.match(strict, /expected (?:an )?integer/);

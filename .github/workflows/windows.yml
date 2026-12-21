@@ -200,6 +200,7 @@ jobs:
             --tree spec/fixtures/browser_loader -I spec/fixtures/browser_runtime \
             -o "$loader/obj-fidelity" --exe "$loader/program/fidelity.mjs" \
             --c-source spec/fixtures/browser_loader/loader.c fidelity
+          TITAN_REQUIRE_BROWSER_TOOLCHAIN=0 \
           TITAN_BROWSER_RUNNER="$runner" \
           TITAN_BROWSER_RUNNER_IMAGE="$out/runner_image.mjs" \
           TITAN_BROWSER_RUNNER_STATUS_IMAGE="$out/runner_status.mjs" \

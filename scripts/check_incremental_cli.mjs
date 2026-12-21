@@ -85,9 +85,15 @@ function nativeCerts(outDir) {
 }
 
 function nativeTemps(outDir) {
-  const dir = join(outDir, '.native');
-  if (!existsSync(dir)) return [];
-  return readdirSync(dir).filter((f) => f.startsWith('.titan-stage-'));
+  const dirs = [outDir, join(outDir, '.native')];
+  const found = [];
+  for (const dir of dirs) {
+    if (!existsSync(dir)) continue;
+    for (const f of readdirSync(dir)) {
+      if (f.startsWith('.titan-stage-')) found.push(join(dir, f));
+    }
+  }
+  return found;
 }
 
 function nativePublished(outDir) {
