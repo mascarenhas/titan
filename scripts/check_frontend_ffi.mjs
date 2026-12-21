@@ -29,7 +29,7 @@ const cases = mode
     'mismatched_adapter_and_storage', 'no_hidden_state_in_raw_body', 'numeric_cast_modes', 'numeric_option_equality',
     'original_interior_owners_survive_reassignment', 'owned_copies', 'plain_character', 'projected_call_owners', 'promoted_storage',
     'raw_automatic_extent_and_character_array', 'raw_numeric_loop', 'rvalue_field_const_address', 'scope_adoption',
-    'stable_subobject_address', 'variadic_witness']
+    'stable_subobject_address', 'uncounted_array_views', 'variadic_witness']
   : ['aggregate_plans', 'bool_logic_types', 'c_completion', 'c_ffi_cases', 'c_numeral_operands', 'c_operator_cases', 'callable_c_boundaries',
     'callback_and_aliases', 'character_identity', 'checker_c_cases', 'closed_completion', 'constant_conversion_cases',
     'counted_string_cases', 'counter_calls', 'declaration_compatibility_cases', 'flexible_provenance',
@@ -40,7 +40,8 @@ const cases = mode
     'pointer_equality_decisions', 'public_c_export_cases', 'qualified_storage', 'qualified_value_identity', 'query_recovery',
     'required_layouts', 'same_spelled_tags_are_distinct', 'scope_builtin_cases', 'semantic_c_cases', 'source_import_layouts',
     'stack_object_cases', 'string_pointer_cases', 'struct_literal_cases', 'surface_type_cases',
-    'tag_name_cases', 'target_constant', 'target_profile_cases', 'transitive_copies', 'variadic_and_layout_closure', 'variadic_array_decay',
+    'tag_name_cases', 'target_constant', 'target_profile_cases', 'transitive_copies', 'uncounted_array_views',
+    'variadic_and_layout_closure', 'variadic_array_decay',
     'wide_enum_carriers'];
 const expected = cases.map(name => `${suite}.test_${name}`);
 

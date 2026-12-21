@@ -118,7 +118,11 @@ local function truthy(ty: types.Type): boolean
   when nil_type() then return false
   when value() then return false
   when foreign(raw) then
-    case cmodel.normalized(raw) when pointer() then return false when c_bool() then return false end
+    case cmodel.normalized(raw)
+    when pointer() then return false
+    when array(_, count) then if not count then return false end
+    when c_bool() then return false
+    end
   end
   return true
 end

@@ -200,6 +200,18 @@ local function pointer_item(ty: cmodel.CType?): cmodel.CType?
   return nil
 end
 
+-- What a C pointer value points to, including an uncounted `T[]` view, which
+-- is a borrowed element pointer.
+local function pointer_view_item(ty: cmodel.CType?): cmodel.CType?
+  if ty then
+    case cmodel.normalized(ty)
+    when pointer(item) then return item
+    when array(item, count) then if not count then return item end
+    end
+  end
+  return nil
+end
+
 
 -- The qualifier converting a pointer to `a` into one to `b` would discard,
 -- at the pointee or through the pointees of nested pointers.
@@ -214,7 +226,7 @@ local function discarded_qualifier(a: cmodel.CType, b: cmodel.CType): string?
 end
 
 local function pointer_conversion(from: cmodel.CType, to: cmodel.CType, written: boolean): boolean
-  const a?, b? = pointer_item(from), pointer_item(to)
+  const a?, b? = pointer_view_item(from), pointer_view_item(to)
   if not a or not b then return false end
   if function_pointer(a) or function_pointer(b) then
     return a:compatible(b) or (written and (c_void(a) or c_void(b)))

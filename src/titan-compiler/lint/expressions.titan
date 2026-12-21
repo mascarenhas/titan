@@ -56,7 +56,10 @@ local function Walk:boolean_test(expr: syntax.Expr, src: syntax.Expr)
     if not boolean(target:required()) then return end
     local always = truthiness(plan)
     case plan when from_foreign() then case input.ty when foreign(raw) then
-      case cmodel.normalized(raw) when pointer() then always = true end
+      case cmodel.normalized(raw)
+      when pointer() then always = true
+      when array(_, count) then if not count then always = true end
+      end
     end end
     if not always then return end
     const text? = spelling(src, false)
@@ -93,7 +96,11 @@ local function truthy(ty: types.Type): boolean
   when boolean() then return false when option() then return false
   when nil_type() then return false when value() then return false when parameter() then return false
   when foreign(raw) then
-    case cmodel.normalized(raw) when pointer() then return false when c_bool() then return false end
+    case cmodel.normalized(raw)
+    when pointer() then return false
+    when array(_, count) then if not count then return false end
+    when c_bool() then return false
+    end
   end
   return true
 end
@@ -189,7 +196,11 @@ local function non_collectable(ty: types.Type): boolean
   when integer() then return true when float() then return true when string() then return true
   when boolean() then return true when nil_type() then return true
   when foreign(raw) then
-    case cmodel.normalized(raw) when pointer() then return true when c_bool() then return true end
+    case cmodel.normalized(raw)
+    when pointer() then return true
+    when array(_, count) then if not count then return true end
+    when c_bool() then return true
+    end
     return c_number(raw)
   end
   return false

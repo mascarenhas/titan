@@ -52,6 +52,7 @@ local function known_truth(ty: types.Type): boolean?
   when foreign(ct) then
     case cmodel.normalized(ct)
     when pointer() then return nil
+    when array(_, count) then if not count then return nil end
     when c_bool() then return nil
     end
   end

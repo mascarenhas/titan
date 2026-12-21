@@ -58,6 +58,7 @@ local function from_c(input: types.Type, target: types.Type): boolean
     when floating() then return target:same(float_type)
     when c_bool() then return target:same(boolean_type) or target:same(integer_type)
     when pointer() then return target:same(boolean_type)
+    when array(_, count) then return count == nil and target:same(boolean_type)
     when tag(_, _, _, _, carrier) then return carrier ~= nil and target:same(integer_type)
     end
   end

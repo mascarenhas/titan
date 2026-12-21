@@ -199,6 +199,7 @@ local function from_c(from: cmodel.CType, to: types.Type): boolean
   when c_bool() then return to:same(boolean_type) or to:same(integer_type)
   when tag(_, _, _, _, carrier) then return carrier ~= nil and to:same(integer_type)
   when pointer() then return to:same(boolean_type)
+  when array(_, count) then return count == nil and to:same(boolean_type)
   end
   return false
 end

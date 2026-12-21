@@ -45,10 +45,13 @@ local function Frame:capture_use(binding: Binding, owner: CaptureContext?, occur
                            "'; capture an explicit pointer to its automatic storage instead")
         return
       end
-    when array() then
-      self.state:problem(occurrence, "CaptureAggregate", "cannot capture C aggregate variable '" .. binding.name ..
-                         "'; capture an explicit pointer to its automatic storage instead")
-      return
+    when array(_, count) then
+      -- An uncounted view is a borrowed element pointer, captured as one.
+      if count then
+        self.state:problem(occurrence, "CaptureAggregate", "cannot capture C aggregate variable '" .. binding.name ..
+                           "'; capture an explicit pointer to its automatic storage instead")
+        return
+      end
     end
   end
   if inventory.addressed[binding] then

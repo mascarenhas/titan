@@ -11,6 +11,7 @@ local target = import "titan-compiler.target"
 local clang = import "titan-compiler.clang"
 local c = import "titan-compiler.cmodel"
 local checker = import "titan-compiler.checker"
+local lint = import "titan-compiler.lint"
 local types = import "titan-compiler.types"
 
 local record Cancel
@@ -1039,6 +1040,61 @@ end]]), {}))
     rejection(inspect(parse("distinct", 'foreign import "qualified_values.h"\nfunction use()\n  ' .. distinct[i] ..
       "\nend"), {}), "TypeMismatch")
   end
+end
+
+function test_uncounted_array_views(_: test.Context)
+  const module = checked(inspect(parse("app", [[foreign import "array_views.h"
+function use(): integer
+  local reserved: foreign av_byte[] = ffi.av_startup().bytes
+  local present: boolean = reserved
+  local v: value = reserved
+  if not reserved then return 0 end
+  const fallback: foreign av_byte[] = ffi.av_fallback()
+  const chosen = reserved or fallback
+  const shifted = (chosen + 1) as foreign *void
+  const read = function(): integer return reserved[0] as integer end
+  const back = v as foreign av_byte[]
+  const untyped = ffi.av_untyped() as foreign av_byte[]
+  return read() + (back[0] as integer) + (untyped[0] as integer) + (shifted == nil and 1 or 0) + (present and 1 or 0)
+end]]), {}))
+  const stats = module.functions[#module.functions].body.statements
+  case initializer(stats[1]).kind
+  when convert(_, plan) then
+    case plan when foreign() then else raise "a pointer typedef took a non-C conversion into a view" end
+  else raise "a pointer typedef lost its conversion into a view" end
+  case initializer(stats[2]).kind when from_foreign() then else raise "a view did not test as a pointer" end
+  case initializer(stats[3]).kind
+  when convert(_, plan) then case plan when wrap() then else raise "a view did not box as a pointer" end
+  else raise "a view did not box" end
+  -- A view is still an element pointer: it keeps its pointee's qualifiers,
+  -- takes `void *` only through a cast, and never becomes a fixed array or
+  -- a local with no storage.
+  const invalid = {
+    "local r: foreign av_byte[] = ffi.av_readonly()",
+    "local r: foreign av_byte[] = ffi.av_untyped()",
+    "local f: foreign av_four = ffi.av_untyped()",
+    "local b: foreign int[]",
+  }
+  const labels = {"TypeMismatch", "TypeMismatch", "TypeMismatch", "CArrayExtent"}
+  for i = 1, #invalid do
+    rejection(inspect(parse("invalid", 'foreign import "array_views.h"\nfunction use()\n  ' .. invalid[i] ..
+      "\nend"), {}), labels[i])
+  end
+  -- The linter reads a view's truth as a pointer's: it can fall through a
+  -- ternary, and it makes an `is boolean` test tautological.
+  const hinted = parse("hinted", [[foreign import "array_views.h"
+function use(present: boolean): integer
+  const view: foreign av_byte[] = ffi.av_fallback()
+  const other: foreign av_byte[] = ffi.av_fallback()
+  const chosen = present and view or other
+  return (chosen[0] as integer) + (view is boolean and 1 or 0)
+end]])
+  const result = inspect(hinted, {})
+  checked(result)
+  const report = ok(lint.check({lint.Unit(hinted, result)}, ok(lint.configure({lint.Directive.enable("all")})), running))
+  const text = report:human()
+  test.assert(report.hint_count == 2 and strings.find(text, "hint[falsy-ternary-branch]", 1, true) ~= nil and
+              strings.find(text, "hint[tautological-boolean-test]", 1, true) ~= nil, text)
 end
 
 local function check_state_scopes()

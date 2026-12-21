@@ -94,6 +94,13 @@ decay:
 - Values of one C type under different top-level qualifiers convert via
   `Conversion.foreign`, which the verifier and LLVM lowering pass through
   unchanged as a value copy.
+- An uncounted `foreign T[]` (`cmodel.CType.array(item, nil)`) is a borrowed
+  element pointer with a pointer carrier, so every pointer rule takes it:
+  `pointer_view_item` in `checker/c_operators.titan` admits it to pointer
+  conversions, `value` boxing and casts, and the checker, lowering
+  (`known_truth`), verifier, LLVM and linter test it for `NULL` as they test
+  a pointer. A fixed `T[N]` keeps its storage rules: a pointer never converts
+  to it, and a local `foreign T[]` without an initializer has no storage.
 - **Implicit** string-to-pointer conversion permits only `const`-qualified
   character pointers (rejecting implicit decay to mutable `char *` so Lua's
   immutable interned `TString` bytes are not accidentally mutated); an

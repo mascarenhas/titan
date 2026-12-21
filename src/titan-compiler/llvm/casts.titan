@@ -112,6 +112,8 @@ local function Numeric:from_c(ct: cmodel.CType, value: integer, target: types.Ty
   when plain_char(signed) then return image:cast(signed and sext or zext, value, i64)
   when floating(kind) then return self:as_double(value, kind, span)
   when pointer() then return image:cast(zext, image:binary(ne, value, image:none()), i32)
+  -- The verifier admits only an uncounted view, whose carrier is a pointer.
+  when array() then return image:cast(zext, image:binary(ne, value, image:none()), i32)
   when c_bool() then
     case target when boolean() then return value else return image:cast(zext, value, i64) end
   else raise located(span, "unsupported C scalar projection") end
@@ -130,6 +132,7 @@ local function Numeric:to_c(source_type: types.Type, value: integer, destination
       case source_type
       when callable() then return image:external("titan_value_is_collectable", i32, {ptr}, {value})
       else return image:int(1) end
+    when array(_, count) then if not count then return image:int(1) end
     end
   end
   local integral, signed, checked = true, true, not self.raw
@@ -149,7 +152,10 @@ local function Numeric:to_c(source_type: types.Type, value: integer, destination
     if cmodel.normalized(ct):same(base) then return test and image:int(1) or value end
     -- The checked pointer conversion (including array decay) changes the
     -- pointee evidence, not LLVM's opaque pointer carrier.
-    case base when pointer() then if c_pointee(source_type) then return value end end
+    case base
+    when pointer() then if c_pointee(source_type) then return value end
+    when array(_, count) then if not count and c_pointee(source_type) then return value end
+    end
     case cmodel.normalized(ct)
     when tag(_, _, _, _, carrier) then
       if carrier then return self:to_c(types.Type.foreign(carrier:ty()), value, destination, span, test) end

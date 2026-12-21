@@ -217,7 +217,7 @@ end
 -- storage.
 local function temporary_origin(input: Expression): string?
   const raw? = as_foreign(input.ty)
-  if not raw or pointer_item(raw) then return nil end
+  if not raw or pointer_view_item(raw) then return nil end
   case input.kind
   when c_literal() then return "a C struct literal"
   when call() then return "a by-value call result"

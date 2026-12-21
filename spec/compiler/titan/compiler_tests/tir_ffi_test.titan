@@ -697,6 +697,38 @@ end]]).ordered[1])
   take(verifier.physical(take(physical.lower(sem, active)).ir, active))
 end
 
+function test_uncounted_array_views(_: test.Context)
+  const sem = verified(graph([[foreign import "array_views.h"
+function use(present: boolean): integer
+  local reserved: foreign av_byte[] = ffi.av_startup().bytes
+  if not reserved then return 0 end
+  const fallback: foreign av_byte[] = ffi.av_fallback()
+  const chosen = present and reserved or fallback
+  const either = reserved or fallback
+  const read = function(): integer return either[0] as integer end
+  const v: value = chosen
+  const back = v as foreign av_byte[]
+  const shifted = (back + 1) as foreign *void
+  const untyped = ffi.av_untyped() as foreign av_byte[]
+  return read() + (untyped[0] as integer) + (shifted == nil and 1 or 0) + ((reserved and 1) or 0)
+end]]).ordered[1])
+  const fn = sem.functions[1]
+  test.assert(fn.symbol.name == "use")
+  -- `not`, both `or`s and the `and` each test a view; none folds to true.
+  local tests = 0
+  for i = 1, #fn.blocks do
+    const code = fn.blocks[i]:body().instructions
+    for j = 1, #code do
+      case code[j].op
+      when from_foreign(input) then
+        case input.ty when foreign() then tests = tests + 1 end
+      end
+    end
+  end
+  test.assert(tests == 4, "a view's truth test was folded away")
+  take(verifier.physical(take(physical.lower(sem, active)).ir, active))
+end
+
 function test_borrowed_call_owners(_: test.Context)
   const ir = verified(graph([[foreign import "invoke.h"
 foreign import "string.h"

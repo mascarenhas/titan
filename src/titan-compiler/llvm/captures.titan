@@ -59,6 +59,8 @@ local function Numeric:capture_value(module: integer, address: integer, ty: type
     case cmodel.normalized(ct)
     when pointer() then return image:external("titan_read_pointer", ptr, {ptr,ptr}, {self.state,address})
     when function_type() then return image:external("titan_read_pointer", ptr, {ptr,ptr}, {self.state,address})
+    when array(_, count) then
+      if not count then return image:external("titan_read_pointer", ptr, {ptr,ptr}, {self.state,address}) end
     when c_bool() then
       local file, line, column = image:none(), 0, 0
       if span then

@@ -33,7 +33,10 @@ end
 local function boxable(ty: types.Type): boolean
   case ty:required()
   when foreign(ct) then
-    case cmodel.normalized(ct) when pointer() then return true end
+    case cmodel.normalized(ct)
+    when pointer() then return true
+    when array(_, count) then if not count then return true end
+    end
     return lua_type(ct, "TValue") or numeric(ct)
   else return true end
 end
@@ -49,6 +52,8 @@ end
 local function pointer_conversion(a: cmodel.CType, b: cmodel.CType): boolean
   const left?, right? = element_of(a), element_of(b)
   if not left or not right then return false end
+  -- A pointer never becomes a fixed array; only an uncounted view.
+  case cmodel.normalized(b) when array(_, count) then if count then return false end end
   const src, sc, sv = cmodel.normalized(left)
   const dst, dc, dv = cmodel.normalized(right)
   if is_function_type(src) or is_function_type(dst) then

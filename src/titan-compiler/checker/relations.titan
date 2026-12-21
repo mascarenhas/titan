@@ -124,7 +124,7 @@ local function conversion(from: types.Type, to: types.Type): types.Conversion?
       if cmodel.normalized(raw):same(cmodel.normalized(target)) then return types.Conversion.foreign(target) end
       if pointer_conversion(raw, target, false) then return types.Conversion.foreign(target) end
     end
-    if to:same(value_type) and (guardable(from) or pointer_item(raw)) then return types.Conversion.wrap(to) end
+    if to:same(value_type) and (guardable(from) or pointer_view_item(raw)) then return types.Conversion.wrap(to) end
     return nil
   end
   case to
@@ -225,7 +225,7 @@ end
 -- Advice for a rejected sink whose fix is a different spelling rather than a
 -- different value.
 local function sink_hint(from: types.Type, to: types.Type): string
-  const pointee? = pointer_item(as_foreign(to))
+  const pointee? = pointer_view_item(as_foreign(to))
   if from:same(string_type) and pointee and character_buffer(pointee) and not c_qualifiers(pointee) then
     -- Only the missing `const` separates this sink from the implicit conversion.
     return ": a Titan string is immutable and converts only to a const pointer ('const *char', 'const *void'); " ..
@@ -250,14 +250,14 @@ end
 -- its pointee.
 local function discarded(from: types.Type, to: types.Type): string?
   const source? = as_foreign(from)
-  const p?, q? = source and c_element(source), pointer_item(as_foreign(to))
+  const p?, q? = source and c_element(source), pointer_view_item(as_foreign(to))
   if not p or not q then return nil end
   return discarded_qualifier(p, q)
 end
 
 -- What a C pointer points to: an object, a function or void.
 local function pointer_category(ty: types.Type): string?
-  const item? = pointer_item(as_foreign(ty))
+  const item? = pointer_view_item(as_foreign(ty))
   if not item then return nil end
   if function_pointer(item) then return "function" end
   if c_void(item) then return "void" end

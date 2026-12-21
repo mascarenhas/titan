@@ -57,7 +57,7 @@ local function State:written(from: types.Type, to: types.Type, span: source.Span
   when value() then
     -- Lua's own TValue receives the value itself through the assignment bridge.
     const raw? = as_foreign(to)
-    if not (raw and lua_tag(raw, "TValue")) and (guardable(to) or pointer_item(raw)) then
+    if not (raw and lua_tag(raw, "TValue")) and (guardable(to) or pointer_view_item(raw)) then
       self:require_nominal(to)
       return types.Adjustment.scalar(types.Conversion.dynamic(to))
     end
