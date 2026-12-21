@@ -33,7 +33,7 @@ jobs:
   windows-clang64:
     name: Native 5-DLL + Browser ABI 3 SDK & suites (Windows x64 CLANG64)
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     defaults:
       run:
         shell: msys2 {0}
@@ -72,6 +72,7 @@ jobs:
           install: >-
             git
             make
+            diffutils
             perl
             curl
             tar

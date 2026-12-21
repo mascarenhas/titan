@@ -28,7 +28,7 @@ GitHub-hosted `ubuntu-24.04` runners:
 | `build-sdk` | `bootstrap-seed` | 45 min | Builds Lua 5.5.1, LuaRocks 3.13.0, pinned external rocks (`luafilesystem`, `luv`, `lpeglabel`, `argparse`), and sequentially builds/publishes the native and browser ABI 3 SDKs (`make all install browser-sdk install-browser-sdk`), uploading `linux-abi3-sdk.tar.gz`. |
 | `build-wasm-llvm` | — | 90 min | Restores or cross-compiles the minimal `wasm32-wasip1` LLVM 23.1.7 + `lldWasm` archive tree, links and audits `llvm-worker.wasm` (`scripts/playground_llvm_worker.mjs`), and uploads `playground-llvm-worker`. |
 | `test-linux-compiler` | `bootstrap-seed`, `build-sdk` | 60 min | Dual-host strict compiler lint (`compiler-lint`, `compiler-browser-lint`), `compiler-test-inventory` (0 dropped), `compiler-test`, and `compiler-browser-test` (Node 26 JSPI with exact-ID parity against `native.ids`). |
-| `test-linux-compiler-host` | `bootstrap-seed`, `build-sdk` | 60 min | Runs `compiler-posix-test`, `compiler-host-test` (with `DISTFILES`), `compiler-ffi-test` (`check_frontend_ffi.mjs` + `check_clang_bridge.mjs`), and `runtime-check`. |
+| `test-linux-compiler-host` | `bootstrap-seed`, `build-sdk` | 90 min | Runs `compiler-posix-test`, `compiler-host-test` (with `DISTFILES`), `compiler-ffi-test` (`check_frontend_ffi.mjs` + `check_clang_bridge.mjs`), and `runtime-check`. |
 | `test-linux-compiler-cli` (matrix: `batches`, `toolchain`, `browser`) | `bootstrap-seed`, `build-sdk`, `build-wasm-llvm` | 60 min | Runs the 19 migrated M4 ABI 3 CLI harnesses via `make compiler-cli-test TITAN_CLI_SHARD=<shard>` (using `playground-llvm-worker` on the `browser` shard for playground end-to-end checks). |
 | `test-linux-stdlib` | `build-sdk` | 60 min | Runs `make titan-stdlib-lint` and `make titan-stdlib-test` (parallel native aggregate). |
 | `test-linux-coverage` | `build-sdk` | 60 min | Runs `make titan-native-coverage TITAN_COVERAGE_FORMATS=lcov` (built-in ABI 3 native source coverage, zero gcovr/Python). |
@@ -38,7 +38,7 @@ GitHub-hosted `ubuntu-24.04` runners:
 | `sanitizer` | `build-sdk` | 30 min | Runs `make sanitizer-test` (ASan + UBSan instrumented C runtime views/reflection/closures/protection, dense Array, and minicoro suites). |
 | `packaging-smoke` | `bootstrap-seed` | 45 min | Packs (`node scripts/pack_source_rocks.mjs pack`), audits, offline-installs, relocates, and uninstalls both `titan-0.7.0-1.src.rock` and `titan-browser-0.7.0-1.src.rock`. |
 | `macos` | `bootstrap-seed` | 120 min | Reusable `.github/workflows/macos.yml` (`macos-15` arm64, native + browser). |
-| `windows` | `bootstrap-seed` | 90 min | Reusable `.github/workflows/windows.yml` (`windows-latest` MSYS2 CLANG64 x64, native 5-DLL + browser). |
+| `windows` | `bootstrap-seed` | 120 min | Reusable `.github/workflows/windows.yml` (`windows-latest` MSYS2 CLANG64 x64, native 5-DLL + browser). |
 
 ---
 
@@ -152,7 +152,8 @@ publishes `bootstrap-verified` and `seed_sha256` (and also support manual
 ### Windows native lane
 
 `.github/workflows/windows.yml` runs on `windows-latest` under **MSYS2 CLANG64**
-(x64 UCRT, `mingw-w64-clang-x86_64-{clang,lld,llvm,cmake,make,ninja,openssl,pkgconf}`):
+(x64 UCRT, `diffutils` for `cmp`, and
+`mingw-w64-clang-x86_64-{clang,lld,llvm,cmake,make,ninja,openssl,pkgconf}`):
 
 - Exposes Node `26.15.0` (JSPI) on MSYS2 `PATH` and installs `wasi-sdk` 34
   (`x86_64-windows`) and Binaryen `version_133` (`x86_64-windows`) while
