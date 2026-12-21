@@ -225,11 +225,21 @@ local function helper_functions(): Helpers
         end
       end
 
+      local function ensure_dir(path)
+        local mode = lfs.attributes(path, "mode")
+        if mode == "directory" then return end
+        local ok, err = lfs.mkdir(path)
+        if not ok and lfs.attributes(path, "mode") ~= "directory" then
+          error(err, 0)
+        end
+      end
+
       local function copy_windows_runtime(directory)
         local sdk = assert(system.getenv("TITAN_TEST_SDK_ROOT"),
           "Windows child fixtures require TITAN_TEST_SDK_ROOT")
         local source = join_path(sdk, "bin")
         local destination = join_path(directory, "bin")
+        ensure_dir(destination)
         -- The controlled loader resolves native dependencies beside the EXE.
         -- Each child owns copies from the same validated SDK as its compiler;
         -- removing the fixture workspace also removes these runtime DLLs.
@@ -243,9 +253,14 @@ local function helper_functions(): Helpers
         -- A child launcher resolves it under its own lib/titan/0.7 layout.
         local provider = system.getenv("TITAN_TEST_PROVIDER_DIR") or
           join_path(sdk, "lib/titan/0.7")
+        local lib_dir = join_path(directory, "lib")
+        local titan_dir = join_path(lib_dir, "titan")
+        local version_dir = join_path(titan_dir, "0.7")
+        ensure_dir(lib_dir)
+        ensure_dir(titan_dir)
+        ensure_dir(version_dir)
         local contents = assert(read_file(join_path(provider, "titan.dll")))
-        assert(write_file(
-          join_path(directory, "lib/titan/0.7/titan.dll"), contents))
+        assert(write_file(join_path(version_dir, "titan.dll"), contents))
       end
 
       local functions = {
