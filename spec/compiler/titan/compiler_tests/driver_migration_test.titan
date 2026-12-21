@@ -101,6 +101,33 @@ function CountingFiles:read(filename: string, limit: integer): diagnostic.Result
   return self.inner:read(filename, limit)
 end
 
+-- Simulates a custom Files implementation returning slash-canonical paths while
+-- preload receives non-canonical spellings (e.g. "./bin//embedded.a").
+local record SlashInspectFiles
+  const inner: resolver.Files
+end
+
+function SlashInspectFiles:inspect(filename: string): diagnostic.Result<|resolver.Entry|>
+  case self.inner:inspect(filename)
+  when ok(entry) then
+    case entry
+    when file(canonical) then return diagnostic.Result.ok(resolver.Entry.file(path.to_slash(canonical)))
+    when directory(canonical) then return diagnostic.Result.ok(resolver.Entry.directory(path.to_slash(canonical)))
+    when missing() then return diagnostic.Result.ok(entry)
+    end
+  when failed(issues) then return diagnostic.Result.failed(issues)
+  when cancelled() then return diagnostic.Result.cancelled()
+  end
+end
+
+function SlashInspectFiles:list(directory: string): diagnostic.Result<|const {string}|>
+  return self.inner:list(directory)
+end
+
+function SlashInspectFiles:read(filename: string, limit: integer): diagnostic.Result<|string|>
+  return self.inner:read(filename, limit)
+end
+
 local function basenames(unit: resolver.Unit): {string}
   const out: {string} = {}
   for i = 1, #unit.files do out[i] = path.basename(unit.files[i].canonical_path) end
@@ -1149,11 +1176,17 @@ end
 ]],
   }), {}, {}, {})
   const emb_provs = resolver.Providers(emb_counted, {"bin"}, spec, false, metadata.reader())
-  emb_provs:preload("bin/embedded.a", emb_idx, sha256.digest(emb_env), false)
+  emb_provs:preload("./bin//embedded.a", emb_idx, sha256.digest(emb_env), false)
+  const emb_slash = SlashInspectFiles(emb_counted)
+  const emb_slash_provs = resolver.Providers(emb_slash, {"bin"}, spec, false, metadata.reader())
+  emb_slash_provs:preload("./bin//embedded.a", emb_idx, sha256.digest(emb_env), false)
   const emb_graph = expect_ok(resolver.resolve(emb_counted, {"src"}, spec,
       analysis.Request({"consumer"}, {}), nil, active, emb_provs))
   const emb_diags = emb_graph:diagnostics()
   test.assert(#emb_diags == 0, #emb_diags > 0 and issue_message(emb_diags[1]) or "embedded numeric check failed")
+  const emb_slash_graph = expect_ok(resolver.resolve(emb_slash, {"src"}, spec,
+      analysis.Request({"consumer"}, {}), nil, active, emb_slash_provs))
+  test.assert(#emb_slash_graph:diagnostics() == 0, "slash-canonical inspect must match normalized preload key")
   test.assert(emb_counted.reads["bin/embedded.a"] == nil, "preloaded archive must not be read from disk")
 
   -- 4. L15092: rich AST, generic, const/maybe array, map, option, C pointer/array/owned/function,

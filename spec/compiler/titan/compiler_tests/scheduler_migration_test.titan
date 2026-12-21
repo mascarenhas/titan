@@ -107,18 +107,25 @@ local record SchedStore
   const fail_read: {string: boolean}
 end
 
+local function sched_key(raw: string): string
+  return path.to_slash(path.normalize(raw))
+end
+
 function SchedStore:inspect(filename: string): diagnostic.Result<|resolver.Entry|>
-  if self.map[filename] ~= nil then return diagnostic.Result.ok(resolver.Entry.file(filename)) end
-  const prefix = filename == "." and "" or filename .. "/"
+  const norm = path.normalize(filename)
+  const key = path.to_slash(norm)
+  if self.map[key] ~= nil then return diagnostic.Result.ok(resolver.Entry.file(norm)) end
+  const prefix = key == "." and "" or key .. "/"
   for k in iteration.pairs(self.map) do
-    if strings.sub(k, 1, #prefix) == prefix then return diagnostic.Result.ok(resolver.Entry.directory(filename)) end
+    if strings.sub(k, 1, #prefix) == prefix then return diagnostic.Result.ok(resolver.Entry.directory(norm)) end
   end
   return diagnostic.Result.ok(resolver.Entry.missing())
 end
 
 function SchedStore:list(directory: string): diagnostic.Result<|const {string}|>
   const out: {string}, seen: {string: boolean} = {}, {}
-  const prefix = directory == "." and "" or directory .. "/"
+  const key = sched_key(directory)
+  const prefix = key == "." and "" or key .. "/"
   for k in iteration.pairs(self.map) do
     if strings.sub(k, 1, #prefix) == prefix then
       const rest = strings.sub(k, #prefix + 1)
@@ -131,11 +138,12 @@ function SchedStore:list(directory: string): diagnostic.Result<|const {string}|>
 end
 
 function SchedStore:read(filename: string, _: integer): diagnostic.Result<|string|>
-  if self.fail_read[filename] then
+  const key = sched_key(filename)
+  if self.fail_read[key] then
     return diagnostic.Result.failed({diagnostic.Issue(diagnostic.Stage.resolve(), diagnostic.Severity.error(),
       diagnostic.Reason.external(filename, "FileAccess", "unreadable source"))})
   end
-  const v? = self.map[filename]
+  const v? = self.map[key]
   if v then return diagnostic.Result.ok(v) end
   return diagnostic.Result.failed({diagnostic.Issue(diagnostic.Stage.resolve(), diagnostic.Severity.error(),
     diagnostic.Reason.external(filename, "FileAccess", "missing"))})
@@ -191,7 +199,7 @@ function SchedStage:object(view: types.InterfaceSnapshot, files: backend.ObjectS
                            _: backend.ObjectSet?, reused: boolean): diagnostic.Result<|string|>
   const final = path.normalize(path.join(self.output, files.primary.name))
   self.staged_order[#self.staged_order + 1] = view.name
-  if not reused then self.stored[final] = files.primary.bytes end
+  if not reused then self.stored[path.to_slash(final)] = files.primary.bytes end
   return diagnostic.Result.ok(final)
 end
 function SchedStage:launcher(file: backend.ObjectFile): diagnostic.Result<|string|>

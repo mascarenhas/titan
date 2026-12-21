@@ -1,0 +1,8 @@
+-- S0 c_ffi_spec.lua@510: UCRT call-expression macros are not imported values;
+-- their declared accessor remains an ordinary supported foreign call.
+foreign import "stdio.h"
+
+function write_empty(): boolean
+    return ffi.fwrite("", 1, 0, ffi.__acrt_iob_func(1)) == 0
+        and ffi.fwrite("", 1, 0, ffi.__acrt_iob_func(2)) == 0
+end

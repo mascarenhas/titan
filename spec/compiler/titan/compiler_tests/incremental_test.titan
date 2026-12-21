@@ -208,8 +208,9 @@ end
 
 function Store:inspect(filename: string): diagnostic.Result<|resolver.Entry|>
   const norm = path.normalize(filename)
-  if self.cancel_reads[norm] then return diagnostic.Result.cancelled() end
-  const err? = self.fail_reads[norm]
+  const slash = path.to_slash(norm)
+  if self.cancel_reads[slash] then return diagnostic.Result.cancelled() end
+  const err? = self.fail_reads[slash]
   if err then return diagnostic.Result.failed({store_issue(norm, "FileAccess", err)}) end
   if self.files[norm] ~= nil then return diagnostic.Result.ok(resolver.Entry.file(norm)) end
   const is_dir, _ = dir_children(self.files, norm)
@@ -219,8 +220,9 @@ end
 
 function Store:list(directory: string): diagnostic.Result<|const {string}|>
   const norm = path.normalize(directory)
-  if self.cancel_reads[norm] then return diagnostic.Result.cancelled() end
-  const err? = self.fail_reads[norm]
+  const slash = path.to_slash(norm)
+  if self.cancel_reads[slash] then return diagnostic.Result.cancelled() end
+  const err? = self.fail_reads[slash]
   if err then return diagnostic.Result.failed({store_issue(norm, "FileAccess", err)}) end
   const is_dir, names = dir_children(self.files, norm)
   if is_dir then return diagnostic.Result.ok(names) end
@@ -229,13 +231,14 @@ end
 
 function Store:read(filename: string, max_bytes: integer): diagnostic.Result<|string|>
   const norm = path.normalize(filename)
-  if self.cancel_reads[norm] then return diagnostic.Result.cancelled() end
-  const err? = self.fail_reads[norm]
+  const slash = path.to_slash(norm)
+  if self.cancel_reads[slash] then return diagnostic.Result.cancelled() end
+  const err? = self.fail_reads[slash]
   if err then return diagnostic.Result.failed({store_issue(norm, "FileAccess", err)}) end
   const data? = self.files[norm]
   if data == nil then return diagnostic.Result.failed({store_issue(norm, "FileAccess", "expected an existing regular file")}) end
   if #data > max_bytes then return diagnostic.Result.failed({store_issue(norm, "FileSize", "file exceeds limit")}) end
-  self.read_counts[norm] = (self.read_counts[norm] or 0) + 1
+  self.read_counts[slash] = (self.read_counts[slash] or 0) + 1
   return diagnostic.Result.ok(data)
 end
 

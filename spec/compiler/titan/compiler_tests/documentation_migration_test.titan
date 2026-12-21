@@ -1,6 +1,7 @@
 -- Dual-host documentation metadata migration regressions for spec/documentation_spec.lua
 -- (12 ported rows: L124, L134, L152, L161, L200, L221, L234, L294, L305, L325, L336, L350)
 -- and spec/util_spec.lua L39 (bytewise string ordering).
+local path = import "path"
 local strings = import "string"
 local test = import "test"
 local abi = import "titan-compiler.abi"
@@ -317,17 +318,19 @@ end
     test.assert(h ~= nil, "missing hover at " .. needle)
     return h as analysis.Hover
   end
-  const h_imp = hover_at(an, "src/consumer.titan", cons_src, "lib =")
+  const consumer_path = path.normalize("src/consumer.titan")
+  const lib_path = path.normalize("src/lib.titan")
+  const h_imp = hover_at(an, consumer_path, cons_src, "lib =")
   test.assert(h_imp.documentation ~= nil and (h_imp.documentation as types.Document).summary == "A documented module.")
-  const h_alias = hover_at(an, "src/consumer.titan", cons_src, "Count")
+  const h_alias = hover_at(an, consumer_path, cons_src, "Count")
   test.assert(h_alias.documentation ~= nil and (h_alias.documentation as types.Document).summary == "An alias with its own meaning.")
-  const h_bget = hover_at(an, "src/consumer.titan", cons_src, "box:get")
+  const h_bget = hover_at(an, consumer_path, cons_src, "box:get")
   const bget_pos = (strings.find(cons_src, "box:get", 1, true) as integer) + 4
-  const h_bmeth? = an:hover(analysis.Point("src/consumer.titan", 0, bget_pos))
+  const h_bmeth? = an:hover(analysis.Point(consumer_path, 0, bget_pos))
   test.assert(h_bget.range.first > 0 and h_bmeth ~= nil and (h_bmeth as analysis.Hover).documentation ~= nil)
   test.assert(((h_bmeth as analysis.Hover).documentation as types.Document).summary == "Read a box.")
   const vget_pos = (strings.find(cons_src, "view:get", 1, true) as integer) + 5
-  const h_vmeth? = an:hover(analysis.Point("src/consumer.titan", 0, vget_pos))
+  const h_vmeth? = an:hover(analysis.Point(consumer_path, 0, vget_pos))
   test.assert(h_vmeth ~= nil and (h_vmeth as analysis.Hover).documentation ~= nil)
   test.assert(((h_vmeth as analysis.Hover).documentation as types.Document).summary == "Read through the view.")
 
@@ -335,8 +338,8 @@ end
   const unsaved_m = lib_src .. "\nfunction probe(box: Box<|integer|>) box: end\n"
   const caret_m = (strings.find(unsaved_m, "box: end", 1, true) as integer) + 4
   const comp_m = ok(sess:complete(analysis.CompletionRequest(
-      an, {analysis.Overlay.replace(source.SourceFile("src/lib.titan", "src/lib.titan", unsaved_m, 2))},
-      analysis.Point("src/lib.titan", 2, caret_m)), running))
+      an, {analysis.Overlay.replace(source.SourceFile(lib_path, lib_path, unsaved_m, 2))},
+      analysis.Point(lib_path, 2, caret_m)), running))
   local found_get = false
   for i = 1, #comp_m.candidates do
     const c = comp_m.candidates[i]
@@ -351,8 +354,8 @@ end
   const unsaved_f = lib_src .. "\nfunction probe_f(box: Box<|integer|>): integer return box. end\n"
   const caret_f = (strings.find(unsaved_f, "box. end", 1, true) as integer) + 4
   const comp_f = ok(sess:complete(analysis.CompletionRequest(
-      an, {analysis.Overlay.replace(source.SourceFile("src/lib.titan", "src/lib.titan", unsaved_f, 2))},
-      analysis.Point("src/lib.titan", 2, caret_f)), running))
+      an, {analysis.Overlay.replace(source.SourceFile(lib_path, lib_path, unsaved_f, 2))},
+      analysis.Point(lib_path, 2, caret_f)), running))
   local found_item = false
   for i = 1, #comp_f.candidates do
     const c = comp_f.candidates[i]
@@ -410,9 +413,10 @@ end
     raise "unexpected ban issues: " .. w:drain()
   end
 
+  const use_path = path.normalize("app/use.titan")
   const check_hover_doc = function(needle: string, offset: integer, expected: string)
     const pos = (strings.find(use_text, needle, 1, true) as integer) + offset
-    const h? = ban:hover(analysis.Point("app/use.titan", 0, pos))
+    const h? = ban:hover(analysis.Point(use_path, 0, pos))
     test.assert(h ~= nil and (h as analysis.Hover).documentation ~= nil, "missing hover doc for " .. needle)
     test.assert(((h as analysis.Hover).documentation as types.Document).summary == expected,
                 needle .. ": " .. ((h as analysis.Hover).documentation as types.Document).summary)

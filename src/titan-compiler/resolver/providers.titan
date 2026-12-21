@@ -37,11 +37,12 @@ end
 --- Pre-seed a verified provider index so catalog-backed resolution never reads
 -- or scans the underlying archive bytes.
 function Providers:preload(canonical_path: string, index: objects.Index, digest: string, shared: boolean)
-  self.images[canonical_path] = Image(index, shared, digest)
+  self.images[path.normalize(canonical_path)] = Image(index, shared, digest)
 end
 
 local function Providers:image(filename: string, shared: boolean, cancel: diagnostic.Cancel): Image
-  const previous? = self.images[filename]
+  const key = path.normalize(filename)
+  const previous? = self.images[key]
   if previous then
     if shared ~= previous.shared then
       raise Stop.failed({issue(filename, "InvalidObject", "provider container kind mismatch")})
@@ -61,7 +62,7 @@ local function Providers:image(filename: string, shared: boolean, cancel: diagno
     hash:write(bytes, offset, last)
   end
   const image = Image(index, shared, hash:finish())
-  self.images[filename] = image
+  self.images[key] = image
   return image
 end
 
@@ -167,22 +168,26 @@ local function Providers:validate(bindings: {Binding}, cancel: diagnostic.Cancel
   end
   for i = 1, #bindings do
     const provider? = bindings[i].provider
-    if provider and not provider.shared and not seen[provider.canonical_path] then
+    if provider and not provider.shared then
       const file = provider.canonical_path
-      seen[file] = true
-      const names = self.images[file].index.names
-      for j = 1, #names do
-        checkpoint(cancel)
-        const name = names[j]
-        const prior?, binding? = carried[name], selected[name]
-        if prior and prior ~= file or binding and (not binding.provider or binding.provider.canonical_path ~= file) then
-          raise Stop.failed({issue(file, "DuplicateOwner", "archive contains independently selected module '" .. name .. "'")})
+      const img_key = path.normalize(file)
+      if not seen[img_key] then
+        seen[img_key] = true
+        const names = self.images[img_key].index.names
+        for j = 1, #names do
+          checkpoint(cancel)
+          const name = names[j]
+          const prior?, binding? = carried[name], selected[name]
+          if prior and prior ~= img_key or
+             binding and (not binding.provider or path.normalize(binding.provider.canonical_path) ~= img_key) then
+            raise Stop.failed({issue(file, "DuplicateOwner", "archive contains independently selected module '" .. name .. "'")})
+          end
+          const key = mangle_name(name)
+          if mangled[key] and mangled[key] ~= name then
+            raise Stop.failed({issue(file, "SymbolCollision", "modules '" .. mangled[key] .. "' and '" .. name .. "' have the same native symbol")})
+          end
+          carried[name], mangled[key] = img_key, name
         end
-        const key = mangle_name(name)
-        if mangled[key] and mangled[key] ~= name then
-          raise Stop.failed({issue(file, "SymbolCollision", "modules '" .. mangled[key] .. "' and '" .. name .. "' have the same native symbol")})
-        end
-        carried[name], mangled[key] = file, name
       end
     end
   end
@@ -198,15 +203,18 @@ end
 -- completion lookups without eagerly decoding unused siblings on builds/lints.
 local function Providers:capture_archives(bindings: {Binding}, dest: {DormantArchive})
   const seen: {string: boolean} = {}
-  for i = 1, #dest do seen[dest[i].canonical_path] = true end
+  for i = 1, #dest do seen[path.normalize(dest[i].canonical_path)] = true end
   for i = 1, #bindings do
     const provider? = bindings[i].provider
-    if provider and not provider.shared and not seen[provider.canonical_path] then
+    if provider and not provider.shared then
       const file = provider.canonical_path
-      const image? = self.images[file]
-      if image then
-        seen[file] = true
-        dest[#dest + 1] = DormantArchive(path.to_slash(provider.relative_path), file, image)
+      const key = path.normalize(file)
+      if not seen[key] then
+        const image? = self.images[key]
+        if image then
+          seen[key] = true
+          dest[#dest + 1] = DormantArchive(path.to_slash(provider.relative_path), file, image)
+        end
       end
     end
   end

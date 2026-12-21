@@ -1,6 +1,7 @@
 -- Portable dual-host migration regressions for spec/browser_target_spec.lua (Batch 4B):
 -- Exhaustive TPK\1 browser target-pack decoding, validation, profile separation,
 -- path canonicalization, identity sensitivity, and malformed-manifest refusals.
+local path = import "path"
 local strings = import "string"
 local test = import "test"
 local diagnostic = import "titan-compiler.diagnostic"
@@ -202,8 +203,8 @@ function test_browser_pack_profiles_facts_and_identity_sensitivity(_: test.Conte
   -- Relocating pack root rebases includes/sysroot cleanly while keeping abi_key & build_key identical!
   const reloc = expect_ok(target.load(val_bytes, "/relocated/pack"))
   test.assert(reloc.spec.abi_key == val.spec.abi_key and reloc.build_key == val.build_key)
-  test.assert(reloc.sysroot == "/relocated/pack/sysroot")
-  test.assert(reloc.includes[1] == "/relocated/pack/include/runtime")
+  test.assert(path.to_slash(reloc.sysroot) == "/relocated/pack/sysroot")
+  test.assert(path.to_slash(reloc.includes[1]) == "/relocated/pack/include/runtime")
 
   -- L824: changing lua_config revision, wasm features, defines, includes, or tool identity changes keys!
   const rev_opts = browser_opts("validation")

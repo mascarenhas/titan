@@ -1060,7 +1060,7 @@ function Service:hover(files: {string: string}, rel_path: string, offset: intege
     const graph? = snap.graph
     const an? = snap.snapshot
     if not graph or not an then return diagnostic.Result.ok(nil) end
-    const canonical = project_root .. "/" .. rel_path
+    const canonical = path.normalize(project_root .. "/" .. rel_path)
     const pt = analysis.Point(canonical, 0, offset + 1)
     const hv? = an:hover(pt)
     if not hv then
@@ -1110,7 +1110,7 @@ function Service:complete(files: {string: string}, rel_path: string, offset: int
     end
     const current_mod? = snap.owners[rel_path]
     if not current_mod then return diagnostic.Result.ok(nil) end
-    const canonical = project_root .. "/" .. rel_path
+    const canonical = path.normalize(project_root .. "/" .. rel_path)
     const base_an = snap.snapshot or analysis.snapshot(0, {}, {})
     const sf = source.SourceFile(rel_path, canonical, raw_text, 0)
     const req = analysis.CompletionRequest(base_an, {analysis.Overlay.replace(sf)}, analysis.Point(canonical, 0, offset + 1))

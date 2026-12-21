@@ -209,7 +209,7 @@ function RunnerStage:protect(_: string): diagnostic.Result<|boolean|> return dia
 function RunnerStage:object(_: types.InterfaceSnapshot, files: backend.ObjectSet,
                             _: backend.ObjectSet?, reused: boolean): diagnostic.Result<|string|>
   const final = path.normalize(path.join(self.output, files.primary.name))
-  if not reused then self.stored[final] = files.primary.bytes end
+  if not reused then self.stored[path.to_slash(final)] = files.primary.bytes end
   return diagnostic.Result.ok(final)
 end
 function RunnerStage:launcher(file: backend.ObjectFile): diagnostic.Result<|string|>
@@ -247,13 +247,20 @@ local record RunnerStore
   const map: {string: string}
 end
 
+local function runner_key(raw: string): string
+  return path.to_slash(path.normalize(raw))
+end
+
 function RunnerStore:inspect(filename: string): diagnostic.Result<|resolver.Entry|>
-  if self.map[filename] ~= nil then return diagnostic.Result.ok(resolver.Entry.file(filename)) end
+  const norm = path.normalize(filename)
+  const key = path.to_slash(norm)
+  if self.map[key] ~= nil then return diagnostic.Result.ok(resolver.Entry.file(norm)) end
   return diagnostic.Result.ok(resolver.Entry.missing())
 end
 function RunnerStore:list(directory: string): diagnostic.Result<|const {string}|>
   const out: {string}, seen: {string: boolean} = {}, {}
-  const prefix = directory == "." and "" or directory .. "/"
+  const key = runner_key(directory)
+  const prefix = key == "." and "" or key .. "/"
   for k in iteration.pairs(self.map) do
     if strings.sub(k, 1, #prefix) == prefix then
       const rest = strings.sub(k, #prefix + 1)
@@ -265,7 +272,8 @@ function RunnerStore:list(directory: string): diagnostic.Result<|const {string}|
   return diagnostic.Result.ok(out as const {string})
 end
 function RunnerStore:read(filename: string, _: integer): diagnostic.Result<|string|>
-  const v? = self.map[filename]
+  const key = runner_key(filename)
+  const v? = self.map[key]
   if v then return diagnostic.Result.ok(v) end
   return diagnostic.Result.failed({diagnostic.Issue(diagnostic.Stage.resolve(), diagnostic.Severity.error(),
     diagnostic.Reason.external(filename, "FileAccess", "missing"))})

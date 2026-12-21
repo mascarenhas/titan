@@ -3,6 +3,7 @@
 -- copied local-foreign owner attribution in coverage builds, verifier
 -- CoverageSite invariants, selection/glob/.coverage/ path routing
 -- (coverage_backend_spec.lua), and preflight target/product/output collisions.
+local path = import "path"
 local strings = import "string"
 local test = import "test"
 local backend = import "titan-compiler.backend"
@@ -310,9 +311,9 @@ function test_coverage_selection_globs_and_object_stems(_: test.Context)
   test.assert(not build.coverage_selected(glob_cfg, "myapp.tests", false, true, false))
 
   -- Adjacent .coverage/ object stems preserve logical names and parent dirs.
-  test.assert(build.coverage_object_stem("calc") == ".coverage/calc")
-  test.assert(build.coverage_object_stem("one/leaf") == "one/.coverage/leaf")
-  test.assert(build.coverage_object_stem("calc/calc") == "calc/.coverage/calc")
+  test.assert(path.to_slash(build.coverage_object_stem("calc")) == ".coverage/calc")
+  test.assert(path.to_slash(build.coverage_object_stem("one/leaf")) == "one/.coverage/leaf")
+  test.assert(path.to_slash(build.coverage_object_stem("calc/calc")) == "calc/.coverage/calc")
 end
 
 function test_copied_local_foreign_stays_at_owner_in_coverage_build(_: test.Context)
