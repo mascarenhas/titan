@@ -97,10 +97,13 @@ decay:
 - An uncounted `foreign T[]` (`cmodel.CType.array(item, nil)`) is a borrowed
   element pointer with a pointer carrier, so every pointer rule takes it:
   `pointer_view_item` in `checker/c_operators.titan` admits it to pointer
-  conversions, `value` boxing and casts, and the checker, lowering
-  (`known_truth`), verifier, LLVM and linter test it for `NULL` as they test
-  a pointer. A fixed `T[N]` keeps its storage rules: a pointer never converts
-  to it, and a local `foreign T[]` without an initializer has no storage.
+  conversions, `value` boxing and casts, `lua_compatible` admits it to
+  `foreign TValue`, and the checker, lowering (`known_truth`), verifier, LLVM
+  (including `Flow:boxed_predicate` for `v is foreign T[]`) and linter test it
+  for `NULL` as they test a pointer. A const binding of a view does not make
+  its elements const, so it decays to `T *` in C varargs. A fixed `T[N]` keeps
+  its storage rules: a pointer never converts to it, and a local `foreign T[]`
+  without an initializer has no storage.
 - **Implicit** string-to-pointer conversion permits only `const`-qualified
   character pointers (rejecting implicit decay to mutable `char *` so Lua's
   immutable interned `TString` bytes are not accidentally mutated); an

@@ -1,5 +1,6 @@
 -- A pointer typedef lends its pointee to an uncounted `foreign T[]` view,
 -- which then behaves as the element pointer it is.
+foreign import "titan/ffi.h"
 foreign import "array_views.h"
 
 function startup(present: boolean): integer
@@ -59,4 +60,20 @@ end
 function untyped(): integer
   const reserved = ffi.av_untyped() as foreign av_byte[]
   return reserved[2] as integer
+end
+
+function is_view(v: value): boolean
+  return v is foreign av_byte[]
+end
+
+function view_value(): value
+  const reserved: foreign av_byte[] = ffi.av_first()
+  return reserved
+end
+
+function through_tvalue(): integer
+  const reserved: foreign av_byte[] = ffi.av_first()
+  const slot: foreign TValue = reserved
+  const back: foreign av_byte[] = slot
+  return back[1] as integer
 end

@@ -869,14 +869,17 @@ local function use(): integer
   local const packet = foreign va_flex.new(2)
   local const box = foreign va_box.new()
   local writable = foreign int.new_array(2)
+  local const view: foreign int[] = writable
   local a = ffi.va_first(1, fixed)
   local b = ffi.va_first(1, packet.items)
   local c = ffi.va_first(1, box.arr)
   local d = ffi.va_first(1, writable)
-  return (a + b + c + d) as integer
+  local e = ffi.va_first(1, view)
+  return (a + b + c + d + e) as integer
 end]]), {})).functions[1].body.statements
-  const shown = {"foreign const *int", "foreign const *int", "foreign const *int", "foreign *int"}
-  for i = 1, #shown do test.assert(vararg_type(initializer(stats[i + 4])) == shown[i]) end
+  -- A const uncounted view is a const pointer binding; its elements stay writable.
+  const shown = {"foreign const *int", "foreign const *int", "foreign const *int", "foreign *int", "foreign *int"}
+  for i = 1, #shown do test.assert(vararg_type(initializer(stats[i + 5])) == shown[i]) end
 end
 
 -- A numeral beside a C operand is written C: `~0xFFFFFFFF` complements an
@@ -1066,6 +1069,21 @@ end]]), {}))
   case initializer(stats[3]).kind
   when convert(_, plan) then case plan when wrap() then else raise "a view did not box as a pointer" end
   else raise "a view did not box" end
+  -- A view round-trips through Lua's own TValue as a pointer does.
+  const lua_stats = checked(inspect(parse("tvalue", [[foreign import "titan/ffi.h"
+foreign import "array_views.h"
+function use(): integer
+  local view: foreign av_byte[] = ffi.av_fallback()
+  local slot: foreign TValue = view
+  local back: foreign av_byte[] = slot
+  return back[0] as integer
+end]]), {})).functions[1].body.statements
+  case initializer(lua_stats[2]).kind
+  when convert(_, plan) then case plan when to_tvalue() then else raise "a view did not enter a TValue" end
+  else raise "a view lost its TValue conversion" end
+  case initializer(lua_stats[3]).kind
+  when convert(_, plan) then case plan when from_tvalue() then else raise "a view did not leave a TValue" end
+  else raise "a TValue lost its view conversion" end
   -- A view is still an element pointer: it keeps its pointee's qualifiers,
   -- takes `void *` only through a cast, and never becomes a fixed array or
   -- a local with no storage.

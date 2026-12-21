@@ -329,6 +329,18 @@ local function Image:unwrap(module: integer, value: integer, from: types.Type, t
   return self:external("titan_interface_receiver", ptr, {ptr, ptr, ptr}, {value, source_mt, target_mt})
 end
 
+-- A boxed C pointer is nil or the lightuserdata (or, for a collectable
+-- carrier, full userdata) that holds its address.
+local function Flow:boxed_pointer(boxed: integer, target: types.Type): integer
+  const image = self.image
+  const kind = image:external("titan_value_kind",i32,{ptr},{boxed})
+  const nil_value = image:binary(eq,kind,image:int(1))
+  local tag = 19
+  case abi.parameter(target) when collectable() then tag = 10 end
+  const pointer = image:binary(eq,kind,image:int(tag))
+  return image:cast(zext,image:binary(55,nil_value,pointer),i32)
+end
+
 local function Flow:boxed_predicate(boxed: integer, target: types.Type, dynamic: boolean): integer
   const image = self.image
   case target
@@ -346,13 +358,8 @@ local function Flow:boxed_predicate(boxed: integer, target: types.Type, dynamic:
     case cmodel.normalized(ct)
     when c_bool() then
       return image:external("titan_test_c_bool", i32, {ptr, i32}, {boxed, image:int(flag(dynamic))})
-    when pointer() then
-      const kind = image:external("titan_value_kind",i32,{ptr},{boxed})
-      const nil_value = image:binary(eq,kind,image:int(1))
-      local tag = 19
-      case abi.parameter(target) when collectable() then tag = 10 end
-      const pointer = image:binary(eq,kind,image:int(tag))
-      return image:cast(zext,image:binary(55,nil_value,pointer),i32)
+    when pointer() then return self:boxed_pointer(boxed, target)
+    when array(_, count) then if not count then return self:boxed_pointer(boxed, target) end
     end
     const kind = lua_result_kind(target)
     if kind ~= 0 then

@@ -77,7 +77,10 @@ local function lua_compatible(ty: types.Type): boolean
   case ty
   when foreign(raw) then
     if lua_tag(raw, "TValue") or c_numeric(raw) then return true end
-    case cmodel.normalized(raw) when pointer() then return true end
+    case cmodel.normalized(raw)
+    when pointer() then return true
+    when array(_, count) then return count == nil
+    end
     return false
   when option(base) then return lua_compatible(base)
   else return true end

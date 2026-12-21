@@ -19,4 +19,12 @@ function test_views_convert_offset_capture_and_box(_: test.Context)
   test.assert(views.offset() == 3)
   test.assert(views.captured() == 4)
   test.assert(views.boxed() == 1)
+  test.assert(views.through_tvalue() == 2)
+end
+
+function test_values_test_as_views(_: test.Context)
+  test.assert(views.is_view(views.view_value()))
+  test.assert(views.is_view(nil))
+  test.assert(not views.is_view(42))
+  test.assert(not views.is_view("x"))
 end

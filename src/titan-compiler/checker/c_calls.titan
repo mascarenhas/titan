@@ -159,15 +159,13 @@ local function Frame:c_argument(arg: syntax.Expr, ty: cmodel.CType, context: str
   return self.state:c_actual(expr, ty, context)
 end
 
--- Preserve pre-promotion type evidence. Clang performs default promotions
--- for the destination, never the compiler host. An array argument still
--- decays to a pointer to its first element (C11 6.3.2.1).
 -- An array argument decays to a pointer to its first element (C11 6.3.2.1),
--- which is const when the array is read-only inline storage.
+-- which is const when the array is read-only inline storage. An uncounted
+-- view is a pointer: a const binding of one does not make its elements const.
 local function State:decayed(expr: Expression, storage: cmodel.CType): cmodel.CType
-  case cmodel.normalized(storage) when array(item) then
+  case cmodel.normalized(storage) when array(item, count) then
     case expr.ty when foreign() then
-      if self:c_storage_fault(expr, "") and not c_qualifiers(item) then
+      if (count ~= nil or self:flexible(expr) ~= nil) and self:c_storage_fault(expr, "") and not c_qualifiers(item) then
         return cmodel.CType.pointer(cmodel.CType.qualified(item, true, false))
       end
     end
@@ -176,6 +174,9 @@ local function State:decayed(expr: Expression, storage: cmodel.CType): cmodel.CT
   return storage
 end
 
+-- Preserve pre-promotion type evidence. Clang performs default promotions
+-- for the destination, never the compiler host. An array argument still
+-- decays to a pointer to its first element.
 local function State:variadic_type(expr: Expression, ty: types.Type, span: source.Span): cmodel.CType?
   case ty
   when foreign(raw) then return self:decayed(expr, raw)

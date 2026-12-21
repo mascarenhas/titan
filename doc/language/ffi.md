@@ -76,7 +76,7 @@ Here `bool` is C99 `_Bool`, and sizes, ranks, and signedness come from the confi
 | Object pointer `T *` | `foreign *T`, `foreign const *T` | Nullable; pointee must be a C type (never `foreign *integer`) |
 | Function pointer | `foreign function (P...): R`, or typedef | Nullable; already a pointer (`foreign *(function(...): ...)` is pointer-to-pointer); a written type is never variadic, so C variadic pointers come only from header typedefs |
 | Fixed array `T[N]` | Inferred via `foreign T.new_array(N)` | Positive literal/macro extent; no written `T[N]` syntax |
-| Uncounted array view | `foreign T[]` | Borrowed element pointer at local sinks or nominal fields; converts, tests as a `boolean`, and boxes as a `foreign *T` does |
+| Uncounted array view | `foreign T[]` | Borrowed element pointer at local sinks or nominal fields; converts, tests as a `boolean`, boxes, answers `is`, and passes through `foreign TValue` as a `foreign *T` does |
 | `struct S`, `union U` | `foreign S`, `foreign U` | Typedef name or file-scope tag; unrelated to Titan `union` |
 | GC-owned C object | `owned *T` | One zeroed GC-managed C `T`; `T` must be allocatable (not `void`, an incomplete aggregate, or an array typedef) |
 | GC-owned C array | `owned T[]` | Dynamically counted GC-managed array of C `T` |
