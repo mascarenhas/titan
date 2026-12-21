@@ -833,15 +833,6 @@ function test_macho_dsymutil_and_directory_link_certification(_: test.Context)
   test.assert(fs.read_file(path.join(dash_exe .. ".dSYM", "Contents/Resources/DWARF/-dash")) == "dwarf-./-dash-v2")
 end
 
-local function find_titanc(): string
-  const explicit? = os.getenv("TITAN_EXEC_TITANC")
-  if explicit and #explicit > 0 then return exec.titanc_bin() end
-  const sdk = proc.abi3_prefix()
-  const candidate = path.join(sdk, "bin", "titanc")
-  if fs.lstat(candidate) ~= nil then return candidate end
-  return exec.titanc_bin()
-end
-
 -- Item 99: missing destination parent directories are created only during
 -- Transaction:publish (never during plan_target/object/compile_c), rollback
 -- removes newly-created empty directories, and non-directory ancestors fail cleanly.
@@ -862,7 +853,6 @@ function test_deferred_stage_directories_and_clean_rollback(_: test.Context)
     case stage:object(view, set, nil, false)
     when ok() then else raise "deferred object stage failed" end
     test.assert(fs.lstat(path.join(out, "sub")) == nil, "plan_target eagerly created sub/ before publish")
-    stage:close()
   else raise "lock failed" end
   test.assert(fs.lstat(path.join(out, "sub")) == nil, "aborted build leaked empty sub/")
   const after_abort = fs.list(out)
@@ -876,7 +866,7 @@ function test_deferred_stage_directories_and_clean_rollback(_: test.Context)
   --    (b) failing build leaves no empty sub/ directory;
   --    (c) failing --c-source compile leaves no empty .native/ directory;
   --    (d) nested output beneath a regular file fails with NotDirectory.
-  const cli = find_titanc()
+  const cli = exec.titanc_bin()
   const cli_src = path.join(root, "cli-src")
   const cli_sys = path.join(root, "cli-sys")
   const cli_out = path.join(root, "cli-out")
