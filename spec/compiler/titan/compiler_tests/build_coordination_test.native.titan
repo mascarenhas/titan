@@ -830,3 +830,99 @@ function test_macho_dsymutil_and_directory_link_certification(_: test.Context)
   test.assert(strings.find(dash_log, "a1=-o\na2=./-dash.dSYM\na3=./-dash\n", 1, true) ~= nil, dash_log)
   test.assert(fs.read_file(path.join(dash_exe .. ".dSYM", "Contents/Resources/DWARF/-dash")) == "dwarf-./-dash-v2")
 end
+
+-- Item 99: stage directories are created only during Transaction:publish (never
+-- during plan_target/object), retire never creates missing directories, rollback
+-- removes newly-created empty directories, and non-directory ancestors fail cleanly.
+function test_deferred_stage_directories_and_clean_rollback(_: test.Context)
+  const root = make_temp("defer99")
+  defer rm_rf(root)
+  const tools = make_tools()
+  defer tools:close()
+  const view = types.InterfaceSnapshot("sub.mod", strings.rep("a", 32), {}, {}, {}, {}, {})
+
+  -- 1. Staging nested output creates no subdirectory; closing without publish leaves output clean.
+  const out = path.join(root, "out")
+  fs.mkdir(out)
+  case tools:lock(out, build.Product.objects(), active)
+  when ok(stage) then
+    const set = backend.ObjectSet(backend.ObjectFile("sub/deep/mod.o", "nested-bytes"), {})
+    case stage:object(view, set, nil, false)
+    when ok() then else raise "deferred object stage failed" end
+    test.assert(fs.lstat(path.join(out, "sub")) == nil, "plan_target eagerly created sub/ before publish")
+    stage:close()
+  else raise "lock failed" end
+  test.assert(fs.lstat(path.join(out, "sub")) == nil, "aborted build leaked empty sub/")
+  const after_abort = fs.list(out)
+  for i = 1, #after_abort do
+    test.assert(strings.sub(after_abort[i], 1, 13) ~= ".titan-stage-", "leaked staging dir: " .. after_abort[i])
+  end
+
+  -- 2. A failing --c-source compile leaves no empty .native/ directory in --output.
+  const c_out = path.join(root, "c-out")
+  fs.mkdir(c_out)
+  const bad_c = path.join(root, "bad.c")
+  fs.write_file(bad_c, "int bad_c(void) { return MISSING_IDENT; }\n")
+  const c_bin = path.join(root, "cbin")
+  fs.mkdir(c_bin)
+  const fail_cc = path.join(c_bin, "clang")
+  fs.write_file(fail_cc, "#!/bin/sh\nif [ \"$1\" = '--version' ]; then echo 'clang 23.1'; exit 0; fi\n" ..
+    "for a in \"$@\"; do if [ \"$a\" = '-E' ]; then out=''; prev=''; for x in \"$@\"; do " ..
+    "if [ \"$prev\" = '-o' ]; then out=\"$x\"; fi; prev=\"$x\"; done; : > \"$out\"; " ..
+    "prev=''; for x in \"$@\"; do if [ \"$prev\" = '-MF' ]; then printf 'titan-native: %s\\n' '" .. bad_c .. "' > \"$x\"; fi; prev=\"$x\"; done; " ..
+    "exit 0; fi; done\necho 'compile failed' >&2\nexit 1\n")
+  run_cmd("chmod", {"+x", fail_cc})
+  const c_pack = make_pack()
+  const c_tools = build.tools(c_pack, target.Toolchain(fail_cc, "", "", "", "", "", c_pack.build_key, nil), "", "")
+  defer c_tools:close()
+  case c_tools:lock(c_out, build.Product.objects(), active)
+  when ok(stage) then
+    defer stage:close()
+    case stage:compile_c({bad_c}, nil, false, false, active)
+    when failed() then
+    else raise "expected compile_c failure" end
+  else raise "c lock failed" end
+  test.assert(fs.lstat(path.join(c_out, ".native")) == nil, "failed compile_c leaked empty .native/")
+
+  -- 3. Mid-publish failure after installing into a newly-created nested directory removes it on rollback.
+  const rb_out = path.join(root, "rb-out")
+  fs.mkdir(rb_out)
+  fs.mkdir(path.join(rb_out, "block.o"))
+  case tools:lock(rb_out, build.Product.objects(), active)
+  when ok(stage) then
+    defer stage:close()
+    case stage:object(view, backend.ObjectSet(backend.ObjectFile("sub/deep/mod.o", "nested-bytes"), {}), nil, false)
+    when ok() then else raise "rollback first object failed" end
+    case stage:object(view, backend.ObjectSet(backend.ObjectFile("block.o", "blocked"), {}), nil, false)
+    when ok() then else raise "rollback second object failed" end
+    test.assert(fs.lstat(path.join(rb_out, "sub")) == nil, "sub/ existed before publish")
+    case stage:publish(active)
+    when failed(issues) then test.assert(issue_label(issues[1]) == "OutputKind", dump_issues(issues))
+    else raise "expected OutputKind when block.o is a directory" end
+  else raise "rollback lock failed" end
+  test.assert(fs.lstat(path.join(rb_out, "sub")) == nil, "rollback left empty sub/ behind")
+
+  -- 4. Existing regular-file ancestor still fails cleanly with NotDirectory.
+  const nd_out = path.join(root, "nd-out")
+  fs.mkdir(nd_out)
+  fs.write_file(path.join(nd_out, "reg"), "not a directory")
+  case tools:lock(nd_out, build.Product.objects(), active)
+  when ok(stage) then
+    defer stage:close()
+    case stage:object(view, backend.ObjectSet(backend.ObjectFile("reg/deep/mod.o", "bytes"), {}), nil, false)
+    when failed(issues) then test.assert(issue_label(issues[1]) == "NotDirectory", dump_issues(issues))
+    else raise "expected NotDirectory for regular-file ancestor" end
+  else raise "nd lock failed" end
+
+  -- 5. Clean publish creates nested directories and installs the object atomically.
+  case tools:lock(out, build.Product.objects(), active)
+  when ok(stage) then
+    defer stage:close()
+    case stage:object(view, backend.ObjectSet(backend.ObjectFile("sub/deep/mod.o", "nested-bytes"), {}), nil, false)
+    when ok() then else raise "clean object stage failed" end
+    test.assert(fs.lstat(path.join(out, "sub")) == nil, "sub/ existed before publish")
+    case stage:publish(active)
+    when ok() then else raise "clean publish failed" end
+  else raise "clean lock failed" end
+  test.assert(fs.read_file(path.join(out, "sub/deep/mod.o")) == "nested-bytes")
+end

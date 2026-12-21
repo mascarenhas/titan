@@ -431,7 +431,7 @@ local function Transaction:compile_c_one(files: resolver.Files, native_dir: stri
   token(stem_hash, canonical)
   const stem = path.join(native_dir, hex(stem_hash:finish()))
   const final_obj, final_cert, final_dep = stem .. ".o", stem .. ".cert", stem .. ".d"
-  const tmp = self:scratch(native_dir)
+  const tmp = self:scratch(self.root)
   const pre_i, pre_d = path.join(tmp, "out.i"), path.join(tmp, "out.d")
 
   const authored = take(files:read(canonical, file_limit))
@@ -581,7 +581,6 @@ function Transaction:compile_c(sources: const {string}, config: checker.ForeignC
     if #sources == 0 then return {} end
     const files = resolver.filesystem()
     const native_dir = path.join(self.root, ".native")
-    directory(native_dir)
     const prefix = c_compile_args(self.host.pack, self.host.tools, config)
     const tool? = resolve_tool(files, self.host.tools.clang, cancel,
                                is_wasm_format(self.host.pack.spec.object_format))

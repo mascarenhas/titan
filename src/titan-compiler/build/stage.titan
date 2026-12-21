@@ -117,6 +117,43 @@ catch
   if not current or current.kind ~= "directory" then raise end
 end
 
+local function existing_ancestor(name: string): string
+  local current = name
+  while true do
+    const info? = fs.stat(current)
+    if info then
+      if info.kind ~= "directory" then fail("NotDirectory", "expected output directory: " .. name) end
+      return current
+    end
+    const parent = raw_parent(current)
+    if parent == current then fail("NotDirectory", "expected output directory: " .. name) end
+    current = parent
+  end
+catch
+  if not (error is async.OperationError) then raise end
+  if (error as async.OperationError).name == "ENOTDIR" then
+    fail("NotDirectory", "expected output directory: " .. name)
+  end
+  raise
+end
+
+local function ensure_directory(name: string, created: {string})
+  const info? = fs.stat(name)
+  if info then
+    if info.kind ~= "directory" then fail("NotDirectory", "expected output directory: " .. name) end
+    return
+  end
+  const parent = raw_parent(name)
+  if parent ~= name then ensure_directory(parent, created) end
+  fs.mkdir(name)
+  created[#created + 1] = name
+catch
+  if not (error is async.OperationError) then raise end
+  if (error as async.OperationError).name ~= "EEXIST" then raise end
+  const current? = fs.stat(name)
+  if not current or current.kind ~= "directory" then raise end
+end
+
 local function guarded<|T|>(phase: diagnostic.Stage, filename: string?, action: function(): T): diagnostic.Result<|T|>
   return diagnostic.Result.ok(action())
 catch
@@ -167,6 +204,7 @@ local record Transaction
   const release: function()
   const lock_ids: {string: boolean}
   const temporary: {string}
+  const created_dirs: {string}
   const pending: {Pending}
   const outputs: {string}
   const taken: {string: boolean}
@@ -266,7 +304,7 @@ function Host:lock(output: string, product: Product, cancel: diagnostic.Cancel):
     end
     for i = 1, #domains do target_marker(domains[i], self.pack.spec.source_label, i == 1) end
     checkpoint(cancel)
-    const tx = Transaction(self, root, cancel, release, lock_ids, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
+    const tx = Transaction(self, root, cancel, release, lock_ids, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
                            LinkCertState(nil, nil, nil, false), {}, {}, nil, false, false)
     committed = true
     return tx
@@ -429,9 +467,8 @@ local function Transaction:plan_target(final: string, is_dir: boolean?): (string
   self.taken[canon] = true
   self.taken_list[#self.taken_list + 1] = canon
   if is_dir == true then self.taken_dirs[#self.taken_dirs + 1] = canon end
-  const dir = self:scratch(parent_raw)
-  const parent_real = try_realpath(parent_raw) or path.normalize(parent_raw)
-  return dir, path.join(parent_real, leaf)
+  const dir = self:scratch(existing_ancestor(parent_raw))
+  return dir, path.join(canonical_output(parent_raw), leaf)
 end
 
 local function Transaction:reserve(final: string): string
@@ -477,6 +514,14 @@ local function remove_tree(dir: string)
   fs.rmdir(dir)
 end
 
+local function try_rmdir(dir: string)
+  fs.rmdir(dir)
+catch
+  if not (error is async.OperationError) then raise end
+  const name = (error as async.OperationError).name
+  if name ~= "ENOENT" and name ~= "ENOTEMPTY" then raise end
+end
+
 local function Transaction:rollback()
   for i = #self.pending, 1, -1 do
     const item = self.pending[i]
@@ -485,6 +530,9 @@ local function Transaction:rollback()
       item.installed = false
     end
     if item.saved then fs.rename(item.backup, item.final); item.saved = false end
+  end
+  for i = #self.created_dirs, 1, -1 do
+    try_rmdir(self.created_dirs[i])
   end
 end
 
@@ -556,6 +604,7 @@ function Transaction:publish(cancel: diagnostic.Cancel): diagnostic.Result<|cons
       end
       const staged? = item.staged
       if staged then
+        ensure_directory(raw_parent(item.final), self.created_dirs)
         fs.rename(staged, item.final)
         item.installed = true
       end
