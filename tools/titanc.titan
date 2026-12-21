@@ -631,8 +631,23 @@ local function inputs(config: Options, pack: target.TargetPack, files: resolver.
   for i = 1, #config.binaries do binaries[#binaries + 1] = config.binaries[i] end
   -- Match titan_path.c: a present empty TITAN_PATH_0_7 overrides TITAN_PATH
   -- and yields an empty search list rather than falling back to defaults.
-  local custom? = os.getenv("TITAN_PATH_0_7")
-  if custom == nil then custom = os.getenv("TITAN_PATH") end
+  -- On Windows, titanc.exe isolates TITAN_PATH_0_7 so titanc-driver.exe always
+  -- loads its own sibling DLLs, forwarding the caller's value here.
+  local custom: string? = nil
+  local handoff_used = false
+  if path.separator == "\\" then
+    const handoff? = os.getenv("TITAN_DRIVER_CALLER_PATH")
+    if handoff == "unset" then
+      handoff_used = true
+    elseif handoff ~= nil and strings.sub(handoff, 1, 4) == "set:" then
+      custom = strings.sub(handoff, 5)
+      handoff_used = true
+    end
+  end
+  if not handoff_used then
+    custom = os.getenv("TITAN_PATH_0_7")
+    if custom == nil then custom = os.getenv("TITAN_PATH") end
+  end
   if custom ~= nil then
     if #custom > 0 then
       const fallback = browser and "" or (".;" .. path.join(root, "lib", "titan", "0.7"))

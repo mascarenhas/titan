@@ -279,7 +279,14 @@ When `build.Product` is `Product.program(path, static_link)` (or
   on compiled archives/shared libraries (used by `scripts/titan_install.lua`).
 
 `tools/titanc_start.c` handles `--print-root` directly before invoking
-`bin/titanc-driver`.
+`bin/titanc-driver`. On Windows, because `bin/titanc-driver.exe` dynamically
+links its sibling `..\lib\titan\0.7\{titan,titan-compiler}.dll`, the launcher
+records the caller's `TITAN_PATH_0_7` (or `TITAN_PATH`) in
+`TITAN_DRIVER_CALLER_PATH` (`"unset"` or `"set:<value>"`, preserving
+present-empty `""` without leaking stale ancestor values) and overrides
+`TITAN_PATH_0_7` to `!\..\lib\titan\0.7` before spawning `titanc-driver.exe`;
+`tools/titanc.titan` decodes `TITAN_DRIVER_CALLER_PATH` on Windows (falling
+back to `TITAN_PATH_0_7` / `TITAN_PATH` on direct driver invocations).
 
 ### Progress reporting
 
@@ -397,6 +404,7 @@ requires regenerating `target.tpk` and rebuilding all providers.
 | `TITAN_ROOT` | `titan_path.c`, `titanc` | Override installed SDK root (`<root>/lib/titan/0.7`, `libexec/titan/0.7`). |
 | `TITAN_PATH_0_7` | `titan_path.c`, `titanc.titan` | Semicolon-separated compiled provider search path (checked before `TITAN_PATH`; empty overrides fallback). |
 | `TITAN_PATH` | `titan_path.c`, `titanc.titan` | Fallback compiled provider search path when `TITAN_PATH_0_7` is unset. |
+| `TITAN_DRIVER_CALLER_PATH` | `titanc_start.c`, `titanc.titan` | Internal Windows launcher handoff (`"unset"` or `"set:<value>"`) preserving the caller's `TITAN_PATH_0_7`/`TITAN_PATH` while isolating `titanc-driver.exe`'s own DLL load path. |
 | `TITANC` | `titan_path.c` | Single program name or path queried with `--print-root` when `TITAN_ROOT` is unset. |
 | `TITAN_TARGET` | `titanc.titan` | Default target when `-T` / `--target` is omitted. |
 | `TITAN_TARGET_PACK` | `titanc.titan` | Explicit `target.tpk` manifest path (overridden by `--pack` / `--target-pack`). |

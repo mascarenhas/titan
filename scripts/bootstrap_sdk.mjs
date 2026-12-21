@@ -640,6 +640,16 @@ end\n`;
       put(join(root, 'diagnostics', mode, 'strict.stderr'), strict);
       put(join(root, 'diagnostics', mode, 'provider.stderr'), trace);
     }
+    if (stage.windows) {
+      // Verify titanc.exe isolates TITAN_PATH_0_7 for titanc-driver.exe while
+      // forwarding the caller's exact setting (including present-empty "") to titanc.titan.
+      runNative(tool, ['-q', '--lint', '-t', '.', '--binary-root', sdk, 'main'],
+        {cwd: app, env: {...env, TITAN_PATH_0_7: emptyPath}});
+      const emptyLint = runNative(tool, ['-q', '--lint', '-t', '.', 'main'],
+        {cwd: app, env: {...env, TITAN_PATH_0_7: '', TITAN_PATH: sdk}}, 1).stderr;
+      assert.match(emptyLint, /titan-compiler\.sha256/);
+      assert.doesNotMatch(emptyLint, /cannot load module 'titan\.dll'/);
+    }
   }
 }
 

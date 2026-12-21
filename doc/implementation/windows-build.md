@@ -659,7 +659,12 @@ it in the rock manifest's `bin` table and deploys it as an ordinary program;
 there is no `bin/titanc.bat` and no extensionless `bin/titanc`. The unchanged
 compiled driver is installed as `bin/titanc.exe` + `bin/titanc-driver.exe`
 alongside `libexec/titan/0.7/{llvm-worker.exe,query.exe}`, which `luarocks remove` deletes with
-the rest of the compiler. `scripts/abi3.mk`, `Makefile.win`, and
+the rest of the compiler. Before starting the dynamically linked
+`bin/titanc-driver.exe`, `tools/titanc_start.c` records the caller's
+`TITAN_PATH_0_7` (or `TITAN_PATH`) in `TITAN_DRIVER_CALLER_PATH` (`"unset"` or
+`"set:<value>"`) and sets `TITAN_PATH_0_7` to `!\..\lib\titan\0.7` so custom
+target paths (such as `lib/titan-browser/0.7` or present-empty `""`) never
+prevent the driver from loading its own sibling DLLs. `scripts/abi3.mk`, `Makefile.win`, and
 `scripts/titan_install.lua` install and publish `bin/titanc.exe`,
 `bin/titanc-driver.exe`, `libexec/titan/0.7/{llvm-worker.exe,query.exe}`, and
 the Windows `target.tpk` packs. LuaRocks 3.13's Windows deployment also writes an

@@ -3,6 +3,7 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <stdint.h>
 #include <wchar.h>
 #else
 #include <unistd.h>
@@ -29,6 +30,111 @@ static int driver_path(lua_State *L) {
 }
 
 #ifdef _WIN32
+#define TITAN_WIDEN_IMPL(s) L##s
+#define TITAN_WIDEN(s) TITAN_WIDEN_IMPL(s)
+#define TITAN_WIN_VERSIONED_PATH_VAR \
+    TITAN_WIDEN(TITAN_PATH_VAR) TITAN_WIDEN(TITAN_LIBRARY_VERSION_SUFFIX)
+#define TITAN_WIN_PLAIN_PATH_VAR TITAN_WIDEN(TITAN_PATH_VAR)
+#define TITAN_WIN_CALLER_PATH_VAR L"TITAN_DRIVER_CALLER_PATH"
+#define TITAN_WIN_DRIVER_PATH \
+    L"!\\..\\lib\\titan\\" TITAN_WIDEN(TITAN_LIBRARY_VERSION)
+
+/* Returns 1 with malloc'd *out (possibly empty), 0 if absent, -1 on error. */
+static int read_win_env(const wchar_t *name, wchar_t **out) {
+    DWORD capacity, length;
+    *out = NULL;
+    SetLastError(ERROR_SUCCESS);
+    capacity = GetEnvironmentVariableW(name, NULL, 0);
+    if (capacity == 0) {
+        DWORD error = GetLastError();
+        if (error == ERROR_ENVVAR_NOT_FOUND) return 0;
+        if (error == ERROR_SUCCESS) {
+            *out = _wcsdup(L"");
+            if (!*out) {
+                fputs("titanc: out of memory reading environment\n", stderr);
+                return -1;
+            }
+            return 1;
+        }
+        fprintf(stderr, "titanc: cannot read environment (Windows error %lu)\n", error);
+        return -1;
+    }
+    for (;;) {
+        wchar_t *buf = malloc((size_t)capacity * sizeof(*buf));
+        if (!buf) {
+            fputs("titanc: out of memory reading environment\n", stderr);
+            return -1;
+        }
+        SetLastError(ERROR_SUCCESS);
+        length = GetEnvironmentVariableW(name, buf, capacity);
+        if (length == 0) {
+            DWORD error = GetLastError();
+            if (error == ERROR_ENVVAR_NOT_FOUND) {
+                free(buf);
+                return 0;
+            }
+            if (error == ERROR_SUCCESS) {
+                buf[0] = L'\0';
+                *out = buf;
+                return 1;
+            }
+            free(buf);
+            fprintf(stderr, "titanc: cannot read environment (Windows error %lu)\n", error);
+            return -1;
+        }
+        if (length < capacity) {
+            *out = buf;
+            return 1;
+        }
+        free(buf);
+        capacity = length;
+    }
+}
+
+/* Windows titanc-driver.exe dynamically links sibling titan/titan-compiler DLLs.
+ * Record the caller's effective TITAN_PATH_0_7 / TITAN_PATH (distinguishing
+ * unset from present-empty) and isolate TITAN_PATH_0_7 to the driver's own SDK. */
+static int isolate_driver_path(void) {
+    wchar_t *caller = NULL;
+    int status = read_win_env(TITAN_WIN_VERSIONED_PATH_VAR, &caller);
+    if (status == 0) status = read_win_env(TITAN_WIN_PLAIN_PATH_VAR, &caller);
+    if (status < 0) return 0;
+    int ok = 0;
+    DWORD error = ERROR_SUCCESS;
+    if (status == 0) {
+        ok = SetEnvironmentVariableW(TITAN_WIN_CALLER_PATH_VAR, L"unset") != 0;
+        if (!ok) error = GetLastError();
+    } else {
+        size_t len = wcslen(caller);
+        if (len > SIZE_MAX / sizeof(wchar_t) - 5) {
+            fputs("titanc: environment value is too large\n", stderr);
+            free(caller);
+            return 0;
+        }
+        wchar_t *tagged = malloc((4 + len + 1) * sizeof(*tagged));
+        if (!tagged) {
+            fputs("titanc: out of memory preparing driver environment\n", stderr);
+            free(caller);
+            return 0;
+        }
+        wmemcpy(tagged, L"set:", 4);
+        wmemcpy(tagged + 4, caller, len + 1);
+        ok = SetEnvironmentVariableW(TITAN_WIN_CALLER_PATH_VAR, tagged) != 0;
+        if (!ok) error = GetLastError();
+        free(tagged);
+        free(caller);
+    }
+    if (!ok) {
+        fprintf(stderr, "titanc: cannot record caller Titan path (Windows error %lu)\n", error);
+        return 0;
+    }
+    if (!SetEnvironmentVariableW(TITAN_WIN_VERSIONED_PATH_VAR, TITAN_WIN_DRIVER_PATH)) {
+        fprintf(stderr, "titanc: cannot isolate driver Titan path (Windows error %lu)\n", GetLastError());
+        return 0;
+    }
+    return 1;
+}
+
 static int forward(const char *driver) {
     int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, driver, -1, NULL, 0);
     wchar_t *program = size > 0 ? malloc((size_t)size * sizeof(*program)) : NULL;
@@ -39,6 +145,8 @@ static int forward(const char *driver) {
     if (!command || !program ||
         !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, driver, -1, program, size)) {
         fputs("titanc: cannot prepare the driver command line\n", stderr);
+    } else if (!isolate_driver_path()) {
+        /* Diagnostic already printed. */
     } else if (!CreateProcessW(program, command, NULL, NULL, TRUE, 0, NULL, NULL, &startup, &child)) {
         fprintf(stderr, "titanc: cannot start '%s' (Windows error %lu)\n", driver, GetLastError());
     } else {
