@@ -84,22 +84,22 @@ Windows output layout and limits:
 | Build kind | Outputs under `-o out` |
 | --- | --- |
 | Library (`titanc -o out a.b`) | Single DLL provider `out/a/b.dll` (no `.a` provider; `--static` is unsupported; external installed-source dependencies are checked without being embedded). |
-| Standalone or `--test` program | Launcher `out/bin/<logical-module>.exe` + application DLL `out/lib/titan/0.7/<module>.dll` (which carries app-owned modules, including any dependencies compiled from source for prebuilt library DLLs, while external compiled DLLs selected for those obligations load lazily through the application so every loaded DLL shares one initialized instance without changing process-wide DLL search order). |
-| Program with `--exe PATH` | Launcher at `PATH` (`.exe` appended if missing); provider stays at `out/lib/titan/0.7/<module>.dll` on the same volume (named after the logical root module, not the `--exe` basename). |
+| Standalone or `--test` program | Single executable `out/bin/<logical-module>.exe` (folder roots add `__main`), with all app-owned source modules (including dependencies compiled from installed source for prebuilt library DLLs) linked directly into the `.exe`—no per-app `.dll` is emitted. External compiled library DLLs (such as `titan.dll` and installed third-party `.dll` providers) load lazily along the runtime Titan path. |
+| Program with `--exe PATH` | Single executable at `PATH` (`.exe` appended case-insensitively if missing); no companion application DLL is created. |
 
 - **Deployment:** Ship `lua55.dll` and native dependency DLLs—including the
   two OpenSSL runtime DLLs installed in your SDK's `bin/` directory (for
   example `libcrypto-4-x64.dll`/`libssl-4-x64.dll` for MSYS2 OpenSSL 4 and
   `OPENSSL_MODE=bundled`, or `libcrypto-3-x64.dll`/`libssl-3-x64.dll` for
-  OpenSSL 3)—in `bin/` beside executables, and Titan provider
-  DLLs (including `titan.dll`) in `lib/titan/0.7/` next to `bin/` (matched by
-  the default runtime [Titan path](toolchain.md#the-titan-path),
-  `!;!/../lib/titan/0.7`). During development, the SDK fallback runs
-  `titanc.exe` (or `TITANC`) resolved from `PATH` only, never the current
-  directory.
-- **Two test binaries in one `-o`:** A test executable's provider DLL is named
-  after its first root, so test binaries sharing a first root need separate
-  `-o` directories if both must stay current.
+  OpenSSL 3)—in `bin/` beside executables, and external Titan library DLLs
+  (including `titan.dll` and any third-party library `.dll` providers) in
+  `lib/titan/0.7/` next to `bin/` (matched by the default runtime
+  [Titan path](toolchain.md#the-titan-path), `!;!/../lib/titan/0.7`). During
+  development, the SDK fallback runs `titanc.exe` (or `TITANC`) resolved from
+  `PATH` only, never the current directory.
+- **Two test binaries in one `-o`:** Because Windows test builds link a single
+  `.exe` with no per-app provider DLL, test binaries sharing a first root can
+  share one `-o` directory when given distinct `--exe` paths.
 - **Staging directories:** Interrupted links may leave a sibling
   `<file>.stage.tmp.<suffix>` directory; the next link removes it automatically
   unless it contains a build input or tool.

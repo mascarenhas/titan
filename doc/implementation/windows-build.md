@@ -346,112 +346,47 @@ canonical identity, callback lifetime, Unicode paths, dependency resolution
 from the executable directory and `PATH`, and PE imports without additional
 toolchain runtime DLLs.
 
-## Windows application launchers
+## Windows application executables
 
-The Windows program link produces a Titan application DLL plus a small console
-EXE. The DLL receives all app-owned source modules (including source-only
-dependencies materialized for prebuilt library DLLs) and native payload; the
-EXE links only its entrypoint, manifest resource, embedded Titan runtime, and
-the controlled Lua import library. Neither output links a Titan module import
-library. The SDK runtime archive is `libtitan.a`; Windows links the matching
-`lib/liblua55.a` plus the separate SDK `lib/libbacktrace.a` for PE/COFF source
-attribution, omits Unix `dl` and `m`, and selects static unwind linkage with
-`-static-libgcc` so no additional toolchain runtime DLL is needed.
+In Titan 0.7.0 (ABI 3), Windows standalone and `--test` builds link a **single
+console `.exe`**—there is no companion per-app provider DLL. All app-owned
+source objects (including dependencies compiled from installed source for
+prebuilt library DLLs), `--c-source` and `-X` payloads, the synthetic
+`titan.launcher` object (`src/titan-compiler/llvm/launcher.titan`, carrying the
+sorted `titan_linked_entries` catalog and `titan_module_preload` entries), and
+the target pack's runtime archives (`lib/titan/0.7/lib/titan-runtime.a`,
+`lib/titan/0.7/lib/libbacktrace.a`, and the controlled Lua import library) link
+directly into that `.exe` with `-Wl,--gc-sections` (`build/link.titan`
+`Transaction:program` and `build/host.native.titan`). External compiled library
+DLLs (such as `titan.dll` and installed third-party library `.dll` providers)
+load lazily at runtime along `TITAN_PATH_0_7` / `!;!/../lib/titan/0.7`.
 
-Without `--exe`, `driver.windows_program_paths` derives
-`bin/<logical-module>.exe` and `lib/titan/0.7/<logical/module>.dll` under the
-selected `--output` root (or the current directory when `--output` is omitted).
-With `--exe PATH`, `PATH` is an exact executable destination relative to the
-invocation working directory (with `.exe` appended case-insensitively when
-absent), while the companion provider DLL stays at
-`<output>/lib/titan/0.7/<logical/module>.dll`. The driver
-computes `relative_provider` as the path from `<exe-dir>/../lib/titan/0.7` to
-that provider DLL and rejects destinations on a different volume (`--exe
-'<exe>' is on another volume than its provider '<provider>'`). For tests, the
-first requested logical root (`requested_modules[1]`) owns the provider path and
-default launcher name, while the embedded entry identity is the generated test
-runner (`titan.test.runner`). `driver.windows_launcher_name` validates the
-launcher basename—the logical module name by default, or the `--exe`
-basename—rejecting directory separators, alternate streams, control
-characters, reserved DOS device names (including `COM¹`/`²`/`³` and
-`LPT¹`/`²`/`³`), invalid UTF-8, trailing dots/spaces, and components exceeding
-255 UTF-16 code units, with `--exe`-prefixed diagnostics. The CLI rejects
-`--exe` for `--compile-only` and library-only invocations, and locks both the
-output root and `dirname(--exe)`.
-Program output preflight includes the provider, `.def`, manifest, resource
-source, and compiled resource.
+- **Default and `--exe` paths (`build/plan.titan`, `build/link.titan`,
+  `build/link_cert.native.titan`):** Without `--exe`, `Job:product()` derives
+  `<output>/bin/<owner>[__main].exe` (for `--test`, `owner` is the first
+  requested root `self.roots[1]`; for `--coverage`, `coverage_target`). With
+  `--exe PATH`, `PATH` is resolved relative to the invocation working directory
+  and `.exe` is appended case-insensitively when absent. Both the output root
+  and `dirname(--exe)` are locked; `--static` is rejected on COFF targets with
+  `StaticTarget` (`Windows does not support static providers`).
+- **Library DLL exports (`build/link.titan:Transaction:coff_exports_def`,
+  `build/host.native.titan`):** Library builds (`Transaction:library`) emit a
+  single `<output>/<common-prefix>.dll` with `-Wl,--exclude-all-symbols,--no-insert-timestamp`
+  and a generated `provider.def` listing only each carried module's protocol
+  symbols (`<stem>_{_abi,_abi_value,_types,_layouts,_runtime,_init,_symbols}`),
+  `luaopen_<stem>`, and public `raw` foreign entries. The support module
+  `lib/lua/5.5/titan.dll` is linked separately exporting only `luaopen_titan`.
+- **Staging and certification (`build/stage.titan`,
+  `build/link_cert.native.titan`):** Both single-EXE program builds and
+  single-DLL library builds stage into exclusive `.titan-stage-*` directories
+  (preserving `.exe`/`.dll` suffixes on staged outputs so MinGW Clang never
+  appends an extra `.exe` under `-shared`), audit library DLLs via
+  `objects.check_provider`, and record exact expected outputs (`expected_outputs`
+  lists only the `.exe` for Windows programs and only the `.dll` for Windows
+  libraries) in `<output>/.titan-links/` (`TLC\1`).
 
-PE links disable automatic exports. `driver.windows_provider_exports` writes a
-producer-owned `.def` from every logical module physically carried into the
-DLL: `_abi_value`, `_abi`, `_types`, `_layouts`, `_compatibility`, `_init`, and
-`luaopen_*`, plus public raw foreign entries recovered from module interfaces
-and—for modules whose `object_metadata.source_requirements` or
-`object_metadata.dynamic_providers` is non-nil (collected per module by
-`windows_link_interfaces`)—`<mangled>_source_requirements` and
-`<mangled>_dynamic_providers`, respectively. The list depends only on logical
-module names, their interfaces, and those optional object-record metadata
-fields, which only part 0 of a split module carries. Part objects and
-module-private symbols never enter the `.def`, and `-Wl,--exclude-all-symbols`
-keeps them unexported.
-Hidden raw-address binding slots are never exported; canonical descriptor
-callbacks resolve later native function and slot addresses, and collision
-inventories are not export inventories. The support module `titan.dll` is
-linked separately with `-Wl,--exclude-all-symbols`, and its explicitly
-`__declspec(dllexport)` `luaopen_titan` is its only export. Missing module inventories fail
-before an existing output is removed. Private `.def` files are removed after
-link success or failure. Private archive-validation DLLs receive the same
-complete inventory, and fresh-process validation checks the plain-C ABI before
-invoking Lua metadata. Windows CLI invocations reject `--static` and selected
-Titan archive providers, so all logical Titan modules use DLL providers. The
-internal standalone link helper keeps defensive archive metadata checks, but
-that is not a supported Windows static-provider mode.
-
-The entrypoint (`driver.entrypoint_contents`, passed `context = options.context`
-from `compile_windows_program`) embeds the logical identity and
-`relative_provider`, never an EXE basename. Its Windows-only `package.preload`
-callback resolves that provider relative to `<exe-dir>/../lib/titan/0.7`,
-checks the native ABI, and invokes its exact Lua opener inside the protected
-entrypoint. When `context.application_source_requirements` is non-nil,
-`perf.linked_module_catalog(modules, options.provider)` emits a sorted
-`TitanLinkedModule` array with `NULL` resolver pointers and per-row `provider`
-paths—the companion application provider DLL for in-image source modules (never
-the launcher EXE basename) and the selected external relative DLL path
-(standalone or canonical prefix bundle) for external required DLLs—installed
-into `LUA_REGISTRYINDEX[TITAN_LINKED_MODULES_KEY]` in `pmain` before
-`require("$MODNAME")` ([The linked provider
-set](codegen-overview.md#the-linked-provider-set)). `titan_path_find_linked_module`
-opens `entry->provider` via `loadlib`, so a loaded library DLL resolves the
-selected module's already-exported `_abi_value`, `_compatibility`, and `_init`
-entries and then switches to the initialized canonical in-memory
-resolver—without passing hidden resolver pointers across the PE boundary,
-adding general exports to the application DLL, or altering process-wide DLL
-search order. Argument
-reconstruction, bootstrap hook selection, error handling, Lua-state closure,
-and exit status are shared with Unix; see [Linking a standalone
-program](driver.md#linking-a-standalone-program).
-`llvm-rc` (or the parsed `RC` command) embeds an `asInvoker`, UTF-8,
-long-path-aware manifest; no machine setting or global DLL search path changes.
-The manifest, resource source, and compiled resource are named after the
-generated entrypoint C file (`<entrypoint>.c.manifest`, `.c.rc`, and `.c.res`,
-among the paths returned by `driver.windows_program_auxiliary_paths`; coverage
-builds also emit `<entrypoint>__coverage_dump.c` and `.o` for the provider DLL)
-and live beside it under `<output>/.titan-links/<key>/synthetic/` on certified
-CLI builds (or at the mapped entrypoint stem for direct `driver.compile_program`
-callers).
-
-`compile_windows_program` stages the provider DLL and launcher EXE in sibling
-`<final-basename>.stage.tmp.<unique>` directories beside their destinations,
-then commits both images as one recoverable set through
-`windows_publication.publish_program` ([Windows DLL
-publication](#windows-dll-publication)). The staged provider is validated in a
-fresh child Lua process, the same controlled runner the library branch uses,
-which runs the unchanged `validate_library_image` checks (ABI acceptance,
-type and layout decoding, and resolution of each logical module's init and
-`luaopen_*` entries without calling them). The coordinator never maps the
-staged DLL itself, so no process-lifetime loader handle can pin the stage.
-
-Windows launcher behavior (PE protocol exports, allowed imports, separate Titan
-dependencies, Unicode arguments, default/overridden/renamed launchers,
+Windows executable and library behavior (PE exports, allowed imports, separate
+Titan library DLL dependencies, Unicode arguments, default and `--exe` outputs,
 bootstrap opt-out, and incompatible-provider rejection) is verified directly on
 Windows by the ABI 3 compiler and stdlib suites (`compiler-test` and
 `titan-stdlib-test`).
@@ -713,7 +648,8 @@ Build and native test helpers run `bin/titanc.exe` directly. Relocation,
 `spec/compiler/titan/compiler_tests/installer_test.native.titan`.
 
 `scripts/abi3_base.mjs` and `scripts/bootstrap_sdk.mjs` (invoked by
-`Makefile.win` via `scripts/abi3.mk`) build `libtitan.a`, the ABI 3 runtime
+`Makefile.win` via `scripts/abi3.mk`) build `lib/titan/0.7/lib/titan-runtime.a`,
+the ABI 3 runtime
 objects (`titan.o`, `minicoro.o`, `titan_path.o`, `ltitanlib.o`, `abi3_entry.o`,
 `abi3_values.o`, `abi3_codecs.o`), the `lib/lua/5.5/titan.dll` support module
 (exporting `luaopen_titan`), the host bridge binaries
@@ -837,27 +773,18 @@ exits does `driver.publish_windows_provider(staged, destination,
 before_commit)` publish the DLL. Unix uses the paired archive/DSO path in
 [Publication and installation](static-compiled-modules.md#publication-and-installation).
 
-`src/titan-compiler/build/stage.titan` has no native-loader
-dependency; its caller supplies native filesystem operations. `publish`
-takes `{ source, destination }` entries, prepares destination-local copies,
-copies predecessor bytes into sibling backups, invokes any `before_commit`
-hook (used by `titanc` to invalidate `<output>/.titan-links/<key>/record`
-before the first public mutation), and commits the entries in caller order,
-the commit point last. The library branch publishes exactly one entry, the
-provider DLL. `publish_program` applies the same
-recoverable transaction to a standalone or test `{ provider, executable }`
-pair (even when `--exe` places the launcher outside `--output`), committing
-the provider DLL and then the launcher EXE. Neither path
-moves an existing DLL or EXE aside: Windows can rename a mapped image but then
-refuse its deletion. Replacing the still-existing mapped image fails before
-changing its public pathname; caught failures restore only already committed
-files in reverse order. Failed restoration keeps its backup and reports the
-path's error. This is byte recovery, not metadata preservation, process-crash
-atomicity, or protection against concurrent publishers.
+`src/titan-compiler/build/stage.titan` stages each final artifact into a
+destination-local `.titan-stage-*` directory (`reserve`), validates library
+providers via `objects.check_provider` before publication, and commits the
+staged output into place (one `.dll` for Windows libraries, one `.exe` for
+Windows standalone and `--test` programs) while holding the output locks.
+Replacing a mapped DLL or EXE that another process still holds open fails
+cleanly before replacing its final pathname; leftover `.titan-stage-*`
+directories are retired on the next linking invocation while the output locks
+are held.
 
-After publication, both program staging directories (or the library's) are
-removed by one strategy-backed recursive helper that does not follow links and
-reports the exact path that failed. A cleanup failure after a successful
+After publication, the staging directory is removed without following links,
+reporting the exact path on failure. A cleanup failure after a successful
 publication is reported as such: the public images stay committed and are not
 rolled back, but the invocation fails and records no final-link certificate.
 A failed validation or publication keeps its own diagnostic and also reports

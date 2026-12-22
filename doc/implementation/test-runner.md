@@ -213,8 +213,8 @@ or entrypoint. Unless `--exe PATH` overrides the destination, the first root
 (`requested_modules[1]` — the first explicit root, or the bytewise-first
 discovered root when no explicit root is given) owns the default executable
 path (`program_output`, including the folder `__main` convention, or
-`<output>/bin/<logical>.exe` and `<output>/lib/titan/0.7/<logical/module>.dll`
-on Windows). Input application mains do not participate in main selection under
+`<output>/bin/<logical>[__main].exe` on Windows—a single `.exe` with no per-app
+provider DLL). Input application mains do not participate in main selection under
 `--test`. See [output-directory routing](output-directory.md).
 
 `-c --test` (with or without `--test-dir`) certifies or compiles the source

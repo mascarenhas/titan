@@ -63,33 +63,28 @@ Final providers keep common-prefix naming below the output root; library mode
 writes no Lua loader files, and a [browser](browser-target.md) library writes
 only `<provider>.a`. Without `--exe`, Unix programs
 and test runners use mapped `program_output` stems below the output root,
-browser programs and tests write `<stem>.mjs` and `<stem>.wasm` from the same
-stems (an explicit browser `--exe` must end in `.mjs` and names the `.wasm`
-beside it), and Windows programs use `<output>/bin/<logical>.exe` and
-`<output>/lib/titan/0.7/<logical/module>.dll`.
+browser programs and tests write `<stem>.mjs`, `<stem>.wasm`,
+`<stem>.wasm.trace.gz`, and `<stem>.wasm.map` from the same stems (an explicit
+browser `--exe` must end in `.mjs` and names its sibling assets beside it), and
+Windows programs and tests emit a single executable at
+`<output>/bin/<logical>[__main].exe` (`build/plan.titan`, `build/link.titan`,
+and `build/link_cert.native.titan`—no per-app DLL).
 With `--exe PATH`, `PATH` is resolved relative to the invocation working
 directory rather than `--output`: on Unix the executable (and Darwin `.dSYM`
-bundle) is written at `PATH`, while on Windows the launcher (`.exe` appended if
-absent) is written at `PATH`, the companion provider DLL stays at
-`<output>/lib/titan/0.7/<logical/module>.dll`, and the launcher embeds the
-relative path from `<exe-dir>/../lib/titan/0.7` to that provider DLL (requiring
-both paths to share a volume). Output routing never changes the source or
-binary search paths.
+bundle) is written at `PATH`, and on Windows the single executable (`.exe`
+appended case-insensitively if absent) is written directly at `PATH` with all
+app-owned modules linked in. Output routing never changes the source or binary
+search paths.
 
-## Headers, temporary files, and coverage
+## Temporary files, locks, and coverage
 
-Generated FFI and foreign-function headers follow `native_output`. Checking FFI
-bundles and compiler-owned temporary files (diagnostics, child notifications,
-native validation) are created under the output root: the resolver context wraps
-`io:tmpname` into `<output_root>/.titan-temporary-*`, and `driver.OUTPUT_ROOT`
-places the compile-log temporaries. Both keep their normal cleanup. Before
-dispatching a worker for a module miss, the coordinator unlinks the old primary
-`<stem>.o` and its recorded part objects (`driver.invalidate_source_object`);
-the worker compiles object parts into unique sibling temporaries and the
-coordinator renames non-primary parts before renaming `<stem>.o` last. Provider
-and archive publication stages sit beside their mapped final paths. The C probe
-cache keeps its own storage root, separate for the browser target
-([Probe-cache isolation](browser-target.md#probe-cache-isolation)).
+Titan 0.7.0 emits no on-disk `.ffi.h` or `.titan.h` headers. Per-invocation
+scratch directories (response files, `.def` export lists, staged link outputs,
+and synthetic launcher/runner objects) are created under the output domain via
+`build/stage.titan` (`.titan-stage-*`) and removed on completion or failure.
+Compiled module objects (`<stem>.o`, plus `.coverage/` siblings under
+`--coverage`) are written atomically from unique temporary files beside their
+mapped final destinations.
 
 `titanc` locks `--output`, or without `--output` every authored `--tree` source
 root plus the working directory (never the read-only implicit SDK fallback
@@ -108,16 +103,10 @@ source root when `--output` is omitted), `titanc` also owns:
 - `<domain>/.titan/`: reserved compiler state directory (protected by
   `build/plan.titan` preflight);
 
-- `<domain>/.native/` (`build/c_sources.native.titan`): compiled objects and
-  `TNC\1` sidecar certificates for each `--c-source` input (plus preprocessor
-  dependency headers). The `.d` of a successful compile is kept as header
-  provenance on cache misses, hits, and uncacheable builds; preprocessed output,
-  staged objects, and the `.d` of a failed or cancelled compile are invocation
-  scratch;
 - `<domain>/.native/`: holds certified `--c-source` objects, `-MD` depfiles,
-  and 72-byte `TNC\1` certificates written by `build/c_sources.native.titan`. `titanc`
-  calls it only when `--c-source` is given, so a later invocation without
-  `--c-source` leaves the inventory unchanged;
+  and 72-byte `TNC\1` certificates written by `build/c_sources.native.titan`.
+  `titanc` populates it only when `--c-source` is given, so a later invocation
+  without `--c-source` leaves the inventory unchanged;
 - `<domain>/.titan-links/` (`build/link_cert.native.titan`): per-target
   `TLC\1` final-link certificates binding canonical output paths, executable
   modes, exact output SHA-256 bytes, `target.tpk` build keys/assets, and

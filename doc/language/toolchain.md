@@ -345,8 +345,9 @@ Paths relative to `out/` on Linux and macOS:
 - The folder program's `__main` suffix avoids colliding with the `app/main/`
   source directory.
 - On **Windows**, library builds emit one DLL (`app/main.dll`), and standalone
-  or `--test` builds emit a launcher at `out/bin/<logical-module>.exe` plus an
-  application DLL at `out/lib/titan/0.7/<module>.dll` (see
+  or `--test` builds emit a single executable at
+  `out/bin/<logical-module>.exe` (with `__main` for folder roots) linking all
+  app-owned modules directly into the `.exe`—no per-app DLL is created (see
   [Windows](windows-build.md)).
 - On **browser**, library builds emit only `out/app/main.a`, and programs emit
   `out/app/main.mjs`, `out/app/main.wasm`, `out/app/main.wasm.trace.gz`, and
@@ -389,10 +390,9 @@ titanc --incremental -o out --exe out/my-app app.main
 titanc --incremental -o out --test --exe out/my-tests --test-dir tests
 ```
 
-On Windows, `.exe` is appended if absent, the launcher is written to `PATH`,
-and the application provider DLL stays at `<output>/lib/titan/0.7/<module>.dll`
-(named after the logical root module—for example `main.dll` for root `main`—not
-the `--exe` basename; it must be on the same volume as `PATH`).
+On Windows, `.exe` is appended case-insensitively if absent and the single
+executable (carrying all app-owned modules) is written directly to `PATH` with
+no companion application DLL.
 
 ### Compiler-managed state inside `-o`
 

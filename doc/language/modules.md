@@ -729,8 +729,8 @@ without rebuilding the library when the dependency's distribution changes:
   - **Unix `--static`** accepts only `.a` archives or compiled source and
     rejects a DSO-only provider.
   - **Windows** selects a compiled `.dll` (loaded lazily through the
-    application) or compiles source into the companion application provider DLL
-    behind the launcher (no `--static`).
+    application) or compiles source directly into the application `.exe`
+    (no `--static`, no per-app provider DLL).
   - **`--target browser`** accepts only eligible WebAssembly `.a` archives or
     `.browser.titan`/shared `.titan` source (never native host binaries or
     dynamic loading).
