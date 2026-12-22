@@ -95,7 +95,7 @@ const hits = (file) => existsSync(file) ? readFileSync(file, 'utf8').trim().spli
 const logFile = join(resolve(outRoot), 'browser-target-cli.log');
 
 await runCases(logFile, [
-  ['cli.browser_target.test_tool_selection_binaryen_root_and_missing_diagnostics', () => {
+  ['cli.browser_target.test_tool_selection_binaryen_root_and_missing_diagnostics', async () => {
     write('tool-src/prog.titan', 'function main(_: {string}): integer return 19 end\n');
     write('tool-src/lib.titan', 'function f(): integer return 2 end\n');
 
@@ -192,6 +192,55 @@ await runCases(logFile, [
     runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'tool-src',
       '-o', join(root, 'out-wasi-prog'), 'prog'], 0, wasiEnv);
     assert.equal(hits(wasiCcLog).length, 1, 'WASI_SDK_PATH must select <sdk>/bin/clang for browser link');
+
+    // WD-M1: With WASI_SDK_PATH, TITAN_CLANG, TITAN_AR, TITAN_CLANG_RESOURCES all unset and
+    // host LLVM first on PATH, fakeWasi33 second (skipped), fakeWasi (real 90-byte VERSION) third:
+    // browser builds select fakeWasi, native builds use host LLVM, and explicit TITAN_CLANG wins.
+    copyFileSync(join(wasiSdk, 'VERSION'), join(fakeWasi, 'VERSION'));
+    const fakeWasi33 = join(root, 'fake-wasi-33');
+    const wasi33Log = join(root, 'wasi33.log');
+    mkdirSync(join(fakeWasi33, 'bin'), { recursive: true });
+    writeFileSync(join(fakeWasi33, 'VERSION'), '33.0\n');
+    for (const name of ['clang', 'wasm-ld', 'llvm-ar']) {
+      writeFileSync(join(fakeWasi33, 'bin', name), `#!/bin/sh\necho '${name}' >> '${wasi33Log}'\nexit 99\n`);
+      chmodSync(join(fakeWasi33, 'bin', name), 0o755);
+    }
+    const mixedPath = [bindir, join(fakeWasi33, 'bin'), join(fakeWasi, 'bin'), '/usr/bin', '/bin'].join(':');
+    const pathOnlyEnv = cleanEnv({ PATH: mixedPath });
+    delete pathOnlyEnv.WASI_SDK_PATH;
+    delete pathOnlyEnv.TITAN_CLANG;
+    delete pathOnlyEnv.TITAN_AR;
+    delete pathOnlyEnv.TITAN_CLANG_RESOURCES;
+
+    runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'tool-src',
+      '-o', join(root, 'out-path-wasi-lib'), 'lib'], 0, pathOnlyEnv);
+    assert.equal(hits(wasiArLog).length, 2, 'PATH wasi-sdk 34 must supply llvm-ar for browser archives');
+    assert.equal(hits(wasi33Log).length, 0, 'PATH scan must skip wasi-sdk 33');
+
+    const pathWasiProgOut = join(root, 'out-path-wasi-prog');
+    runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'tool-src',
+      '-o', pathWasiProgOut, 'prog'], 0, pathOnlyEnv);
+    assert.equal(hits(wasiCcLog).length, 2, 'PATH wasi-sdk 34 must supply clang for browser link');
+    assert.equal(hits(wasi33Log).length, 0, 'PATH scan must skip wasi-sdk 33');
+    const pathWasiRes = await runBrowserImage(join(pathWasiProgOut, 'prog.mjs'));
+    assert.equal(pathWasiRes.code, 19);
+
+    const nativeOut = join(root, 'out-path-native-prog');
+    const nativeExe = join(nativeOut, 'prog');
+    runRaw(['--target-pack', resolve(linuxPack), '-t', 'tool-src',
+      '-o', nativeOut, '--exe', nativeExe, 'prog'], 0, pathOnlyEnv);
+    assert.equal(hits(wasiCcLog).length, 2, 'native build must keep host LLVM first on PATH');
+    assert.equal(hits(wasi33Log).length, 0);
+    const nativeRes = spawnSync(nativeExe, [], { encoding: 'utf8' });
+    assert.equal(nativeRes.status, 19, `native prog exited ${nativeRes.status}: ${nativeRes.stderr}`);
+
+    const overrideEnv = cleanEnv({ PATH: mixedPath, TITAN_CLANG: wasiClang, TITAN_CLANG_RESOURCES: wasiResources });
+    delete overrideEnv.WASI_SDK_PATH;
+    delete overrideEnv.TITAN_AR;
+    runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'tool-src',
+      '-o', join(root, 'out-path-override-prog'), 'prog'], 0, overrideEnv);
+    assert.equal(hits(wasiCcLog).length, 2, 'explicit TITAN_CLANG must win over PATH wasi-sdk 34');
+    assert.equal(hits(wasi33Log).length, 0);
 
     // L1026 + L1231 + L1363 + L1969 + L1997: missing/failing tools and missing target.tpk exit 1 with zero traceback!
     const failTool = join(root, 'fail-tool');

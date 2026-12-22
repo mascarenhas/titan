@@ -246,13 +246,13 @@ app.titan:156: in app.main
 ## Prerequisites
 
 - **Host OS:** Linux, macOS, or Windows (MSYS2 CLANG64 shell; native PowerShell/`cmd` is unsupported).
-- **`wasi-sdk` 34 (any `34.x` release, LLVM 23.1):** Download and unpack a `wasi-sdk-34` release (for example `wasi-sdk-34.0`), then set `WASI_SDK_PATH` (or put `<wasi-sdk>/bin` on `PATH`):
+- **`wasi-sdk` 34 (any `34.x` release, LLVM 23.1):** Download and unpack a `wasi-sdk-34` release (for example `wasi-sdk-34.0`), then set `WASI_SDK_PATH` (or put `<wasi-sdk>/bin` on `PATH` after your normal LLVM):
 
 ```sh
 export WASI_SDK_PATH=/path/to/wasi-sdk-34.0
 ```
 
-  The browser target-pack build verifies `wasi-sdk` 34 (`<root>/VERSION`). When `WASI_SDK_PATH` is set, `titanc` resolves browser `clang`, `wasm-ld`, and `llvm-ar` under `$WASI_SDK_PATH/bin/` (`TITAN_AR` still overrides `llvm-ar`, archive indexing uses `llvm-ar rcsD`, and `$WASI_SDK_PATH/bin/{clang,wasm-ld}` take precedence over `TITAN_CLANG` and `TITAN_LLD` on `--target browser`). `CC`, `AR`, and `RANLIB` are ignored for browser builds.
+  The browser target-pack build verifies `wasi-sdk` 34 (`<root>/VERSION`). When `WASI_SDK_PATH` is set, `titanc` resolves browser `clang`, `wasm-ld`, and `llvm-ar` under `$WASI_SDK_PATH/bin/` (`TITAN_AR` still overrides `llvm-ar`, archive indexing uses `llvm-ar rcsD`, and `$WASI_SDK_PATH/bin/{clang,wasm-ld}` take precedence over `TITAN_CLANG` and `TITAN_LLD` on `--target browser`). When both `WASI_SDK_PATH` and `TITAN_CLANG` are unset, `titanc --target browser` locates `wasi-sdk` 34 on `PATH` by its sibling `../VERSION` (keeping host LLVM first for native builds). `CC`, `AR`, and `RANLIB` are ignored for browser builds.
 
 - **Binaryen `version_133` (exact):** Download and unpack Binaryen `version_133`, then set `BINARYEN_ROOT` (or `WASM_OPT`, or put `wasm-opt` on `PATH`):
 

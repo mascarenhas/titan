@@ -42,6 +42,10 @@ function default_library_dirs(_: resolver.Files, _: string): const {string}
   return {}
 end
 
+function wasi_sdk_from_path(_: resolver.Files): string?
+  return nil
+end
+
 function clang_resources(_: string, _: boolean?): string
   return ""
 end

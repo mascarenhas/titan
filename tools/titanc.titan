@@ -616,11 +616,31 @@ local function inputs(config: Options, pack: target.TargetPack, files: resolver.
   const exe_ext = path.separator == "\\" and ".exe" or ""
   const target_label = label(pack.spec)
   const browser = target_label == "browser"
-  const sdk? = variable("WASI_SDK_PATH")
-  const cc = browser and sdk and path.join(sdk, "bin", "clang" .. exe_ext) or variable("TITAN_CLANG") or "clang"
+  local sdk: string? = nil
+  if browser then sdk = variable("WASI_SDK_PATH") end
+  const explicit_cc? = variable("TITAN_CLANG")
+  const explicit_ld? = variable("TITAN_LLD")
+  const explicit_ar? = variable("TITAN_AR")
+  local path_sdk: string? = nil
+  if browser and not sdk and not explicit_cc then path_sdk = installation.wasi_sdk_from_path(files) end
   const default_linker = target_label == "linux" and "ld.lld" or ""
-  const linker = browser and sdk and path.join(sdk, "bin", "wasm-ld" .. exe_ext) or variable("TITAN_LLD") or default_linker
-  const ar = variable("TITAN_AR") or (browser and sdk and path.join(sdk, "bin", "llvm-ar" .. exe_ext)) or "llvm-ar"
+  local cc = "clang"
+  local linker = default_linker
+  local ar = "llvm-ar"
+  if sdk then
+    cc = path.join(sdk, "bin", "clang" .. exe_ext)
+    linker = path.join(sdk, "bin", "wasm-ld" .. exe_ext)
+    ar = path.join(sdk, "bin", "llvm-ar" .. exe_ext)
+  else
+    if explicit_cc then cc = explicit_cc end
+    if explicit_ld then linker = explicit_ld end
+    if path_sdk then
+      if not explicit_cc then cc = path.join(path_sdk, "bin", "clang" .. exe_ext) end
+      if not explicit_ld then linker = path.join(path_sdk, "bin", "wasm-ld" .. exe_ext) end
+      ar = path.join(path_sdk, "bin", "llvm-ar" .. exe_ext)
+    end
+  end
+  if explicit_ar then ar = explicit_ar end
   local resources = variable("TITAN_CLANG_RESOURCES") or ""
   if #resources == 0 then resources = installation.clang_resources(cc, browser) end
   const system? = system_roots(pack, files, cc, resources)
