@@ -148,9 +148,14 @@ Whenever Titan mutates a traced field inside an already-allocated GC object:
 
 - **Tables (`Table*`, Maps and Arrays):** Map writes go through
   `titan_map_store` (relying on the Lua `lua_rawset` / `lua_settable` API for
-  GC write barriers); dense Array initialization writes slots directly in
-  `titan_vector_init` with `luaC_barrierback`, while indexed updates go through
-  `titan_vector_write` → `titan_array_set_stack` (`titan-runtime/abi3_values.c:829–850`).
+  GC write barriers). Compiled code stores most Array elements in line. A
+  scalar needs no barrier. For a string, record, union or nested Array, the
+  inline store first tests whether the Array is black and the value white, and
+  if so calls `titan_vector_write` → `titan_array_set_stack` instead, which runs
+  `luaC_barrierback`. Elements of other types always take that call. Array
+  literals store their non-scalar elements through `titan_vector_init`, which
+  runs the same barrier. See [Inline element
+  access](dense-arrays.md#inline-element-access).
 - **Nominals and module storage (`Udata*`):** traced user-value slot writes
   call `titan_value_barrier` (backed by `luaC_barrierback`).
 - **Closures (`CClosure*`) and capture cells (`llvm/body.titan:323–347`):**
