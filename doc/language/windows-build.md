@@ -100,9 +100,10 @@ Windows output layout and limits:
 - **Two test binaries in one `-o`:** Because Windows test builds link a single
   `.exe` with no per-app provider DLL, test binaries sharing a first root can
   share one `-o` directory when given distinct `--exe` paths.
-- **Staging directories:** Interrupted links may leave a sibling
-  `<file>.stage.tmp.<suffix>` directory; the next link removes it automatically
-  unless it contains a build input or tool.
+- **Staging directories:** Interrupted links may leave a `.titan-stage-*`
+  directory in the output root or beside the `--exe` path; later builds do not
+  remove leftover stage directories automatically, so delete them manually once
+  no build is running.
 - **Packaging and uninstalling:** Run `mingw32-make -f Makefile.win binary-rock
   PREFIX=/c/Titan/sdk` to package a Titan binary rock, and `titan-uninstall`
   (after closing Titan consumers) to remove Titan while preserving Lua and

@@ -381,9 +381,10 @@ load lazily at runtime along `TITAN_PATH_0_7` / `!;!/../lib/titan/0.7`.
   single-DLL library builds stage into exclusive `.titan-stage-*` directories
   (preserving `.exe`/`.dll` suffixes on staged outputs so MinGW Clang never
   appends an extra `.exe` under `-shared`), audit library DLLs via
-  `objects.check_provider`, and record exact expected outputs (`expected_outputs`
-  lists only the `.exe` for Windows programs and only the `.dll` for Windows
-  libraries) in `<output>/.titan-links/` (`TLC\1`).
+  `objects.check_provider` when `--provider-support` is passed, and record
+  exact expected outputs (`expected_outputs` lists only the `.exe` for Windows
+  programs and only the `.dll` for Windows libraries) in
+  `<output>/.titan-links/` (`TLC\1`).
 
 Windows executable and library behavior (PE exports, allowed imports, separate
 Titan library DLL dependencies, Unicode arguments, default and `--exe` outputs,
@@ -765,98 +766,34 @@ installation does not back up or roll back files.
 
 ## Windows DLL publication
 
-This is the compiler's no-main Windows branch, distinct from the copy-only
-`publish-stdlib` above. It validates the generated source-object inventory
-against the linked DLL's callable ABI/types/layouts in a fresh Lua child,
-checking the plain-C ABI before any Lua metadata call. Only after that child
-exits does `driver.publish_windows_provider(staged, destination,
-before_commit)` publish the DLL. Unix uses the paired archive/DSO path in
-[Publication and installation](static-compiled-modules.md#publication-and-installation).
+`src/titan-compiler/build/stage.titan` handles staged publication uniformly for
+Windows library DLLs (`Transaction:library`) and single-EXE programs
+(`Transaction:program`) while holding the output locks (Unix uses the paired
+archive/DSO path in
+[Publication and installation](static-compiled-modules.md#publication-and-installation)):
 
-`src/titan-compiler/build/stage.titan` stages each final artifact into a
-destination-local `.titan-stage-*` directory (`reserve`), validates library
-providers via `objects.check_provider` before publication, and commits the
-staged output into place (one `.dll` for Windows libraries, one `.exe` for
-Windows standalone and `--test` programs) while holding the output locks.
-Replacing a mapped DLL or EXE that another process still holds open fails
-cleanly before replacing its final pathname; leftover `.titan-stage-*`
-directories are retired on the next linking invocation while the output locks
-are held.
-
-After publication, the staging directory is removed without following links,
-reporting the exact path on failure. A cleanup failure after a successful
-publication is reported as such: the public images stay committed and are not
-rolled back, but the invocation fails and records no final-link certificate.
-A failed validation or publication keeps its own diagnostic and also reports
-any cleanup failure.
-
-On the next linking invocation, while it still holds the output locks,
-`titanc` retires leftover stage directories for its known final outputs
-(`build/stage.titan`). It does so after `build/plan.titan`
-has resolved the final link's inputs and before generated headers are
-restored, the final-link certificate is checked, or a final-link hit returns.
-Only non-link directories named exactly
-`<final-basename>.stage.tmp.<nonempty>` qualify; unrelated names, other
-temporary namespaces, and matching files or links are left alone. Each final
-output must lie in a held lock domain: either its parent is lexically inside a
-held lock directory, or the parent or one of its ancestors contains a regular
-`.titan-build.lock` with the same volume serial number and file ID as a held
-lock file. An `--output` or `--exe` spelled through a junction of a held
-directory is therefore covered, because lock acquisition deduplicates the two
-spellings to one physical lock file. A lock file without a native file ID or
-a linked lock file never proves coverage. This requires Windows
-to let the process follow that junction: Redirection Guard can refuse a junction
-created by a non-administrator with `ERROR_UNTRUSTED_MOUNT_POINT` (448), and
-Titan does not bypass that policy. The real-junction CLI regression reports
-error 448 on its own junction as a pending capability, never as a pass.
-
-Before removing anything, cleanup lists every candidate's complete tree
-without following links. When the native inventory is complete, it checks
-those trees through `perf.new_output_path_index` against everything the
-invocation accepted or reserved: the preflight's `plan.reservations` and
-`plan.inputs` ([Pre-dispatch output
-preflight](build-coordinator.md#pre-dispatch-output-preflight)), the source
-files and non-`search` C headers that the build recorded for each module in
-`plan.order`, each `--c-source` file with every dependency its one
-preprocessing run recorded (the `build/c_sources.native.titan` result's
-`dependencies`), the final link's explicit inputs (objects, compiled C
-objects, `-X` payloads, providers, archives, and runtime inputs), the files
-that the prepared link's
-[native library policy](build-coordinator.md#recipe-file-digests-and-native-library-policy)
-resolved from the linker arguments (`native_policy.files`, such as a raw
-`--ldflag` archive or an `-L`/`-l` library), and the native tools identified
-by path. Those tools are the certified compiler with any ccache, sccache, or
-distcc delegate and its `cc1`/`as` stages (`compiler_tools` on the output-tool
-request), and every selected output tool: the linker, resource compiler,
-archiver, link driver, LTO wrapper and compiler, and each LTO plugin. Exact,
-case-folded, component-hierarchy, and physical-identity matches all count, so
-an input reached through another spelling of a staged file is caught, and a
-stage file hard-linked to an input is refused as well. A link inside a stage
-is unlinked, never followed, so its target does not block retirement. Any
-match or observation error fails the invocation with `refusing to retire stale
-Windows staging: <conflict>` and retains every candidate, including unrelated
-abandoned ones; the user must move the input. When no candidate exists, no
-protected path is observed. A call without the preflighted plan, the native C
-results with their `source` and `dependencies`, the final-link inputs, the
-prepared native link policy, or the output-tool selection fails closed before
-scanning; an absent `compiler_tools` is valid and marks an uncertified
-toolchain.
-
-The inventory is incomplete when the native library policy produced no
-resolved-file list (`native_policy.files` is absent because the final link is
-uncertified, or its linker arguments or `--c-source` compile flags use a
-mechanism the policy does not recognize; a resolved but empty list is
-complete), when the toolchain is uncertified, or when the output-tool
-selection is uncertified. A candidate could then hold an input or tool that no
-evidence names, so if any candidate exists, cleanup fails the invocation with
-`refusing to retire stale Windows staging '<first candidate>': the native link
-and tool inventory is incomplete (<reason>)` before the protected-path check
-or any removal. Every candidate and its contents are kept, and no final-link
-hit or certificate follows. Without a candidate, such a build continues
-unchanged. To let `titanc` reclaim stages automatically, use a certifiable
-toolchain and linker arguments that the native library policy recognizes;
-otherwise inspect the stage directories, move any data you need, and delete
-the abandoned ones yourself. There is no flag to force or skip retirement.
+- **Staging and optional audit:** `Transaction:reserve` creates a fresh
+  `.titan-stage-*` directory beside each output, preserving `.dll`/`.exe`
+  suffixes on staged paths so MinGW Clang never appends an extra `.exe` under
+  `-shared`. Library builds audit the staged DLL with `objects.check_provider`
+  when `--provider-support` is enabled (`audit = true` in `build/build.titan`).
+- **Commit order (`stage.titan` `Transaction:publish`):** Before replacing any
+  file, `publish` verifies no pending destination collides with protected
+  inputs. Then, for each pending output, `publish` checks the existing entry
+  kind (`file` vs `directory`), renames any existing file aside to its sibling
+  backup path (`fs.rename(item.final, item.backup)`), renames the staged output
+  into `item.final` (`fs.rename(staged, item.final)`), writes or clears the
+  `.titan-links/` certificate, and deletes the backup and staging directory on
+  close. Close
+  running programs and consumers holding mapped DLLs before rebuilding: because
+  the old file is moved aside before the new file is renamed into place, do not
+  rely on a running executable or mapped DLL failing cleanly before its final
+  pathname is replaced.
+- **Interrupted builds:** On normal completion or caught failure, the
+  transaction cleans up its own `.titan-stage-*` directory. If a process is
+  killed abruptly, leftover `.titan-stage-*` directories remain until removed
+  manually; later builds do not scan for or auto-retire stale stage
+  directories.
 
 ## Shared native standard-library tests
 
