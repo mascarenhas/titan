@@ -20,7 +20,7 @@ end
 local function Graph:tracked(def: tir.Def): boolean
   case def.rep
   when collectable() then return not raw(self.fn) or not udata_type(def.ty)
-  when boxed() then return not raw(self.fn) or not tvalue_type(def.ty)
+  when boxed() then return abi.traced(def.ty) and (not raw(self.fn) or not tvalue_type(def.ty))
   when stack_address() then return true
   else return false
   end

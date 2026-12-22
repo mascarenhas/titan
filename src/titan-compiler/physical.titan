@@ -1316,7 +1316,7 @@ local function Graph:publish(input: tir.Def, instructions: {tir.Inst})
   if not self.state then return end
   case input.rep
   when collectable() then
-  when boxed() then
+  when boxed() then if not abi.traced(input.ty) then return end -- a scalar option
   else return end
   const slot = tir.Home(input.ty, tir.HomeKind.root_slot(), input.span)
   self.homes[#self.homes + 1] = slot

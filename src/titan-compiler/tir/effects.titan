@@ -218,3 +218,37 @@ function effects(op: Op): abi.Effects
   when barrier() then return write
   end
 end
+
+-- Checking an Interface can build a wrapper. Lowering runs before erasure, so
+-- a generic parameter may still turn out to be an Interface.
+local function wraps(ty: types.Type): boolean
+  case ty:required()
+  when parameter() then return true
+  when nominal(owner) then
+    case owner.kind when interface_type() then return true end
+  end
+  return false
+end
+
+--- Whether this operation leaves no garbage when it succeeds, although its
+-- effects allow a collection: it allocates only to raise, or only to grow an
+-- Array that is still in use. A loop of such operations needs no poll.
+function settled(op: Op, outputs: const {Def}): boolean
+  case op
+  when arithmetic() then return true
+  when for_init() then return true
+  when c_index() then return true
+  when from_foreign() then return true
+  when array_set() then return true
+  when array_get() then return not wraps(outputs[1].ty)
+  when convert(_, plan) then
+    case plan
+    when present() then return true
+    when foreign() then return true
+    when from_tvalue(ty) then return not wraps(ty)
+    when strict(ty) then return not wraps(ty)
+    when dynamic(ty) then return not wraps(ty)
+    end
+  end
+  return false
+end

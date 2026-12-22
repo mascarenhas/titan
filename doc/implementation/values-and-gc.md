@@ -98,7 +98,8 @@ trigger a collection.
   addressed **only by byte offset from `L->stack`** (never raw `TValue*`
   pointers cached across a call, because `luaD_growstack` reallocates
   `L->stack`). `llvm/entries.titan` reloads `CallInfo.func` after any
-  potentially moving call.
+  potentially moving call. A boxed temporary whose type is not `abi.traced`,
+  such as `float?`, holds nothing the collector needs and gets no slot.
 - **Snapshot pointers (`Image:snapshot`):** `TValue` snapshots occupy native
   stack storage for non-moving reads, writes, and tag guards; any GC value
   surviving a call is anchored in a rooted stack slot via `titan_value_push` /
@@ -126,10 +127,20 @@ At every native, strict, coercive, or indirect call site:
 
 ### 4. `luaC_checkGC` at entry and at allocating loop tails
 
-`physical.titan` and `llvm/body.titan` emit GC poll checks (`titan_gc_poll`)
-on allocating paths and loop backedges so tight Titan loops that allocate
-strings, Arrays, Maps, or nominals step Lua 5.5.1's incremental/generational
-collector regularly without unbounded heap growth.
+Titan emits GC poll checks (`titan_gc_poll`) at function entry and on the
+backedge of every loop whose body can leave garbage, so tight loops that
+allocate strings, Arrays, Maps, or nominals step Lua 5.5.1's
+incremental/generational collector regularly without unbounded heap growth.
+
+Not every operation that may collect leaves garbage. A checked C index, an
+integer division, a type check, or a scalar Array read allocates only to raise
+an error, and an Array write only grows an Array that is still in use.
+`tir.settled` lists these operations, and `Builder:emit` (`lower/lower.titan`)
+does not poll a loop for them. A poll there would cost a call per iteration and
+stop LLVM from hoisting loads out of the loop. Checks against an Interface, or
+against a generic parameter that may erase to one, can build a wrapper and are
+not on the list. The list changes only where polls go: `tir.effects` still
+reports that these operations may collect, so rooting does not depend on it.
 
 ### 5. Write barriers: back for userdata and tables, forward for closures
 

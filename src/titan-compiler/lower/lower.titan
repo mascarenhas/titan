@@ -212,7 +212,7 @@ end
 
 local function Builder:emit(op: tir.Op, outputs: const {tir.Def}, span: source.Span)
   const effect = tir.effects(op)
-  if self.loop and (effect.allocates or effect.collects) then self.loop.poll = true end
+  if self.loop and (effect.allocates or effect.collects) and not tir.settled(op, outputs) then self.loop.poll = true end
   const node = self.current
   if not effect.raises and not effect.suspends then
     node.code[#node.code + 1] = tir.Inst(outputs, op, span)

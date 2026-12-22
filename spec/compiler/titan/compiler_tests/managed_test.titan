@@ -204,25 +204,95 @@ function read(c: dep.Cell): integer return c.count end]], {checker.Imported.publ
   else raise "accepted arbitrary public field offset" end
 end
 
-function test_map_guard_is_rooted(_: test.Context)
-  const before = semantic([[function lookup(k: string): integer
-  local m: {string: integer} = { [k] = 24 }
-  m[k] = 17
-  return m[k]
-end]], {})
-  const body = take(physical.lower(before, active)).ir.functions[1]
-  local checked = false
+-- Whether the optional result of the Map read in this function gets a root.
+local function map_result_rooted(bytes: string): boolean
+  const body = take(physical.lower(semantic(bytes, {}), active)).ir.functions[1]
   for i = 1, #body.blocks do
     case body.blocks[i]:body().terminator
     when invoke(op, normal) then
       case op when map_get() then
         const next_body = normal.continuation.target:body()
-        case next_body.instructions[1].op
-        when root_publish(_, value) then test.assert(value == next_body.parameters[1])
-        else raise "boxed result not rooted before its presence check" end
-        checked = true
+        const first? = next_body.instructions[1]
+        if first then
+          case first.op when root_publish(_, input) then return input == next_body.parameters[1] end
+        end
+        return false
       end
     end
   end
-  test.assert(checked)
+  raise "no Map read"
+end
+
+function test_a_map_result_is_rooted_when_traced(_: test.Context)
+  test.assert(map_result_rooted([[function lookup(m: {string: string}, k: string): string
+  return m[k]
+end]]), "boxed result not rooted before its presence check")
+  test.assert(not map_result_rooted([[function lookup(m: {string: integer}, k: string): integer
+  return m[k]
+end]]), "a scalar option was rooted")
+end
+
+local function polls(ir: tir.TirModule, index: integer): integer
+  local n = 0
+  const blocks = ir.functions[index].blocks
+  for i = 1, #blocks do
+    case blocks[i]:body().terminator
+    when invoke(op) then case op when gc_poll() then n = n + 1 end
+    end
+  end
+  return n
+end
+
+function test_a_loop_polls_only_when_it_can_leave_garbage(_: test.Context)
+  const quiet = semantic([[record Item count: integer end
+function sum(xs: {float}): float
+  local s = 0.0
+  for i = 1, #xs do s = s + xs[i] end
+  return s
+end
+function fill(xs: {integer}, n: integer, by: integer)
+  for i = 1, n do xs[i] = i // by end
+end
+function scan(xs: {value}): integer
+  local n = 0
+  for i = 1, #xs do n = n + (xs[i] as integer) end
+  return n
+end
+function counts(xs: {Item}): integer
+  local n = 0
+  for i = 1, #xs do n = n + xs[i].count end
+  return n
+end]], {})
+  for i = 1, #quiet.functions do test.assert(polls(quiet, i) == 0, "function " .. i .. " polls") end
+
+  -- A parameter constrained by an Interface erases to it, so reading or
+  -- checking one can build a wrapper on every iteration.
+  const busy = semantic([[interface Sized function size(): integer end
+function join(xs: {string}): string
+  local s = ""
+  for i = 1, #xs do s = s .. xs[i] end
+  return s
+end
+function read(xs: {Sized})
+  for i = 1, #xs do const _ = xs[i] end
+end
+function check(xs: {value})
+  for i = 1, #xs do const _ = xs[i] as Sized end
+end
+function check_generic<|T: Sized|>(xs: {value}, _: T)
+  for i = 1, #xs do const _ = xs[i] as T end
+end
+function read_generic<|T: Sized|>(xs: {T})
+  for i = 1, #xs do const _ = xs[i] end
+end]], {})
+  for i = 1, #busy.functions do test.assert(polls(busy, i) == 1, "function " .. i .. " does not poll") end
+
+  -- An inner loop can finish without reaching its own backedge.
+  test.assert(polls(semantic([[function rows(n: integer): {{integer}}
+  const out: {{integer}} = {}
+  for i = 1, n do
+    for _ = 1, 1 do out[i] = {} end
+  end
+  return out
+end]], {}), 1) == 2)
 end

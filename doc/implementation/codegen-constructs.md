@@ -133,8 +133,8 @@ in rooted stack slots across any allocating evaluation
 
 - **`if` / `elseif` / `else`, `while`, `repeat ... until`, numeric `for`
   (`lower/loops.titan`):** lower to structured CFG blocks with `i1` branch
-  conditions normalized to `i32` only at value boundaries. Allocating loops
-  emit `titan_gc_poll` / GC checks on loop backedges so long-running loops
+  conditions normalized to `i32` only at value boundaries. Loops whose
+  body can leave garbage emit `titan_gc_poll` on the backedge so they
   cannot starve Lua's incremental/generational collector
   ([Values and GC](values-and-gc.md#4-luac_checkgc-at-entry-and-at-allocating-loop-tails)).
 
